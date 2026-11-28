@@ -16,6 +16,12 @@
 // expected wait, and as with no board once the board is stale.
 // Each run works under a root of its own, so its stream is its own, and
 // deletes it at the end.
+//
+// It waits on conditions, never on time alone: a seat is waited for until
+// it stands on its own queue before a turn that needs it at once, a seat
+// meant to be busy until it took the request that keeps it so, and an
+// answer for as long as the api itself waits for a claim, after which a
+// request no seat served is answered 429 or 504, and fails here.
 import ".." as api;
 import "../../node" as node;
 import "../../store" as st;
@@ -29,6 +35,17 @@ const NODE_CAPS: String = "{\"engines\": [{\"id\": \"static\", \"kind\": \"stati
 
 /// The models, each its own partition.
 const MODELS: String = "echo-1 flaky hold quiet still late mixed turns slowt";
+
+/// The longest anything is waited for: past a queued request's own wait
+/// for a claim (60 s), after which the api answers a request no seat
+/// claimed itself. A loaded machine is slow, never wrong; a request lost
+/// is still answered, and refused, within it.
+const WAIT_MS: Int = 70000;
+
+/// How long the seats that keep another busy (`good`, `t2`) take to their
+/// first output: well past any window a turn waits on them, so the seat is
+/// still busy when the window ends however late the turn was handed.
+const BUSY_MS: Int = 5000;
 
 fn ms() -> Int { return std::time::monotonic_ns() / 1000000; }
 
@@ -282,7 +299,7 @@ locus Instance {
             "good",
             "flaky",
             "hold",
-            "{\"text\": \"good\", \"first_output_ms\": 1500}",
+            "{\"text\": \"good\", \"first_output_ms\": " + to_string(BUSY_MS) + "}",
         );
         seat(seats, "q1", "m3", "mixed", "", "{\"text\": \"pushed\"}");
         seat(seats, "q1", "t1", "turns", "", "{\"text\": \"from t1\"}");
@@ -292,7 +309,7 @@ locus Instance {
             "t2",
             "turns",
             "slowt",
-            "{\"text\": \"from t2\", \"first_output_ms\": 1500}",
+            "{\"text\": \"from t2\", \"first_output_ms\": " + to_string(BUSY_MS) + "}",
         );
         // `pick`, under two accounts: its partitions in the p shape
         seat_of(seats, "q1", "pa", "local", "pick", "", "{\"text\": \"from pa\"}");
@@ -561,6 +578,25 @@ locus Tally {
     }
 }
 
+/// Whether every answer of `answers` (a body a line) was granted (in the
+/// fake seat's `fake` log or the node's `tally`), and each the fake seat
+/// was granted and put back was claimed again, in vain: the claims the
+/// stress made, all told, which a slot reports once it is done.
+@bounded_by(answers)
+fn told(answers: String, fake: String, tally: String) -> Bool {
+    let mut by_fake = 0;
+    let mut k = 0;
+    while k < 48 {
+        let rid = std::json::find_string_field(line_of(answers, k), "id");
+        let in_fake = occurrences(fake, "grant\t" + rid + "\t");
+        if in_fake + occurrences(tally, rid + "\tgranted\t") == 0 { return false; }
+        by_fake = by_fake + in_fake;
+        k = k + 1;
+    }
+    return occurrences(tally, "\ttaken\t") + occurrences(tally, "\tno_responders\t")
+        + occurrences(fake, "retaken\t") >= by_fake;
+}
+
 main locus App {
     params {
         url: String = "";
@@ -677,10 +713,10 @@ main locus App {
     }
 
     /// The answer instance `inst` wrote for request `id`, waiting up to
-    /// `wait_ms`: `<status>\t<body>`, "" for none yet.
-    fn answer(inst: String, id: String, wait_ms: Int) -> String {
+    /// `WAIT_MS`: `<status>\t<body>`, "" for none.
+    fn answer(inst: String, id: String) -> String {
         let file = self.dir + "/" + inst + ".done";
-        let seen = within(file, id + "\t", wait_ms);
+        let seen = within(file, id + "\t", WAIT_MS);
         let all = "\n" + read(file);
         let at = std::str::index_of(all, "\n" + id + "\t");
         if at < 0 { return ""; }
@@ -696,6 +732,48 @@ main locus App {
             work::stream_name(self.root),
             work::consumer_name(work::seat_subject(self.root, "q1", seat)),
         ) or nats::ConsumerInfo { name: "unread" };
+    }
+
+    /// Wait until q1/`seat` stands on its own queue (a pull of its waits
+    /// there): it is idle, found its queues empty and waits on each, so a
+    /// ticket for it is pulled at once. A node pulls again only once its
+    /// retry is due (a second after the stream's consumers went, as when
+    /// the stream is made again), so this is waited for, never assumed.
+    fn standing(seat: String) {
+        let until = ms() + WAIT_MS;
+        while ms() < until && self.own_queue(seat).num_waiting == 0 {
+            std::time::sleep(20ms);
+        }
+        std::test::assert(
+            self.own_queue(seat).num_waiting > 0,
+            "q1/" + seat + " stands on its own queue",
+        );
+    }
+
+    /// What q1/`seat` and `model`'s partition were delivered so far, summed:
+    /// it grows when either delivers a copy of a request for `model`.
+    fn delivered(seat: String, model: String) -> Int {
+        return self.own_queue(seat).delivered_stream_seq + self.queue(model).delivered_stream_seq;
+    }
+
+    /// Wait until q1/`seat`, idle before, took the request for `model`
+    /// (which it alone serves) handed after `before` (`delivered`): a copy
+    /// of it delivered, and none left unacknowledged, so the seat was
+    /// granted it and serves it, busy for `BUSY_MS` at least.
+    fn took(seat: String, model: String, before: Int) {
+        let until = ms() + WAIT_MS;
+        while ms() < until && !self.taken_by(seat, model, before) {
+            std::time::sleep(20ms);
+        }
+        std::test::assert(
+            self.taken_by(seat, model, before),
+            "q1/" + seat + " took the request for " + model,
+        );
+    }
+
+    fn taken_by(seat: String, model: String, before: Int) -> Bool {
+        return self.delivered(seat, model) > before && self.own_queue(seat).num_ack_pending == 0
+            && self.queue(model).num_ack_pending == 0;
     }
 
     /// `pick`'s partition under `account`'s consumer, as JetStream says it.
@@ -726,8 +804,9 @@ main locus App {
             i = i + 1;
         }
         let ask = "{\"model\": \"pick\", \"input\": \"hi\", \"prompt_cache_key\": \"" + key + "\"}";
+        self.standing("pa");
         let own_a = self.own_queue("pa").delivered_stream_seq;
-        let none = self.answer("api-1", self.hand("api-1", "pin:q1/pa", ask), 20000);
+        let none = self.answer("api-1", self.hand("api-1", "pin:q1/pa", ask));
         std::test::assert_eq_str(field(none, 0), "200", "with no board, served: " + none);
         std::test::assert(
             std::str::contains(field(none, 1), "from pa")
@@ -763,14 +842,18 @@ main locus App {
             let board = "{\"models\": [{\"model\": \"pick\", \"shape\": \"p\"}], \"queues\": ["
                 + queues + own_queue + "], \"seats\": [" + pa_seat + ", " + pb_seat + "]}";
             let what = if c == 0 { "its home held" } else { "its home's own queue full" };
+            // pb waits on its partition, which takes the turn at once; waited
+            // for before the board is written, so the board is fresh (younger
+            // than 5 s) when the turn is admitted
+            self.standing("pb");
             std::test::assert_eq_str(
-                field(self.answer("api-1", self.hand("api-1", "board", board), 5000), 0),
+                field(self.answer("api-1", self.hand("api-1", "board", board)), 0),
                 "200",
                 "the board is written",
             );
             let own_before = self.own_queue("pa").delivered_stream_seq;
             let other_before = self.picked("other").delivered_stream_seq;
-            let got = self.answer("api-1", self.hand("api-1", "pin:q1/pa", ask), 20000);
+            let got = self.answer("api-1", self.hand("api-1", "pin:q1/pa", ask));
             std::test::assert_eq_str(field(got, 0), "200", what + ": served: " + got);
             let waited = std::json::find_int_field(
                 std::json::find_field_raw(
@@ -791,8 +874,9 @@ main locus App {
         }
         // the board gone stale: as with none, its home's own queue first
         std::time::sleep(5200ms);
+        self.standing("pa");
         let own_before = self.own_queue("pa").delivered_stream_seq;
-        let stale = self.answer("api-1", self.hand("api-1", "pin:q1/pa", ask), 20000);
+        let stale = self.answer("api-1", self.hand("api-1", "pin:q1/pa", ask));
         std::test::assert(
             field(stale, 0) == "200" && std::str::contains(field(stale, 1), "from pa")
                 && self.own_queue("pa").delivered_stream_seq > own_before,
@@ -815,7 +899,7 @@ main locus App {
             i = i + 1;
         }
         std::test::assert_eq_str(
-            field(self.answer("api-1", self.hand("api-1", "rate:t2:4000", ""), 5000), 0),
+            field(self.answer("api-1", self.hand("api-1", "rate:t2:4000", "")), 0),
             "204",
             "t2's prefill rate heard",
         );
@@ -825,15 +909,19 @@ main locus App {
             input = input + "forty characters of a long opening turn ";
             n = n + 1;
         }
+        // t2 busy with slowt; t1 waiting, to take the turn once its window ends
+        self.standing("t1");
+        self.standing("t2");
+        let slowt = self.delivered("t2", "slowt");
         let busy = self.hand("api-2", "", "{\"model\": \"slowt\", \"input\": \"hi\"}");
-        std::time::sleep(300ms);
+        self.took("t2", "slowt", slowt);
         let h = self.hand(
             "api-1",
             "pin:q1/t2",
             "{\"model\": \"turns\", \"input\": \"" + input + "\", \"prompt_cache_key\": \"" + key
                 + "\"}",
         );
-        let got = self.answer("api-1", h, 20000);
+        let got = self.answer("api-1", h);
         std::test::assert_eq_str(field(got, 0), "200", "a long turn whose home is busy: " + got);
         let waited = std::json::find_int_field(
             std::json::find_field_raw(std::json::find_field_raw(field(got, 1), "voice"), "timing"),
@@ -845,7 +933,7 @@ main locus App {
                 + to_string(waited) + " ms: " + got,
         );
         std::test::assert_eq_str(
-            field(self.answer("api-2", busy, 20000), 0),
+            field(self.answer("api-2", busy), 0),
             "200",
             "slowt served",
         );
@@ -872,6 +960,9 @@ main locus App {
             }
             i = i + 1;
         }
+        // t2 waits on its own queue: the stream was just made again, and a
+        // node pulls again only once its retry is due
+        self.standing("t2");
         let partition = self.queue("turns").delivered_stream_seq;
         let own = self.own_queue("t2").delivered_stream_seq;
         let h1 = self.hand(
@@ -879,7 +970,7 @@ main locus App {
             "",
             "{\"model\": \"turns\", \"input\": \"hi\", \"prompt_cache_key\": \"" + to_t2 + "\"}",
         );
-        let first = self.answer("api-1", h1, 20000);
+        let first = self.answer("api-1", h1);
         std::test::assert_eq_str(field(first, 0), "200", "a turn is served: " + first);
         std::test::assert(
             std::str::contains(field(first, 1), "from t2"),
@@ -890,12 +981,13 @@ main locus App {
             "through the seat's own queue",
         );
         // a recorded seat comes before the one its key hashes to
+        self.standing("t2");
         let h2 = self.hand(
             "api-1",
             "pin:q1/t2",
             "{\"model\": \"turns\", \"input\": \"hi\", \"prompt_cache_key\": \"" + to_t1 + "\"}",
         );
-        let second = self.answer("api-1", h2, 20000);
+        let second = self.answer("api-1", h2);
         std::test::assert_eq_str(field(second, 0), "200", "the recorded seat's turn: " + second);
         std::test::assert(
             std::str::contains(field(second, 1), "from t2"),
@@ -907,14 +999,17 @@ main locus App {
             "the partition never took them: each claimed within its window",
         );
         // the home seat busy: the partition takes the turn after the window
+        self.standing("t1");
+        self.standing("t2");
+        let slowt = self.delivered("t2", "slowt");
         let busy = self.hand("api-2", "", "{\"model\": \"slowt\", \"input\": \"hi\"}");
-        std::time::sleep(300ms);
+        self.took("t2", "slowt", slowt);
         let h3 = self.hand(
             "api-1",
             "",
             "{\"model\": \"turns\", \"input\": \"hi\", \"prompt_cache_key\": \"" + to_t2 + "\"}",
         );
-        let third = self.answer("api-1", h3, 20000);
+        let third = self.answer("api-1", h3);
         std::test::assert_eq_str(field(third, 0), "200", "a turn whose home is busy: " + third);
         std::test::assert(
             std::str::contains(field(third, 1), "from t1"),
@@ -933,13 +1028,13 @@ main locus App {
             "through the partition",
         );
         std::test::assert_eq_str(
-            field(self.answer("api-2", busy, 20000), 0),
+            field(self.answer("api-2", busy), 0),
             "200",
             "slowt served",
         );
         let rid = std::json::find_string_field(field(third, 1), "id");
         std::test::assert(
-            within(dir + "/tally", rid + "\ttaken\tt2", 8000),
+            within(dir + "/tally", rid + "\ttaken\tt2", WAIT_MS),
             "the home seat's claim on its own copy, once free, declined taken: "
                 + read(dir + "/tally"),
         );
@@ -958,11 +1053,11 @@ main locus App {
         let first = self.make_stream();
         std::test::assert(first > 0, "the work stream is made");
         std::test::assert(
-            within(dir + "/api-1.ready", "ready", 20000)
-                && within(dir + "/api-2.ready", "ready", 20000),
+            within(dir + "/api-1.ready", "ready", WAIT_MS)
+                && within(dir + "/api-2.ready", "ready", WAIT_MS),
             "both instances are configured",
         );
-        let until = ms() + 10000;
+        let until = ms() + WAIT_MS;
         while ms() < until
             && (api::incarnation_in(self.book1) <= 0 || api::incarnation_in(self.book2) <= 0)
         {
@@ -981,7 +1076,7 @@ main locus App {
 
         // served end to end through a ticket
         let a1 = self.hand("api-1", "", "{\"model\": \"echo-1\", \"input\": \"hi\"}");
-        let got = self.answer("api-1", a1, 20000);
+        let got = self.answer("api-1", a1);
         std::test::assert_eq_str(field(got, 0), "200", "a queued request is served: " + got);
         let served = std::json::find_string_field(
             std::json::find_field_raw(std::json::find_field_raw(field(got, 1), "voice"), "served"),
@@ -998,8 +1093,17 @@ main locus App {
         // through its home seat's own queue (its opening's derived key
         // makes it a conversation's turn) or its partition, acknowledged
         // at the grant
+        let home_seat = served[3..len(served)];
+        let settle = ms() + WAIT_MS;
+        while ms() < settle
+            && (self.queue("echo-1").num_ack_pending > 0
+                    || self.own_queue(home_seat).num_ack_pending > 0)
+        {
+            // a copy a seat pulled after the grant, claimed in vain
+            std::time::sleep(20ms);
+        }
         let echo = self.queue("echo-1");
-        let home = self.own_queue(served[3..len(served)]);
+        let home = self.own_queue(home_seat);
         std::test::assert(
             echo.delivered_stream_seq + home.delivered_stream_seq >= 1 && echo.num_ack_pending == 0
                 && home.num_ack_pending == 0,
@@ -1010,7 +1114,7 @@ main locus App {
 
         // a seat of protocol 2 that could serve it: offered with `serve`
         let b1 = self.hand("api-1", "", "{\"model\": \"mixed\", \"input\": \"hi\"}");
-        let mixed = self.answer("api-1", b1, 20000);
+        let mixed = self.answer("api-1", b1);
         std::test::assert_eq_str(
             field(mixed, 0),
             "200",
@@ -1025,10 +1129,13 @@ main locus App {
 
         // a seat that fails before output: the next attempt avoids it, and
         // another serves it (good, busy with `hold` meanwhile, frees)
+        self.standing("bad");
+        self.standing("good");
+        let hold = self.delivered("good", "hold");
         let c0 = self.hand("api-2", "", "{\"model\": \"hold\", \"input\": \"hi\"}");
-        std::time::sleep(400ms);
+        self.took("good", "hold", hold);
         let c1 = self.hand("api-1", "", "{\"model\": \"flaky\", \"input\": \"hi\"}");
-        let flaky = self.answer("api-1", c1, 30000);
+        let flaky = self.answer("api-1", c1);
         std::test::assert_eq_str(field(flaky, 0), "200", "served after a seat failed it: " + flaky);
         let fv = std::json::find_field_raw(field(flaky, 1), "voice");
         std::test::assert_eq_str(
@@ -1043,7 +1150,7 @@ main locus App {
                 && std::json::find_string_field(t0.element, "outcome") == "failed",
             "the failed seat first in its attempts: " + tried,
         );
-        std::test::assert_eq_str(field(self.answer("api-2", c0, 20000), 0), "200", "hold served");
+        std::test::assert_eq_str(field(self.answer("api-2", c0), 0), "200", "hold served");
 
         // a full partition: 429 at once
         let quiet = work::model_subject(self.root, "quiet", "internal", "any");
@@ -1059,7 +1166,7 @@ main locus App {
         }
         let t_full = ms();
         let d1 = self.hand("api-1", "", "{\"model\": \"quiet\", \"input\": \"hi\"}");
-        let full = self.answer("api-1", d1, 10000);
+        let full = self.answer("api-1", d1);
         std::test::assert_eq_str(
             field(full, 0),
             "429",
@@ -1069,11 +1176,12 @@ main locus App {
             std::str::contains(field(full, 1), "\"no_capacity\""),
             "no_capacity: " + full,
         );
-        std::test::assert(ms() - t_full < 5000, "at once: " + to_string(ms() - t_full) + " ms");
+        // at once: not after its wait for a claim (60 s)
+        std::test::assert(ms() - t_full < 30000, "at once: " + to_string(ms() - t_full) + " ms");
 
         // a caller gone before a seat claims it: later claims are `gone`
         let e1 = self.hand("api-1", "gone", "{\"model\": \"still\", \"input\": \"hi\"}");
-        let left = self.answer("api-1", e1, 10000);
+        let left = self.answer("api-1", e1);
         std::test::assert_eq_str(
             field(left, 0),
             "499",
@@ -1129,7 +1237,7 @@ main locus App {
                 + "\"}}",
         );
         let mut waiting = 0;
-        let w_until = ms() + 5000;
+        let w_until = ms() + WAIT_MS;
         while ms() < w_until && waiting == 0 {
             waiting = self.queue("late").num_pending;
             std::time::sleep(50ms);
@@ -1145,7 +1253,7 @@ main locus App {
         ) or discard;
         self.c.flush() or discard;
         let mut again = 0;
-        let a_until = ms() + 5000;
+        let a_until = ms() + WAIT_MS;
         while ms() < a_until && again == 0 {
             again = self.queue("late").num_pending;
             std::time::sleep(50ms);
@@ -1153,7 +1261,7 @@ main locus App {
         std::test::assert_eq_int(again, 1, "published again into the new stream");
         std::test::assert_eq_int(api::incarnation_in(self.book1), second, "at its incarnation");
         std::io::fs::write_file(dir + "/fake.late", "") or discard;
-        let late = self.answer("api-1", f1, 20000);
+        let late = self.answer("api-1", f1);
         std::test::assert_eq_str(field(late, 0), "200", "and served: " + late);
         std::test::assert(
             std::str::contains(field(late, 1), "\"fake/a\""),
@@ -1197,12 +1305,15 @@ main locus App {
         let mut k = 0;
         while k < 48 {
             let line = line_of(ids, k);
-            let got = self.answer(field(line, 0), field(line, 1), 60000);
+            let got = self.answer(field(line, 0), field(line, 1));
             std::test::assert_eq_str(field(got, 0), "200", "request " + line + " served: " + got);
             answers = answers + field(got, 1) + "\n";
             k = k + 1;
         }
-        std::time::sleep(1s);
+        let told_until = ms() + WAIT_MS;
+        while ms() < told_until && !told(answers, read(dir + "/fake.log"), read(dir + "/tally")) {
+            std::time::sleep(50ms);
+        }
         let now_fake = read(dir + "/fake.log");
         let now_node = read(dir + "/tally");
         let mut by_fake = 0;

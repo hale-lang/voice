@@ -1,11 +1,11 @@
 # Voice's constitution
 
 Proposed. What `hale check` proves of voice's programs, as
-[claims](https://github.com/hale-lang/hale/blob/v0.38.0/docs/src/claims.md)
+[claims](https://github.com/hale-lang/hale/blob/v0.39.0/docs/src/claims.md)
 over each program's closed world: the architectural invariants that [DIRECTION.md](../DIRECTION.md),
 [internals.md](./internals.md) and
 [queue-routing.md](./design/queue-routing.md) state in prose, as far as
-hale v0.38.0 (voice's pin) can say them. A claim compiles to nothing; one
+hale v0.39.0 (voice's pin) can say them. A claim compiles to nothing; one
 that a change breaks fails the check with the path that breaks it.
 
 The law is one policy seed, [`lib/law`](../lib/law/law.hl): the vocabulary
@@ -46,7 +46,7 @@ holds them is a token a request presents, never an OS account.
 | Command | Holds a program to the law |
 |---|---|
 | `hale check --matrix .` at the repository's root | yes: every (program, environment) pair, base and environment constitution; a seed with a `main locus` that no environment lists fails (`entrypoint ./decide is in no environment`) |
-| `hale check api`, `hale build api`, `hale test api` | no: a plain check reads no environment, so a violation passes it (proved below) |
+| `hale check api`, `hale build api`, `hale test api` | the base alone: each main adopts `Voice` in source (`claims { adopt Voice; }`), so a plain check or build holds the base's claims; it reads no environment, so the program's own constitution is not held (proved below) |
 | `hale check api --env api` | no: `--env` reads the nearest manifest, which is the program's own `api/hale.toml` (its `[deps]`), and that declares no environment (`no environment `api` in …/api/hale.toml`; [hale #2221](https://github.com/hale-lang/hale/issues/2221)) |
 | `hale check api --adopt VoiceApi` | yes, for that program alone: `VoiceApi` extends `Voice`, so the base comes with it; for trying a claim without the matrix |
 
@@ -57,20 +57,20 @@ CI runs `hale check --matrix .` in the api, brain, decide and node jobs
 
 | Invariant | Status | Enforced by, or why not |
 |---|---|---|
-| The node never reaches Postgres | enforced, except a connection built and used in one fn ([hale #2216](https://github.com/hale-lang/hale/issues/2216)) | `node_never_reaches_postgres` |
+| The node never reaches Postgres | enforced | `node_never_reaches_postgres` |
 | Only the api grants (answers a seat's claim) | enforced | `node_never_grants`, `brain_never_grants` |
 | Only the api enqueues tickets; only seats claim them | enforced | `node_never_writes_a_ticket`, `brain_never_writes_a_ticket`, `api_never_claims`, `api_never_reads_a_ticket`, `brain_never_reads_a_ticket`, `brain_never_claims` |
-| Only seats take work off the stream | enforced, except a puller built and used in one fn ([hale #2216](https://github.com/hale-lang/hale/issues/2216)) | `api_never_consumes_work`, `brain_never_consumes_work` |
+| Only seats take work off the stream | enforced | `api_never_consumes_work`, `brain_never_consumes_work` |
 | Only the brain keeps the work stream and its consumers | enforced, for the calls that name it | `api_never_keeps_the_stream`, `node_never_keeps_the_stream`; a raw JetStream API request (`nats::js_call`, a client's `request`) is a subject, which no claim sees ([hale #2225](https://github.com/hale-lang/hale/issues/2225)) |
-| The hosted tool is confined: its code reaches neither the store nor NATS | enforced, except a client or connection built and used in one fn ([hale #2216](https://github.com/hale-lang/hale/issues/2216)) | `fetch_reaches_no_driver` |
-| Queue routing's codec is data alone: it does no I/O and touches no secret (every program) | enforced, except a locus literal whose `birth` does it ([hale #2220](https://github.com/hale-lang/hale/issues/2220)) | `protocol_codec_does_no_io`, `protocol_codec_holds_no_secret` (the base, `Voice`) |
-| voice-decide is an engine: it knows nothing of the coordinator | enforced, except a connection or client built and used in one fn ([hale #2216](https://github.com/hale-lang/hale/issues/2216)), and a topic bound to pond's NATS adapter (not yet filed) | `decide_never_reaches_postgres`, `decide_never_reaches_nats`, `decide_speaks_no_voice_protocol` |
+| The hosted tool is confined: its code reaches neither the store nor NATS | enforced | `fetch_reaches_no_driver` |
+| Queue routing's codec is data alone: it does no I/O and touches no secret (every program) | enforced | `protocol_codec_does_no_io`, `protocol_codec_holds_no_secret` (the base, `Voice`) |
+| voice-decide is an engine: it knows nothing of the coordinator | enforced, except a topic bound to pond's NATS adapter (not yet filed) | `decide_never_reaches_postgres`, `decide_never_reaches_nats`, `decide_speaks_no_voice_protocol` |
 | The brain is never on the request path | partly | The brain never writes, reads, claims, grants or consumes a request's work, and never publishes into a stream (`brain_never_*`). Not what it subscribes to: its subjects are runtime strings handed to pond's NATS client, which no claim sees |
 | Prompts never reach JetStream | partly | The node and the brain call none of pond's JetStream publishes (`node_never_publishes_into_a_stream`, `brain_never_publishes_into_a_stream`); a plain NATS publish on a work subject, which the stream stores, is a subject no claim sees ([hale #2225](https://github.com/hale-lang/hale/issues/2225)). The api does publish (tickets, and usage on the organization's nerves), and that what it publishes carries no body is data flow, which claims do not track: a ticket has no body because `work::Ticket` has no such field, a fact of the type, not of a claim |
-| No credential leakage; secrets only through `std::secret` | partly | The brain's own code never handles secret material; only the drivers it dials with do (`brain_holds_no_secret`), except an imported (non-driver) locus built and used in one fn ([hale #2216](https://github.com/hale-lang/hale/issues/2216)) or a locus literal whose `birth` uses a secret ([hale #2220](https://github.com/hale-lang/hale/issues/2220)). A hosted fetch sending no credential is not provable yet ([hale #2218](https://github.com/hale-lang/hale/issues/2218), [hale #2224](https://github.com/hale-lang/hale/issues/2224)), nor where the vault is read ([hale #2222](https://github.com/hale-lang/hale/issues/2222)) |
-| Logs are structured (internals.md, "Logs") | partly | The brain writes only through `std::log` (`brain_logs_structured`), except through an imported sink built and called in one fn ([hale #2216](https://github.com/hale-lang/hale/issues/2216)) or a literal whose `birth` prints ([hale #2220](https://github.com/hale-lang/hale/issues/2220)). The api and the node also print where the output is the product (`api admin-token`, `api arrange`, the node's install); saying "every server path logs through `std::log`" needs `program` minus those commands ([hale #2223](https://github.com/hale-lang/hale/issues/2223)), so CI's grep stays |
-| The node never runs tool calls; hosted tools run only in the api | not yet | A tool call is an HTTP request or a process the model asked for; the node's engines make the same calls for the seat. Claims see effect classes (`syscall`, `block`) and named code, not what a call is for or where it goes ([hale #2219](https://github.com/hale-lang/hale/issues/2219), [hale #2222](https://github.com/hale-lang/hale/issues/2222)) |
-| No bypass flags; voice runs no agent CLI | not yet | A flag is a value in an argv handed to `std::process::run`; claims see neither values nor the native process calls ([hale #2219](https://github.com/hale-lang/hale/issues/2219), [hale #2222](https://github.com/hale-lang/hale/issues/2222)) |
+| No credential leakage; secrets only through `std::secret` | partly | The brain's own code never handles secret material; only the drivers it dials with do (`brain_holds_no_secret`). A hosted fetch sending no credential is not provable yet ([hale #2224](https://github.com/hale-lang/hale/issues/2224)), nor where the vault is read ([hale #2222](https://github.com/hale-lang/hale/issues/2222)) |
+| Logs are structured (internals.md, "Logs") | partly | The brain writes only through `std::log` (`brain_logs_structured`). The api and the node also print where the output is the product (`api admin-token`, `api arrange`, the node's install); saying "every server path logs through `std::log`" needs `program` minus those commands ([hale #2223](https://github.com/hale-lang/hale/issues/2223)), so CI's grep stays |
+| The node never runs tool calls; hosted tools run only in the api | not yet | A tool call is an HTTP request or a process the model asked for; the node's engines make the same calls for the seat. Claims see effect classes (`syscall`, `block`) and named code, not what a call is for or where it goes; a stdlib call does reach its module now (`std::http::*`), but an engine's HTTP request is the same call a tool's is ([hale #2222](https://github.com/hale-lang/hale/issues/2222)) |
+| No bypass flags; voice runs no agent CLI | not yet | A flag is a value in an argv handed to `std::process::run`; claims see neither values nor the native process calls ([hale #2222](https://github.com/hale-lang/hale/issues/2222)) |
 | The node's local API stays on loopback; only the api is exposed | not yet | The address a listener binds is a runtime value (`--host`, default `127.0.0.1`); claims see no values ([hale #2227](https://github.com/hale-lang/hale/issues/2227)) |
 | Callers never name a node; nothing is discovered; local controls only restrict; a model's weights come only from an allowed recipe; state never travels as events | not | These are about values, messages and data, not who reaches what. The contract (`spec/`) and the code's own checks hold them |
 
@@ -80,30 +80,34 @@ KB of unused code in its binary ([hale #2230](https://github.com/hale-lang/hale/
 rebuilds the decision runtime's images in CI, which publishes nothing
 unless run by hand.
 
-## What "enforced" means until hale fixes these
+## What a green check does not cover
 
-A green `hale check --matrix .` proves each claim over the program as the
-checker models it, and four holes in that model can let a real violation
-pass (fail open). Until hale closes them, a claim marked "enforced, except"
-in the table above holds for every shape but the ones listed here. Each
-listed shape was tried in a scratch copy, and the violation passed
-`--matrix` (exit 0).
+hale v0.39.0 closed the four holes in the checker's model that let a real
+violation pass on v0.38.0 (fail open): a method call on a literal of an
+imported seed's locus is an edge ([hale #2216](https://github.com/hale-lang/hale/issues/2216)), a locus literal reaches what
+building it runs, its `birth` included ([hale #2220](https://github.com/hale-lang/hale/issues/2220)), `std::m::*` holds the
+on-demand stdlib files ([hale #2218](https://github.com/hale-lang/hale/issues/2218)), and a stdlib path call reaches its module
+([hale #2219](https://github.com/hale-lang/hale/issues/2219)). Inferred effects and `bound` follow a literal too ([hale #2238](https://github.com/hale-lang/hale/issues/2238)),
+a module gate masks a path call's own effects ([hale #2239](https://github.com/hale-lang/hale/issues/2239)), and the
+allocation advisory no longer reports a form that dies with the call
+([hale #2240](https://github.com/hale-lang/hale/issues/2240)). Every
+shape that passed `--matrix` on v0.38.0 is now refused, each tried in a
+scratch copy on v0.39.0:
 
-| Hole | The shape that passes | Claims it weakens |
-|---|---|---|
-| [hale #2216](https://github.com/hale-lang/hale/issues/2216): a method call on a literal of an imported seed's locus adds no edge | `let c = pq::PgConn { }; c.open()` or `pq::PgConn { }.open()`; `let p = nats::JsPuller { … }; p.fetch(c, …)`; `let c = nats::NatsClient { … }; c.open()`; `let s = logfmt::RecordSink { }; s.on_event(e)` | `node_never_reaches_postgres`, `decide_never_reaches_postgres`, `decide_never_reaches_nats`, `fetch_reaches_no_driver`, `api_never_consumes_work`, `brain_never_consumes_work`, `brain_logs_structured`, `brain_holds_no_secret` (an imported seed's locus, not a driver, that uses a secret: `let k = x::K { }; k.k(v)` passes, `k: x::K` as a parameter is refused), and the base's two should `lib/work` ever import a seed. The same object held in a field or passed as a parameter is seen |
-| [hale #2220](https://github.com/hale-lang/hale/issues/2220): a locus literal does not reach its `birth` | in `lib/work`, `std::http::BodyReader { req: … }`, which sends its request in `birth`, with no method called | `protocol_codec_does_no_io`, `protocol_codec_holds_no_secret`, `brain_holds_no_secret`, `brain_logs_structured`: every claim over an effect, wherever a literal's `birth` performs it |
-| [hale #2218](https://github.com/hale-lang/hale/issues/2218): `std::m::*` omits on-demand stdlib files | none today: the only module group here is the gate `std::log::*`, and a gate that masks too little fails closed | none |
-| [hale #2219](https://github.com/hale-lang/hale/issues/2219): a stdlib path call is only a leaf `syscall` | none today: the claims over `effects(syscall)` still see it (`std::http::get` in `lib/work` is refused), and no claim names a stdlib module as a target | none (it blocks the tool-call and bypass-flag invariants instead) |
+| The shape (passed on v0.38.0) | The refusal on v0.39.0 |
+|---|---|
+| node: `let c = pq::PgConn { }; c.open()` | `node_never_reaches_postgres` — witness: `bite` -> `pq::PgConn::open` |
+| node: `pq::PgConn { }.open()` | `node_never_reaches_postgres` — witness: `bite` -> `pq::PgConn::open` |
+| api: `let p = nats::JsPuller { … }; p.fetch(c, …)` | `api_never_consumes_work` — witness: `bite` -> `nats::JsPuller::fetch` |
+| brain: the same puller | `brain_never_consumes_work` — witness: `bite` -> `nats::JsPuller::fetch` |
+| `web_fetch`: `let c = nats::NatsClient { }; c.open()` | `fetch_reaches_no_driver` — witness: `web_fetch` -> `nats::NatsClient::open` |
+| decide: `let c = nats::NatsClient { }; c.open()` | `decide_never_reaches_nats` — witness: `bite` -> `nats::NatsClient::open` |
+| decide: `let c = pq::PgConn { }; c.open()` | `decide_never_reaches_postgres` (and `decide_never_reaches_nats`) — witness: `bite` -> `pq::PgConn::open` |
+| brain: `let s = logfmt::RecordSink { }; s.on_event(e)` | `brain_logs_structured` — witness: `bite` -> `logfmt::RecordSink::on_event` |
+| brain: an imported seed's locus, not a driver, that uses a secret (`let k = x::K { }; k.k(v)`) | `brain_holds_no_secret` — witness: `bite` -> `x::K::k` -> `std::secret::Credential::fingerprint` |
+| lib/work: `std::http::BodyReader { req: r }`, no method called | `protocol_codec_does_no_io`, `protocol_codec_holds_no_secret` — witness: `work::bite_birth` -> `std::http::BodyReader { }` -> `std::http::BodyReader::birth` -> …, in all four pairs |
 
-One refusal is luckier than it looks: a brain that builds a
-`std::http::BodyReader` with a `bearer` is refused by `brain_holds_no_secret`,
-but because the on-demand stdlib file that declares `BodyReader` joins the
-brain's `program` (the witness starts at `std::http::BodyReader::__start`),
-not because the literal reaches its `birth`.
-
-Two shapes pass that no hale issue covers yet, and the claims do not
-pretend to:
+Two shapes still pass, and no claim pretends to cover them:
 
 - **A topic bound to pond's NATS adapter.** `bindings { Pinged:
   nats::NatsAdapter { … }; }` with a publish on `Pinged` passes
@@ -116,10 +120,9 @@ pretend to:
   law names ([hale #2225](https://github.com/hale-lang/hale/issues/2225)).
 
 The claims over queue routing's codec (`*_never_writes_a_ticket`,
-`*_never_reads_a_ticket`, `*_never_claims`, `*_never_grants`) are weakened
-by none of the four: `lib/work` declares no locus, so every use is a path
-call the checker sees. What they do not stop is a program writing the same
-JSON by hand; a claim names code, not a message's shape.
+`*_never_reads_a_ticket`, `*_never_claims`, `*_never_grants`) do not stop
+a program writing the same JSON by hand; a claim names code, not a
+message's shape.
 
 ## The claims, by program
 
@@ -184,7 +187,7 @@ codec ([`lib/work`](../lib/work/work.hl)) by side: `ticket_writing`
 `claim_subject`, `answer_of`) and `granting` (`claim_of`, `decline_json`),
 and `work_protocol` (all of it).
 
-## What claims can say on v0.38.0
+## What claims can say on v0.39.0
 
 - **Predicates.** `forbid reaches(SRC, DST)`, with `via { calls, bus }`,
   `during <hook>` and `avoiding <gate>`; `only edges A -> B { publish T; }`;
@@ -293,26 +296,28 @@ And the converse, so an import is not mistaken for enforcement:
 
 - **Importing is not binding.** With `api_never_claims` broken the same way,
   a plain `hale check api` passes (`ok: 52 file(s) typechecked`, exit 0):
-  the api imports `lib/law` and is held to none of it. `hale check --matrix
-  .` refuses the same tree.
+  the api imports `lib/law` and adopts only the base, `Voice`, in source, so
+  `VoiceApi` binds it only through `hale.toml`. `hale check --matrix .`
+  refuses the same tree. A break of the base (`lib/work` building a
+  `std::http::BodyReader`) fails a plain `hale check` of each program.
 - **An unbound program is refused.** With `[environments.decide]` removed
   from `hale.toml`, `hale check --matrix .` fails (exit 1): `entrypoint
   ./decide is in no environment. Every entrypoint must say where it deploys
   — one that is listed nowhere is checked against no claimset at all`, and
   `1 pair(s) failed: ./decide (unbound)`.
 
-## Why not adopt in source
+## Adopted in source
 
-`claims { adopt VoiceNode; }` in a main locus would also hold `hale check
-node` and `hale build node` to the law, and the toml binding needs no such
-line, so there is none. It would also break voice's tests on v0.38.0: a
-test that imports a program is a world of its own, the imported main's law
-is evaluated there, and `program` is then the test's own code. Voice's
-tests play the program's peers (a test of the api pulls and claims as a
-node does, a test of the brain serves as the api does), so with `adopt` in
-source `hale check --workspace` fails 18 test programs ([hale #2217](https://github.com/hale-lang/hale/issues/2217)). Bound in
-`hale.toml`, the law applies to the entrypoints the matrix lists, and to no
-test.
+Each main adopts the base in its `claims { }` (`adopt Voice;`), so a plain
+`hale check`, `hale build` or `hale test` of a program holds it to the
+base's claims, not only `--matrix`. Its own constitution (`VoiceApi`, …)
+stays bound in `hale.toml`, where `--matrix` holds it. On v0.38.0 an
+adoption in source broke voice's tests: a test that imports a program
+judged the imported main's law with the test's own code as `program`, and
+voice's tests play the program's peers (a test of the api pulls and claims
+as a node does). On v0.39.0 an imported main's law is judged in its own
+world ([hale #2217](https://github.com/hale-lang/hale/issues/2217)), and `hale check --workspace .` is clean: 16 seeds and
+119 test programs.
 
 ## Zero runtime code
 
@@ -328,15 +333,10 @@ their tests pass.
 
 ## Gaps: what hale would need
 
-Filed on hale; each reproduced on hale's main.
+Filed on hale; each reproduced on hale's main. The fail-open bugs filed with this list ([hale #2216](https://github.com/hale-lang/hale/issues/2216)–[#2220](https://github.com/hale-lang/hale/issues/2220), [#2238](https://github.com/hale-lang/hale/issues/2238)–[#2240](https://github.com/hale-lang/hale/issues/2240)) are fixed in v0.39.0.
 
 | Issue | Kind | What voice would state with it |
 |---|---|---|
-| [hale #2216](https://github.com/hale-lang/hale/issues/2216) | fail-open bug | closes the one-fn hole in the eight claims above |
-| [hale #2217](https://github.com/hale-lang/hale/issues/2217) | bug | `adopt` in source without failing the tests that import a program |
-| [hale #2218](https://github.com/hale-lang/hale/issues/2218) | fail-open bug | "a hosted fetch carries no credential", as `avoiding std::http::*` |
-| [hale #2219](https://github.com/hale-lang/hale/issues/2219) | fail-open bug | stdlib calls as reaching their module: the node's tool-call ban, no agent CLI |
-| [hale #2220](https://github.com/hale-lang/hale/issues/2220) | fail-open bug | closes the `birth` hole in the claims over effects |
 | [hale #2221](https://github.com/hale-lang/hale/issues/2221) | bug | `hale check api --env api` and `hale build --env` under the law |
 | [hale #2222](https://github.com/hale-lang/hale/issues/2222) | feature | `net`, `fs`, `process` under `syscall`: who dials, who reads the vault |
 | [hale #2223](https://github.com/hale-lang/hale/issues/2223) | feature | `program except { … }`: every JetStream publish through the ticket gate, every server path through `std::log` |

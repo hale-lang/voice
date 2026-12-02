@@ -1421,7 +1421,9 @@ from Hale's
 What each program may reach (Postgres, each side of queue routing's
 protocol, the work stream) is law: claims in [`lib/law`](../lib/law/law.hl),
 bound to every program by the repository's `hale.toml` and proved by `hale
-check --matrix`, listed with the invariants they hold and the ones they
+check --matrix`, adopted in source too by the api, the brain and
+voice-decide (so their own `hale check`, `build` and `test` hold them to
+it; the node once hale #2255 is fixed), listed with the invariants they hold and the ones they
 cannot yet in [constitution.md](./constitution.md).
 
 **Api**

@@ -45,13 +45,13 @@ export const AFFECTS: Record<string, string[]> = {
   // a node joining, leaving or registering again: the
   // saved arrangements say whether the fleet changed since they were
   // planned, and the fits are judged against it
-  node: ['/admin/v1/nodes', '/admin/v1/routes', '/admin/v1/placements', ARRANGEMENTS, FITS],
-  seat: ['/admin/v1/nodes', '/admin/v1/routes', '/admin/v1/models', '/admin/v1/placements'],
-  account: ['/admin/v1/accounts', '/admin/v1/routes'],
+  node: ['/admin/v1/nodes', '/admin/v1/queues', '/admin/v1/placements', ARRANGEMENTS, FITS],
+  seat: ['/admin/v1/nodes', '/admin/v1/queues', '/admin/v1/models', '/admin/v1/placements'],
+  account: ['/admin/v1/accounts', '/admin/v1/queues'],
   usage: ['/admin/v1/usage', '/admin/v1/usage/summary', '/admin/v1/projects'],
   // the log, and the resource the change names (`target`), below
-  // a project's routes too: an alias, a model or a seat changed
-  change: ['/admin/v1/changes', '/admin/v1/routes'],
+  // the board too: an alias, a model or a seat changed
+  change: ['/admin/v1/changes', '/admin/v1/queues'],
   // a request a seat is serving: told to listeners (the Network view), no
   // query changes until its usage is recorded
   request: [],

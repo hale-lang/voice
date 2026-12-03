@@ -199,8 +199,8 @@ export function useHub(): HubState {
             if (admin && before !== undefined && f.seq > before + 1) refresh(qc, admin === 'change' ? COVERED : AFFECTS[admin] ?? COVERED, true);
             if (admin && f.payload) adminFrame(qc, f.topic, f.payload);
             else if (f.topic === 'NodeObserved' && typeof f.payload?.body === 'string') {
-              // a seat that moved changes what can be routed
-              if (observed(qc, JSON.parse(f.payload.body) as NodeSummary)) void qc.invalidateQueries({ queryKey: ['/admin/v1/routes'] });
+              // a seat that moved changes how the board plans it
+              if (observed(qc, JSON.parse(f.payload.body) as NodeSummary)) void qc.invalidateQueries({ queryKey: ['/admin/v1/queues'] });
             } else if (f.topic === 'InstanceBeat' && typeof f.payload?.instance === 'string' && typeof f.payload.at === 'string') {
               beat({ id: f.payload.instance, at: f.payload.at });
             }

@@ -143,17 +143,17 @@ start, because the MVP exists to prove them.
 
 The coordinator is two roles. **Api** instances serve callers, the admin
 plane and nodes' connections; they hold no state of their own and scale out.
-One **brain** turns the fleet's reported state into a route table and
-publishes it over NATS; api instances route from the latest snapshot, and
-a node accepts or refuses each request, so the table need not be exact.
+One **brain** turns the fleet's reported state into a board: which queues
+each seat consumes, in what order, and how full each queue is
+([`docs/design/queue-routing.md`](./docs/design/queue-routing.md)).
 Postgres holds all durable state: configuration, reservations and counters,
-the fleet as reported, and the ledger.
+the fleet as reported, the board, and the ledger.
 
-Requests move between the pieces as Hale bus topics, keyed by node and by
-request, bound to NATS from the MVP on: an api instance publishes `serve` on
-the node's subject, and the node streams the answer to the reply subject
-that request named. No instance holds a node's connection, so nothing is
-forwarded. [`docs/internals.md`](./docs/internals.md) documents the architecture,
+Requests move between the pieces over NATS from the MVP on: an api instance
+publishes a ticket for each request to a work queue on JetStream, a seat
+with a free slot pulls it and claims the request from that instance, and
+the seat streams the answer to the reply subject the ticket named. No
+instance holds a node's connection, so nothing is forwarded. [`docs/internals.md`](./docs/internals.md) documents the architecture,
 and [`docs/constitution.md`](./docs/constitution.md) what `hale check --matrix`
 proves of it: which program may reach Postgres, enqueue, claim, grant and
 keep the work stream, as claims `hale.toml` binds to every program.
@@ -162,35 +162,29 @@ keep the work stream, as claims `hale.toml` binds to every program.
   separate processes from the start (one api, one [brain](./brain/)), so the
   process model is the real one from the first slice
   ([`compose.yaml`](./compose.yaml)). The brain reads the fleet only from
-  Postgres and hands the api nothing but the route table, and the process
+  Postgres and hands the api nothing but the board, and the process
   boundary makes that a fact rather than a convention. Partly enforced by
   claim: the brain never writes, reads, claims, grants or consumes a
   request's work (`brain_never_*`,
   [`docs/constitution.md`](./docs/constitution.md)).
 - `axiom` **State never travels as events; it stays in Postgres.** What
-  crosses NATS is a snapshot or a request
+  crosses NATS is a plan, a ticket or a request
   ([`internal.yaml`](./spec/internal.yaml)); reservations and settlement are
   transactions ([`store.md`](./spec/store.md)).
-- `axiom` **Routing is client-side, from a published distribution.** The
-  brain publishes the route table over NATS as, for each model, a weighted
-  distribution over the seats that serve it, not a ranked list, and keeps
-  the latest per model where a starting api instance reads it (a JetStream
-  key-value bucket); Postgres holds no copy. Each api instance routes from
-  the latest distribution on its own: it draws two candidate seats by
-  weight, with randomness of its own, and sends the request to the one with
-  fewer requests in flight by its own count. The weights set the fleet's
-  shape from the brain's whole view; the draw keeps instances that share a
-  stale table from all choosing the same seat; the instance's own count
-  adds what it knows now. A table is at most a publication old, which costs
-  at worst one refusal and one failover, never an error.
+- `axiom` **Seats pull their work.** The api admits a request and
+  publishes a ticket for it to one work queue on JetStream, partitioned by
+  what eligibility needs; a seat with a free slot pulls from the queues it
+  consumes and claims the request from the api instance that holds the
+  caller, which grants it once. The brain plans which queues each seat
+  consumes and is never on a request's path
+  ([`docs/design/queue-routing.md`](./docs/design/queue-routing.md)).
 - `derived` **Where a request runs is NATS's; whether it may run is
   Postgres's.** Limits, budgets, reservations and metering stay
   transactions in Postgres: admission and accounting must be durable and
-  consistent, and the route only has to be fresh. Today the table is a row
-  in Postgres with NATS carrying its version, and the api reads it on each
-  request and offers the seats in its order
-  ([`docs/internals.md`](./docs/internals.md), "The route table"); both
-  move to the axiom above.
+  consistent, and the route only has to be fresh. A request waits in its
+  queue, never in Postgres: until it is granted it is a ticket and its
+  instance's memory ([`docs/internals.md`](./docs/internals.md), "A
+  request, end to end").
 
 ## Phases
 

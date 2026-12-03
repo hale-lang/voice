@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# voice end to end on one machine: NATS, the api and a node, the node
-# configured and enrolled through the admin plane, then a response and a
-# chat completion served by its static seat, validated against the spec,
-# and a local pause that takes the seat out of service. The api runs
+# voice end to end on one machine: NATS, Postgres, the api, the brain and a
+# node, the node configured and enrolled through the admin plane, then a
+# response and a chat completion queued, pulled and served by its static
+# seat, validated against the spec, and a local pause that takes the seat
+# out of service. The api runs
 # attached to an organization's nerves (a JetStream server of its own, as
 # Hale's DNA hands it over), and each served request lands there as a
 # usage event.
 #
-#   scripts/e2e.sh            # starts NATS in a container of its own
-#   NATS_URL=nats://127.0.0.1:4222 scripts/e2e.sh   # uses that NATS
 #   DATABASE_URL=postgres://... scripts/e2e.sh      # the store in that
 #                                                   # database, migrated first,
-#                                                   # and two brains over it
+#                                                   # and brains over it; NATS
+#                                                   # in a container of its own
+#   NATS_URL=nats://127.0.0.1:4222 DATABASE_URL=... scripts/e2e.sh   # that NATS
+#
+# A database is required: every request is queued on the work stream the
+# brain keeps (docs/design/queue-routing.md), and the brain needs Postgres.
 #   E2E_BROKER=grafted scripts/e2e.sh   # voice's own NATS as a habitat's
 #                                       # broker hands it over: one account,
 #                                       # every subject under heart.zz.>
@@ -21,6 +25,7 @@
 # .github/workflows/ci.yml).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[ -n "${DATABASE_URL:-}" ] || { echo "scripts/e2e.sh needs DATABASE_URL: requests are queued on the work stream the brain keeps, and the brain needs Postgres"; exit 2; }
 
 API_PORT=${API_PORT:-18090}
 NODE_PORT=${NODE_PORT:-18091}
@@ -28,7 +33,6 @@ NODE2_PORT=${NODE2_PORT:-18092}
 # each node's readings (node/readings.hl): voice's 9476 is one node's per
 # host, and this host runs several
 READINGS_PORT=${READINGS_PORT:-19476}
-SILENT_PORT=${SILENT_PORT:-14299}
 QUIET_PORT=${QUIET_PORT:-18093}
 UPSTREAM_PORT=${UPSTREAM_PORT:-14296}
 NATS_PORT=${NATS_PORT:-14222}
@@ -89,16 +93,20 @@ pids+=($!)
 for i in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/${NERVES_PORT}") 2>/dev/null && break; sleep 0.2; done
 
 api=http://127.0.0.1:${API_PORT}
-store=()
-if [ -n "${DATABASE_URL:-}" ]; then
-  api/api migrate --database "$DATABASE_URL" --migrations store/migrations
-  # the habitat runs it at every graft, migrate and upgrade: at the head it
-  # applies nothing and exits 0
-  api/api migrate --database "$DATABASE_URL" --migrations store/migrations >"$work/migrate2.log" 2>&1 || { echo "a second migrate at the head failed"; cat "$work/migrate2.log"; exit 1; }
-  grep -q 'applied=0 ' "$work/migrate2.log" || { echo "a second migrate at the head applied something"; cat "$work/migrate2.log"; exit 1; }
-  echo "migrate is idempotent: at the head it applies nothing and exits 0"
-  store=(--database "$DATABASE_URL")
-fi
+api/api migrate --database "$DATABASE_URL" --migrations store/migrations
+# the habitat runs it at every graft, migrate and upgrade: at the head it
+# applies nothing and exits 0
+api/api migrate --database "$DATABASE_URL" --migrations store/migrations >"$work/migrate2.log" 2>&1 || { echo "a second migrate at the head failed"; cat "$work/migrate2.log"; exit 1; }
+grep -q 'applied=0 ' "$work/migrate2.log" || { echo "a second migrate at the head applied something"; cat "$work/migrate2.log"; exit 1; }
+echo "migrate is idempotent: at the head it applies nothing and exits 0"
+store=(--database "$DATABASE_URL")
+# the brain: it keeps the work stream every request is queued on, and plans
+# which queues each seat pulls; nothing is served until one works
+brain/brain --database "$DATABASE_URL" --nats "$NATS_URL" >"$work/brain1.log" 2>&1 &
+first=$!
+pids+=($first)
+for i in $(seq 1 50); do grep -q 'working' "$work/brain1.log" && break; sleep 0.2; done
+grep -q 'working' "$work/brain1.log" || { echo "the brain did not work"; cat "$work/brain1.log"; exit 1; }
 # a seat has 30 s to its first output (120 s by default), then may be silent
 # 10 s (30 s by default), so the steps that kill a node mid-stream end in
 # seconds. glibc's mmap threshold is fixed at 1 MiB, so each block over it
@@ -148,26 +156,25 @@ applied() {
 }
 
 seat_status() { curl -H @"$work/admin.h" -fsS "$api/admin/v1/nodes/laptop/seats/static" | field status; }
-# with a brain, the api offers a seat once the route table lists it: wait
-# for a table written after the seat came up (one written before may have
-# left it out); with no table (no brain, or the store in memory) the api
-# judges the seat itself
-routed() {
-  local t="" since=""
+# a seat takes requests once the brain's board has it pulling: wait for a
+# board written after it came up (one written before may hold it)
+boarded() {
+  local b="" since="" v=""
   for i in $(seq 1 50); do
-    t=$(curl -H @"$work/admin.h" -s "$api/admin/v1/routes" || true)
-    case "$t" in *route_table_unavailable*) return 0 ;; esac
-    v=$(printf '%s' "$t" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || true)
+    b=$(curl -H @"$work/admin.h" -s "$api/admin/v1/queues" || true)
+    v=$(printf '%s' "$b" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || true)
     [ -z "$since" ] && since="$v"
-    case "$t" in *'"seat": "'"$1"'"'*) [ "$v" != "$since" ] && return 0 ;; esac
+    if [ -n "$v" ] && [ "$v" != "$since" ] && printf '%s' "$b" | python3 -c 'import json, sys; s = [x for x in json.load(sys.stdin)["seats"] if x["seat"] == sys.argv[1]]; sys.exit(0 if s and s[0]["hold"] is None else 1)' "$1"; then
+      return 0
+    fi
     sleep 0.2
   done
-  echo "the route table never listed $1: $t"; exit 1
+  echo "the board never had $1 pulling: $b"; exit 1
 }
 wait_for() {
   for i in $(seq 1 100); do
     if [ "$(seat_status)" = "$1" ] && applied; then
-      [ "$1" = "up" ] && routed laptop/static
+      [ "$1" = "up" ] && boarded laptop/static
       return 0
     fi
     sleep 0.2
@@ -314,7 +321,7 @@ echo "every project has its system key, internal"
 if [ "${E2E_BROKER:-}" = grafted ]; then
   ptoken=$(post /admin/v1/nodes '{"id": "probe"}' | field enrollment_token)
   curl -fsS -D "$work/reg.headers" -o "$work/reg.json" -X POST "$api/node/v1/register" -H "Authorization: Bearer $ptoken" -H 'content-type: application/json' \
-    -d "{\"protocol\": 2, \"version\": \"e2e\", \"capabilities\": {\"engines\": [{\"id\": \"static\", \"kind\": \"static\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}]}, \"local\": {\"paused\": false, \"paused_seats\": []}}"
+    -d "{\"protocol\": 3, \"version\": \"e2e\", \"capabilities\": {\"engines\": [{\"id\": \"static\", \"kind\": \"static\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}]}, \"local\": {\"paused\": false, \"paused_seats\": []}}"
   python3 - "$work/reg.json" <<'PY' || { echo "the registration did not hand over the nodes' account: $(cat "$work/reg.json")"; exit 1; }
 import json, sys
 n = json.load(open(sys.argv[1]))["nats"]
@@ -325,7 +332,7 @@ PY
   # what the CLI said, its own failure apart (a refusal is one)
   as_node() { docker run --rm --network host natsio/nats-box:latest nats -s "nats://127.0.0.1:${NATS_PORT}" --user heart-zz-node --password 'no"de\pw' "$@" 2>&1 || true; }
   grep -q 'Published' <<<"$(as_node pub heart.zz.reply.probe.event x)" || { echo "the nodes' account may not publish a reply"; exit 1; }
-  for refused in "pub heart.zz.node.laptop.assign x" "pub heart.zz.route x" "pub voice.node.laptop.assign x"; do
+  for refused in "pub heart.zz.node.laptop.assign x" "pub heart.zz.work.m.x x" "pub voice.node.laptop.assign x"; do
     grep -q 'Permissions Violation' <<<"$(as_node $refused)" || { echo "the nodes' account was not refused: $refused"; exit 1; }
   done
   grep -q 'Permissions Violation' <<<"$(as_node sub 'heart.zz.reply.>' --count 1 --timeout 3s)" || { echo "the nodes' account may read others' replies"; exit 1; }
@@ -542,13 +549,13 @@ quiet_cancel() { # <name> <upstream mode> <upstream port> <node port>
   node/node --id "$name" --api "$api" --token "$qtoken" --data "$work/$name-data" --capabilities "$work/$name-caps.json" --port "$nport" --readings-port "$((nport + 1000))" >"$work/$name.log" 2>&1 &
   pids+=($!)
   for i in $(seq 1 100); do [ "$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/nodes/$name/seats/up" 2>/dev/null | field status 2>/dev/null)" = "up" ] && break; sleep 0.2; done
-  # the cancel names the request the node was offered: read off its subject
-  python3 scripts/nats-cancel.py "${NATS_URL#nats://}" "voice.node.$name" 2 >"$work/$name.cancelled" &
+  # the cancel names the request the node claimed: read off its claim
+  python3 scripts/nats-cancel.py "${NATS_URL#nats://}" voice "$name" 2 >"$work/$name.cancelled" &
   local watcher=$!
   sleep 0.3
   curl -s -N --max-time 40 -X POST "$api/v1/responses" -H "authorization: Bearer $key" -H 'content-type: application/json' -d '{"model": "'"$name"'-1", "input": "hi", "stream": true}' >"$work/$name-up.sse" &
   local qcurl=$!
-  wait "$watcher" || { echo "no serve reached the $name node"; exit 1; }
+  wait "$watcher" || { echo "no claim came from the $name node"; exit 1; }
   local t0
   t0=$(tr -d '\n' <"$work/$name.cancelled")
   for i in $(seq 1 60); do
@@ -677,135 +684,116 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/v1/responses" -H "au
 node_put "$NODE_PORT" "$work/node-data" '{"paused": false, "paused_seats": [], "reason": null}' >/dev/null
 wait_for up
 
-# with a database: the brain's route table, and a standby that takes over
-if [ -n "${DATABASE_URL:-}" ]; then
-  # whether the work stream holds the consumer named $1 (JetStream's API,
-  # on voice's own NATS)
-  work_stream_has() { python3 scripts/nats-request.py "${NATS_URL#nats://}" "\$JS.API.CONSUMER.INFO.VOICE_WORK.$1" | grep -q '"durable_name"'; }
-  own_consumer=$(python3 -c 'import hashlib; print("w_" + hashlib.sha256(b"voice.work.s.laptop.static").hexdigest()[:16])')
-  brain/brain --database "$DATABASE_URL" --nats "$NATS_URL" >"$work/brain1.log" 2>&1 &
-  first=$!
-  pids+=($first)
-  for i in $(seq 1 50); do grep -q 'working' "$work/brain1.log" && break; sleep 0.2; done
-  brain/brain --database "$DATABASE_URL" --nats "$NATS_URL" >"$work/brain2.log" 2>&1 &
-  pids+=($!)
-  for i in $(seq 1 50); do grep -q 'standing by' "$work/brain2.log" && break; sleep 0.2; done
-  grep -q 'standing by' "$work/brain2.log" || { echo "the second brain did not stand by"; cat "$work/brain2.log"; exit 1; }
-  echo "one brain works, the other stands by"
-  if [ "${E2E_BROKER:-}" != grafted ]; then
-    # the working brain keeps the work stream, and a consumer for each
-    # queue the seats configured to serve make: laptop/static's own among
-    # them (queue routing; nothing is served through them yet)
-    for i in $(seq 1 50); do work_stream_has "$own_consumer" && break; sleep 0.2; done
-    work_stream_has "$own_consumer" || { echo "the working brain made no work stream with laptop/static's queue"; cat "$work/brain1.log"; exit 1; }
-    python3 scripts/nats-request.py "${NATS_URL#nats://}" '$JS.API.STREAM.INFO.VOICE_WORK' | python3 -c 'import json, sys; c = json.load(sys.stdin)["config"]; sys.exit(0 if c["retention"] == "workqueue" and c["discard"] == "new" and c.get("discard_new_per_subject") and c["max_msgs_per_subject"] == 1024 else 1)' \
-      || { echo "the work stream's settings are not internal.yaml's"; exit 1; }
-    echo "the working brain keeps the work stream and its queues' consumers"
-    # the node pulls from them by the brain's plan: laptop/static, finding
-    # its queues empty, holds a standing pull on each (its own first)
-    pulls() { curl -fsS "http://127.0.0.1:${NODE_PORT}/node/v1/status" | python3 -c 'import json,sys; p = [s for s in json.load(sys.stdin)["seats"] if s["id"] == "static"][0].get("pull") or {}; print(p.get("state"), "planned" if isinstance(p.get("plan_version"), int) else p.get("plan_version"), (p.get("queues") or ["-"])[0])'; }
-    for i in $(seq 1 100); do [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] && break; sleep 0.2; done
-    [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] || { echo "the node does not wait on its queues by the brain's plan: $(pulls)"; cat "$work/node.log"; cat "$work/brain1.log"; exit 1; }
-    echo "the node's seat pulls from its queues by the brain's plan, waiting on each"
-    # the board: laptop/static consuming its own queue, then echo-1's
-    psql -X -q -t -A "$DATABASE_URL" -c "SELECT s->>'hold', s->'consume'->>0 FROM board, jsonb_array_elements(body->'seats') s WHERE s->>'seat' = 'laptop/static'" | grep -qx '|voice.work.s.laptop.static' \
-      || { echo "the board does not have laptop/static consuming its own queue first"; psql -X "$DATABASE_URL" -c 'SELECT body FROM board'; exit 1; }
-    # the admin plane reads it as the contract says (getQueues), and the node
-    # says how the seat pulls on its heartbeat, kept with the seat
-    (cd spec/validate && node queues.mjs ../../build/openapi.bundled.json "$api" laptop/static "$work/admin.token")
-    for i in $(seq 1 50); do curl -fsS -H @"$work/admin.h" "$api/admin/v1/nodes/laptop/seats/static" | python3 -c 'import json,sys; p = json.load(sys.stdin).get("pull") or {}; sys.exit(0 if p.get("state") == "waiting" and isinstance(p.get("plan_version"), int) else 1)' && break; sleep 0.2; done
-    curl -fsS -H @"$work/admin.h" "$api/admin/v1/nodes/laptop/seats/static" | python3 -c 'import json,sys; p = json.load(sys.stdin).get("pull") or {}; sys.exit(0 if p.get("state") == "waiting" and isinstance(p.get("plan_version"), int) else 1)' \
-      || { echo "the seat does not say how it pulls: $(curl -fsS -H @"$work/admin.h" "$api/admin/v1/nodes/laptop/seats/static")"; exit 1; }
-    echo "the admin plane reads the board, and the seat's pulls as its node says them"
-    # its account exhausted, which only the brain knows: the brain holds the
-    # seat, and it stops pulling; given headroom again, it pulls again
-    psql -X -q "$DATABASE_URL" -c "INSERT INTO quota_window (account, name, used_percent, resets_at, observed_at) VALUES ('static', 'e2e', 100, now() + interval '1 hour', now())"
-    for i in $(seq 1 50); do [ "$(pulls)" = "held planned -" ] && break; sleep 0.2; done
-    [ "$(pulls)" = "held planned -" ] || { echo "the brain did not hold the seat of an exhausted account: $(pulls)"; cat "$work/brain1.log"; exit 1; }
-    grep -q 'a seat is held: it pulls nothing.*laptop/static' "$work/brain1.log" || { echo "the brain did not say it held the seat"; cat "$work/brain1.log"; exit 1; }
-    psql -X -q "$DATABASE_URL" -c "DELETE FROM quota_window WHERE account = 'static' AND name = 'e2e'"
-    for i in $(seq 1 50); do [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] && break; sleep 0.2; done
-    [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] || { echo "the seat did not pull again once its account had headroom: $(pulls)"; exit 1; }
-    echo "the brain held the seat of an exhausted account, which stopped pulling, and let it go again"
-  fi
-  (cd spec/validate && node routes.mjs ../../build/openapi.bundled.json "$api" laptop/static echo-1 "$work/admin.token")
-  kill "$first"
-  for i in $(seq 1 50); do grep -q 'working' "$work/brain2.log" && break; sleep 0.2; done
-  grep -q 'working' "$work/brain2.log" || { echo "the standby did not take over"; cat "$work/brain2.log"; exit 1; }
-  echo "the standby took over"
-  (cd spec/validate && node routes.mjs ../../build/openapi.bundled.json "$api" laptop/static echo-1 "$work/admin.token")
-  # a brain that stops without its connection dropping (SIGSTOP stands in
-  # for a host gone silent) loses the lock: Postgres ends its idle session
-  # after 10 s, and the standby takes over
-  second=${pids[${#pids[@]}-1]}
-  brain/brain --database "$DATABASE_URL" --nats "$NATS_URL" >"$work/brain3.log" 2>&1 &
-  pids+=($!)
-  for i in $(seq 1 50); do grep -q 'standing by' "$work/brain3.log" && break; sleep 0.2; done
-  before=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/routes" | field version)
-  kill -STOP "$second"
-  t0=$(date +%s)
-  if [ "${E2E_BROKER:-}" != grafted ]; then
-    # the work stream lost while the working brain is stopped: the standby,
-    # its lock not yet freed (10 s), makes nothing, and makes it once it works
-    python3 scripts/nats-request.py "${NATS_URL#nats://}" '$JS.API.STREAM.DELETE.VOICE_WORK' >/dev/null
-    sleep 3
-    ! work_stream_has "$own_consumer" || { echo "a standby brain made the work stream"; cat "$work/brain3.log"; exit 1; }
-    ! grep -q 'work stream' "$work/brain3.log" || { echo "a standby brain kept the work stream"; cat "$work/brain3.log"; exit 1; }
-    echo "a standby brain leaves the work stream alone"
-  fi
-  for i in $(seq 1 150); do grep -q 'working' "$work/brain3.log" && break; sleep 0.2; done
-  kill -CONT "$second"
-  grep -q 'working' "$work/brain3.log" || { echo "the standby did not take over from a stopped brain"; cat "$work/brain3.log"; exit 1; }
-  echo "the standby took over from a stopped brain in $(( $(date +%s) - t0 )) s"
-  if [ "${E2E_BROKER:-}" != grafted ]; then
-    for i in $(seq 1 50); do work_stream_has "$own_consumer" && break; sleep 0.2; done
-    work_stream_has "$own_consumer" || { echo "the brain that took over did not make the work stream again"; cat "$work/brain3.log"; exit 1; }
-    grep -q 'the work stream created' "$work/brain3.log" && grep -q "the work stream's new incarnation told" "$work/brain3.log" \
-      || { echo "the brain that took over did not say it made the stream and told its incarnation"; cat "$work/brain3.log"; exit 1; }
-    echo "the brain that took over made the work stream again, its queues' consumers with it, and told its new incarnation"
-  fi
-  sleep 1.5
-  after=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/routes" | field version)
-  [ "$after" -gt "$before" ] || { echo "the route table's version went from $before to $after"; exit 1; }
-  (cd spec/validate && node routes.mjs ../../build/openapi.bundled.json "$api" laptop/static echo-1 "$work/admin.token")
-  # a NATS address that never answers holds no tick: the table goes on
-  # every second and one brain keeps the lock
-  for p in "${pids[@]}"; do case "$(ps -o comm= -p "$p" 2>/dev/null)" in brain*) kill "$p" 2>/dev/null || true ;; esac; done
-  env $(broker_at nats://10.255.255.1:4222) brain/brain --database "$DATABASE_URL" --nats nats://10.255.255.1:4222 >"$work/brain4.log" 2>&1 &
-  pids+=($!)
-  for i in $(seq 1 100); do grep -q 'working' "$work/brain4.log" && break; sleep 0.2; done
-  grep -q 'working' "$work/brain4.log" || { echo "a brain with an unanswering NATS did not work"; cat "$work/brain4.log"; exit 1; }
-  sleep 1
-  before=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/routes" | field version)
-  sleep 5
-  after=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/routes" | field version)
-  [ $(( after - before )) -ge 3000 ] || { echo "with NATS not answering the table went from $before to $after in 5 s"; cat "$work/brain4.log"; exit 1; }
-  ! grep -q 'dropping' "$work/brain4.log" || { echo "the brain dropped its lock"; cat "$work/brain4.log"; exit 1; }
-  echo "with NATS not answering, the table advanced $(( after - before )) ms in 5 s and the brain kept the lock"
-  [ "$(grep -c 'the work stream is not kept' "$work/brain4.log")" = 1 ] || { echo "the work stream's trouble was not said once"; cat "$work/brain4.log"; exit 1; }
-  echo "and said once that it keeps no work stream"
-  # a NATS that takes the connection and then never answers a PING: the
-  # brain's NATS connection (`voice-brain`; its keeper's, `voice-brain-work`,
-  # dials each tick) drops a version it has not had confirmed in 2 s and
-  # dials again after 1, 2, 4, 8 s (lib/pond, `latest_confirm_ms`), so the
-  # wait between dials grows past 8 s; a dial alone does not reset it
-  kill "${pids[${#pids[@]}-1]}" 2>/dev/null || true
-  : >"$work/silent.log"
-  python3 scripts/silent-nats.py "$SILENT_PORT" "$work/silent.log" &
-  pids+=($!)
-  sleep 0.5
-  env $(broker_at "nats://127.0.0.1:$SILENT_PORT") brain/brain --database "$DATABASE_URL" --nats "nats://127.0.0.1:$SILENT_PORT" >"$work/brain5.log" 2>&1 &
-  pids+=($!)
-  sleep 30
-  spacing=$(python3 -c 'import sys; t=[float(l.split()[0]) for l in open(sys.argv[1]) if l.split()[1:] == ["voice-brain"]]; print(" ".join("%.0f" % (b - a) for a, b in zip(t, t[1:])))' "$work/silent.log")
-  # the first wait is not a backoff: the brain dials at start but writes
-  # nothing until it holds the lock (it may stand by first), so that dial
-  # lasts as long as standing by took, plus the 2 s it gives an unconfirmed
-  # write; the waits after it are the backoff, and they grow
-  python3 -c 'import sys; g=[float(x) for x in sys.argv[1:]][1:]; sys.exit(0 if g and max(g) >= 8 and all(b >= a - 0.5 for a, b in zip(g, g[1:])) else 1)' $spacing \
-    || { echo "the brain dialled a silent NATS without backing off: waits of $spacing s"; cat "$work/brain5.log"; exit 1; }
-  echo "a NATS that handshakes and goes silent was dialled again after waits of $spacing s"
+# a standby brain that takes over
+# whether the work stream holds the consumer named $1 (JetStream's API,
+# on voice's own NATS)
+work_stream_has() { python3 scripts/nats-request.py "${NATS_URL#nats://}" "\$JS.API.CONSUMER.INFO.VOICE_WORK.$1" | grep -q '"durable_name"'; }
+own_consumer=$(python3 -c 'import hashlib; print("w_" + hashlib.sha256(b"voice.work.s.laptop.static").hexdigest()[:16])')
+brain/brain --database "$DATABASE_URL" --nats "$NATS_URL" >"$work/brain2.log" 2>&1 &
+pids+=($!)
+for i in $(seq 1 50); do grep -q 'standing by' "$work/brain2.log" && break; sleep 0.2; done
+grep -q 'standing by' "$work/brain2.log" || { echo "the second brain did not stand by"; cat "$work/brain2.log"; exit 1; }
+echo "one brain works, the other stands by"
+if [ "${E2E_BROKER:-}" != grafted ]; then
+  # the working brain keeps the work stream, and a consumer for each
+  # queue the seats configured to serve make: laptop/static's own among
+  # them (queue routing)
+  for i in $(seq 1 50); do work_stream_has "$own_consumer" && break; sleep 0.2; done
+  work_stream_has "$own_consumer" || { echo "the working brain made no work stream with laptop/static's queue"; cat "$work/brain1.log"; exit 1; }
+  python3 scripts/nats-request.py "${NATS_URL#nats://}" '$JS.API.STREAM.INFO.VOICE_WORK' | python3 -c 'import json, sys; c = json.load(sys.stdin)["config"]; sys.exit(0 if c["retention"] == "workqueue" and c["discard"] == "new" and c.get("discard_new_per_subject") and c["max_msgs_per_subject"] == 1024 else 1)' \
+    || { echo "the work stream's settings are not internal.yaml's"; exit 1; }
+  echo "the working brain keeps the work stream and its queues' consumers"
+  # the node pulls from them by the brain's plan: laptop/static, finding
+  # its queues empty, holds a standing pull on each (its own first)
+  pulls() { curl -fsS "http://127.0.0.1:${NODE_PORT}/node/v1/status" | python3 -c 'import json,sys; p = [s for s in json.load(sys.stdin)["seats"] if s["id"] == "static"][0].get("pull") or {}; print(p.get("state"), "planned" if isinstance(p.get("plan_version"), int) else p.get("plan_version"), (p.get("queues") or ["-"])[0])'; }
+  for i in $(seq 1 100); do [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] && break; sleep 0.2; done
+  [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] || { echo "the node does not wait on its queues by the brain's plan: $(pulls)"; cat "$work/node.log"; cat "$work/brain1.log"; exit 1; }
+  echo "the node's seat pulls from its queues by the brain's plan, waiting on each"
+  # the board: laptop/static consuming its own queue, then echo-1's
+  psql -X -q -t -A "$DATABASE_URL" -c "SELECT s->>'hold', s->'consume'->>0 FROM board, jsonb_array_elements(body->'seats') s WHERE s->>'seat' = 'laptop/static'" | grep -qx '|voice.work.s.laptop.static' \
+    || { echo "the board does not have laptop/static consuming its own queue first"; psql -X "$DATABASE_URL" -c 'SELECT body FROM board'; exit 1; }
+  # the admin plane reads it as the contract says (getQueues), and the node
+  # says how the seat pulls on its heartbeat, kept with the seat
+  (cd spec/validate && node queues.mjs ../../build/openapi.bundled.json "$api" laptop/static "$work/admin.token")
+  for i in $(seq 1 50); do curl -fsS -H @"$work/admin.h" "$api/admin/v1/nodes/laptop/seats/static" | python3 -c 'import json,sys; p = json.load(sys.stdin).get("pull") or {}; sys.exit(0 if p.get("state") == "waiting" and isinstance(p.get("plan_version"), int) else 1)' && break; sleep 0.2; done
+  curl -fsS -H @"$work/admin.h" "$api/admin/v1/nodes/laptop/seats/static" | python3 -c 'import json,sys; p = json.load(sys.stdin).get("pull") or {}; sys.exit(0 if p.get("state") == "waiting" and isinstance(p.get("plan_version"), int) else 1)' \
+    || { echo "the seat does not say how it pulls: $(curl -fsS -H @"$work/admin.h" "$api/admin/v1/nodes/laptop/seats/static")"; exit 1; }
+  echo "the admin plane reads the board, and the seat's pulls as its node says them"
+  # its account exhausted, which only the brain knows: the brain holds the
+  # seat, and it stops pulling; given headroom again, it pulls again
+  psql -X -q "$DATABASE_URL" -c "INSERT INTO quota_window (account, name, used_percent, resets_at, observed_at) VALUES ('static', 'e2e', 100, now() + interval '1 hour', now())"
+  for i in $(seq 1 50); do [ "$(pulls)" = "held planned -" ] && break; sleep 0.2; done
+  [ "$(pulls)" = "held planned -" ] || { echo "the brain did not hold the seat of an exhausted account: $(pulls)"; cat "$work/brain1.log"; exit 1; }
+  grep -q 'a seat is held: it pulls nothing.*laptop/static' "$work/brain1.log" || { echo "the brain did not say it held the seat"; cat "$work/brain1.log"; exit 1; }
+  psql -X -q "$DATABASE_URL" -c "DELETE FROM quota_window WHERE account = 'static' AND name = 'e2e'"
+  for i in $(seq 1 50); do [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] && break; sleep 0.2; done
+  [ "$(pulls)" = "waiting planned voice.work.s.laptop.static" ] || { echo "the seat did not pull again once its account had headroom: $(pulls)"; exit 1; }
+  echo "the brain held the seat of an exhausted account, which stopped pulling, and let it go again"
 fi
+(cd spec/validate && node queues.mjs ../../build/openapi.bundled.json "$api" laptop/static "$work/admin.token")
+kill "$first"
+for i in $(seq 1 50); do grep -q 'working' "$work/brain2.log" && break; sleep 0.2; done
+grep -q 'working' "$work/brain2.log" || { echo "the standby did not take over"; cat "$work/brain2.log"; exit 1; }
+echo "the standby took over"
+(cd spec/validate && node queues.mjs ../../build/openapi.bundled.json "$api" laptop/static "$work/admin.token")
+# a brain that stops without its connection dropping (SIGSTOP stands in
+# for a host gone silent) loses the lock: Postgres ends its idle session
+# after 10 s, and the standby takes over
+second=${pids[${#pids[@]}-1]}
+brain/brain --database "$DATABASE_URL" --nats "$NATS_URL" >"$work/brain3.log" 2>&1 &
+pids+=($!)
+for i in $(seq 1 50); do grep -q 'standing by' "$work/brain3.log" && break; sleep 0.2; done
+before=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/queues" | field version)
+kill -STOP "$second"
+t0=$(date +%s)
+if [ "${E2E_BROKER:-}" != grafted ]; then
+  # the work stream lost while the working brain is stopped: the standby,
+  # its lock not yet freed (10 s), makes nothing, and makes it once it works
+  python3 scripts/nats-request.py "${NATS_URL#nats://}" '$JS.API.STREAM.DELETE.VOICE_WORK' >/dev/null
+  sleep 3
+  ! work_stream_has "$own_consumer" || { echo "a standby brain made the work stream"; cat "$work/brain3.log"; exit 1; }
+  ! grep -q 'work stream' "$work/brain3.log" || { echo "a standby brain kept the work stream"; cat "$work/brain3.log"; exit 1; }
+  echo "a standby brain leaves the work stream alone"
+fi
+for i in $(seq 1 150); do grep -q 'working' "$work/brain3.log" && break; sleep 0.2; done
+kill -CONT "$second"
+grep -q 'working' "$work/brain3.log" || { echo "the standby did not take over from a stopped brain"; cat "$work/brain3.log"; exit 1; }
+echo "the standby took over from a stopped brain in $(( $(date +%s) - t0 )) s"
+if [ "${E2E_BROKER:-}" != grafted ]; then
+  for i in $(seq 1 50); do work_stream_has "$own_consumer" && break; sleep 0.2; done
+  work_stream_has "$own_consumer" || { echo "the brain that took over did not make the work stream again"; cat "$work/brain3.log"; exit 1; }
+  grep -q 'the work stream created' "$work/brain3.log" && grep -q "the work stream's new incarnation told" "$work/brain3.log" \
+    || { echo "the brain that took over did not say it made the stream and told its incarnation"; cat "$work/brain3.log"; exit 1; }
+  echo "the brain that took over made the work stream again, its queues' consumers with it, and told its new incarnation"
+fi
+sleep 1.5
+after=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/queues" | field version)
+[ "$after" -gt "$before" ] || { echo "the board's version went from $before to $after"; exit 1; }
+(cd spec/validate && node queues.mjs ../../build/openapi.bundled.json "$api" laptop/static "$work/admin.token")
+# a NATS address that never answers holds no tick: the board goes on
+# every second and one brain keeps the lock
+for p in "${pids[@]}"; do case "$(ps -o comm= -p "$p" 2>/dev/null)" in brain*) kill "$p" 2>/dev/null || true ;; esac; done
+env $(broker_at nats://10.255.255.1:4222) brain/brain --database "$DATABASE_URL" --nats nats://10.255.255.1:4222 >"$work/brain4.log" 2>&1 &
+pids+=($!)
+for i in $(seq 1 100); do grep -q 'working' "$work/brain4.log" && break; sleep 0.2; done
+grep -q 'working' "$work/brain4.log" || { echo "a brain with an unanswering NATS did not work"; cat "$work/brain4.log"; exit 1; }
+sleep 1
+before=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/queues" | field version)
+sleep 5
+after=$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/queues" | field version)
+[ $(( after - before )) -ge 3000 ] || { echo "with NATS not answering the board went from $before to $after in 5 s"; cat "$work/brain4.log"; exit 1; }
+! grep -q 'dropping' "$work/brain4.log" || { echo "the brain dropped its lock"; cat "$work/brain4.log"; exit 1; }
+echo "with NATS not answering, the board advanced $(( after - before )) ms in 5 s and the brain kept the lock"
+[ "$(grep -c 'the work stream is not kept' "$work/brain4.log")" = 1 ] || { echo "the work stream's trouble was not said once"; cat "$work/brain4.log"; exit 1; }
+echo "and said once that it keeps no work stream"
+# a brain that works on voice's NATS again, for the rest: it keeps the
+# work stream every request is queued on
+kill "${pids[${#pids[@]}-1]}" 2>/dev/null || true
+brain/brain --database "$DATABASE_URL" --nats "$NATS_URL" >"$work/brain5.log" 2>&1 &
+pids+=($!)
+for i in $(seq 1 100); do grep -q 'working' "$work/brain5.log" && break; sleep 0.2; done
+grep -q 'working' "$work/brain5.log" || { echo "a brain on voice's NATS again did not work"; cat "$work/brain5.log"; exit 1; }
+boarded laptop/static
 
 # a change on the coordinator reaches the node over NATS
 curl -H @"$work/admin.h" -fsS -X PATCH "$api/admin/v1/nodes/laptop/seats/static" -H 'content-type: application/json' -d '{"config": {"text": "hello again"}}' >/dev/null
@@ -815,10 +803,10 @@ for i in $(seq 1 50); do
   sleep 0.2
 done
 case "$out" in *'hello again'*) ;; *) echo "the node never applied the new assignment: $out"; cat "$work/node.log"; exit 1 ;; esac
-if [ -n "${DATABASE_URL:-}" ] && [ "${E2E_BROKER:-}" != grafted ]; then
-  # queued (queue routing, step (d)): the work stream the brain made is
-  # there and laptop's node pulls, so the request was published as a
-  # ticket, pulled, claimed, granted and served as an offer is served. Its
+if [ "${E2E_BROKER:-}" != grafted ]; then
+  # queued: the work stream the brain made is there and laptop's node
+  # pulls, so the request was published as a ticket, pulled, claimed,
+  # granted and served. Its
   # opening's derived key makes it a conversation's turn, homed on
   # laptop/static, the one seat: its ticket goes first to the seat's own
   # queue for its window, half the estimated miss of its input. Once the
@@ -857,9 +845,8 @@ else
 fi
 
 # failover after a slow failure: while the api waits on a seat that fails
-# after 8 s, the other node keeps heartbeating to the busy api and still
-# answers its offer at once (`mini` is added after `laptop`, and sorts after
-# it, so either store offers laptop's seat first)
+# after 8 s, the other node keeps heartbeating to the busy api, and claims
+# the next attempt, which avoids laptop's seat, at once
 token2=$(post /admin/v1/nodes '{"id": "mini"}' | field enrollment_token)
 post /admin/v1/nodes/mini/seats '{"id": "steady", "engine": "static", "account": "static", "serves": [{"model": "echo-1"}], "config": {"text": "from the mini"}}' >/dev/null
 # mini's token is in the vault, as a grafted node's is (laptop's is in the
@@ -874,8 +861,8 @@ for i in $(seq 1 100); do
   [ "$(seat_status)" = "up" ] && [ "$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/nodes/mini/seats/steady" | field status)" = "up" ] && break
   sleep 0.2
 done
-routed mini/steady
-# a request that names no conversation is offered first the seat its
+boarded mini/steady
+# a turn's ticket goes first to its home seat's own queue, the seat its
 # opening's derived key hashes to: ask with another opening each tick until
 # laptop's is (mini's answers at once)
 for try in $(seq 1 12); do
@@ -1012,7 +999,7 @@ wait "$streaming" || true
 (cd spec/validate && node sse-check.mjs ../../build/openapi.bundled.json /v1/responses "$work/killed.sse" failed) || { head -c 400 "$work/killed.sse"; exit 1; }
 curl -H @"$work/admin.h" -fsS -X PATCH "$api/admin/v1/nodes/mini/seats/steady" -H 'content-type: application/json' -d "{\"enabled\": true, ${slow:1:-1}}" >/dev/null
 for i in $(seq 1 100); do [ "$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/nodes/mini/seats/steady" | field status)" = "up" ] && break; sleep 0.2; done
-routed mini/steady
+boarded mini/steady
 curl -s -N -X POST "$api/v1/chat/completions" -H "authorization: Bearer $key" -H 'content-type: application/json' -d '{"model": "echo-1", "messages": [{"role": "user", "content": "hi"}], "stream": true}' >"$work/killed-chat.sse" &
 streaming=$!
 # the dead laptop takes its 5 s ack wait first, then mini streams

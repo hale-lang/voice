@@ -22,29 +22,32 @@ Voice is written in [Hale](https://github.com/hale-lang/hale).
 ## How it works
 
 ```
- caller ──HTTP──▶ api ──NATS──▶ node ──▶ seat (an engine under an account)
-                   │  ▲                   managed, openai-compatible, static
-                   ▼  │
-                 Postgres ◀── brain (ranks seats into the route table)
+ caller ──HTTP──▶ api ──ticket──▶ work queues ◀──pull── node ──▶ seat
+                   │  ▲  (JetStream)                ▲     (an engine under
+                   │  └────── claim, then the answer ┘      an account)
+                   ▼
+                 Postgres ◀── brain (plans which queues each seat pulls)
 ```
 
 - **api** serves the caller's endpoints and the admin plane: models,
   accounts, projects, keys, budgets, limits, nodes and seats. Its
   configuration lives in Postgres.
 - **node** runs on a machine that can reach a model. It offers that
-  machine's engines as **seats** and serves the requests the api assigns it:
+  machine's engines as **seats**, each pulling requests from its queues:
   - `managed`: a local model voice fetches, verifies and runs (llama.cpp on
     Metal, vLLM or llama.cpp on CUDA), as the operator places it;
   - `openai-compatible`: an endpoint that speaks the OpenAI API;
   - `static`: a canned answer, for trying voice and for tests.
-- **brain** turns the state of the fleet into a ranked route table.
+- **brain** keeps the work queues and plans which each seat pulls, in
+  what order, from the state of the fleet.
 
 Coding harnesses and agent CLIs (Claude Code, Codex and the like) are not
 run by voice: they run outside it, as clients of its API, and their model
 calls are requests like any other.
 
-A request is checked against its key, its project's limits and budget, sent
-to a seat over NATS, streamed back, and metered. A conversation's turns (its
+A request is checked against its key, its project's limits and budget,
+queued, taken by the first seat with a free slot, streamed back, and
+metered. A conversation's turns (its
 `prompt_cache_key`) go to the same seat each time, so that seat's prompt
 cache holds what was said, and its usage records are grouped by it.
 
@@ -263,7 +266,8 @@ screens in layers:
 - **Overview**;
 - **Models**: the **Catalogue** (every model, however it is served),
   **Placements**, **Nodes** (and **Arrange**), **Recipes**, **Runtimes**,
-  **Accounts**, **Routes** (the route table), **Requests** (the ledger,
+  **Accounts**, **Queues** (the brain's board: each queue's depth and
+  oldest wait, each seat's plan), **Requests** (the ledger,
   each request, filtered by project, key, model, status and time, paged,
   the filters kept in the URL; one opened shows its recording, for a
   project or key that **peeks**: kept seven days) and
@@ -310,7 +314,7 @@ need their own of each.
 |---|---|
 | [`api/`](./api/) | the api: caller endpoints, admin plane, node plane |
 | [`node/`](./node/) | the node and its engines |
-| [`brain/`](./brain/) | the route table |
+| [`brain/`](./brain/) | the work queues, and the plan of which each seat pulls |
 | [`store/`](./store/) | the Postgres schema and migrations |
 | [`ui/`](./ui/) | the admin UI |
 | [`spec/`](./spec/) | the contract: OpenAPI, the node and internal protocols, the store's schema |

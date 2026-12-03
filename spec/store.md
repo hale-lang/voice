@@ -1680,8 +1680,9 @@ request is queued and seats pull their work, so the brain writes no route
 table and the api reads none. Its row goes with the push path (`serve`,
 `ServeAck`, the offer loop) and `GET /admin/v1/routes`. A brain of an
 older release still running against a store at this migration fails its
-tick at the table's write and holds no board; the new brain's tick writes
-both liveness and the board.
+tick at the table's write, and its whole transaction rolls back: it
+writes neither liveness nor the board, and, holding the lock, keeps the
+new brain standing by until it stops. Upgrade the brain with the api.
 
 ```sql
 drop table route_table;

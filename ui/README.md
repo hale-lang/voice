@@ -53,9 +53,8 @@ reusable parts become a library.
 ## Developing
 
 Against the api, which serves configuration and the node plane for real
-(in memory, starting empty), answers routes and queues from the route table
-and the board a brain writes (`503 route_table_unavailable` and `503
-board_unavailable` until one has), and usage and the
+(in memory, starting empty), answers queues from the board a brain writes
+(`503 board_unavailable` until one has), and usage and the
 event stream from its ledger and change rows:
 
 ```sh

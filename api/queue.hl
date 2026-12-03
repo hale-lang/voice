@@ -1,18 +1,15 @@
 // Queue routing, the api's side (docs/design/queue-routing.md, "A request,
-// end to end"; step (d) of "Building phase 1"). A request whose seats are
-// all on nodes that pull (protocol 3) is queued: admitted as any request,
-// it is published as a ticket (lib/work `Ticket`) to one partition of the
-// work stream, and the api instance that holds its caller answers the
-// claims seats make on it (`<reply_to>.claim`), granting each attempt once
-// (`claim_verdict`); the granted seat then answers on the reply subject as
-// an accepted `serve` does. Any other request is offered with `serve`
-// (inference.hl), until the push path goes (step (f)).
+// end to end"). Every request is queued: admitted, it is published as a
+// ticket (lib/work `Ticket`) to one partition of the work stream, and the
+// api instance that holds its caller answers the claims seats make on it
+// (`<reply_to>.claim`), granting each attempt once (`claim_verdict`); the
+// granted seat then answers on the reply subject.
 //
-// Which requests are queued (`queue_plan_of`): those whose seats that could
-// serve them (enabled, on a node not revoked, not a pair's follower,
-// spending an account the request may spend, carrying its data class) are
-// all on nodes registered with protocol 3, while this instance sees the
-// work stream (`QueueKeeper`). Each is published in its model's shape (lib/work
+// Which seats it may be granted to (`queue_plan_of`): those that could
+// serve it (enabled, on a node not revoked, not a pair's follower,
+// spending an account the request may spend, carrying its data class) on
+// a node that pulls (protocol 3), while this instance sees the work stream
+// (`QueueKeeper`). Each is published in its model's shape (lib/work
 // `partition`), the brain's rule, to one partition (`chosen`): the provider
 // accounts not exhausted, those with the most headroom, then of two drawn at
 // random, weighted by their consuming seats' free slots, the one with the
@@ -213,10 +210,12 @@ locus QueueKeeper {
             note_incarnation(self.book, if incarnation > 0 { incarnation } else { 1 });
             self.trouble_is("");
         } else if e.kind == "jetstream" {
-            // no such stream (10059), or JetStream not enabled: offered with
-            // `serve` until the brain makes it
+            // no such stream (10059), or JetStream not enabled: every
+            // request is refused `503` until the brain makes it
             note_incarnation(self.book, 0);
-            self.trouble_is("no work stream (" + e.detail + "): requests are offered with serve");
+            self.trouble_is(
+                "no work stream (" + e.detail + "): requests are refused until there is one",
+            );
         } else {
             self.lost("reading the work stream: " + e.kind + ": " + e.detail);
         }
@@ -331,11 +330,13 @@ type Partition {
 
 type PartitionList { items: bounded[Partition; 16]; }
 
-/// How a request is queued (`queue_plan_of`). `on` false: offered with
-/// `serve`, `why` saying why.
+/// How a request is queued (`queue_plan_of`). `on` false: it cannot be,
+/// `why` saying why. `old` names a seat it could have gone to on a node of
+/// protocol 2, "" for none.
 type QueuePlan {
     on: Bool = false;
     why: String = "";
+    old: String = "";
     need: String = "any";
     several: Bool = false;
     partitions: bounded[Partition; 16];
@@ -422,6 +423,7 @@ fn queue_plan_of(
             }
         }
     }
+    out.old = old;
     if could == 0 {
         out.why = if len(old) > 0 {
             "seat " + old + " is on a node of protocol 2, which voice no longer serves: "
@@ -536,7 +538,7 @@ fn board_shape(board: String, model: String) -> BoardShape {
 /// The partition a queued request is published to (the design's "Choosing a
 /// partition"), of `q`'s, leaving out those whose every seat failed it
 /// (`avoid`, `\n<node>/<seat>\n` each) and those whose provider account is
-/// exhausted (as the route table leaves its seats out; admission refuses a
+/// exhausted (as admission leaves their seats out; admission refuses a
 /// request whose every partition is, `every_exhausted`, `503 no_capacity`):
 /// those with the most headroom (their fullest window within 10 points of
 /// the emptiest), then of two drawn at random (`a`, `b`, any integers;
@@ -1044,9 +1046,9 @@ fn spent_retry_after(s: Spent, now_ns: Int) -> Int {
 
 /// The refusal of a request for `model` every provider account it may spend
 /// is exhausted (`s.all`), at `now_ns`: `503 no_capacity`, naming them and
-/// when the first has headroom again, with `Retry-After` until then. Both
-/// paths answer it: an offered request no seat is left for (inference.hl
-/// `admit`), and a queued one whose every partition is exhausted.
+/// when the first has headroom again, with `Retry-After` until then: for a
+/// request no seat it may go to is left for (inference.hl `admit`), and for
+/// one whose every partition is exhausted.
 fn spent_refusal(model: String, s: Spent, now_ns: Int) -> ApiError {
     let mut names = "";
     for a in s.accounts {

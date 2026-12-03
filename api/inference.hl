@@ -102,7 +102,7 @@ type VoiceExtension {
     price_micros: Int = 0;
     currency: String = "USD";
     wall_ms: Int = 0;
-    // of it, waiting for a seat's slot (`Inference.await_turn`)
+    // of it, waiting in its queue for a seat to claim it
     queue_ms: Int = 0;
     // the seat's own timing, as its node measured it (protocol.yaml
     // `result.timing`), when the seat produced output
@@ -1637,6 +1637,30 @@ locus Inference {
                 std::time::nanos(std::time::current()),
             );
         }
+        // of the seats found up, only those a claim may be granted to: a
+        // seat on a node of protocol 2 (one registered before voice refused
+        // it, still heartbeating) pulls nothing
+        let mut pulling = Candidates { serving: out.serving, peek: out.peek, queue: out.queue };
+        for c in out.items {
+            if std::str::contains(seat_refs(out.queue), "\n" + c.seat.ref + "\n") {
+                pulling.items.push(c) or discard;
+            }
+        }
+        if pulling.items.count() == 0 && out.items.count() > 0 {
+            fail ApiError {
+                status: 503,
+                kind: "server_error",
+                code: ErrorCode::no_eligible_seat,
+                message: if len(out.queue.old) > 0 {
+                    "seat " + out.queue.old
+                        + " is on a node of protocol 2, which voice no longer serves: its node needs voice v0.1.46 or later"
+                } else {
+                    "no seat serving model " + r.model
+                        + " that this request may go to and that pulls its work is up"
+                },
+            };
+        }
+        out = pulling;
         // a conversation's turn: its home seat, the seat its last turn
         // was granted to (`seat_conversation`), else the one its key
         // hashes to

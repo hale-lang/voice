@@ -1,28 +1,18 @@
 // Inference: POST /v1/responses and POST /v1/chat/completions.
 //
 // A request is admitted as the contract says (its key, its model, the
-// account it names, its data class), then offered to its eligible seats in
-// turn over the link (protocol.yaml): an enabled seat serving the model,
-// up on a node that is up and not draining and not held by a local
-// control, spending an account the key may spend, carrying the request's
-// data class. A seat that refuses, does not answer, or fails before any
-// output is an attempt, and the next seat is offered the request; every
-// attempt is in the answer's `voice.attempts`. A seat that refuses for
-// capacity, serving its most at once, has not failed: when every seat left
-// refuses so, the request waits for a slot (`Inference.await_turn`), in
-// arrival order (`seats_key`), until its `voice.deadline` or for
-// `SLOT_WAIT`. Budgets and limits are
+// account it names, its data class) and queued (queue.hl): published as a
+// ticket to one partition of the work stream, granted to the first seat
+// that claims it, and served by that seat, its events relayed as they come.
+// A seat is eligible when it is enabled, up on a node that is up and not
+// draining and not held by a local control, spending an account the key
+// may spend, carrying the request's data class; the claim judges it again.
+// A seat that fails it before output is an attempt, and the next attempt's
+// ticket avoids it; one that fails after output fails the request; every
+// attempt is in the answer's `voice.attempts`. It waits for a claim until
+// its `voice.deadline`, or for `SLOT_WAIT`. Budgets and limits are
 // configuration only: they are reserved against in the store's
 // reservation transaction, which comes with the Postgres store.
-//
-// A request whose seats are all on nodes that pull (protocol 3) is queued
-// instead (queue.hl): published as a ticket to the work stream, granted to
-// the first seat that claims it, and served by that seat as an accepted
-// offer is. A seat that fails it before output is an attempt, as an offered
-// one is, and the next attempt's ticket avoids it; one that fails after
-// output fails the request. It waits for a claim until its
-// `voice.deadline`, or for `SLOT_WAIT`, as an offered request waits for a
-// slot.
 //
 // The api serves its callers at once: each request waits on its own seat's
 // answer while others are admitted, served and streamed (data_plane.hl,
@@ -149,9 +139,6 @@ type Served {
     // the caller (protocol.yaml `Result.tool_arguments_repaired`), as a
     // JSON list; "" for none
     repairs: String = "";
-    // a queued request this instance could not queue, nothing published:
-    // offered with `serve` instead (`Inference.serve_one`)
-    unqueued: Bool = false;
 }
 
 /// What a request is served as (`Inference.served_as`): its model, the
@@ -163,7 +150,7 @@ type Resolution {
     served_body: String = "";
 }
 
-/// How a streamed offer ended (`Inference.stream_held`): `over` once the
+/// How a streamed request ended (`Inference.stream_held`): `over` once the
 /// stream is (answered, failed, or its caller gone); else a hosted request's
 /// call served, its answer and terminal event, the stream left open.
 type Streamed {
@@ -171,11 +158,9 @@ type Streamed {
     st: StreamState = StreamState { };
     served: Served = Served { };
     ending: String = "";
-    // as `Served.unqueued`, nothing sent (`Inference.stream_one`)
-    unqueued: Bool = false;
 }
 
-/// One seat a request could be offered, and its own name for the model.
+/// One seat a request could be granted to, and its own name for the model.
 type Candidate { seat: st::SeatRow = st::SeatRow { }; engine_name: String = ""; }
 
 type Candidates {
@@ -183,7 +168,7 @@ type Candidates {
     serving: Int = 0;
     // its project or its key peeks: the request is recorded whole (peek.hl)
     peek: Bool = false;
-    // how it is queued, or `on` false for an offered request (queue.hl)
+    // how it is queued (queue.hl)
     queue: QueuePlan = QueuePlan { };
 }
 
@@ -210,15 +195,10 @@ locus Inference {
         governed: Bool = false;
         held: HeldLimits = HeldLimits { };
         windows: Windows = Windows { };
-        // how long a request waits for a slot when every seat that could
-        // take it serves its most at once, unless its `voice.deadline` says
-        // (`SLOT_WAIT`); 0 waits none
+        // how long a request waits for a seat to claim it, unless its
+        // `voice.deadline` says (`SLOT_WAIT`, at least
+        // `QUEUE_WAIT_LEAST_MS`)
         wait: Duration = SLOT_WAIT;
-        // the requests waiting for a slot, in arrival order (`queue_joined`),
-        // and how many attempts this instance has ended: one that ends may
-        // free the slot a waiting request is offered next
-        queue: String = "";
-        ended: Int = 0;
     }
     bus { publish UsageToTell; }
 
@@ -232,9 +212,9 @@ locus Inference {
         return self.serve(r, ctx) or raise;
     }
 
-    /// Hold the request to its rate limits, admit it, then offer it to
-    /// each eligible seat in turn until one serves it. A limit is policy:
-    /// it refuses before anything is looked for to serve.
+    /// Hold the request to its rate limits, admit it, then queue it for a
+    /// seat until one serves it. A limit is policy: it refuses before
+    /// anything is looked for to serve.
     fn serve(r: InferenceRequest, ctx: std::api::Context) -> Served fallible(ApiError) {
         // admitted here, by this instance, as what it is served as: set on
         // the request where it is held, in this frame, which serves it
@@ -257,47 +237,9 @@ locus Inference {
             answered.headers = held.headers;
             return answered;
         }
-        // out of the queue for a slot however it ends (`await_turn`)
-        let mut s = self.serve_one(r, ctx, candidates, request_id) or {
-            self.leave(request_id);
-            fail err;
-        };
-        self.leave(request_id);
+        let mut s = self.serve_held(r, ctx, candidates, request_id) or raise;
         s.headers = held.headers;
         return s;
-    }
-
-    /// Serve `r`, queued or offered as admission decided (`serve_held`); a
-    /// queued request this instance could not queue, nothing published (the
-    /// work stream gone since its keeper last looked), is offered.
-    fn serve_one(
-        r: InferenceRequest,
-        ctx: std::api::Context,
-        candidates: Candidates,
-        request_id: String
-    ) -> Served fallible(ApiError) {
-        let s = self.serve_held(r, ctx, candidates, request_id) or raise;
-        if !s.unqueued { return s; }
-        let mut offered = candidates;
-        offered.queue.on = false;
-        return self.serve_held(r, ctx, offered, request_id) or raise;
-    }
-
-    /// `serve_one`, streamed (`stream_held`).
-    fn stream_one(
-        r: InferenceRequest,
-        ctx: std::api::Context,
-        out: EventStream,
-        candidates: Candidates,
-        begun: StreamState,
-        hosted: Bool,
-        request_id: String
-    ) -> Streamed fallible(ApiError) {
-        let got = self.stream_held(r, ctx, out, candidates, begun, hosted, request_id) or raise;
-        if !got.unqueued { return got; }
-        let mut offered = candidates;
-        offered.queue.on = false;
-        return self.stream_held(r, ctx, out, offered, begun, hosted, request_id) or raise;
     }
 
     /// How queued request `id`, first published at `started`, waits for a
@@ -332,7 +274,7 @@ locus Inference {
     /// published again whenever the work stream is made again. `state` says
     /// how it ended: `granted` (to `c`, for `copy`, at `at_ns`); `expired`;
     /// `gone`; `spent`, no partition left with a seat that has not failed
-    /// it; `full`, its partition at its most; `unqueued`, no stream takes
+    /// it; `full`, its partition at its most; `no_stream`, no stream takes
     /// it (nothing published); or `lost`, with `why`.
     @unbounded
     fn claimed(
@@ -411,7 +353,7 @@ locus Inference {
                 ),
             );
             if put == "no_stream" {
-                return Claimed { state: "unqueued", why: "no stream takes " + seat_subject };
+                return Claimed { state: "no_stream", why: "no stream takes " + seat_subject };
             }
             if len(put) > 0 && put != "full" { return Claimed { state: "lost", why: put }; }
             // its queue full: straight to its partition
@@ -437,7 +379,7 @@ locus Inference {
         );
         let mut published = false;
         let eligible = seat_refs(q);
-        let poll = SLOT_POLL / 1ns;
+        let poll = CALLER_POLL / 1ns;
         let mut watched = std::time::monotonic_ns();
         while true {
             let now = std::time::monotonic_ns();
@@ -452,7 +394,7 @@ locus Inference {
                 );
                 published = true;
                 if put == "no_stream" && !seat_copy {
-                    return Claimed { state: "unqueued", why: "no stream takes " + subject };
+                    return Claimed { state: "no_stream", why: "no stream takes " + subject };
                 }
                 // a full partition is answered at once, as the design says,
                 // whatever copy waits on a home seat
@@ -504,12 +446,10 @@ locus Inference {
         return Claimed { state: "expired" };
     }
 
-    /// Offer `r` to its seats in turn until one serves it. A seat at
-    /// capacity has not failed: when every seat left refuses so, the
-    /// request waits for a slot (`await_turn`) and is offered again. A
-    /// queued request (`candidates.queue`) is instead published as a ticket
-    /// for each attempt (`claimed`), at most one attempt per seat admission
-    /// found up, each avoiding the seats that failed it before.
+    /// Serve `r` from its partition of the work stream: a ticket for each
+    /// attempt (`claimed`), at most one attempt per seat admission found up,
+    /// each avoiding the seats that failed it before; the seat granted the
+    /// attempt serves it, its answer read to the end (`read_over`).
     fn serve_held(
         r: InferenceRequest,
         ctx: std::api::Context,
@@ -524,217 +464,143 @@ locus Inference {
         // whether every seat that failed it did so for its length
         let mut all_overflow = true;
         let mut n = 0;
-        // the seats that failed it, never offered it again
-        let mut failed = "\n";
-        // the seat it was offered last that failed it, which its row names
-        // when no seat serves it
+        // the seat granted last that failed it, which its row names when no
+        // seat serves it
         let mut last = Candidate { };
-        // queued: published as a ticket for each attempt (`claimed`)
-        let queued = candidates.queue.on;
-        let mut w = if queued {
-            self.ticket_wait(r, request_id, started)
-        } else {
-            self.waiting(r, candidates, request_id, started)
-        };
-        let mut offering = true;
-        while offering {
-            if w.queued {
-                w = self.await_turn(r, w);
-                if w.state != "turn" {
-                    let e = waited_out(r, w, why, request_id, attempts.items);
-                    if self.wait / 1ns > 0 || attempts.items.count() > 0 {
-                        self.unfinished(
-                            r,
-                            request_id,
-                            k,
-                            m,
-                            last,
-                            waited_status(w),
-                            started,
-                            attempts.items,
-                            candidates.peek,
-                            e.message,
-                            "",
-                            SeatOutput { },
-                        );
-                    }
-                    fail e;
-                }
-            }
-            let mut busy = 0;
-            for offered in candidates.items {
-                let mut c = offered;
-                if queued {
-                    // another attempt while a seat found up has not failed it
-                    if !untried(candidates.items, attempts.items) { break; }
-                } else if std::str::contains(failed, "\n" + c.seat.ref + "\n") {
-                    continue;
-                }
-                // each attempt answers on a subject of its own, so a seat left
-                // behind cannot answer for the next one
-                n = n + 1;
-                let reply_to = self.link.root() + ".reply." + request_id + "." + to_string(n);
-                let mut t0 = std::time::monotonic_ns();
-                let offer: Offer = if queued {
-                    self.link.queue(request_id, n, reply_to)
-                } else {
-                    self.link.offer(
-                        c.seat.node,
-                        request_id,
-                        reply_to,
-                        serve_message(request_id, reply_to, c, r),
-                    )
-                };
-                let mut o = offer.ack();
-                if queued {
-                    let g = self.claimed(
-                        offer,
-                        r,
-                        candidates.queue,
-                        request_id,
-                        reply_to,
-                        n,
-                        attempts.items,
-                        w,
-                    );
-                    if g.state != "granted" {
-                        offer.finish();
-                        if g.state == "spent" { break; }
-                        if g.state == "unqueued" && n == 1 { return Served { unqueued: true }; }
-                        w.state = g.state;
-                        w.queue_ms = (std::time::monotonic_ns() - w.since_ns) / 1000000;
-                        let e = queue_refusal(r, w, g, why, request_id, attempts.items);
-                        if attempts.items.count() > 0
-                            || ((g.state == "expired" || g.state == "gone") && self.wait / 1ns > 0)
-                        {
-                            self.unfinished(
-                                r,
-                                request_id,
-                                k,
-                                m,
-                                last,
-                                queue_status(w, g),
-                                started,
-                                attempts.items,
-                                candidates.peek,
-                                e.message,
-                                "",
-                                SeatOutput { },
-                            );
-                        }
-                        fail e;
-                    }
-                    // granted: the seat accepted it, as an offered seat does
-                    c = g.c;
-                    t0 = g.at_ns;
-                    w.queue_ms = (g.at_ns - w.since_ns) / 1000000;
-                    o = ServeOutcome { ack: "accepted" };
-                }
-                if at_capacity(o) {
-                    busy = busy + 1;
-                    why = c.seat.ref + ": " + failure_of(o);
-                    continue;
-                }
-                if o.ack == "accepted" {
-                    // taken: the next request waiting has its turn, and
-                    // this one keeps its place should the seat fail it
-                    self.taken(request_id);
-                    self.flying(request_id, k, r, c);
-                    o = read_over(offer, o, self.first, self.idle);
-                    self.landed(request_id);
-                }
-                let ms = (std::time::monotonic_ns() - t0) / 1000000;
-                if o.ack == "accepted"
-                    && (o.outcome == "served" || o.outcome == "incomplete")
-                    && len(o.response) > 0
+        let mut w = self.ticket_wait(r, request_id, started);
+        // another attempt while a seat found up has not failed it
+        while untried(candidates.items, attempts.items) {
+            // each attempt answers on a subject of its own, so a seat left
+            // behind cannot answer for the next one
+            n = n + 1;
+            let reply_to = self.link.root() + ".reply." + request_id + "." + to_string(n);
+            let offer: Offer = self.link.queue(request_id, n, reply_to);
+            let g = self.claimed(
+                offer,
+                r,
+                candidates.queue,
+                request_id,
+                reply_to,
+                n,
+                attempts.items,
+                w,
+            );
+            if g.state != "granted" {
+                offer.finish();
+                if g.state == "spent" { break; }
+                w.state = g.state;
+                w.queue_ms = (std::time::monotonic_ns() - w.since_ns) / 1000000;
+                let e = queue_refusal(r, w, g, why, request_id, attempts.items);
+                if attempts.items.count() > 0
+                    || ((g.state == "expired" || g.state == "gone") && self.wait / 1ns > 0)
                 {
-                    attempts.items.push(Attempt {
-                        seat: c.seat.ref,
-                        account: c.seat.account,
-                        outcome: AttemptOutcome::served,
-                        wall_ms: ms,
-                    }) or discard;
-                    let mut s = served(
+                    self.unfinished(
+                        r,
                         request_id,
-                        r.model,
                         k,
                         m,
-                        c,
-                        o,
+                        last,
+                        queue_status(w, g),
+                        started,
                         attempts.items,
-                        (std::time::monotonic_ns() - started) / 1000000,
-                        w.queue_ms,
+                        candidates.peek,
+                        e.message,
+                        "",
+                        SeatOutput { },
                     );
-                    // a decision model's answer, as the whole resource asked for
-                    if len(o.decision) > 0 {
-                        s.response = decision_resource(o.response, request_id, r);
-                    }
-                    self.settled(r, s, candidates.peek);
-                    return s;
                 }
-                let reason = failure_of(o);
-                why = c.seat.ref + ": " + reason;
-                failed = failed + c.seat.ref + "\n";
-                last = c;
+                fail e;
+            }
+            // granted: the seat took it
+            let c = g.c;
+            let t0 = g.at_ns;
+            w.queue_ms = (g.at_ns - w.since_ns) / 1000000;
+            self.flying(request_id, k, r, c);
+            let o = read_over(offer, ServeOutcome { ack: "accepted" }, self.first, self.idle);
+            self.landed(request_id);
+            let ms = (std::time::monotonic_ns() - t0) / 1000000;
+            if (o.outcome == "served" || o.outcome == "incomplete") && len(o.response) > 0 {
                 attempts.items.push(Attempt {
                     seat: c.seat.ref,
                     account: c.seat.account,
-                    outcome: AttemptOutcome::failed,
-                    error: reason,
+                    outcome: AttemptOutcome::served,
                     wall_ms: ms,
                 }) or discard;
-                // a decision model that refused the questions themselves refuses
-                // them on any seat: the caller is told, as its own mistake
-                if r.seat_endpoint == "decision" && std::str::contains(reason, "answered 422") {
-                    self.unfinished(
-                        r,
-                        request_id,
-                        k,
-                        m,
-                        c,
-                        "failed",
-                        started,
-                        attempts.items,
-                        candidates.peek,
-                        reason,
-                        "",
-                        SeatOutput { },
-                    );
-                    fail decision_refusal(reason, "response_format");
+                let mut s = served(
+                    request_id,
+                    r.model,
+                    k,
+                    m,
+                    c,
+                    o,
+                    attempts.items,
+                    (std::time::monotonic_ns() - started) / 1000000,
+                    w.queue_ms,
+                );
+                // a decision model's answer, as the whole resource asked for
+                if len(o.decision) > 0 {
+                    s.response = decision_resource(o.response, request_id, r);
                 }
-                // a seat whose window the request overflows: another may hold
-                // it, so the next is tried
-                let overflow = context_overflow(reason);
-                if !overflow { all_overflow = false; }
-                if o.output
-                    || (o.ack == "accepted" && o.outcome == "failed" && !o.retryable && !overflow)
-                {
-                    self.unfinished(
-                        r,
-                        request_id,
-                        k,
-                        m,
-                        c,
-                        "failed",
-                        started,
-                        attempts.items,
-                        candidates.peek,
-                        reason,
-                        "",
-                        SeatOutput { },
-                    );
-                    fail ApiError {
-                        status: 502,
-                        kind: "model_error",
-                        code: ErrorCode::upstream_failed,
-                        message: "seat " + why,
-                        has_voice: true,
-                        voice: attempts_voice(request_id, attempts.items),
-                    };
-                }
+                self.settled(r, s, candidates.peek);
+                return s;
             }
-            // a seat at capacity takes it once a slot frees: it waits for one
-            if busy > 0 { w = self.queued(w); } else { offering = false; }
+            let reason = failure_of(o);
+            why = c.seat.ref + ": " + reason;
+            last = c;
+            attempts.items.push(Attempt {
+                seat: c.seat.ref,
+                account: c.seat.account,
+                outcome: AttemptOutcome::failed,
+                error: reason,
+                wall_ms: ms,
+            }) or discard;
+            // a decision model that refused the questions themselves refuses
+            // them on any seat: the caller is told, as its own mistake
+            if r.seat_endpoint == "decision" && std::str::contains(reason, "answered 422") {
+                self.unfinished(
+                    r,
+                    request_id,
+                    k,
+                    m,
+                    c,
+                    "failed",
+                    started,
+                    attempts.items,
+                    candidates.peek,
+                    reason,
+                    "",
+                    SeatOutput { },
+                );
+                fail decision_refusal(reason, "response_format");
+            }
+            // a seat whose window the request overflows: another may hold
+            // it, so the next is tried
+            let overflow = context_overflow(reason);
+            if !overflow { all_overflow = false; }
+            if o.output || (o.outcome == "failed" && !o.retryable && !overflow) {
+                self.unfinished(
+                    r,
+                    request_id,
+                    k,
+                    m,
+                    c,
+                    "failed",
+                    started,
+                    attempts.items,
+                    candidates.peek,
+                    reason,
+                    "",
+                    SeatOutput { },
+                );
+                fail ApiError {
+                    status: 502,
+                    kind: "model_error",
+                    code: ErrorCode::upstream_failed,
+                    message: "seat " + why,
+                    has_voice: true,
+                    voice: attempts_voice(request_id, attempts.items),
+                };
+            }
         }
         // every seat failed it: its row, as a request that ended so
         self.unfinished(
@@ -764,11 +630,11 @@ locus Inference {
         };
     }
 
-    /// A streamed answer (stream.hl): admitted as any request, then
-    /// offered seat by seat, each event sent to `out` as it comes. Until a
-    /// seat sends its first event, or one that accepted stays quiet for the
-    /// keep-alive span, nothing is sent, so a request every seat refuses is
-    /// answered whole, as a `502`.
+    /// A streamed answer (stream.hl): admitted as any request, then queued,
+    /// each event of the seat granted it sent to `out` as it comes. Until a
+    /// seat sends its first event, or one granted it stays quiet for the
+    /// keep-alive span, nothing is sent, so a request every seat fails at
+    /// once is answered whole, as a `502`.
     fn stream(
         r: InferenceRequest,
         ctx: std::api::Context,
@@ -802,20 +668,15 @@ locus Inference {
         if r.web_fetch {
             return self.stream_hosted(r, ctx, out, candidates, request_id, tools, st) or raise;
         }
-        // out of the queue for a slot however it ends (`await_turn`)
-        self.stream_one(r, ctx, out, candidates, st, false, request_id) or {
-            self.leave(request_id);
-            fail err;
-        };
-        self.leave(request_id);
+        self.stream_held(r, ctx, out, candidates, st, false, request_id) or raise;
         return out.end();
     }
 
-    /// Offer `r` to its seats in turn, streaming the seat's events to `out`
-    /// as they come, until one serves it. The stream is over once it is
-    /// answered, failed or its caller gone; for a hosted request's call
-    /// (`hosted`) a served answer is not finished but handed back, its
-    /// terminal event with it, for the loop to go on (`stream_hosted`).
+    /// Serve `r` as `serve_held` does, streaming the granted seat's events
+    /// to `out` as they come. The stream is over once it is answered,
+    /// failed or its caller gone; for a hosted request's call (`hosted`) a
+    /// served answer is not finished but handed back, its terminal event
+    /// with it, for the loop to go on (`stream_hosted`).
     fn stream_held(
         r: InferenceRequest,
         ctx: std::api::Context,
@@ -836,261 +697,96 @@ locus Inference {
         // whether every seat that failed it did so for its length
         let mut all_overflow = true;
         let mut n = 0;
-        // the seats that failed it, never offered it again
-        let mut failed = "\n";
-        // the seat it was offered last that failed it, which its row names
-        // when no seat serves it
+        // the seat granted last that failed it, which its row names when no
+        // seat serves it
         let mut last = Candidate { };
-        // queued: published as a ticket for each attempt (`claimed`)
-        let queued = candidates.queue.on;
-        let mut w = if queued {
-            self.ticket_wait(r, request_id, started)
-        } else {
-            self.waiting(r, candidates, request_id, started)
-        };
-        let mut offering = true;
-        while offering {
-            if w.queued {
-                // nothing is sent while it waits: a request that waits out
-                // its bound is answered whole, unless a seat that took it
-                // and failed had opened its stream
-                w = self.await_turn(r, w);
-                if w.state != "turn" {
-                    let e = waited_out(r, w, why, request_id, attempts.items);
-                    if self.wait / 1ns > 0 || attempts.items.count() > 0 {
-                        self.unfinished(
-                            r,
+        let mut w = self.ticket_wait(r, request_id, started);
+        // another attempt while a seat found up has not failed it
+        while untried(candidates.items, attempts.items) {
+            n = n + 1;
+            let reply_to = self.link.root() + ".reply." + request_id + "." + to_string(n);
+            let offer: Offer = self.link.queue(request_id, n, reply_to);
+            // nothing is sent while it waits for a claim: a request that
+            // waits out its bound is answered whole, unless a seat that took
+            // it and failed had opened its stream
+            let g = self.claimed(
+                offer,
+                r,
+                candidates.queue,
+                request_id,
+                reply_to,
+                n,
+                attempts.items,
+                w,
+            );
+            if g.state != "granted" {
+                offer.finish();
+                if g.state == "spent" { break; }
+                w.state = g.state;
+                w.queue_ms = (std::time::monotonic_ns() - w.since_ns) / 1000000;
+                let e = queue_refusal(r, w, g, why, request_id, attempts.items);
+                if attempts.items.count() > 0
+                    || ((g.state == "expired" || g.state == "gone") && self.wait / 1ns > 0)
+                {
+                    self.unfinished(
+                        r,
+                        request_id,
+                        k,
+                        m,
+                        last,
+                        queue_status(w, g),
+                        started,
+                        attempts.items,
+                        candidates.peek,
+                        e.message,
+                        out.text_so_far(),
+                        SeatOutput { },
+                    );
+                }
+                if !out.opened { fail e; }
+                if g.state != "gone" {
+                    fail_stream(
+                        out,
+                        st,
+                        error_code_name(e.code),
+                        e.message,
+                        failed_voice(
                             request_id,
                             k,
                             m,
                             last,
-                            waited_status(w),
-                            started,
                             attempts.items,
-                            candidates.peek,
-                            e.message,
-                            "",
-                            SeatOutput { },
-                        );
-                    }
-                    if !out.opened { fail e; }
-                    if w.state != "gone" {
-                        let last = candidates.items.at(
-                            candidates.items.count() - 1,
-                        ) or Candidate { };
-                        fail_stream(
-                            out,
-                            st,
-                            error_code_name(e.code),
-                            e.message,
-                            failed_voice(
-                                request_id,
-                                k,
-                                m,
-                                last,
-                                attempts.items,
-                                (std::time::monotonic_ns() - started) / 1000000,
-                            ),
-                        );
-                    }
-                    return Streamed { st: st };
-                }
-            }
-            let mut busy = 0;
-            for offered in candidates.items {
-                let mut c = offered;
-                if queued {
-                    // another attempt while a seat found up has not failed it
-                    if !untried(candidates.items, attempts.items) { break; }
-                } else if std::str::contains(failed, "\n" + c.seat.ref + "\n") {
-                    continue;
-                }
-                n = n + 1;
-                let reply_to = self.link.root() + ".reply." + request_id + "." + to_string(n);
-                let mut t0 = std::time::monotonic_ns();
-                let offer: Offer = if queued {
-                    self.link.queue(request_id, n, reply_to)
-                } else {
-                    self.link.offer(
-                        c.seat.node,
-                        request_id,
-                        reply_to,
-                        serve_message(request_id, reply_to, c, r),
-                    )
-                };
-                let mut o = offer.ack();
-                if queued {
-                    // nothing is sent while it waits for a claim, as while it
-                    // waits for a slot
-                    let g = self.claimed(
-                        offer,
-                        r,
-                        candidates.queue,
-                        request_id,
-                        reply_to,
-                        n,
-                        attempts.items,
-                        w,
+                            (std::time::monotonic_ns() - started) / 1000000,
+                        ),
                     );
-                    if g.state != "granted" {
-                        offer.finish();
-                        if g.state == "spent" { break; }
-                        if g.state == "unqueued" && n == 1 {
-                            return Streamed { st: st, unqueued: true };
-                        }
-                        w.state = g.state;
-                        w.queue_ms = (std::time::monotonic_ns() - w.since_ns) / 1000000;
-                        let e = queue_refusal(r, w, g, why, request_id, attempts.items);
-                        if attempts.items.count() > 0
-                            || ((g.state == "expired" || g.state == "gone") && self.wait / 1ns > 0)
-                        {
-                            self.unfinished(
-                                r,
-                                request_id,
-                                k,
-                                m,
-                                last,
-                                queue_status(w, g),
-                                started,
-                                attempts.items,
-                                candidates.peek,
-                                e.message,
-                                out.text_so_far(),
-                                SeatOutput { },
-                            );
-                        }
-                        if !out.opened { fail e; }
-                        if g.state != "gone" {
-                            fail_stream(
-                                out,
-                                st,
-                                error_code_name(e.code),
-                                e.message,
-                                failed_voice(
-                                    request_id,
-                                    k,
-                                    m,
-                                    last,
-                                    attempts.items,
-                                    (std::time::monotonic_ns() - started) / 1000000,
-                                ),
-                            );
-                        }
-                        return Streamed { st: st };
-                    }
-                    // granted: the seat accepted it, as an offered seat does
-                    c = g.c;
-                    t0 = g.at_ns;
-                    w.queue_ms = (g.at_ns - w.since_ns) / 1000000;
-                    o = ServeOutcome { ack: "accepted" };
                 }
-                if at_capacity(o) {
-                    busy = busy + 1;
-                    why = c.seat.ref + ": " + failure_of(o);
-                    continue;
-                }
-                let mut ending = "";
-                // what the seat sent, which its row counts should it be cut off
-                let mut seat = SeatOutput { };
-                if o.ack == "accepted" {
-                    // taken: the next request waiting has its turn, and
-                    // this one keeps its place should the seat fail it
-                    self.taken(request_id);
-                    self.flying(request_id, k, r, c);
-                    st.output = false;
-                    // the seat has `first` from one message to the next until
-                    // its first output, then `idle`; its node's `alive` (its
-                    // engine at work, though it sends nothing yet) is a message
-                    let mut deadline = std::time::monotonic() + self.first;
-                    let mut done = false;
-                    while !done && std::time::monotonic() < deadline {
-                        let msg = offer.next(1s);
-                        // the response begun once the seat is at work (an
-                        // event, its `alive`, or a second gone without its
-                        // failure), whatever its engine sends first: a seat
-                        // that fails at once leaves the stream unopened (a
-                        // decision model's answer is whole)
-                        if !st.begun
-                            && r.seat_endpoint != "decision"
-                            && msg.kind != "result"
-                            && msg.kind != "lost"
-                        {
-                            while told < attempts.items.count() {
-                                let a = attempts.items.at(told) or Attempt {
-                                    outcome: AttemptOutcome::failed,
-                                };
-                                st = attempt_event(out, st, a, c.seat.ref);
-                                told = told + 1;
-                            }
-                            st = begin(out, st, r.body);
-                        }
-                        if msg.kind == "event" {
-                            o = take_event(o, msg.json);
-                            seat = seat_output(
-                                seat,
-                                msg.json,
-                                (std::time::monotonic_ns() - t0) / 1000000,
-                            );
-                            if terminal(std::json::find_string_field(msg.json, "type")) {
-                                ending = msg.json;
-                            } else {
-                                while told < attempts.items.count() {
-                                    let a = attempts.items.at(told) or Attempt {
-                                        outcome: AttemptOutcome::failed,
-                                    };
-                                    st = attempt_event(out, st, a, c.seat.ref);
-                                    told = told + 1;
-                                }
-                                st = forward(out, st, msg.json);
-                            }
-                        } else if msg.kind == "result" {
-                            o = take_result(o, msg.json);
-                            done = true;
-                        } else if msg.kind == "lost" {
-                            done = true;
-                        } else {
-                            // a quiet gap (`none`, or the seat's `alive`): a
-                            // keep-alive, which opens the stream if nothing
-                            // has, and finds a caller that has gone
-                            st = keep_alive(out, st, self.keep_alive);
-                        }
-                        if msg.kind == "event" || msg.kind == "result" || msg.kind == "alive" {
-                            deadline = std::time::monotonic()
-                                + (if o.output { self.idle } else { self.first });
-                        }
-                        if out.gone {
-                            // the caller went away: the seat is told to stop,
-                            // and what it spent on the caller is told
-                            offer.finish();
-                            self.unfinished(
-                                r,
-                                request_id,
-                                k,
-                                m,
-                                c,
-                                "cancelled",
-                                started,
-                                attempts.items,
-                                candidates.peek,
-                                "the caller went away",
-                                out.text_so_far(),
-                                cut_output(
-                                    seat,
-                                    (std::time::monotonic_ns() - t0) / 1000000,
-                                    o.response,
-                                ),
-                            );
-                            self.landed(request_id);
-                            return Streamed { st: st };
-                        }
-                    }
-                    offer.finish();
-                    self.landed(request_id);
-                }
-                let ms = (std::time::monotonic_ns() - t0) / 1000000;
-                if o.ack == "accepted"
-                    && (o.outcome == "served" || o.outcome == "incomplete")
-                    && len(o.response) > 0
+                return Streamed { st: st };
+            }
+            // granted: the seat took it
+            let c = g.c;
+            let t0 = g.at_ns;
+            w.queue_ms = (g.at_ns - w.since_ns) / 1000000;
+            let mut o = ServeOutcome { ack: "accepted" };
+            let mut ending = "";
+            // what the seat sent, which its row counts should it be cut off
+            let mut seat = SeatOutput { };
+            self.flying(request_id, k, r, c);
+            st.output = false;
+            // the seat has `first` from one message to the next until its
+            // first output, then `idle`; its node's `alive` (its engine at
+            // work, though it sends nothing yet) is a message
+            let mut deadline = std::time::monotonic() + self.first;
+            let mut done = false;
+            while !done && std::time::monotonic() < deadline {
+                let msg = offer.next(1s);
+                // the response begun once the seat is at work (an event, its
+                // `alive`, or a second gone without its failure), whatever its
+                // engine sends first: a seat that fails at once leaves the
+                // stream unopened (a decision model's answer is whole)
+                if !st.begun
+                    && r.seat_endpoint != "decision"
+                    && msg.kind != "result"
+                    && msg.kind != "lost"
                 {
                     while told < attempts.items.count() {
                         let a = attempts.items.at(told) or Attempt {
@@ -1099,117 +795,173 @@ locus Inference {
                         st = attempt_event(out, st, a, c.seat.ref);
                         told = told + 1;
                     }
-                    attempts.items.push(Attempt {
-                        seat: c.seat.ref,
-                        account: c.seat.account,
-                        outcome: AttemptOutcome::served,
-                        wall_ms: ms,
-                    }) or discard;
-                    let mut s = served(
-                        request_id,
-                        r.model,
-                        k,
-                        m,
-                        c,
-                        o,
-                        attempts.items,
-                        (std::time::monotonic_ns() - started) / 1000000,
-                        w.queue_ms,
-                    );
-                    // a decision model's answer, as the whole resource asked for
-                    if len(o.decision) > 0 {
-                        s.response = decision_resource(o.response, request_id, r);
-                    }
-                    if hosted {
-                        // a hosted request's call: the loop goes on from here
-                        self.settled(r, s, candidates.peek);
-                        return Streamed { over: false, st: st, served: s, ending: ending };
-                    }
-                    finish_stream(out, st, ending, s);
-                    self.settled(r, s, candidates.peek);
-                    return Streamed { st: st };
+                    st = begin(out, st, r.body);
                 }
-                let reason = failure_of(o);
-                why = c.seat.ref + ": " + reason;
-                failed = failed + c.seat.ref + "\n";
-                last = c;
-                attempts.items.push(Attempt {
-                    seat: c.seat.ref,
-                    account: c.seat.account,
-                    outcome: AttemptOutcome::failed,
-                    error: reason,
-                    wall_ms: ms,
-                }) or discard;
-                // a decision model that refused the questions themselves refuses
-                // them on any seat: the caller is told, as its own mistake
-                if r.seat_endpoint == "decision" && std::str::contains(reason, "answered 422") {
+                if msg.kind == "event" {
+                    o = take_event(o, msg.json);
+                    seat = seat_output(seat, msg.json, (std::time::monotonic_ns() - t0) / 1000000);
+                    if terminal(std::json::find_string_field(msg.json, "type")) {
+                        ending = msg.json;
+                    } else {
+                        while told < attempts.items.count() {
+                            let a = attempts.items.at(told) or Attempt {
+                                outcome: AttemptOutcome::failed,
+                            };
+                            st = attempt_event(out, st, a, c.seat.ref);
+                            told = told + 1;
+                        }
+                        st = forward(out, st, msg.json);
+                    }
+                } else if msg.kind == "result" {
+                    o = take_result(o, msg.json);
+                    done = true;
+                } else if msg.kind == "lost" {
+                    done = true;
+                } else {
+                    // a quiet gap (`none`, or the seat's `alive`): a
+                    // keep-alive, which opens the stream if nothing has, and
+                    // finds a caller that has gone
+                    st = keep_alive(out, st, self.keep_alive);
+                }
+                if msg.kind == "event" || msg.kind == "result" || msg.kind == "alive" {
+                    deadline = std::time::monotonic()
+                        + (if o.output { self.idle } else { self.first });
+                }
+                if out.gone {
+                    // the caller went away: the seat is told to stop, and
+                    // what it spent on the caller is told
+                    offer.finish();
                     self.unfinished(
                         r,
                         request_id,
                         k,
                         m,
                         c,
-                        "failed",
+                        "cancelled",
                         started,
                         attempts.items,
                         candidates.peek,
-                        reason,
-                        "",
-                        SeatOutput { },
-                    );
-                    fail decision_refusal(reason, "response_format");
-                }
-                // a seat whose window the request overflows: another may hold
-                // it, so the next is tried
-                let overflow = context_overflow(reason);
-                if !overflow { all_overflow = false; }
-                if st.output
-                    || o.output
-                    || (o.ack == "accepted" && o.outcome == "failed" && !o.retryable && !overflow)
-                {
-                    self.unfinished(
-                        r,
-                        request_id,
-                        k,
-                        m,
-                        c,
-                        "failed",
-                        started,
-                        attempts.items,
-                        candidates.peek,
-                        reason,
+                        "the caller went away",
                         out.text_so_far(),
                         cut_output(seat, (std::time::monotonic_ns() - t0) / 1000000, o.response),
                     );
-                    if out.opened {
-                        fail_stream(
-                            out,
-                            st,
-                            "upstream_failed",
-                            "seat " + why,
-                            failed_voice(
-                                request_id,
-                                k,
-                                m,
-                                c,
-                                attempts.items,
-                                (std::time::monotonic_ns() - started) / 1000000,
-                            ),
-                        );
-                        return Streamed { st: st };
-                    }
-                    fail ApiError {
-                        status: 502,
-                        kind: "model_error",
-                        code: ErrorCode::upstream_failed,
-                        message: "seat " + why,
-                        has_voice: true,
-                        voice: attempts_voice(request_id, attempts.items),
-                    };
+                    self.landed(request_id);
+                    return Streamed { st: st };
                 }
             }
-            // a seat at capacity takes it once a slot frees: it waits for one
-            if busy > 0 { w = self.queued(w); } else { offering = false; }
+            offer.finish();
+            self.landed(request_id);
+            let ms = (std::time::monotonic_ns() - t0) / 1000000;
+            if (o.outcome == "served" || o.outcome == "incomplete") && len(o.response) > 0 {
+                while told < attempts.items.count() {
+                    let a = attempts.items.at(told) or Attempt { outcome: AttemptOutcome::failed };
+                    st = attempt_event(out, st, a, c.seat.ref);
+                    told = told + 1;
+                }
+                attempts.items.push(Attempt {
+                    seat: c.seat.ref,
+                    account: c.seat.account,
+                    outcome: AttemptOutcome::served,
+                    wall_ms: ms,
+                }) or discard;
+                let mut s = served(
+                    request_id,
+                    r.model,
+                    k,
+                    m,
+                    c,
+                    o,
+                    attempts.items,
+                    (std::time::monotonic_ns() - started) / 1000000,
+                    w.queue_ms,
+                );
+                // a decision model's answer, as the whole resource asked for
+                if len(o.decision) > 0 {
+                    s.response = decision_resource(o.response, request_id, r);
+                }
+                if hosted {
+                    // a hosted request's call: the loop goes on from here
+                    self.settled(r, s, candidates.peek);
+                    return Streamed { over: false, st: st, served: s, ending: ending };
+                }
+                finish_stream(out, st, ending, s);
+                self.settled(r, s, candidates.peek);
+                return Streamed { st: st };
+            }
+            let reason = failure_of(o);
+            why = c.seat.ref + ": " + reason;
+            last = c;
+            attempts.items.push(Attempt {
+                seat: c.seat.ref,
+                account: c.seat.account,
+                outcome: AttemptOutcome::failed,
+                error: reason,
+                wall_ms: ms,
+            }) or discard;
+            // a decision model that refused the questions themselves refuses
+            // them on any seat: the caller is told, as its own mistake
+            if r.seat_endpoint == "decision" && std::str::contains(reason, "answered 422") {
+                self.unfinished(
+                    r,
+                    request_id,
+                    k,
+                    m,
+                    c,
+                    "failed",
+                    started,
+                    attempts.items,
+                    candidates.peek,
+                    reason,
+                    "",
+                    SeatOutput { },
+                );
+                fail decision_refusal(reason, "response_format");
+            }
+            // a seat whose window the request overflows: another may hold
+            // it, so the next is tried
+            let overflow = context_overflow(reason);
+            if !overflow { all_overflow = false; }
+            if st.output || o.output || (o.outcome == "failed" && !o.retryable && !overflow) {
+                self.unfinished(
+                    r,
+                    request_id,
+                    k,
+                    m,
+                    c,
+                    "failed",
+                    started,
+                    attempts.items,
+                    candidates.peek,
+                    reason,
+                    out.text_so_far(),
+                    cut_output(seat, (std::time::monotonic_ns() - t0) / 1000000, o.response),
+                );
+                if out.opened {
+                    fail_stream(
+                        out,
+                        st,
+                        "upstream_failed",
+                        "seat " + why,
+                        failed_voice(
+                            request_id,
+                            k,
+                            m,
+                            c,
+                            attempts.items,
+                            (std::time::monotonic_ns() - started) / 1000000,
+                        ),
+                    );
+                    return Streamed { st: st };
+                }
+                fail ApiError {
+                    status: 502,
+                    kind: "model_error",
+                    code: ErrorCode::upstream_failed,
+                    message: "seat " + why,
+                    has_voice: true,
+                    voice: attempts_voice(request_id, attempts.items),
+                };
+            }
         }
         // every seat failed it: its row, as a request that ended so
         self.unfinished(
@@ -1308,11 +1060,7 @@ locus Inference {
         while true {
             h.calls = h.calls + 1;
             let id = call_id(request_id, h.calls);
-            let s = self.serve_one(r, ctx, c, id) or {
-                self.leave(id);
-                fail err;
-            };
-            self.leave(id);
+            let s = self.serve_held(r, ctx, c, id) or raise;
             let turn = hosted_turn(s.response);
             h = took(h, s, turn);
             let why = not_run(turn, offered, h.fetched, t);
@@ -1374,11 +1122,7 @@ locus Inference {
         while true {
             h.calls = h.calls + 1;
             let id = call_id(request_id, h.calls);
-            let got = self.stream_one(r, ctx, out, c, st, true, id) or {
-                self.leave(id);
-                fail err;
-            };
-            self.leave(id);
+            let got = self.stream_held(r, ctx, out, c, st, true, id) or raise;
             if got.over { return out.end(); }
             st = got.st;
             let s = got.served;
@@ -1645,93 +1389,9 @@ locus Inference {
         ) or discard;
     }
 
-    /// Its attempt ended: no longer in flight, and perhaps a slot free.
+    /// Its attempt ended: no longer in flight.
     fn landed(request_id: String) {
-        self.ended = self.ended + 1;
         self.store.drop_flight(request_id) or discard;
-    }
-
-    /// How request `id`, offered first at `started`, waits for a slot:
-    /// until its `voice.deadline`, or for this instance's `wait`. Behind
-    /// any request already waiting for the same seats (`seats_key`), so
-    /// they are served in arrival order.
-    fn waiting(r: InferenceRequest, c: Candidates, id: String, started: Int) -> Waiting {
-        let mut w = Waiting {
-            request_id: id,
-            key: seats_key(r.model, c),
-            since_ns: started,
-            until_ns: started + self.wait / 1ns,
-        };
-        if self.wait / 1ns > 0 && len(r.deadline) > 0 {
-            let at = rfc3339(r.deadline) or std::time::from_nanos(0);
-            if std::time::nanos(at) > 0 {
-                w.until_ns = started + std::time::nanos(at)
-                    - std::time::nanos(std::time::current());
-                w.by_deadline = true;
-            }
-        }
-        if queue_waits(self.queue, w.key) { w = self.queued(w); }
-        return w;
-    }
-
-    /// `w`, every seat it may go to busy: in the queue, if it is not yet,
-    /// or waiting again at the place it took first (a seat took it, then
-    /// failed it), offered again at its turn.
-    fn queued(w: Waiting) -> Waiting {
-        let mut out = w;
-        if out.queued {
-            self.queue = queue_marked(self.queue, w.request_id, "w");
-        } else {
-            self.queue = queue_joined(self.queue, w.key, w.request_id);
-            out.queued = true;
-        }
-        out.offered_ns = std::time::monotonic_ns();
-        out.ended = self.ended;
-        return out;
-    }
-
-    /// Wait for `w`'s turn: no request for the same seats ahead of it, and an
-    /// attempt on this instance ended since it was last offered, or
-    /// `SLOT_POLL` passed (a slot another instance's request held may have
-    /// freed). Its state says how the wait ended: `turn`; `expired`, its
-    /// bound passed; or `gone`, its caller went away.
-    @unbounded
-    fn await_turn(r: InferenceRequest, w: Waiting) -> Waiting {
-        let mut out = w;
-        out.state = "";
-        let poll = SLOT_POLL / 1ns;
-        let mut watched = std::time::monotonic_ns();
-        while true {
-            let now = std::time::monotonic_ns();
-            if now >= out.until_ns {
-                out.state = "expired";
-            } else if now - watched >= poll && caller_gone(r.conn_fd) {
-                out.state = "gone";
-            } else if !queue_ahead(self.queue, out.key, out.request_id)
-                && (self.ended != out.ended || now - out.offered_ns >= poll)
-            {
-                out.state = "turn";
-            }
-            if now - watched >= poll { watched = now; }
-            if len(out.state) > 0 {
-                out.queue_ms = (now - out.since_ns) / 1000000;
-                if out.state != "turn" { self.leave(out.request_id); }
-                return out;
-            }
-            std::time::sleep(SLOT_TICK);
-        }
-        return out;
-    }
-
-    /// A seat took request `id`: it no longer holds back those behind it,
-    /// but keeps its place until it is done (`leave`).
-    fn taken(request_id: String) {
-        self.queue = queue_marked(self.queue, request_id, "t");
-    }
-
-    /// Request `id` is done: served, or answered otherwise.
-    fn leave(request_id: String) {
-        self.queue = queue_left(self.queue, request_id);
     }
 
     fn settled(r: InferenceRequest, s: Served, peek: Bool) {
@@ -1868,44 +1528,17 @@ locus Inference {
         }
 
         let seats = self.store.seats() or fail metering_failed(err);
-        let table = self.store.route_table() or fail metering_failed(err);
         let peeking = peeks(self.store, p.peek_set, p.peek, p.parent) or fail metering_failed(err);
         // a project's system key's requests, voice's own for it, are never
         // recorded whole
         let mut out = Candidates { peek: (peeking || k.peek) && !k.internal };
-        if len(table) > 0 {
-            // the brain judged which seats are up: offer the model's seats
-            // in the table's order, held only to what this request may spend
-            let mut it = std::json::array_first(model_routes(table, r.model));
-            while !it.done {
-                let ref = st::pg_text(it.element, "seat");
-                it = std::json::array_next(it);
-                for s in seats.rows {
-                    if s.ref == ref && allowed(s, p, k, r) {
-                        for sm in s.serves.items {
-                            if sm.model == r.model {
-                                out.items.push(Candidate {
-                                    seat: s,
-                                    engine_name: if sm.has_engine_name {
-                                        sm.engine_name
-                                    } else {
-                                        ""
-                                    },
-                                }) or discard;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         for s in seats.rows {
             for sm in s.serves.items {
                 if sm.model == r.model {
                     out.serving = out.serving + 1;
-                    // with no table (the store in memory, or before a brain
-                    // has written one) the api judges each seat itself
-                    let mut eligible = false;
-                    if len(table) == 0 { eligible = self.eligible(s, p, k, r) or raise; }
+                    // a seat found up that this request may go to: one
+                    // attempt each at most
+                    let eligible = self.eligible(s, p, k, r) or raise;
                     if eligible {
                         out.items.push(Candidate {
                             seat: s,
@@ -1916,17 +1549,14 @@ locus Inference {
             }
         }
         // a conversation goes to the same seat each turn, so its cache there
-        // holds what it said: the seat its key hashes to is offered first,
-        // the key it names or, naming none, the one derived from its turn
-        // (read only when there is a choice of seat)
-        // (read only when there is a choice of seat, or the request may be
-        // queued, whose tickets name its conversation)
-        let incarnation = self.link.queues();
-        let key = if out.items.count() > 1 || incarnation > 0 { affinity_of(r) } else { "" };
+        // holds what it said: the key it names or, naming none, the one
+        // derived from its turn; its tickets name it, and with no seat yet
+        // its home is the seat its key hashes to (`first_for`, `home_of`)
+        let key = affinity_of(r);
         if out.items.count() > 1 && len(key) > 0 { out = first_for(out, key); }
         if out.items.count() == 0 {
-            // every provider account it may spend exhausted: the route table
-            // leaves their seats out, as the api does with none (`eligible`)
+            // every provider account it may spend exhausted: their seats are
+            // left out (`eligible`)
             if out.serving > 0 {
                 let spent = spent_of(self.store, seats, p, k, r) or fail metering_failed(err);
                 if spent.all {
@@ -1949,67 +1579,88 @@ locus Inference {
                 message: why,
             };
         }
-        // queued when every seat that could serve it pulls (queue.hl); read
-        // only while this instance sees the work stream
-        if incarnation > 0 {
-            let facts = self.seat_facts(seats, p, k, r) or fail metering_failed(err);
-            // the brain's board: the model's shape, whatever its age; and,
-            // when it is fresh, each partition's expected wait and whether the
-            // home seat can take a turn soon (`with_board`, below). One that
-            // cannot be read is none
-            let board = self.store.board() or "";
-            out.queue = queue_plan_of(
-                self.link.root(),
+        // queued (queue.hl), on the work stream this instance sees: with
+        // none (no NATS, no JetStream, or before a brain has made it) there
+        // is nowhere to put it
+        let incarnation = self.link.queues();
+        if incarnation <= 0 {
+            fail ApiError {
+                status: 503,
+                kind: "server_error",
+                code: ErrorCode::no_capacity,
+                message: "the work queue is not reachable: no work stream is there yet",
+                retry_after: 1,
+            };
+        }
+        let facts = self.seat_facts(seats, p, k, r) or fail metering_failed(err);
+        // the brain's board: the model's shape, whatever its age; and,
+        // when it is fresh, each partition's expected wait and whether the
+        // home seat can take a turn soon (`with_board`, below). One that
+        // cannot be read is none
+        let board = self.store.board() or "";
+        out.queue = queue_plan_of(
+            self.link.root(),
+            r.model,
+            r.data_class,
+            work::need_of(r.body),
+            facts,
+            board_shape(board, r.model),
+        );
+        // nowhere it may be queued: no seat it may go to pulls (each is on a
+        // node of protocol 2, which voice no longer serves), or the model's
+        // one queue is an account it may not spend while the brain changes
+        // its shape
+        if !out.queue.on {
+            fail ApiError {
+                status: 503,
+                kind: "server_error",
+                code: ErrorCode::no_eligible_seat,
+                message: "model " + r.model + " cannot be queued for this request: "
+                    + out.queue.why,
+            };
+        }
+        if out.queue.seats.count() == 0 {
+            fail ApiError {
+                status: 503,
+                kind: "server_error",
+                code: ErrorCode::no_eligible_seat,
+                message: "no seat serving model " + r.model
+                    + " that this request may go to carries tools, which it lists",
+            };
+        }
+        // every provider account of the seats it may be granted to
+        // exhausted: refused, as when no seat is left for it
+        if every_exhausted(out.queue) {
+            fail spent_refusal(
                 r.model,
-                r.data_class,
-                work::need_of(r.body),
-                incarnation,
-                facts,
-                board_shape(board, r.model),
+                plan_spent(out.queue),
+                std::time::nanos(std::time::current()),
             );
-            if out.queue.on && out.queue.seats.count() == 0 {
-                fail ApiError {
-                    status: 503,
-                    kind: "server_error",
-                    code: ErrorCode::no_eligible_seat,
-                    message: "no seat serving model " + r.model
-                        + " that this request may go to carries tools, which it lists",
-                };
-            }
-            // every provider account of the seats it may be granted to
-            // exhausted: refused as an offered request no seat is left for
-            if out.queue.on && every_exhausted(out.queue) {
-                fail spent_refusal(
-                    r.model,
-                    plan_spent(out.queue),
-                    std::time::nanos(std::time::current()),
-                );
-            }
-            // a conversation's turn: its home seat, the seat its last turn
-            // was granted to (`seat_conversation`), else the one its key
-            // hashes to
-            if out.queue.on && len(key) > 0 {
-                out.queue.conversation = work::conversation_of(key);
-                let row = self.store.seat_conversation(
-                    out.queue.conversation,
+        }
+        // a conversation's turn: its home seat, the seat its last turn
+        // was granted to (`seat_conversation`), else the one its key
+        // hashes to
+        if len(key) > 0 {
+            out.queue.conversation = work::conversation_of(key);
+            let row = self.store.seat_conversation(
+                out.queue.conversation,
+            ) or fail metering_failed(err);
+            out.queue.home = home_of(out.queue, row.seat, out.items);
+            // its home seat's prefill rate, which sets its window
+            if len(out.queue.home.seat.ref) > 0 {
+                let states = self.store.seat_states(
+                    out.queue.home.seat.node,
                 ) or fail metering_failed(err);
-                out.queue.home = home_of(out.queue, row.seat, out.items);
-                // its home seat's prefill rate, which sets its window
-                if len(out.queue.home.seat.ref) > 0 {
-                    let states = self.store.seat_states(
-                        out.queue.home.seat.node,
-                    ) or fail metering_failed(err);
-                    for hs in states.rows {
-                        if hs.seat == out.queue.home.seat.id {
-                            out.queue.home_rate = hs.prefill_rate;
-                        }
+                for hs in states.rows {
+                    if hs.seat == out.queue.home.seat.id {
+                        out.queue.home_rate = hs.prefill_rate;
                     }
                 }
             }
-            // a board missing, stale or unread leaves the choice as it is
-            // without one
-            if out.queue.on { out.queue = with_board(out.queue, board, self.link.root()); }
         }
+        // a board missing, stale or unread leaves the choice as it is
+        // without one
+        out.queue = with_board(out.queue, board, self.link.root());
         return out;
     }
 
@@ -2269,62 +1920,37 @@ fn allowed(s: st::SeatRow, p: st::ProjectRow, k: st::KeyRow, r: InferenceRequest
     return allows(p.accounts, s.account) && allows(k.accounts, s.account);
 }
 
-/// The route table's seats for `model` (internal.yaml `ModelRoutes.seats`),
-/// best first, as a JSON array; "[]" when the table has no entry for it.
-fn model_routes(table: String, model: String) -> String {
-    let mut it = std::json::array_first(std::json::find_field_raw(table, "models"));
-    while !it.done {
-        if st::pg_text(it.element, "model") == model {
-            return std::json::find_field_raw(it.element, "seats");
-        }
-        it = std::json::array_next(it);
-    }
-    return "[]";
-}
-
-/// How long a request waits for a slot when every seat that could take it
-/// is busy, unless its `voice.deadline` says otherwise: a minute. Nothing
-/// is sent to the caller while it waits, so the wait stays inside the idle
+/// How long a request waits for a seat to claim it, unless its
+/// `voice.deadline` says otherwise: a minute. Nothing is sent to the
+/// caller while it waits, so the wait stays inside the idle
 /// read timeouts of the clients and proxies before voice (the common SDKs'
 /// are minutes, a proxy's commonly 60 s or more), and a minute is ample
 /// for an interactive request ahead of it to end. Past it the caller is
 /// answered `429 no_capacity`, and a client retries after `Retry-After`.
 const SLOT_WAIT: Duration = 60s;
 
-/// The `Retry-After` of a request that waited `SLOT_WAIT` for a slot.
+/// The `Retry-After` of a request that waited `SLOT_WAIT` for a seat.
 const SLOT_RETRY_AFTER: Int = 5;
 
-/// How often a request at the head of its model's queue is offered again
-/// when nothing on this instance ended, and how often its caller is looked
-/// for; and the step it sleeps between looks at the queue.
-const SLOT_POLL: Duration = 250ms;
-const SLOT_TICK: Duration = 20ms;
+/// How often a request waiting for a claim looks for its caller, and for a
+/// work stream made again.
+const CALLER_POLL: Duration = 250ms;
 
-/// A request waiting for a slot (`Inference.waiting`): since when, until
-/// when (monotonic ns), whether that is its own `voice.deadline`, whether
-/// it is in the queue, when it was last offered and how many attempts the
-/// instance had ended then; how its last wait ended (`await_turn`) and how
-/// long it has waited.
+/// A queued request waiting for a claim (`Inference.ticket_wait`): since
+/// when, until when (monotonic ns), whether that is its own
+/// `voice.deadline`; how its wait ended (`Claimed.state`) and how long it
+/// waited.
 type Waiting {
     request_id: String = "";
-    // the seats it may go to (`seats_key`)
-    key: String = "";
     since_ns: Int = 0;
     until_ns: Int = 0;
     by_deadline: Bool = false;
-    queued: Bool = false;
-    offered_ns: Int = 0;
-    ended: Int = 0;
     state: String = "";
     queue_ms: Int = 0;
 }
 
-/// The answer to a request whose wait for a slot ended with none: past its
-/// own `voice.deadline`, `504 deadline_exceeded`; past voice's bound, `429
-/// no_capacity` with `Retry-After`, never a seat failure; a caller gone is
-/// answered nothing it reads. `why` is the last seat's refusal.
-/// How a request that waited out its wait for a slot ended, as its row
-/// says: its caller gone, its deadline passed, or no slot freed. An
+/// How a request that waited out its wait for a claim ended, as its row
+/// says: its caller gone, its deadline passed, or no seat claimed it. An
 /// instance that waits none writes no row for a request no seat had an
 /// attempt of: the next ask is that request again.
 fn waited_status(w: Waiting) -> String {
@@ -2346,7 +1972,7 @@ fn waited_out(
             status: 499,
             kind: "invalid_request",
             code: ErrorCode::invalid_request,
-            message: "the caller went away while its request waited for a slot: " + busy,
+            message: "the caller went away while its request waited for a seat: " + busy,
         };
     }
     if w.by_deadline {
@@ -2354,7 +1980,7 @@ fn waited_out(
             status: 504,
             kind: "server_error",
             code: ErrorCode::deadline_exceeded,
-            message: "the request's voice.deadline passed while it waited for a slot: " + busy,
+            message: "the request's voice.deadline passed while it waited for a seat: " + busy,
             has_voice: true,
             voice: attempts_voice(request_id, attempts),
         };
@@ -2384,83 +2010,7 @@ fn caller_gone(fd: Int) -> Bool {
     return got == 0 || (got < 0 && got != -2);
 }
 
-/// What requests that wait in turn have in common: their model and the
-/// seats they may go to, in a fixed order (a conversation's seat comes
-/// first for it alone). A request does not wait behind one whose seats
-/// differ, as one whose key may spend another account: a seat it may take
-/// could free while that one waits.
-fn seats_key(model: String, c: Candidates) -> String {
-    let mut key = model;
-    let mut last = "";
-    let mut more = true;
-    while more {
-        let mut least = "";
-        for x in c.items {
-            if x.seat.ref > last && (len(least) == 0 || x.seat.ref < least) { least = x.seat.ref; }
-        }
-        if len(least) == 0 {
-            more = false;
-        } else {
-            key = key + " " + least;
-            last = least;
-        }
-    }
-    return key;
-}
-
-/// The queue for a slot, `request_id` at its end, waiting: a
-/// `<request id>\t<state>\t<key>` line each, in arrival order
-/// (`seats_key`). Its state is `w` while it waits, `t` while a seat it was
-/// offered has it: it keeps its place, holding back no one, and waits
-/// there again (`queue_marked`) if that seat fails it.
-fn queue_joined(queue: String, key: String, request_id: String) -> String {
-    return queue + request_id + "\tw\t" + key + "\n";
-}
-
-/// The queue with `request_id`'s line in `state`, in its place.
-fn queue_marked(queue: String, request_id: String, state: String) -> String {
-    let at = std::str::index_of("\n" + queue, "\n" + request_id + "\t");
-    if at < 0 { return queue; }
-    let from = at + len(request_id) + 1;
-    return queue[0..from] + state + queue[(from + 1)..len(queue)];
-}
-
-/// The queue without `request_id`'s line.
-fn queue_left(queue: String, request_id: String) -> String {
-    let at = std::str::index_of("\n" + queue, "\n" + request_id + "\t");
-    if at < 0 { return queue; }
-    let rest = queue[at..len(queue)];
-    let nl = std::str::index_of(rest, "\n");
-    return queue[0..at] + rest[(nl + 1)..len(rest)];
-}
-
-/// True when a request for the seats `key` says waits in the queue.
-fn queue_waits(queue: String, key: String) -> Bool {
-    return std::str::contains(queue, "\tw\t" + key + "\n");
-}
-
-/// True when a request for the seats `key` says came before `request_id`
-/// in the queue and waits still.
-@bounded_by(queue)
-fn queue_ahead(queue: String, key: String, request_id: String) -> Bool {
-    let mut rest = queue;
-    while len(rest) > 0 {
-        let nl = std::str::index_of(rest, "\n");
-        if nl < 0 { return false; }
-        let line = rest[0..nl];
-        rest = rest[(nl + 1)..len(rest)];
-        let tab = std::str::index_of(line, "\t");
-        if tab >= 0 && len(line) > tab + 2 {
-            if line[0..tab] == request_id { return false; }
-            if line[(tab + 1)..(tab + 2)] == "w" && line[(tab + 3)..len(line)] == key {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-/// Why an offer did not serve, in a line.
+/// Why a granted attempt did not serve, in a line.
 fn failure_of(o: ServeOutcome) -> String {
     if o.ack == "refused" { return "refused: " + o.reason; }
     if o.ack != "accepted" { return o.ack + ": " + o.reason; }

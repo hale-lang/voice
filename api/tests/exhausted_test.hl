@@ -1,36 +1,53 @@
 // A request whose every provider account is exhausted (a provider window at
 // 100%) is `503 no_capacity`, with `Retry-After` until the earliest of them
-// has no window at 100% (its full windows' latest reset), on both paths: an
-// offered request no seat is left for, and a queued one whose every
-// partition is exhausted. A request with an account that is not exhausted
-// is served as before; one no seat could ever take is still `503
-// no_eligible_seat`; and the refusal, like any refused before a seat had an
-// attempt of it, writes no row to the ledger.
+// has no window at 100% (its full windows' latest reset), whether no seat
+// it may go to is left at admission or its every partition is exhausted. A
+// request with an account that is not exhausted is queued and served; one
+// no seat could ever take is still `503 no_eligible_seat`; and the
+// refusal, like any refused before a seat had an attempt of it, writes no
+// row to the ledger.
 import ".." as api;
 import "../../node" as node;
 import "../../store" as st;
 import "../../lib/work" as work;
+import "./seats" as seats;
 
 /// A seat's upstream: a short answer and its usage.
 const SSE: String = "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}\n\ndata: [DONE]\n\n";
 
-/// A link to nodes whose seats answer `SSE`, in process. With `incarnation`
-/// above 0 it sees a work stream, so a request whose seats all pull is
-/// queued; its ticket's subject is kept (`subject`), and the stream takes
-/// none, so the request is offered after all.
+/// A link to node `lab`, whose seats answer `SSE`, in process: seat `one`
+/// claims the tickets of alpha's queues, `two` beta's, and each its own
+/// (seats.hl `Claiming`). The subject of the ticket put last is kept
+/// (`subject`).
 locus Seats {
     params {
-        incarnation: Int = 0;
         subject: String = "";
         offers: Int = 0;
     }
     fn place() -> String { return "nats://nats.test:4222"; }
     fn root() -> String { return "voice"; }
-    fn queues() -> Int { return self.incarnation; }
+    fn queues() -> Int { return 1; }
     fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
-        return Answer { link: self, ended: true };
+        return seats::Claiming {
+            play: self,
+            request_id: request_id,
+            attempt: attempt,
+            reply_to: reply_to,
+        };
+    }
+    fn claimers() -> String { return "lab/one\nlab/two\n"; }
+    fn pulls(seat: String, subject: String) -> Bool {
+        let own = "voice.work.s." + std::str::replace(seat, "/", ".");
+        let account = if seat == "lab/one" { "alpha" } else { "beta" };
+        return subject == own || std::str::contains(subject, ".work.m.")
+            || std::str::contains(subject, "." + account + ".");
+    }
+    fn ticketed(subject: String) { self.subject = subject; }
+    fn granted(seat: String, request_id: String, reply_to: String, grant: Bytes) -> api::Offer {
+        return self.offer("lab", request_id, reply_to, grant);
     }
     fn assign(node: String, body: String) -> Bool { return true; }
+    /// The granted seat's answer to the `Serve` message `msg`.
     @unbounded
     fn offer(to: String, request_id: String, reply_to: String, msg: Bytes) -> api::Offer {
         let body = std::str::from_bytes(msg);
@@ -55,8 +72,7 @@ locus Seats {
     }
 }
 
-/// One offer, played: its events, then its result. As a queued attempt, its
-/// ticket goes on no stream.
+/// One granted seat's answer, played: its events, then its result.
 locus Answer {
     params {
         link: Seats = Seats { };
@@ -65,7 +81,6 @@ locus Answer {
         result: String = "";
         ended: Bool = false;
     }
-    fn ack() -> api::ServeOutcome { return api::ServeOutcome { ack: "accepted" }; }
     @unbounded
     fn next(wait: Duration) -> api::LinkMsg {
         while self.at < len(self.script) {
@@ -83,10 +98,7 @@ locus Answer {
         std::time::sleep(wait);
         return api::LinkMsg { kind: "none" };
     }
-    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
-        self.link.subject = subject;
-        return "no_stream";
-    }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String { return ""; }
     fn republish(ttl_ms: Int) -> Int { return 0; }
     fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
     fn decline(reason: String) { }
@@ -265,11 +277,11 @@ fn served_by(r: std::http::Response, seat: String, what: String) {
     std::test::assert_eq_str(served(r, what), seat, what);
 }
 
-/// The offer path: no work stream.
-fn offered() {
+/// At admission: the seats a request may go to, their accounts exhausted.
+fn admitted() {
     let link = Seats { };
     let e = api::DataPlane { link: link };
-    let key = fleet(e, 2);
+    let key = fleet(e, work::PROTOCOL_PULL);
     let ask_echo = "{\"model\": \"echo-1\", \"input\": \"hi\"}";
     let t = now_ns();
     let hour: Int = 3600 * 1000000000;
@@ -388,21 +400,18 @@ fn offered() {
     std::test::assert_eq_int(rows(e), before + 1, "only the request served since is in the ledger");
 }
 
-/// The queue path: a work stream, the seats on a node that pulls.
+/// The plan: the request's partitions, their accounts exhausted.
 fn queued() {
-    let link = Seats { incarnation: 1 };
+    let link = Seats { };
     let e = api::DataPlane { link: link };
     let key = fleet(e, work::PROTOCOL_PULL);
     let t = now_ns();
     let hour: Int = 3600 * 1000000000;
     let tools = "{\"model\": \"echo-1\", \"input\": \"hi\", \"tools\": [{\"type\": \"function\", \"name\": \"lookup\", \"parameters\": {\"type\": \"object\"}}]}";
 
-    // neither exhausted: queued to a partition, which no stream takes, then
-    // offered, as before
-    let first = served(
-        ask(e, key, "{\"model\": \"echo-1\", \"input\": \"hi\"}"),
-        "queued, then offered",
-    );
+    // neither exhausted: queued to a partition, and served by the seat that
+    // claims it
+    let first = served(ask(e, key, "{\"model\": \"echo-1\", \"input\": \"hi\"}"), "queued");
     std::test::assert(first == "lab/one" || first == "lab/two", "by one of its seats: " + first);
     std::test::assert(len(link.subject) > 0, "a ticket was put: " + link.subject);
     let before = rows(e);
@@ -437,7 +446,7 @@ fn queued() {
         "its ticket for beta's seat: " + link.subject,
     );
 
-    // both exhausted: refused as the offer path refuses it
+    // both exhausted: refused as at admission
     windows(e, "beta", window("five_hour", 100, t + hour / 4));
     spent(
         ask(e, key, "{\"model\": \"echo-1\", \"input\": \"hi\"}"),
@@ -539,6 +548,6 @@ fn judged() {
 
 fn main() {
     judged();
-    offered();
+    admitted();
     queued();
 }

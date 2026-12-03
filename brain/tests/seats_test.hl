@@ -1,0 +1,121 @@
+// Each seat judged from the fleet as reported (plan.hl `hold_of`,
+// `seat_concurrency`): which seats may serve, and why any other is held,
+// and how many requests each serves at once.
+import ".." as brain;
+
+/// One row as the brain's read gives it; `extra` overrides by appending
+/// (JSON's first key wins in `find_*`, so overrides go first).
+fn row(extra: String, seat: String, account: String, serves: String) -> String {
+    return "{" + extra + "\"seat\": \"laptop/" + seat + "\", \"node\": \"laptop\", \"id\": \""
+        + seat + "\", \"account\": \"" + account + "\", \"serves\": " + serves
+        + ", \"data_classes\": [\"internal\"], \"concurrency\": 4, \"placement\": null, \"server\": null, \"cache_tokens\": null, \"context_length\": null, \"enabled\": true, \"assignment_version\": 3"
+        + ", \"local\": {\"paused\": false, \"paused_seats\": []}, \"applied_version\": 3, \"draining\": false, \"beat_age\": 2"
+        + ", \"seat_status\": \"up\", \"seat_in_flight\": 1, \"account_status\": \"active\", \"used\": null, \"exhausted_until\": null, \"exhausted\": false}";
+}
+
+const ECHO: String = "[{\"model\": \"echo-1\", \"as\": null}]";
+
+fn up(extra: String) -> Bool {
+    return len(brain::hold_of(row(extra, "a", "static", ECHO))) == 0;
+}
+
+fn main() {
+    std::test::assert(up(""), "an up seat may serve");
+    std::test::assert(!up("\"beat_age\": 20, "), "not on a node three heartbeats silent");
+    std::test::assert(!up("\"beat_age\": null, "), "nor on one that never beat");
+    std::test::assert(!up("\"draining\": true, "), "nor a draining one");
+    std::test::assert(
+        !up("\"applied_version\": 2, "),
+        "nor before its node applied the assignment",
+    );
+    std::test::assert(!up("\"seat_status\": \"paused\", "), "nor a seat not up");
+    std::test::assert(!up("\"enabled\": false, "), "nor a disabled seat");
+    std::test::assert(
+        !up("\"local\": {\"paused\": false, \"paused_seats\": [\"a\"]}, "),
+        "nor one a local control holds",
+    );
+    std::test::assert(!up("\"account_status\": \"archived\", "), "nor one on an archived account");
+    // a placement's part across two nodes: the leader's serves while its
+    // follower's is up; the follower's never
+    std::test::assert(
+        up("\"cluster_rank\": 0, \"follower_up\": true, "),
+        "a leader whose follower is up serves",
+    );
+    std::test::assert(
+        !up("\"cluster_rank\": 0, \"follower_up\": false, "),
+        "nor one whose follower is not",
+    );
+    std::test::assert(
+        !up("\"cluster_rank\": 0, \"follower_up\": null, "),
+        "nor one whose follower has said nothing",
+    );
+    std::test::assert_eq_str(
+        brain::hold_of(row("\"cluster_rank\": 1, ", "a", "static", ECHO)),
+        "a pair's follower: its leader pulls for it",
+        "and a follower never: it serves nothing itself",
+    );
+    std::test::assert_eq_str(
+        brain::hold_of(
+            row(
+                "\"used\": 100, \"exhausted\": true, \"exhausted_until\": \"2026-10-17T20:00:00+00:00\", ",
+                "cli",
+                "claude-work",
+                ECHO,
+            ),
+        ),
+        "its account claude-work is exhausted until 2026-10-17T20:00:00+00:00",
+        "an account at a full window holds its seats until it resets",
+    );
+    // a node has no cap of its own: a cap a node from before still reports,
+    // declared or local, narrows no seat
+    std::test::assert_eq_int(
+        brain::seat_concurrency(
+            row(
+                "\"local\": {\"paused\": false, \"paused_seats\": [], \"max_in_flight\": 1}, \"capabilities\": {\"max_in_flight\": 1, \"engines\": []}, \"node_cap\": 1, ",
+                "a",
+                "static",
+                ECHO,
+            ),
+        ),
+        4,
+        "a seat serves its own concurrency, no node cap narrowing it",
+    );
+    // a placement's seat serves what its runtime is started with, whatever
+    // its row's concurrency (1, as placements left it)
+    std::test::assert_eq_int(
+        brain::seat_concurrency(
+            row(
+                "\"concurrency\": 1, \"placement\": \"dsv4\", \"server\": \"tensorfold\", \"cache_tokens\": 7340032, \"context_length\": 1048576, ",
+                "a",
+                "static",
+                ECHO,
+            ),
+        ),
+        32,
+        "TensorFold: 32 at once",
+    );
+    std::test::assert_eq_int(
+        brain::seat_concurrency(
+            row(
+                "\"concurrency\": 1, \"placement\": \"q\", \"server\": \"llama-server\", \"cache_tokens\": 65536, \"context_length\": 131072, ",
+                "a",
+                "static",
+                ECHO,
+            ),
+        ),
+        2,
+        "llama-server: two slots of 32k",
+    );
+    std::test::assert_eq_int(
+        brain::seat_concurrency(
+            row(
+                "\"concurrency\": 1, \"placement\": \"v\", \"server\": \"vllm\", \"cache_tokens\": 65536, \"context_length\": 131072, ",
+                "a",
+                "static",
+                ECHO,
+            ),
+        ),
+        32,
+        "vLLM: its 32",
+    );
+}

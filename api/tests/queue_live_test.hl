@@ -2,8 +2,9 @@
 // names one (CI's end-to-end job runs one): two api instances, each with its
 // own store, link and keeper, queue requests on the work stream, and a real
 // node (its session and slots) pulls them, claims them and serves them, a
-// fake seat beside it. A request is served end to end through a ticket; one
-// for a model a seat of protocol 2 could serve is offered with `serve`; a
+// fake seat beside it. A request is served end to end through a ticket; a
+// node of protocol 2 is refused at registration, and a model one of its
+// seats could serve is queued for the seats that pull; a
 // seat that fails before output is avoided by the next attempt, which
 // another seat serves; a full partition is answered 429 at once; a claim on
 // a request whose caller left is declined `gone`; a waiting request
@@ -280,13 +281,18 @@ locus Instance {
             if id == "q1" { self.q1 = n.enrollment_token; }
             if id == "fake" { self.fake = n.enrollment_token; }
             if id == "old" {
-                // registered with protocol 2, its seat never up: a seat that
-                // could serve `mixed` by configuration, which keeps it offered
-                self.plane(
+                // a node from before, which waited to be offered `serve`
+                // (protocol 2): refused, its seat of `mixed` never up
+                let refused = self.plane(
                     "/node/v1/register",
                     n.enrollment_token,
                     "{\"protocol\": 2, \"version\": \"0.1.0\", \"capabilities\": " + CAPS
                         + ", \"local\": " + LOCAL + "}",
+                );
+                std::test::assert_eq_int(
+                    refused.status,
+                    400,
+                    "a node of protocol 2 is refused: " + refused.body,
                 );
             }
         }
@@ -301,7 +307,7 @@ locus Instance {
             "hold",
             "{\"text\": \"good\", \"first_output_ms\": " + to_string(BUSY_MS) + "}",
         );
-        seat(seats, "q1", "m3", "mixed", "", "{\"text\": \"pushed\"}");
+        seat(seats, "q1", "m3", "mixed", "", "{\"text\": \"pulled\"}");
         seat(seats, "q1", "t1", "turns", "", "{\"text\": \"from t1\"}");
         seat(
             seats,
@@ -1112,7 +1118,8 @@ main locus App {
                 + to_string(home.delivered_stream_seq),
         );
 
-        // a seat of protocol 2 that could serve it: offered with `serve`
+        // a model a seat on the refused node could serve: queued for the
+        // seats that pull
         let b1 = self.hand("api-1", "", "{\"model\": \"mixed\", \"input\": \"hi\"}");
         let mixed = self.answer("api-1", b1);
         std::test::assert_eq_str(
@@ -1120,11 +1127,14 @@ main locus App {
             "200",
             "a mixed fleet's request is served: " + mixed,
         );
-        std::test::assert(std::str::contains(field(mixed, 1), "pushed"), "by q1/m3: " + mixed);
+        std::test::assert(std::str::contains(field(mixed, 1), "pulled"), "by q1/m3: " + mixed);
+        // on mixed's queue, or, a turn whose home is m3, on m3's own
         let mq = self.queue("mixed");
+        let m3 = self.own_queue("m3");
         std::test::assert(
-            mq.delivered_stream_seq == 0 && mq.num_pending == 0,
-            "offered, never queued: delivered " + to_string(mq.delivered_stream_seq),
+            mq.delivered_stream_seq + m3.delivered_stream_seq >= 1 && mq.num_pending == 0,
+            "queued, through the work stream: delivered " + to_string(mq.delivered_stream_seq)
+                + " + " + to_string(m3.delivered_stream_seq),
         );
 
         // a seat that fails before output: the next attempt avoids it, and

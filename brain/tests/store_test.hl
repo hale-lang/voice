@@ -1,7 +1,7 @@
 // The brain against Postgres, when VOICE_TEST_DATABASE_URL names a database
 // at the current schema (`api migrate`), which this test empties first:
-// the one-brain lock, the reclaim of a dead api instance, node liveness and
-// the route table read from the fleet as reported, and the board. With
+// the one-brain lock, the reclaim of a dead api instance, node liveness,
+// and the board planned from the fleet as reported. With
 // VOICE_TEST_NATS_URL naming a JetStream-enabled NATS too, the controller
 // ticks as the working brain does (`controller`): a backlog on one model's
 // queue moves a seat that serves two to it within a few ticks, and back
@@ -49,7 +49,7 @@ fn main() {
     run(c, "SET TIME ZONE 'UTC'");
     run(
         c,
-        "TRUNCATE route_table, board, usage, request, budget_state, limit_state, api_instance, change, quota_window, seat_state, node_state, seat, node, \"limit\", budget, api_key, project, account, catalog_model, recipe, placement, runtime RESTART IDENTITY CASCADE",
+        "TRUNCATE board, usage, request, budget_state, limit_state, api_instance, change, quota_window, seat_state, node_state, seat, node, \"limit\", budget, api_key, project, account, catalog_model, recipe, placement, runtime RESTART IDENTITY CASCADE",
     );
 
     // the one brain
@@ -217,8 +217,8 @@ fn main() {
     );
     let after_failure = brain::write_tick(c2, "voice", "", 0, "", 600000);
     std::test::assert(
-        after_failure.version > 0,
-        "the route table is still written: " + after_failure.detail,
+        len(after_failure.step) == 0 && after_failure.board.version > 0,
+        "liveness and the board are still written: " + after_failure.detail,
     );
     run(c2, "DROP TRIGGER refuse_usage ON usage");
     run(c2, "DROP FUNCTION refuse_usage()");
@@ -234,7 +234,7 @@ fn main() {
         "goes",
     );
 
-    // liveness and the route table
+    // liveness and the board
     run(c2, brain::LIVENESS);
     std::test::assert_eq_str(
         one(c2, "SELECT status FROM node WHERE id = 'laptop'"),
@@ -242,24 +242,7 @@ fn main() {
         "a node heartbeating is up",
     );
     let w = brain::write_tick(c2, "voice", "", 0, "", 600000);
-    let table = one(c2, "SELECT body::text FROM route_table");
-    std::test::assert(
-        std::str::contains(table, "\"seat\": \"laptop/static\""),
-        "its seat routes: " + table,
-    );
-    std::test::assert(std::str::contains(table, "\"free\": 4"), "with its free slots");
     let store = st::PgStore { url: url };
-    let read = store.route_table() or "";
-    std::test::assert_eq_int(
-        std::json::find_int_field(read, "version"),
-        w.version,
-        "the api reads the table with its version",
-    );
-    std::test::assert(
-        std::str::ends_with(std::json::find_string_field(read, "at"), "Z")
-            && std::str::contains(read, "laptop/static"),
-        "its time and its routes",
-    );
     // the board, in the same transaction: its version from the store's
     // clock, the seat not held and consuming its own queue and its model's,
     // and the node's plan handed over with it
@@ -331,21 +314,22 @@ fn main() {
         "INSERT INTO seat_state (node, seat, status, in_flight, reported_at) VALUES ('laptop', 'tf', 'up', 1, now())",
     );
     brain::write_tick(c2, "voice", "", 0, "", 600000);
-    let placed = one(c2, "SELECT body::text FROM route_table");
+    let placed = seat_on_board(c2, "laptop/tf");
     std::test::assert(
-        std::str::contains(placed, "\"seat\": \"laptop/tf\"")
-            && std::str::contains(placed, "\"free\": 31"),
-        "a TensorFold seat has 31 of its 32 free: " + placed,
+        std::str::contains(placed, "\"hold\": null")
+            && std::str::contains(placed, "\"concurrency\": 32")
+            && std::str::contains(placed, "\"in_flight\": 1"),
+        "a TensorFold seat serves 32 at once, one in flight: " + placed,
     );
     // the version goes on past the stored one, whatever the clock says
-    run(c2, "UPDATE route_table SET version = 9000000000000");
+    run(c2, "UPDATE board SET version = 9000000000000");
     std::test::assert_eq_int(
-        brain::write_tick(c2, "voice", "", 0, "", 600000).version,
+        brain::write_tick(c2, "voice", "", 0, "", 600000).board.version,
         9000000000001,
         "a version is never below the one before it",
     );
     // a use just under 100%, written back as the api writes a quota report,
-    // leaves the account headroom: its seat still routes
+    // leaves the account headroom: its seat is not held
     let near = api::read_window(
         "{\"name\": \"five_hour\", \"used_percent\": 99.999995, \"observed_at\": \"2026-10-17T00:00:00Z\", \"resets_at\": \"2099-01-01T00:00:00Z\"}",
     ) or api::QuotaWindow { name: "", used_percent: 0.0, observed_at: `1970-01-01T00:00:00Z` };
@@ -362,8 +346,8 @@ fn main() {
     );
     brain::write_tick(c2, "voice", "", 0, "", 600000);
     std::test::assert(
-        std::str::contains(one(c2, "SELECT body::text FROM route_table"), "laptop/static"),
-        "a seat whose account is at 99.999995% still routes",
+        std::str::contains(seat_on_board(c2, "laptop/static"), "\"hold\": null"),
+        "a seat whose account is at 99.999995% is not held",
     );
     run(c2, "DELETE FROM quota_window WHERE account = 'static'");
     run(
@@ -371,17 +355,10 @@ fn main() {
         "INSERT INTO quota_window (account, name, used_percent, resets_at, observed_at) VALUES ('static', 'five_hour', 100, now() + interval '1 hour', now())",
     );
     brain::write_tick(c2, "voice", "", 0, "", 600000);
-    let full = one(c2, "SELECT body::text FROM route_table");
+    let full = seat_on_board(c2, "laptop/static");
     std::test::assert(
-        !std::str::contains(full, "laptop/static"),
-        "an exhausted account's seat does not route",
-    );
-    let echo = std::json::array_first(std::json::find_field_raw(full, "models")).element;
-    let gone = std::json::array_first(std::json::find_field_raw(echo, "exhausted")).element;
-    std::test::assert(
-        std::json::find_string_field(gone, "account") == "static"
-            && len(std::json::find_string_field(gone, "until")) > 0,
-        "the account is listed exhausted, with its reset: " + full,
+        std::str::contains(full, "\"hold\": \"its account static is exhausted until "),
+        "an exhausted account's seat is held, until its reset: " + full,
     );
     run(c2, "UPDATE node_state SET last_heartbeat_at = now() - interval '1 minute'");
     run(c2, brain::LIVENESS);
@@ -460,7 +437,7 @@ fn tick(
 ) -> Ticked {
     let w = brain::write_tick(c, root, was.readings, was.read_version, was.orders, DRAIN_MS);
     std::test::assert(
-        w.version > 0 && w.board.version > 0,
+        len(w.step) == 0 && w.board.version > 0,
         "a tick writes the board: " + w.step + w.board.step + " " + w.detail + w.board.detail,
     );
     let u = brain::keep_stream(nc, root, w.board.subjects, false, fence);
@@ -602,7 +579,7 @@ fn controller(url: String, nats_url: String) {
     run(c, "SET TIME ZONE 'UTC'");
     run(
         c,
-        "TRUNCATE route_table, board, usage, request, api_instance, quota_window, seat_state, node_state, seat, node, api_key, project, account, catalog_model RESTART IDENTITY CASCADE",
+        "TRUNCATE board, usage, request, api_instance, quota_window, seat_state, node_state, seat, node, api_key, project, account, catalog_model RESTART IDENTITY CASCADE",
     );
     run(c, "INSERT INTO catalog_model (id, kind) VALUES ('echo-1', 'local'), ('late', 'local')");
     run(c, "INSERT INTO account (id, name, billing) VALUES ('local', 'Local', 'none')");
@@ -953,4 +930,13 @@ fn occurrences(text: String, needle: String) -> Int {
         at_pos = std::str::index_of(rest, needle);
     }
     return n;
+}
+
+/// Seat `seat`'s entry on the board as the brain last wrote it.
+fn seat_on_board(c: pq::PgConn, seat: String) -> String {
+    return one(
+        c,
+        "SELECT s::text FROM board, jsonb_array_elements(body->'seats') s WHERE s->>'seat' = '"
+            + seat + "'",
+    );
 }

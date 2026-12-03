@@ -17,7 +17,6 @@ export const PLACES = {
   recipes: ['models', 'recipes'],
   runtimes: ['models', 'runtimes'],
   accounts: ['models', 'accounts'],
-  routes: ['models', 'routes'],
   queues: ['models', 'queues'],
   requests: ['models', 'requests'],
   network: ['models', 'live'],
@@ -43,7 +42,6 @@ export const NAV: { label?: string; system?: boolean; items: { screen: Screen; l
       { screen: 'recipes', label: 'Recipes' },
       { screen: 'runtimes', label: 'Runtimes' },
       { screen: 'accounts', label: 'Accounts' },
-      { screen: 'routes', label: 'Routes' },
       { screen: 'queues', label: 'Queues' },
       { screen: 'requests', label: 'Requests' },
       { screen: 'network', label: 'Live' },
@@ -88,7 +86,7 @@ export function href(...parts: string[]): string {
 }
 
 /** The screens before the layers, as their URLs named them, each a screen of the same name but `usage`. */
-const OLD = new Set(['network', 'nodes', 'usage', 'routes', 'accounts', 'placements', 'recipes', 'runtimes', 'chat', 'tools']);
+const OLD = new Set(['network', 'nodes', 'usage', 'accounts', 'placements', 'recipes', 'runtimes', 'chat', 'tools']);
 
 /**
  * The screens that left voice with what they showed: coding attempts and
@@ -122,6 +120,9 @@ export function resolve(path: readonly string[], query: URLSearchParams): { part
   if (best !== null) return { parts: [best, ...path.slice(PLACES[best].length)], query };
 
   const [head = '', ...rest] = path;
+  // the route table's screen went with the route table: its board is Queues
+  if (head === 'routes') return moved(['queues', ...rest], query);
+  if (head === 'models' && rest[0] === 'routes') return moved(['queues', ...rest.slice(1)], query);
   // `#/models/<model>` was the catalogue's own; a model named as a screen
   // of the layer (`nodes`) is shadowed by it
   if (head === 'models') return moved(['models', ...rest], query);

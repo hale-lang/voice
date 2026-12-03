@@ -3,27 +3,23 @@
 //
 // It takes what registration gave the node from the plane (plane.hl):
 // where NATS is, its subject, its assignment. Then it holds NATS on its
-// subject: an `assign` replaces the assignment, a `serve` is answered at
-// once (accepted or refused) and then served on its seat, the events and
-// the result on the reply subject the request named, a `cancel` stops
-// the request it names, and a `consume` is the brain's plan of which
-// queues each seat pulls. Every time it is on NATS again it asks the plane
-// to read the assignment, since an `assign` sent while it was not is lost.
+// subject: an `assign` replaces the assignment, a `cancel` stops the
+// request it names, and a `consume` is the brain's plan of which queues
+// each seat pulls. Every time it is on NATS again it asks the plane to
+// read the assignment, since an `assign` sent while it was not is lost.
 //
 // On the same connection each seat with a free slot pulls tickets from its
 // queues on the work stream (pull.hl), and a ticket it pulled is handed to
-// a free slot as a `serve` is, which claims its request and serves it once
-// granted (serve.hl). One count, `busy`, covers both: a slot serving a
-// `serve` is not pulled for, and a slot claiming a ticket refuses a
-// `serve` as a busy one does.
+// a free slot of its own (serve.hl), which claims its request and serves
+// it once granted, the events and the result on the reply subject the
+// request named. One count, `busy`, says what the slots serve and claim: a
+// seat pulls only while it is under its concurrency (a placement's seat's,
+// what its runtime is started with) and the node has a slot free
+// (`free_for`), so the node serves several at once. The node has no cap of
+// its own.
 //
-// It makes no call to the api: those wait on the api, which serves its
-// callers one at a time, and a session waiting there could not answer a
-// `serve`. It hands each `serve` it accepts to a slot of its own
-// (serve.hl), so the node serves several at once: each seat up to its
-// concurrency (a placement's seat's, what its runtime is started with). A
-// `serve` past it, or past the node's slots, is refused at once, so the
-// coordinator offers the request elsewhere. The node has no cap of its own.
+// It makes no call to the api: those wait on the api, and a session
+// waiting there could not pull, claim or relay.
 //
 // What the admin API shows of it is in `<data>/session.json`.
 
@@ -323,80 +319,12 @@ locus Session {
         } else if subject == self.subject + ".assign" {
             let a = std::str::trim(std::json::find_field_raw(body, "assignment"));
             if std::json::find_int_field(a, "version") > self.seats.version { self.adopt(a); }
-        } else if subject == self.subject + ".serve" {
-            self.serve(body, self.client.last.reply);
         } else if subject == self.subject + ".cancel" {
             // to whichever slot serves it
             ServeCancel <- ServeStop {
                 request_id: std::json::find_string_field(body, "request_id"),
             };
         }
-    }
-
-    /// Answer a `serve` at once: accepted, and handed to a free slot, or
-    /// refused.
-    @unbounded
-    fn serve(msg: String, inbox: String) {
-        let id = std::json::find_string_field(msg, "request_id");
-        let reply_to = std::json::find_string_field(msg, "reply_to");
-        let seat = seat_of(self.seats, std::json::find_string_field(msg, "seat"));
-        let slots = SLOTS;
-        let mut refusal = "";
-        // a seat or node at its most at once refuses for capacity: a slot
-        // frees when a request it serves ends, so the coordinator waits for
-        // one rather than counting the seat as failed (protocol.yaml)
-        let mut capacity = false;
-        if len(seat.id) == 0 {
-            refusal = "no seat " + std::json::find_string_field(msg, "seat")
-                + " is assigned to this node";
-        } else if seat.status != "up" {
-            refusal = "seat " + seat.id + " is " + seat.status
-                + (if len(seat.reason) > 0 { ": " + seat.reason } else { "" });
-        } else if request_has_tools(std::str::trim(std::json::find_field_raw(msg, "body")))
-            && !work::carries_tools(engine_kind(self.capabilities, seat.engine), seat.config)
-        {
-            refusal = "seat " + seat.id + " does not carry tools: its engine answers text only";
-        } else if len(at_capacity(self.busy, seat, slots)) > 0 {
-            refusal = at_capacity(self.busy, seat, slots);
-            capacity = true;
-        }
-        let slot = if len(refusal) == 0 { free_slot(self.busy, slots) } else { -1 };
-        if len(refusal) == 0 && slot < 0 {
-            refusal = "the node has no free slot";
-            capacity = true;
-        }
-        let ack = "{\"request_id\": " + q(id) + ", \"outcome\": "
-            + (
-                if len(refusal) > 0 {
-                    "\"refused\", \"reason\": " + q(refusal) + ", \"refusal\": "
-                        + (if capacity { "\"capacity\"" } else { "\"unavailable\"" })
-                } else {
-                    "\"accepted\", \"reason\": null, \"refusal\": null"
-                }
-            )
-            + "}";
-        self.client.pub_msg(inbox, "", std::bytes::from_string(ack)) or discard;
-        if len(refusal) > 0 { return; }
-        self.busy = self.busy + to_string(slot) + "\t" + seat.id + "\t" + id + "\n";
-        ServeJob <- ServeWork {
-            slot: slot,
-            request_id: id,
-            reply_to: reply_to,
-            msg: msg,
-            seat: seat.id,
-            engine: seat.engine,
-            kind: engine_kind(self.capabilities, seat.engine),
-            config: seat.config,
-            endpoint: seat.endpoint,
-            key: seat.key,
-            nats_url: self.client.url,
-            nats_user: self.client.user,
-            nats_pass: self.client.pass,
-            inbox: self.client.inbox_prefix,
-        };
-        // a slot fewer to pull for
-        self.pulls.dirty = true;
-        self.loaded();
     }
 
     /// The brain's plan of which queues each seat consumes: taken when it

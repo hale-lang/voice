@@ -6,6 +6,7 @@
 import ".." as api;
 import "../../node" as node;
 import "../../store" as st;
+import "./seats" as seats;
 
 /// A link to a node whose seat's upstream streams `sse`, in process. With
 /// `caller`, `api_side` and `cut_after` set, the caller on that connection
@@ -19,13 +20,25 @@ locus Upstream {
     }
     fn place() -> String { return "nats://nats.test:4222"; }
     fn root() -> String { return "voice"; }
-    // no work stream: every request is offered (queue.hl)
-    fn queues() -> Int { return 0; }
+    // a work stream, whose tickets its one seat claims (seats.hl)
+    fn queues() -> Int { return 1; }
     fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
-        return Played { ended: true };
+        return seats::Claiming {
+            play: self,
+            request_id: request_id,
+            attempt: attempt,
+            reply_to: reply_to,
+        };
+    }
+    fn claimers() -> String { return "laptop/static\n"; }
+    fn pulls(seat: String, subject: String) -> Bool { return true; }
+    fn ticketed(subject: String) { }
+    fn granted(seat: String, request_id: String, reply_to: String, grant: Bytes) -> api::Offer {
+        return self.offer("laptop", request_id, reply_to, grant);
     }
     fn assign(node: String, body: String) -> Bool { return true; }
     @unbounded
+    /// The seat's answer to the `Serve` message `msg` it was granted.
     fn offer(to: String, request_id: String, reply_to: String, msg: Bytes) -> api::Offer {
         let body = std::str::from_bytes(msg);
         let id = std::json::find_string_field(body, "request_id");
@@ -68,7 +81,6 @@ locus Played {
         cut_after: Int = 0;
         deltas: Int = 0;
     }
-    fn ack() -> api::ServeOutcome { return api::ServeOutcome { ack: "accepted" }; }
     @unbounded
     fn next(wait: Duration) -> api::LinkMsg {
         while self.at < len(self.script) {
@@ -98,9 +110,7 @@ locus Played {
         std::time::sleep(wait);
         return api::LinkMsg { kind: "none" };
     }
-    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
-        return "no_stream";
-    }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String { return ""; }
     fn republish(ttl_ms: Int) -> Int { return 0; }
     fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
     fn decline(reason: String) { }
@@ -173,7 +183,7 @@ fn bring_up(e: api::DataPlane, id: String) {
         e,
         "/node/v1/register",
         token,
-        "{\"protocol\": 2, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
+        "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
             + LOCAL + "}",
     );
     let version = std::json::find_int_field(

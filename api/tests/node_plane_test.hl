@@ -10,8 +10,7 @@ locus Recorder {
     params { assigned: Int = 0; last: String = ""; }
     fn place() -> String { return "nats://nats.test:4222"; }
     fn root() -> String { return "voice"; }
-    @unbounded
-    // no work stream: every request is offered (queue.hl)
+    // no work stream: nothing is served here
     fn queues() -> Int { return 0; }
     fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
         return Lost { };
@@ -21,14 +20,10 @@ locus Recorder {
         self.last = node + " " + body;
         return true;
     }
-    fn offer(node: String, request_id: String, reply_to: String, msg: Bytes) -> api::Offer {
-        return Lost { };
-    }
 }
 
-/// An offer no node answers.
+/// An attempt no seat answers.
 locus Lost {
-    fn ack() -> api::ServeOutcome { return api::ServeOutcome { ack: "lost" }; }
     fn next(wait: Duration) -> api::LinkMsg { return api::LinkMsg { kind: "lost" }; }
     fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
         return "no_stream";
@@ -130,7 +125,7 @@ fn main() {
     std::test::assert_eq_int(link.assigned, 0, "a node that has never registered is told nothing");
 
     // the token
-    let reg = "{\"protocol\": 2, \"version\": \"0.1.0\", \"capabilities\": " + CAPS
+    let reg = "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS
         + ", \"local\": " + LOCAL + "}";
     expect(plane(e, "POST", "/node/v1/register", "vn-nope", reg), 401, "an unknown token");
     expect(
@@ -168,37 +163,33 @@ fn main() {
         "a protocol after 3",
     );
 
-    // registering: a node that pulls (protocol 3), and one from before (2)
-    let pulling = plane(
+    // a node from before, which waited to be offered `serve` (protocol 2):
+    // refused, naming the release it needs
+    let before = plane(
         e,
         "POST",
         "/node/v1/register",
         token,
-        "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
+        "{\"protocol\": 2, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
             + LOCAL + "}",
     );
-    expect(pulling, 200, "a node of protocol 3 registers");
+    expect(before, 400, "a node of protocol 2");
+    std::test::assert(
+        std::str::contains(before.body, "voice v0.1.46 or later"),
+        "naming the release it needs: " + before.body,
+    );
+    // registering: a node that pulls
+    let registered = plane(e, "POST", "/node/v1/register", token, reg);
+    expect(registered, 200, "a node of protocol 3 registers");
     std::test::assert_eq_int(
-        std::json::find_int_field(pulling.body, "protocol"),
+        std::json::find_int_field(registered.body, "protocol"),
         3,
         "under its own protocol",
     );
     std::test::assert_eq_int(
         (e.store.fleet("laptop") or st::FleetRow { }).protocol,
         3,
-        "which the api keeps (inference.hl queues only for nodes of protocol 3)",
-    );
-    let registered = plane(e, "POST", "/node/v1/register", token, reg);
-    expect(registered, 200, "register");
-    std::test::assert_eq_int(
-        std::json::find_int_field(registered.body, "protocol"),
-        2,
-        "and one of protocol 2 under 2",
-    );
-    std::test::assert_eq_int(
-        (e.store.fleet("laptop") or st::FleetRow { }).protocol,
-        2,
-        "kept as it registered last",
+        "which the api keeps",
     );
     std::test::assert_eq_int(
         std::json::find_int_field(registered.body, "heartbeat_interval_ms"),

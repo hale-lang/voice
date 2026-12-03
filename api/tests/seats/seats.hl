@@ -1,0 +1,132 @@
+// The seats' side of queue routing, played in process for the api's tests
+// (docs/design/queue-routing.md, "A request, end to end"). A test's link
+// hands each attempt to a `Claiming`, which keeps the ticket the api
+// publishes and claims it as the first of the link's seats that pulls and
+// may take it: not one the ticket avoids, nor one the attempt declined.
+// Once granted, the seat's answer is the link's to play (`SeatsPlay`).
+
+import "../.." as api;
+import "../../../lib/work" as work;
+
+/// What a test's link plays its seats with.
+interface SeatsPlay {
+    /// The seats that pull, in the order they claim: `<node>/<seat>` a line.
+    fn claimers() -> String;
+    /// Whether seat `seat` pulls from `subject` now: false for a queue it
+    /// does not consume, or while it is paused, or busy serving its most at
+    /// once.
+    fn pulls(seat: String, subject: String) -> Bool;
+    /// A copy of a ticket was put on `subject`.
+    fn ticketed(subject: String);
+    /// Seat `seat`'s answer to the request it was granted: `grant` is the
+    /// `Serve` message, body and all.
+    fn granted(seat: String, request_id: String, reply_to: String, grant: Bytes) -> api::Offer;
+}
+
+/// An attempt no seat has been granted yet: it answers nothing.
+locus Unanswered {
+    fn next(wait: Duration) -> api::LinkMsg {
+        std::time::sleep(wait);
+        return api::LinkMsg { kind: "none" };
+    }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String { return ""; }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "none" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+/// One attempt of a request, from its ticket to the granted seat's answer.
+locus Claiming {
+    params {
+        play: SeatsPlay;
+        request_id: String = "";
+        attempt: Int = 1;
+        reply_to: String = "";
+        // the ticket's copy published last (`shared` or `seat`), its
+        // subject, and the seats it avoids, `\n<node>/<seat>\n` each; none
+        // until one is
+        copy: String = "";
+        subject: String = "";
+        avoid: String = "\n";
+        // the seats whose claims the attempt declined, and the one that
+        // claimed last
+        declined: String = "\n";
+        last: String = "";
+        granted: Bool = false;
+        answer: api::Offer = Unanswered { };
+    }
+
+    @unbounded
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
+        let dot = std::str::last_index_of(msg_id, ".");
+        self.copy = if dot >= 0 { msg_id[(dot + 1)..len(msg_id)] } else { "shared" };
+        let mut avoid = "\n";
+        let mut it = std::json::array_first(std::json::find_field_raw(ticket, "avoid"));
+        while !it.done {
+            avoid = avoid + std::json::unescape_string(
+                std::str::trim(it.element)[1..(len(std::str::trim(it.element)) - 1)],
+            ) + "\n";
+            it = std::json::array_next(it);
+        }
+        self.avoid = avoid;
+        self.subject = subject;
+        self.play.ticketed(subject);
+        return "";
+    }
+
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+
+    /// The first seat that pulls and may take the ticket claims it; with
+    /// none, the wait passes.
+    @unbounded
+    fn claim(wait: Duration) -> api::ClaimIn {
+        if len(self.copy) > 0 && !self.granted {
+            let order = self.play.claimers();
+            let v = std::str::bytes_view(order);
+            let mut at = 0;
+            while at < v.n {
+                let rest = std::str::slice(v, at, v.n);
+                let nl = std::str::index_of(rest, "\n");
+                let end = if nl < 0 { v.n } else { at + nl };
+                let seat = std::str::slice(v, at, end);
+                at = end + 1;
+                if len(seat) > 0
+                    && !std::str::contains(self.avoid, "\n" + seat + "\n")
+                    && !std::str::contains(self.declined, "\n" + seat + "\n")
+                    && self.play.pulls(seat, self.subject)
+                {
+                    self.last = seat;
+                    return api::ClaimIn {
+                        kind: "claim",
+                        claim: work_claim(self.request_id, self.attempt, self.copy, seat),
+                    };
+                }
+            }
+        }
+        std::time::sleep(wait);
+        return api::ClaimIn { kind: "none" };
+    }
+
+    fn decline(reason: String) { self.declined = self.declined + self.last + "\n"; }
+
+    fn grant(grant: Bytes, seat: String, copy: String) {
+        self.answer = self.play.granted(seat, self.request_id, self.reply_to, grant);
+        self.granted = true;
+    }
+
+    fn next(wait: Duration) -> api::LinkMsg {
+        if !self.granted { return api::LinkMsg { kind: "lost" }; }
+        return self.answer.next(wait);
+    }
+
+    fn finish() {
+        if self.granted { self.answer.finish(); }
+    }
+}
+
+/// A seat's claim on attempt `attempt` of `request_id`, for its copy `copy`.
+fn work_claim(request_id: String, attempt: Int, copy: String, seat: String) -> work::Claim {
+    return work::Claim { request_id: request_id, attempt: attempt, copy: copy, seat: seat };
+}

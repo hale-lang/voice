@@ -18,7 +18,6 @@ test('every screen has a route of its own, which opens it with its item', () => 
     recipes: '#/models/recipes',
     runtimes: '#/models/runtimes',
     accounts: '#/models/accounts',
-    routes: '#/models/routes',
     queues: '#/models/queues',
     requests: '#/models/requests',
     network: '#/models/live',
@@ -72,7 +71,9 @@ test('every route from before the layers opens where its screen lives now, its q
     ['#/nodes?arrange', '#/models/nodes?arrange=', ['nodes']],
     ['#/nodes/laptop', '#/models/nodes/laptop', ['nodes', 'laptop']],
     ['#/nodes/laptop/seat-1', '#/models/nodes/laptop/seat-1', ['nodes', 'laptop', 'seat-1']],
-    ['#/routes', '#/models/routes', ['routes']],
+    // the route table's screen is gone: its links open the board's
+    ['#/routes', '#/models/queues', ['queues']],
+    ['#/models/routes', '#/models/queues', ['queues']],
     ['#/accounts/paid', '#/models/accounts/paid', ['accounts', 'paid']],
     ['#/placements/p%2F1', '#/models/placements/p%2F1', ['placements', 'p/1']],
     ['#/recipes/gpt-oss-20b/q4?on=spark', '#/models/recipes/gpt-oss-20b/q4?on=spark', ['recipes', 'gpt-oss-20b', 'q4']],
@@ -124,7 +125,7 @@ test('the rail: Overview, the Models layer, Projects, Conversations, and the sys
     rail.map((g) => [g.label ?? null, !!g.apart, g.items.map((it) => it.label)]),
     [
       [null, false, ['Overview']],
-      ['Models', false, ['Catalogue', 'Placements', 'Nodes', 'Recipes', 'Runtimes', 'Accounts', 'Routes', 'Queues', 'Requests', 'Live']],
+      ['Models', false, ['Catalogue', 'Placements', 'Nodes', 'Recipes', 'Runtimes', 'Accounts', 'Queues', 'Requests', 'Live']],
       [null, false, ['Projects']],
       ['Conversations', false, ['Chat', 'Conversations', 'Tools']],
       [null, true, ['Changes', 'API']],

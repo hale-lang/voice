@@ -1,18 +1,15 @@
 // Queue routing, the api's side (docs/design/queue-routing.md, "A request,
-// end to end"; step (d) of "Building phase 1"). A request whose seats are
-// all on nodes that pull (protocol 3) is queued: admitted as any request,
-// it is published as a ticket (lib/work `Ticket`) to one partition of the
-// work stream, and the api instance that holds its caller answers the
-// claims seats make on it (`<reply_to>.claim`), granting each attempt once
-// (`claim_verdict`); the granted seat then answers on the reply subject as
-// an accepted `serve` does. Any other request is offered with `serve`
-// (inference.hl), until the push path goes (step (f)).
+// end to end"). Every request is queued: admitted, it is published as a
+// ticket (lib/work `Ticket`) to one partition of the work stream, and the
+// api instance that holds its caller answers the claims seats make on it
+// (`<reply_to>.claim`), granting each attempt once (`claim_verdict`); the
+// granted seat then answers on the reply subject.
 //
-// Which requests are queued (`queue_plan_of`): those whose seats that could
-// serve them (enabled, on a node not revoked, not a pair's follower,
-// spending an account the request may spend, carrying its data class) are
-// all on nodes registered with protocol 3, while this instance sees the
-// work stream (`QueueKeeper`). Each is published in its model's shape (lib/work
+// Which seats it may be granted to (`queue_plan_of`): those that could
+// serve it (enabled, on a node not revoked, not a pair's follower,
+// spending an account the request may spend, carrying its data class) on
+// a node that pulls (protocol 3), while this instance sees the work stream
+// (`QueueKeeper`). Each is published in its model's shape (lib/work
 // `partition`), the brain's rule, to one partition (`chosen`): the provider
 // accounts not exhausted, those with the most headroom, then of two drawn at
 // random, weighted by their consuming seats' free slots, the one with the
@@ -213,10 +210,12 @@ locus QueueKeeper {
             note_incarnation(self.book, if incarnation > 0 { incarnation } else { 1 });
             self.trouble_is("");
         } else if e.kind == "jetstream" {
-            // no such stream (10059), or JetStream not enabled: offered with
-            // `serve` until the brain makes it
+            // no such stream (10059), or JetStream not enabled: every
+            // request is refused `503` until the brain makes it
             note_incarnation(self.book, 0);
-            self.trouble_is("no work stream (" + e.detail + "): requests are offered with serve");
+            self.trouble_is(
+                "no work stream (" + e.detail + "): requests are refused until there is one",
+            );
         } else {
             self.lost("reading the work stream: " + e.kind + ": " + e.detail);
         }
@@ -331,11 +330,13 @@ type Partition {
 
 type PartitionList { items: bounded[Partition; 16]; }
 
-/// How a request is queued (`queue_plan_of`). `on` false: offered with
-/// `serve`, `why` saying why.
+/// How a request is queued (`queue_plan_of`). `on` false: it cannot be,
+/// `why` saying why. `old` names a seat it could have gone to on a node of
+/// protocol 2, "" for none.
 type QueuePlan {
     on: Bool = false;
     why: String = "";
+    old: String = "";
     need: String = "any";
     several: Bool = false;
     partitions: bounded[Partition; 16];
@@ -380,53 +381,56 @@ fn claim_candidate(f: SeatFact) -> Candidate {
 
 /// How a request for `model` of data class `class`, needing `need` (lib/work
 /// `need_of`), is queued under `root`, from what admission knows of each seat
-/// (`facts`) and the work stream's incarnation as this instance last saw it:
-/// queued while the stream is there, every seat that could serve it (one the
-/// request may go to, on a node not revoked, not a pair's follower) is on a
-/// node of protocol 3, and there is one; else offered with `serve`. The
-/// model's shape is the board's (`shape`, `board_shape`) while the board
-/// holds the model, else its configuration's (lib/work, `several_with`):
-/// every enabled seat that serves it on a node not revoked, not a follower,
-/// whatever the request may spend. Its partitions are those of the provider
-/// accounts of the seats the request may go to that carry what it needs (in
-/// the board's `m` shape, only its one account's seats; a request that may
-/// go to none of them, while the brain prepares a change of shape, is
-/// offered); a queued request with none (it lists tools, and no seat
-/// carries them) leaves `seats` empty, for admission to refuse.
+/// (`facts`). The seats it may be granted to are those that could serve it
+/// (one the request may go to, on a node not revoked, not a pair's
+/// follower) on a node that pulls (protocol 3); a seat on a node of
+/// protocol 2, which voice no longer serves, is left out. The model's shape
+/// is the board's (`shape`, `board_shape`) while the board holds the model,
+/// else its configuration's (lib/work, `several_with`): every enabled seat
+/// that serves it on a node not revoked, not a follower, whatever the
+/// request may spend. Its partitions are those of the provider accounts of
+/// the seats it may be granted to that carry what it needs (in the board's
+/// `m` shape, only its one account's seats). A request that may go to none
+/// of the `m` account's seats, while the brain changes the model to the `p`
+/// shape (`next`, its queues made and consumed beside the `m` one), is
+/// published in the `p` shape it is changing to. `on` false, with `why`,
+/// when it cannot be queued; `seats` empty when it lists tools and no seat
+/// carries them, for admission to refuse.
 @bounded_by(facts)
 fn queue_plan_of(
     root: String,
     model: String,
     class: String,
     need: String,
-    incarnation: Int,
     facts: SeatFacts,
     shape: BoardShape
 ) -> QueuePlan {
     let mut out = QueuePlan { need: need };
-    if incarnation <= 0 {
-        out.why = "this instance sees no work stream";
-        return out;
-    }
     let mut first = "";
     let mut several = false;
     let mut could = 0;
+    let mut old = "";
     for f in facts.items {
         if f.serves && f.seat.enabled && !f.revoked && work::makes_queues(f.rank) {
             several = work::several_with(first, several, f.seat.account);
             if len(first) == 0 { first = f.seat.account; }
             if f.allowed {
-                could = could + 1;
-                if f.protocol != work::PROTOCOL_PULL {
-                    out.why = "seat " + f.seat.ref + " is on a node of protocol "
-                        + to_string(f.protocol);
-                    return out;
+                if f.protocol == work::PROTOCOL_PULL {
+                    could = could + 1;
+                } else if len(old) == 0 {
+                    old = f.seat.ref;
                 }
             }
         }
     }
+    out.old = old;
     if could == 0 {
-        out.why = "no seat could serve it";
+        out.why = if len(old) > 0 {
+            "seat " + old + " is on a node of protocol 2, which voice no longer serves: "
+                + "its node needs voice v0.1.46 or later"
+        } else {
+            "no seat could serve it"
+        };
         return out;
     }
     // the shape the board says, whatever its age, while it holds the model
@@ -440,25 +444,28 @@ fn queue_plan_of(
     if len(under) > 0 {
         let mut theirs = 0;
         for f in facts.items {
-            if f.serves && f.allowed && !f.revoked && work::makes_queues(f.rank)
-                && f.seat.account == under
-            {
-                theirs = theirs + 1;
-            }
+            if pullable(f) && f.seat.account == under { theirs = theirs + 1; }
         }
         if theirs == 0 {
-            // a model changing shape, the board not flipped yet: its one
-            // queue is the old account's, which this request may not spend
-            out.why = "the board has model " + model + " under account " + under
-                + ", which no seat this request may go to spends";
-            return out;
+            if shape.next != "p" {
+                // the model's one queue is an account this request may not
+                // spend, and the brain has not yet made the queues of the
+                // shape configuration gives it
+                out.why = "the board has model " + model + " under account " + under
+                    + ", which no seat this request may go to spends, until the brain makes its queues under each account";
+                return out;
+            }
+            // changing to the `p` shape: its queues are made, and consumed
+            // beside the `m` one
+            several = true;
+            under = "";
         }
     }
     out.on = true;
     out.several = several;
     for f in facts.items {
-        if f.serves && f.allowed && !f.revoked && work::makes_queues(f.rank)
-            && (need != "tools" || f.tools) && (len(under) == 0 || f.seat.account == under)
+        if pullable(f) && (need != "tools" || f.tools)
+            && (len(under) == 0 || f.seat.account == under)
         {
             out.seats.push(claim_candidate(f)) or discard;
             if f.holds > 0 { out.holding = out.holding + f.seat.ref + "\n"; }
@@ -481,10 +488,24 @@ fn queue_plan_of(
     return out;
 }
 
+/// True when the seat `f` says is one a request may be granted to: serving
+/// its model, one it may go to, on a node not revoked that pulls, not a
+/// pair's follower.
+fn pullable(f: SeatFact) -> Bool {
+    return f.serves && f.allowed && !f.revoked && work::makes_queues(f.rank)
+        && f.protocol == work::PROTOCOL_PULL;
+}
+
 /// A model's shape as the brain's board says it (internal.yaml
 /// `BoardModel`): `m` under its one provider account, or `p`; `present`
 /// false when the board does not hold the model (or there is no board).
-type BoardShape { shape: String = ""; account: String = ""; present: Bool = false; }
+type BoardShape {
+    shape: String = "";
+    account: String = "";
+    present: Bool = false;
+    // the shape a change in progress goes to (`BoardModel.next`), "" for none
+    next: String = "";
+}
 
 /// The shape the board (`Store.board`) gives `model`, whatever the board's
 /// age: an api with a stale board publishes in the shape the brain last
@@ -500,6 +521,12 @@ fn board_shape(board: String, model: String) -> BoardShape {
                     shape: shape,
                     account: string_of(std::json::find_field_raw(it.element, "provider_account")),
                     present: true,
+                    next: string_of(
+                        std::json::find_field_raw(
+                            std::json::find_field_raw(it.element, "next"),
+                            "shape",
+                        ),
+                    ),
                 };
             }
         }
@@ -511,7 +538,7 @@ fn board_shape(board: String, model: String) -> BoardShape {
 /// The partition a queued request is published to (the design's "Choosing a
 /// partition"), of `q`'s, leaving out those whose every seat failed it
 /// (`avoid`, `\n<node>/<seat>\n` each) and those whose provider account is
-/// exhausted (as the route table leaves its seats out; admission refuses a
+/// exhausted (as admission leaves their seats out; admission refuses a
 /// request whose every partition is, `every_exhausted`, `503 no_capacity`):
 /// those with the most headroom (their fullest window within 10 points of
 /// the emptiest), then of two drawn at random (`a`, `b`, any integers;
@@ -1019,9 +1046,9 @@ fn spent_retry_after(s: Spent, now_ns: Int) -> Int {
 
 /// The refusal of a request for `model` every provider account it may spend
 /// is exhausted (`s.all`), at `now_ns`: `503 no_capacity`, naming them and
-/// when the first has headroom again, with `Retry-After` until then. Both
-/// paths answer it: an offered request no seat is left for (inference.hl
-/// `admit`), and a queued one whose every partition is exhausted.
+/// when the first has headroom again, with `Retry-After` until then: for a
+/// request no seat it may go to is left for (inference.hl `admit`), and for
+/// one whose every partition is exhausted.
 fn spent_refusal(model: String, s: Spent, now_ns: Int) -> ApiError {
     let mut names = "";
     for a in s.accounts {

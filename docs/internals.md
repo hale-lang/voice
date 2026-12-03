@@ -1,7 +1,7 @@
 # How voice works
 
 The internals behind the [README](../README.md): each program, the contract,
-the request path, the route table, events, state, security, failure,
+the request path, queue routing, events, state, security, failure,
 logs, how it is written in Hale and how it deploys.
 
 ## The api
@@ -19,10 +19,10 @@ the data plane ([`api/data_plane.hl`](../api/data_plane.hl)), a `std::http`
 handler on the same listener and connection: the OpenAI-compatible inference
 wire (`/v1/responses`, `/v1/chat/completions`, streamed), the caller plane's
 `/v1/models` and `/v1/capabilities`, the node link (`/node/v1/*`), the admin
-event stream, the route table (`/admin/v1/routes`, the brain's JSON as it is
+event stream, the board (`/admin/v1/queues`, the brain's JSON as it is
 stored), the probes (`/healthz`, `/readyz`) and the app. The data plane
 authenticates its own callers (a project key, a node's token, the operator
-token on the event stream and the route table) and keeps the OpenAI error
+token on the event stream and the board) and keeps the OpenAI error
 shape, which never moves; the exposure's gate judges only the rows. The probes
 ignore credentials: the exposure judges every credential a request sends
 before it routes it, so a probe as a row refused a project key; the data plane
@@ -196,19 +196,18 @@ whatever its size, and never re-parsed on the way out. A PATCH field that
 may be cleared is three-way: left out keeps it, `null` clears it, a value
 sets it. A change to a node
 or its seats is a new assignment, published to the node on NATS. An inference request is admitted (its key,
-model, account and data class), then offered to each seat that could take
-it in turn: a seat that refuses, does not answer, or fails before output is
-an attempt in `voice.attempts`, and the next is offered the request. Each
-attempt answers on a reply subject of its own, and a seat the api stops
-waiting for is sent `cancel`. When every seat fails, the `502` carries the
-request id and the attempts in `error.voice`, and the request is a `failed`
-row in the ledger with the same attempts. A seat that refuses for
-capacity (its ack's `refusal` is `capacity`: it, or its node, serves its
-most at once) has not failed and is no attempt: when every seat left
-refuses so, the request waits for a slot on this instance, in arrival
-order among the requests that may go to the same seats, offered again when an attempt here ends or
-every 250 ms, its caller looked for meanwhile, until its `voice.deadline`
-(`504 deadline_exceeded`) or for 60 s (`429 no_capacity`, `Retry-After`).
+model, account and data class), then queued (see "A request, end to end"):
+a ticket for it on the work stream, which the first seat with a free slot
+pulls and claims, and the api grants. A seat granted it that fails before
+output is an attempt in `voice.attempts`, and the next attempt's ticket
+avoids it. Each attempt answers on a reply subject of its own, and a seat
+the api stops waiting for is sent `cancel`. When every seat fails, the
+`502` carries the request id and the attempts in `error.voice`, and the
+request is a `failed` row in the ledger with the same attempts. A seat
+busy serving its most at once has not failed and is no attempt: it pulls
+nothing until a slot frees, and the request waits in its queue, its
+caller looked for every 250 ms, until its `voice.deadline` (`504
+deadline_exceeded`) or for 60 s (`429 no_capacity`, `Retry-After`).
 Chat Completions messages are converted to
 the standard's input items (content parts, tool calls and tool results),
 and what has no standard form is refused `400 unsupported`. The api serves
@@ -256,17 +255,17 @@ sees it, where the api used to take 12 MiB; and a chunked one (hale reads
 
 Every request a seat served, streamed or not, is one row in the store's
 ledger (`usage`, store.md), written where its response completes
-(`Inference.settled`). Every other request that was admitted and offered
-to a seat is a row too, written where it ends (`Inference.unfinished`),
+(`Inference.settled`). Every other request that was admitted and queued
+for a seat is a row too, written where it ends (`Inference.unfinished`),
 charged nothing, its input voice's estimate (`input_tokens_estimated`)
 and its output, once a seat had sent some, voice's count of it
 (`output_tokens_estimated`):
 one a seat began and did not finish (`cancelled`, `failed` after output),
-one every seat it was offered failed (the `502`, `failed`, its `attempts`
-each seat's error, `served` the last seat tried), one that waited for a
-slot and none freed in time (`no_capacity`, `deadline_exceeded`), and one
-whose caller went away while it was offered (`cancelled`). A request
-refused before it was offered (its key, its model, a rate limit, its body,
+one every seat granted it failed (the `502`, `failed`, its `attempts`
+each seat's error, `served` the last seat tried), one that waited in its
+queue and no seat took it in time (`no_capacity`, `deadline_exceeded`),
+and one whose caller went away while it waited (`cancelled`). A request
+refused before it was queued (its key, its model, a rate limit, its body,
 every provider account it may spend exhausted: `401`, `404`, `429
 rate_limited`, `400`, `503 no_capacity`) has no row. The row holds the whole `UsageRecord` beside the columns a read
 filters and sums by: `GET /admin/v1/usage` pages it newest first (cursor =
@@ -634,15 +633,14 @@ registers on the api's node plane with its enrollment token, applies the
 assignment that comes back (refusing a seat outside what it offers, and
 holding one its local controls pause), reports every seat's state and
 heartbeats with the assignment version it applied. On NATS it takes
-`assign`, and answers `serve` at once with `accepted` or `refused`, then
-serves the request on its seat with the static engine, streaming the
-standard's events and the result to the reply subject the request named
-(`protocol.yaml`); a `cancel` stops it. It serves several at once: each
-accepted `serve` goes to a slot of its own ([`node/serve.hl`](../node/serve.hl),
-40, each its own thread), up to each seat's `concurrency`, and a `serve`
-past it is refused for capacity, so the request waits for a slot or goes to
-another seat. The node has no in-flight cap of its own: its capacity is its
-seats' concurrency. A placement's seat's concurrency is what its runtime is
+`assign`, pulls its seats' work (below), and serves each request it is
+granted on its seat, streaming the standard's events and the result to the
+reply subject the ticket named (`protocol.yaml`); a `cancel` stops it. It
+serves several at once: each ticket a seat takes goes to a slot of its own
+([`node/serve.hl`](../node/serve.hl), 40, each its own thread), up to each
+seat's `concurrency`, and a seat at it pulls nothing, so the request waits
+in its queue for that seat or another. The node has no in-flight cap of
+its own: its capacity is its seats' concurrency. A placement's seat's concurrency is what its runtime is
 started with, derived from its config in one place
 ([`lib/concurrency`](../lib/concurrency/concurrency.hl)), which the api
 assigns, the brain counts free slots against and the node starts the
@@ -655,14 +653,11 @@ other seat's is what its operator set. Core NATS delivers an `assign` at most on
 its assignment each time it is on NATS again, and the api sends the
 assignment again to a node whose heartbeat says it is behind.
 
-The node also pulls its work, queue routing's phase 1
-([`design/queue-routing.md`](./design/queue-routing.md)): it registers
+The node pulls its work (queue routing,
+[`design/queue-routing.md`](./design/queue-routing.md)): it registers
 `protocol: 3`, and each seat that may serve pulls tickets from its queues
 on the work stream the brain keeps ([`node/pull.hl`](../node/pull.hl)).
-The api queues a request only when every seat that could serve it is on a
-node of protocol 3 (see "A request, end to end") and offers any other with
-`serve`, which the node answers exactly as before, one count of its slots
-(`busy`) covering both.
+One count of its slots (`busy`) says what they serve and claim.
 A seat pulls only while it has a free slot by that count, and never while
 it is not `up`, while its plan holds it, or as a pair's follower (rank 1),
 whose leader pulls for the pair. What it consumes is its part of the
@@ -682,10 +677,9 @@ across the node's seats), so none holds a thread; a pull the server
 refuses (no consumer for a queue in the shape the brain did not choose, no
 stream) is tried again after 1 s, doubled to 5 s, and one never answered (a
 permission the node lacks) the same to 30 s. A
-ticket a seat may take goes to a free slot as a `serve` does; the slot
-claims its request on `<reply_to>.claim` with its own connection (2 s,
-once more on no answer), acknowledges the ticket at the grant, before any
-output, and serves it as an accepted `serve`. A decline of `taken` or
+ticket a seat may take goes to a free slot; the slot claims its request on
+`<reply_to>.claim` with its own connection (2 s, once more on no answer),
+acknowledges the ticket at the grant, before any output, and serves it. A decline of `taken` or
 `gone` is acknowledged; `ineligible` puts it back at once for another
 seat (and the same seat pulling it again within 10 s puts it back after
 1 s); `avoided`, and a ticket whose `avoid` names the seat, after 1 s. A
@@ -701,8 +695,8 @@ llama-server its slots, TensorFold 80, vLLM 32, a hosted seat none).
 The node's calls to the api's node plane run on a thread of their own
 (`Plane`), apart from the NATS session (`Session`): the api serves one
 caller at a time, so a heartbeat can wait for as long as a request holds
-the api, and a session waiting there could not answer the `serve` that
-fails that request over to it. The static engine's `fail_after_ms` makes a
+the api, and a session waiting there could not pull, claim or relay the
+attempt that fails that request over to it. The static engine's `fail_after_ms` makes a
 seat fail every request after that long, for drills.
 
 ```sh
@@ -751,8 +745,8 @@ api and the brain start, and the api keeps its configuration in Postgres,
 so it survives a restart of the api. Postgres, NATS, the api and the brain
 are restarted when they stop (`restart: unless-stopped`); `migrate` is
 not, and a restart does not wait on it again, since the schema it brought
-up stands. The brain writes the route table to
-Postgres every second and tells NATS its new version.
+up stands. The brain writes node liveness and the board to Postgres every
+second, and keeps the work stream on NATS.
 
 ## The brain
 
@@ -762,9 +756,8 @@ lock every second, and takes over when the first one's session ends: its
 connection drops, its host stops answering TCP keepalives (about 11 s), or
 it says nothing for 10 s, as a stopped process does (`idle_session_timeout`,
 so voice needs Postgres 14 or newer; the brain says so and stops on an
-older one). The brain's NATS notice and its keeper of the work stream each
-run on a thread of their own, so an address that never answers costs the
-tick nothing.
+older one). Its keeper of the work stream runs on a thread of its own, so
+an address that never answers costs the tick nothing.
 Each second the one that works:
 
 - reclaims what dead api instances held (an instance whose heartbeat is
@@ -773,13 +766,10 @@ Each second the one that works:
   released, and the instance is marked reclaimed (spec/store.md,
   "Reclaim"); an instance whose reclaim fails is left for the next tick;
 - in one transaction, writes each node's `up` or `down` from its heartbeat
-  and the route table (`route_table`, spec/store.md, "The route table"),
-  its version from Postgres's clock and never below the one before it, and
-  the board (`board`, spec/store.md, "The board"; internal.yaml `Board`),
-  versioned the same way, after a savepoint, so a failure of the board's
-  own is rolled back to it, said once, and costs the route table nothing;
-- publishes that version on `voice.route`
-  ([`internal.yaml`](../spec/internal.yaml)), saying once if it cannot;
+  and the board (`board`, spec/store.md, "The board"; internal.yaml
+  `Board`), its version from Postgres's clock and never below the one
+  before it, after a savepoint, so a failure of the board's own is rolled
+  back to it, said once, and costs liveness nothing;
 - keeps queue routing's work stream and its consumers
   ([`brain/work.hl`](../brain/work.hl);
   [`docs/design/queue-routing.md`](design/queue-routing.md), "The stream"
@@ -815,8 +805,7 @@ Each second the one that works:
 - plans which queues each seat consumes, in what order
   ([`brain/plan.hl`](../brain/plan.hl); the design's "The brain: from table
   writer to controller"), and writes it on the board. Each seat is judged
-  as the route table judges it (`hold_of`), and one that would not route is
-  **held**, with why (disabled, its node not up or draining or behind its
+  (`hold_of`), and one that may not serve now is **held**, with why (disabled, its node not up or draining or behind its
   assignment, the seat not `up`, a local control, its account inactive or
   exhausted until a reset, a pair's follower, or a leader whose follower is
   down). Any other consumes its own queue first, then its partitions in
@@ -853,14 +842,10 @@ Each second the one that works:
   nodes pull on the last plan they were given, and a node with none on its
   own eligibility.
 
-A tick at the bounds (256 seats each serving 16 of 256 models) computes the
-table in milliseconds. `GET /admin/v1/routes` reads the table from Postgres, and so does the
-api on each request: it offers the model's seats in the table's order,
-keeping those the request may spend (its account, the key's and project's
-accounts, its data class). With no table (the store in memory, or before
-any brain has written one) the api judges each seat from the fleet's state
-itself. Each api instance heartbeats its row in `api_instance` when
-it has a database.
+`GET /admin/v1/queues` reads the board from Postgres, with its age by the
+store's clock, and so does the api on each request, for a model's shape
+and the expected waits (see "A request, end to end"). Each api instance
+heartbeats its row in `api_instance` when it has a database.
 
 The store, its rows and its migrations are the seed
 [`store/`](../store/), which the api and the brain both import.
@@ -898,7 +883,7 @@ draws each model's backlog as a badge on the model and marks a held seat.
 | [`protocol.yaml`](../spec/protocol.yaml) | The connection between a node and the coordinator (AsyncAPI). | `node` | `api` | NATS |
 | [`spec/vendor/open-responses/`](../spec/vendor/open-responses/) | The [Open Responses](https://www.openresponses.org/specification) standard, `2026-04-24`, which the caller plane is. | | [`openapi.yaml`](../spec/openapi.yaml), [`protocol.yaml`](../spec/protocol.yaml) | |
 | [`spec/store.md`](../spec/store.md) | Postgres: the tables and the transactions, the state laws as SQL. | `postgres` | `api`, `brain` | SQL |
-| [`spec/internal.yaml`](../spec/internal.yaml) | Voice's own NATS subjects: the route table's version from the brain. | `brain` | `api` | NATS |
+| [`spec/internal.yaml`](../spec/internal.yaml) | Voice's own NATS subjects and the board: the work stream, its consumers, and a stream made again. | `brain` | `api` | NATS |
 
 The code conforms to these documents, not the other way round. The last
 three columns are where the processes meet: the process that serves the
@@ -914,7 +899,7 @@ and what it travels over. A tool reads the table as it is written.
         | /v1                           | /admin/v1         | /node/v1
         v                               v                   |
   +----------------- api (x N), exposed ----------------+   |
-  |  gateway -> admission -> claim -> serve             |   |
+  |  gateway -> admission -> ticket -> grant -> relay    |   |
   |                                                     |   |
   |  settle, ledger        node plane: register, reports|   |
   +-----------------------------------------------------+   |
@@ -923,20 +908,21 @@ and what it travels over. A tool reads the table as it is written.
           v                     |           | the node      |
   +--------- Postgres --------+ |           |               v
   |  configuration            | | +---------+ node (x N) ---+-----+
-  |  route table, counters    | | |  session -> seats -> engines  |
+  |  board, counters          | | |  session -> seats -> engines  |
   |  ledger                   | | |  capabilities, local          |
   +---------------------------+ | +-------------------------------+
           ^                     |                 |
           | SQL                 |                 |
   +------- brain (x 1) -------+ |                 |
-  |  reads state, writes      | |                 |
-  |  the route table          | |                 |
+  |  reads state, writes the  | |                 |
+  |  board, keeps the queues  | |                 |
   +---------------------------+ |                 |
           |                     |                 |
           v                     v                 ^
   ======== nats, private network ===================================
-  serve, assign, cancel to each node on its own subject;
-  each request's events and result back on its reply subject
+  tickets into the work queues (JetStream), pulled by the seats;
+  each claim, its grant, the events and the result on the ticket's
+  reply subject; assign, plans and cancel on each node's own subject
 ```
 
 - **The api** is the endpoint, and the only exposed process. Every
@@ -945,24 +931,26 @@ and what it travels over. A tool reads the table as it is written.
   their own beyond their open caller connections, so they scale out behind
   a load balancer and restart one at a
   time.
-- **The brain** keeps the route table. It reads what the api instances write
-  (seat states, heartbeats, quota windows, configuration) and decides
-  which seats should take the next requests for each model. There is exactly
-  one, it is not on the request path, and it talks to nothing but Postgres
-  and NATS (the table's version, and queue routing's work stream, which it
-  keeps on JetStream).
+- **The brain** keeps the work queues and plans them. It reads what the api
+  instances write (seat states, heartbeats, quota windows, configuration)
+  and decides which queues each seat consumes, in what order, and which it
+  holds. There is exactly one, it is not on the request path, and it talks
+  to nothing but Postgres and NATS (the work stream it keeps on JetStream,
+  and each node's plan).
 - **A node** runs on each machine that has engines, on the private network.
   It offers the engines its operator listed on the machine, runs the seats
   the coordinator assigns it within them, registers and reports over the
-  api's node plane, and takes requests over NATS on its own subject. Any
+  api's node plane, and pulls its seats' requests over NATS. Any
   program that speaks [`protocol.yaml`](../spec/protocol.yaml) and the node plane
   can be a node; voice ships its own.
-- **Postgres** is the shared state: configuration, the route table,
-  counters and the ledger. Nodes have no database.
+- **Postgres** is the shared state: configuration, the board, counters and
+  the ledger. Nodes have no database.
 - **NATS** carries messages between processes on the private network:
-  `serve` from an api instance to a node, each request's events and result
-  back to the instance that asked, assignments and cancels to nodes, and the
-  brain's notice that the route table changed. It carries no state.
+  tickets into the work queues, which JetStream holds until a seat pulls
+  them (a ticket names a request; its content never enters the stream),
+  each claim and its grant, each request's events and result back to the
+  instance that asked, and assignments, plans and cancels to nodes. It
+  carries no state but the tickets waiting.
 
 What the specs call the **coordinator** is the api and the brain together;
 callers and nodes cannot tell how many api instances stand behind the
@@ -1016,29 +1004,35 @@ when it cannot reach the coordinator.
    the model's current price, and records the request as in flight on this
    instance. If a limit does not fit, nothing is held and the answer is
    `429`. The transactions are in [`spec/store.md`](../spec/store.md).
-3. **Queue or offer,** chosen per request, with no setting (queue
-   routing's phase 1, [`design/queue-routing.md`](./design/queue-routing.md),
-   Migration). The request is **queued** when this api instance sees the
-   work stream and every seat that could serve it (enabled, on a node not
-   revoked, not a pair's follower, spending an account the request may
-   spend, carrying its data class) is on a node that registered with
-   protocol 3; any other is **offered**, as below, until the push path goes
-   (the design's step (f)). The instance's keeper
-   ([`api/queue.hl`](../api/queue.hl), `QueueKeeper`, a thread with a NATS
-   connection of its own) reads the stream's info every 2 s and hears the
-   brain's `<root>.queues.reset`; without NATS, without JetStream, or
-   before a brain has made the stream, every request is offered. A queued
-   request whose first ticket finds no stream (gone since the keeper last
-   looked) is offered instead, nothing having been published.
-4. **Queued.** The api publishes a ticket for each attempt (`lib/work`
+3. **Queue** (queue routing, [`design/queue-routing.md`](./design/queue-routing.md)).
+   The seats it may go to are those that could serve it (enabled, on a
+   node not revoked, not a pair's follower, spending an account the
+   request may spend, carrying its data class) on a node that pulls; a
+   seat on a node of protocol 2 is none. With none up, the answer is `503
+   no_eligible_seat`, naming why; if every provider account the request
+   may spend on the model is exhausted (a provider window at 100%), it is
+   `503 no_capacity`, naming them, with `Retry-After` the seconds until the
+   first of them has no window at 100% (the latest reset of its full
+   windows; a minute when none has said, at least a second), and no row in
+   the ledger, as for any request refused before a seat had an attempt of
+   it. The instance's keeper ([`api/queue.hl`](../api/queue.hl),
+   `QueueKeeper`, a thread with a NATS connection of its own) reads the
+   stream's info every 2 s and hears the brain's `<root>.queues.reset`;
+   without NATS, without JetStream, or before a brain has made the stream,
+   every request is answered `503` at once (`Retry-After: 1`), and so is
+   one whose first ticket finds no stream (gone since the keeper last
+   looked), nothing having been published: no second path is kept for an
+   outage.
+4. **Its ticket.** The api publishes a ticket for each attempt (`lib/work`
    `Ticket`: what eligibility needs and where to claim it, never the
    request's content) to one partition of the work stream, in the shape
    the brain's board gives the model, however old the board (by
    configuration's rule, lib/work's, for a model it does not hold yet):
    the model's `m` subject, under its one provider account, else the `p`
    subject of one account the request may spend (a request that may not
-   spend the `m` account, while the brain prepares a change of shape, is
-   offered as below), of
+   spend the `m` account, while the brain changes the model to the `p`
+   shape, goes to the `p` queues the change made; before the brain has
+   made them it is `503 no_eligible_seat`), of
    those not exhausted the ones with the most headroom (their windows in
    `quota_window` as admission reads them), then one of two drawn at
    random (weighted by their consuming seats' free slots, as the brain's
@@ -1046,34 +1040,42 @@ when it cannot reach the coordinator.
    depth over its consuming seats' free slots, times its model's recent
    service time; with no slot free, a slot each service time over their
    concurrency). Exhausted accounts' partitions are never published to: a
-   request whose every one is exhausted is refused `503 no_capacity`, as an
-   offered one is (below). A board
+   request whose every one is exhausted is refused `503 no_capacity`, as
+   above. A board
    older than 5 s by the store's clock (the brain down) is not read: of the
    two drawn the first is taken. Its message id is
    `<request id>.<attempt>.shared` and its `Nats-TTL` the wait it has left. A seat with a free slot pulls it and
    claims it on `<reply_to>.claim`; the attempt, on the instance that
    holds the caller, grants the first claim of a seat the request may go
    to (judged again at the claim: its provider account, data class, the
-   key's and the project's accounts, tools) with the `serve` message, body
+   key's and the project's accounts, tools) with the `Serve` message, body
    and all, and declines every other: `taken` once granted (the granted
    claim itself repeated, its answer lost, is granted again), `avoided` for
    a seat that failed the request, `ineligible` for one it may not go to,
-   `gone` for a claim on no attempt it holds. The granted seat answers as
-   an accepted offer does, from here on the same: the same events,
-   timings, keep-alives, usage and `cancel`. It waits for a claim until
+   `gone` for a claim on no attempt it holds. It waits for a claim until
    its `voice.deadline` or for 60 s (never past the stream's 10 minutes),
-   then answers `504 deadline_exceeded` or `429 no_capacity`, as an offered
-   request waiting for a slot does; a partition at its 1024 tickets is
-   `429 no_capacity` at once, and a stream that will not take the ticket
-   `503`. A caller gone while it waits is looked for every 250 ms; the
-   claims on the ticket it leaves behind are declined `gone` by the keeper
-   until its TTL removes it. When the brain makes the stream again, each
-   waiting attempt publishes its ticket again under the same message id.
-   **A conversation's turn** (its key, as below, named on the ticket by 32
-   hex digits of its sha256) has a home seat: the seat its last turn was
-   granted to (`seat_conversation`, read at admission), or, with none or
-   that seat not up, the one its key hashes to (rendezvous hashing, as
-   below). Its ticket goes first to that seat's own queue,
+   then answers `504 deadline_exceeded` or `429 no_capacity`; a partition
+   at its 1024 tickets is `429 no_capacity` at once, and a stream that
+   will not take the ticket `503`. A caller gone while it waits is looked
+   for every 250 ms; the claims on the ticket it leaves behind are
+   declined `gone` by the keeper until its TTL removes it. When the brain
+   makes the stream again, each waiting attempt publishes its ticket again
+   under the same message id.
+   **A conversation's turn** has a key: the request's `prompt_cache_key`,
+   or, naming none, one derived from its turn, `derived:` and 32 hex
+   digits of the sha256 of its `instructions` and its opening messages
+   (every system, developer and user message before the model's first item
+   or a call's output, each by its role and its content as written; a text
+   longer than 8 KiB by its length and its first and last 4 KiB, read where
+   it lies in the body, so a 12 MiB body is not copied for it), which an
+   agent resends unchanged each turn. A derived key only routes: it is
+   never the request's `conversation`, so no usage record names it. Named
+   on the ticket by 32 hex digits of its sha256, a turn has a home seat:
+   the seat its last turn was granted to (`seat_conversation`, read at
+   admission), or, with none or that seat not up, the one its key hashes
+   highest with (rendezvous hashing, so seats coming or going move only
+   the conversations that preferred them). Its ticket goes first to that
+   seat's own queue,
    `<request id>.<attempt>.seat`, which the seat pulls before any
    partition; with no claim within the window (half the estimated miss,
    the turn's input over the home seat's prefill rate as its node measures
@@ -1092,50 +1094,21 @@ when it cannot reach the coordinator.
    records the seat; each heartbeat corrects it by the conversations the
    node says each seat's engine holds (`SeatState.conversations`, the
    newest first, as many as its runtime holds), and rows nothing told
-   again for a day are pruned.
-5. **Offered: pick a seat** from the route table in memory (today, from the fleet's
-   state in the store; see "The brain"): the best-ranked seat
-   for the model among the permitted accounts, with room by the api's own
-   count. If every provider account the request may spend on the model is
-   exhausted (a provider window at 100%; with no route table the api leaves
-   such seats out itself), the answer is `503 no_capacity`, naming them,
-   with `Retry-After` the seconds until the first of them has no window at
-   100% (the latest reset of its full windows; a minute when none has said,
-   at least a second), and no row in the ledger, as for any request refused
-   before a seat had an attempt of it. If every seat is busy, the api
-   waits for a slot, until the request's deadline or for 60 s, then
-   answers `429 no_capacity`. A conversation is offered the same seat
-   first each turn, so that seat's prompt cache holds what it said: the
-   seat whose ref hashes highest with the conversation's key (rendezvous
-   hashing, so the route table's order and seats coming or going move only
-   the conversations that preferred them). The key is the request's
-   `prompt_cache_key`; a request that names none is given one derived
-   from its turn when there is a choice of seat, `derived:` and 32 hex
-   digits of the sha256 of its `instructions` and its opening messages
-   (every system, developer and user message before the model's first item
-   or a call's output, each by its role and its content as written; a text
-   longer than 8 KiB by its length and its first and last 4 KiB, read where
-   it lies in the body, so a 12 MiB body is not copied for it), which an
-   agent resends unchanged each turn. A derived key only routes: it is
-   never the request's `conversation`, so no usage record names it. No
-   slot within the seat is named: llama-server's `id_slot` would skip its
-   own restore of a returning conversation's prefix from its prompt cache,
-   and every engine finds that prefix itself.
-   **Serve.** The api publishes `serve` on the node's subject as a request,
-   naming a reply subject for this one, and the node answers `accepted` or
-   `refused` at once. `refused`, or no answer, means the next candidate;
-   the node, not the table, is the truth about its own capacity. The body
-   is the standard Open Responses request; a Chat Completions request is
-   converted first. The node's engine runs, and its standard streaming
-   events come back on the reply subject, to the instance that asked, and
-   are relayed as they arrive, as server-sent events or collected into one
-   response. See [Events](#events).
+   again for a day are pruned. No slot within the seat is named:
+   llama-server's `id_slot` would skip its own restore of a returning
+   conversation's prefix from its prompt cache, and every engine finds
+   that prefix itself.
+5. **Serve.** The grant's body is the standard Open Responses request; a
+   Chat Completions request is converted first. The granted seat's engine
+   runs, and its standard streaming events come back on the reply subject,
+   to the instance that asked, and are relayed as they arrive, as
+   server-sent events or collected into one response. See
+   [Events](#events).
 6. **Retry.** If the seat fails before anything reached the caller, the api
-   takes the next candidate, on a different seat and within the named
-   account if there is one; queued, it publishes the next attempt's ticket,
-   every seat that failed the request in its `avoid` (at most 8). The move
-   is recorded as an attempt. After output has begun, a failure fails the
-   response.
+   publishes the next attempt's ticket, within the named account if there
+   is one, every seat that failed the request in its `avoid` (at most 8).
+   The move is recorded as an attempt. After output has begun, a failure
+   fails the response.
 7. **Settle,** in one transaction. The node's `result` carries the model
    that actually ran, cache writes, timing and, from the CLI engines, the
    account's quota windows. The api settles the reservation on actual
@@ -1158,7 +1131,7 @@ when it cannot reach the coordinator.
    a refusal, the thinking, a tool call's arguments), as llama-server, vLLM
    and TensorFold stream them, or a token per four characters of them when
    that is more; its `first_output_ms` is the first delta's, measured by
-   the api from the seat's offer. An engine's usage that came before the
+   the api from the grant. An engine's usage that came before the
    cut is recorded as it is. The usage summaries count only what engines
    reported.
 
@@ -1166,34 +1139,30 @@ The coordinator never redirects and never stores prompts or responses. Content
 passes through one api instance and one node in memory; what is kept is the
 numbers and the caller's `metadata`.
 
-## The route table
+## Queue routing
 
-The brain turns the state of the fleet into a ranked table the api
-routes from (see "The brain"). It is one row in Postgres, rewritten every second; NATS carries only
-the notice of its new version.
+Every request is queued ([`design/queue-routing.md`](./design/queue-routing.md);
+"A request, end to end", above): the api publishes a ticket for it to one
+work queue on JetStream, a seat with a free slot pulls it and claims the
+request from the instance that holds the caller, which grants it once. The
+brain plans which queues each seat consumes, and is never on a request's
+path (see "The brain").
 
-- **Contents.** Per model, the seats that can serve it (up, on a node that
-  is up, with an account that has headroom), each with its free capacity
-  and a rank: accounts with the most headroom first, then the least loaded
-  seats. Per model, the accounts that are exhausted and until when.
-- **Written** by the brain to Postgres every second, with a version that
-  only grows, and its version **published** on `voice.route`. Api
-  instances read the table from Postgres on each request; holding it in
-  memory and reading it again only when a newer version is announced is
-  still to come.
-- **Not exact, and it need not be.** Two instances can pick the same last
-  slot; the node accepts one and refuses the other, which moves on. An
-  instance decrements its own copy when it sends, so it does not pick a
-  seat twice before the next snapshot, and ranks carry a little jitter so
-  instances do not all chase the same seat.
+- **The board.** One row in Postgres the brain rewrites every second, with
+  a version that only grows: each model's shape, each queue's reading and
+  each seat's plan. The api reads it for a model's shape and the expected
+  waits; a board older than 5 s is read past.
+- **The node is the truth about its capacity.** A seat pulls only with a
+  free slot by its node's own count, so nothing outside the node counts it,
+  and two instances never race for one slot.
 - **Leases.** Every api instance heartbeats a row. When one stops, the
   brain releases the reservations of its in-flight requests and records
   them as abandoned.
 
-The brain being down does not stop serving: the last table in memory still
-routes, bounded by each node's own refusals; it only goes stale.
-
-A proposed replacement, seats pulling from work queues on JetStream, is in [`design/queue-routing.md`](./design/queue-routing.md).
+The brain being down does not stop serving: nodes pull on the last plan
+they were given, a node with none on its own eligibility, and the board
+only goes stale. With the work stream gone, nothing is served until the
+brain makes it again.
 
 ## Events
 
@@ -1201,28 +1170,31 @@ Voice is evented through Hale's bus, with NATS carrying the topics that
 cross processes. Everything that moves between the pieces of a request is a
 typed topic:
 
-- `serve`, `assign` and `cancel`, keyed by node: from an api instance to
-  the node, on the node's own subject.
-- the node's events and its `result`, keyed by request: from the node to
-  the api instance that asked, on the reply subject that request named.
+- `assign`, `consume` (a plan) and `cancel`, keyed by node: from an api
+  instance, or the brain, to the node, on the node's own subject.
+- a request's ticket, on its work queue, which a seat pulls; then its
+  claim and grant, the node's events and its `result`, keyed by request,
+  between the seat and the api instance that holds it, on the reply subject
+  the ticket named.
 
 Each subscriber names its own key (`where key == ...`), so nothing filters
-traffic in a handler, and no api instance holds a node: whichever instance
-routes a request talks to the node directly, and the answer comes straight
-back to it. Nothing is forwarded between instances.
+traffic in a handler, and no api instance holds a node: the seat that
+claims a request talks to the instance that holds it directly, and the
+answer comes straight back to it. Nothing is forwarded between instances.
 
 **These topics are carried by NATS from the MVP on**, through pond's NATS
 client
 ([`pond/realtime/nats`](https://github.com/hale-lang/pond/tree/main/realtime/nats)),
 in the api and in the node alike. With one api instance the same path is
-simply exercised by one process. The brain's notice of a new route table
-goes out through the same client (`spec/internal.yaml`). See Hale's
+simply exercised by one process. The brain keeps the work stream and
+publishes its plans through the same client (`spec/internal.yaml`). See Hale's
 [across binaries](https://hale-lang.org/docs/services/multi-binary).
 
 **What does not go on the bus: state.** The reservation and the settlement
 are transactions, and a broker cannot make them atomic, so they stay in
-Postgres. The route table is state too, so it is a row in Postgres; what
-is published is only its version, and losing a notice costs a second. Usage is written once, to the ledger; publishing it to a
+Postgres. The board is state too, so it is a row in Postgres; what is
+published is each node's part of it, a plan, sent again every 30 s, so a
+lost one costs at most that. Usage is written once, to the ledger; publishing it to a
 broker as well would be a second write that can disagree with the first. A
 consumer that wants usage as it happens reads the ledger by cursor.
 
@@ -1251,8 +1223,8 @@ nothing is published and no connection is made.
 **Why the broker is in the MVP:** a single api instance would not need it,
 but the MVP's job is to lay the process model the rest is built on, and a
 path first exercised when the second instance appears is a path that has
-never run. NATS is core NATS, not JetStream: nothing durable travels on it,
-so nothing needs to be retained.
+never run. What waits is a ticket, on JetStream, which names a request and
+holds none of its content; nothing else durable travels on NATS.
 
 ## State
 
@@ -1270,7 +1242,7 @@ State lives in one of three places, and each piece has exactly one home.
   in its current period, and every request in flight with what it holds.
   Every api instance updates them with conditional writes, so a limit holds
   across instances and across restarts.
-- **The route table.** One row the brain rewrites every second.
+- **The board.** One row the brain rewrites every second.
 - **The fleet as reported.** Api instances' heartbeats, each node's
   registration, heartbeats, declared capabilities and local controls, its
   seats' states, and each account's quota windows as an engine last
@@ -1379,10 +1351,10 @@ that dies with its api instance is recorded as abandoned by the brain.
 | What fails | What happens |
 |---|---|
 | A seat | The request moves to another seat if nothing reached the caller; otherwise the response fails, with the attempt recorded. |
-| A node | Missed heartbeats mark it down: its in-flight requests fail over as above and its seats leave the route table. When it is back it registers again and gets its assignment. |
-| An account's quota | The account gets no slots until its window resets. Requests that named it fail with `503 no_capacity` and `Retry-After`. |
+| A node | Missed heartbeats mark it down: its in-flight requests fail over as above, and the brain holds its seats. A node cut off from NATS pulls nothing. When it is back it registers again and gets its assignment. |
+| An account's quota | The brain holds the account's seats and the api leaves its queues out until its window resets. Requests that named it fail with `503 no_capacity` and `Retry-After`. |
 | An api instance | Its callers' requests fail; nodes are unaffected, since none is bound to it. The brain releases its reservations when its heartbeat stops. |
-| The brain | Serving continues on the last route table, which goes stale until a brain works again; a standby takes over within about 11 s. |
+| The brain | Serving continues: nodes pull on their last plan, and the board goes stale until a brain works again; a standby takes over within about 11 s. |
 | Postgres | Nothing is served and nothing is configured until it is back. |
 
 ## Logs
@@ -1434,9 +1406,9 @@ cannot yet in [constitution.md](./constitution.md).
   events itself.
 - The node plane is ordinary handlers: register, assignment, heartbeat and
   the reports, each a write to the store.
-- A request child publishes `serve` on the node's topic and subscribes to
-  the events and result topics with its own request id as the key; the
-  binding to NATS makes the reply subject that request's own.
+- A request child publishes its ticket to the work stream and listens on
+  its attempt's reply subject, its own, for claims, then for the granted
+  seat's events and result.
 - The store owns the Postgres connections: a pool for reads and a dedicated
   connection for transactions, since `pq`'s pool does not do transactions.
   Because `pq` blocks, the store is pinned, away from the pool that serves
@@ -1451,18 +1423,19 @@ cannot yet in [constitution.md](./constitution.md).
 - It shares nothing with the api except Postgres. The process boundary
   enforces that.
 - Each tick it reads the fleet's reported state (seat states, heartbeats,
-  quota windows, configuration), writes the route table to Postgres and
-  publishes its version, and reclaims what dead api instances held. Per-tick work runs in a method, so each tick's memory is
+  quota windows, configuration), writes node liveness and the board to
+  Postgres, hands its keeper the queues and plans to keep and publish, and
+  reclaims what dead api instances held. Per-tick work runs in a method, so each tick's memory is
   reclaimed.
 
 **Subjects.** A `keyed_by` topic over a binding is one subject that every
 subscriber receives and filters, so no program declares a `bindings { }`
-block. The route table's version on `voice.route`, the per-node subjects
-(`serve`, `assign`, `cancel` to a node) and the per-request ones (a
-request's events and result back) are published and subscribed through the
-NATS client directly, with the subjects `spec/protocol.yaml` and
-`spec/internal.yaml` name, so a node receives only its own requests and an
-instance only its own answers. That is what the per-node NATS permissions
+block. The per-node subjects (`assign`, `consume`, `cancel` to a node), the
+work subjects and the per-attempt ones (a claim, its grant, a request's
+events and result back) are published and subscribed through the NATS
+client directly, with the subjects `spec/protocol.yaml` and
+`spec/internal.yaml` name, so a node receives only its own plans and
+assignments and an instance only its own answers. That is what the per-node NATS permissions
 rely on.
 
 Running a second api instance is starting one; the subscriptions are
@@ -1518,9 +1491,9 @@ already there.
   Responses API's `function_call` items. Which seats carry tools is derived,
   not declared: an openai-compatible seat does, a managed seat under
   llama-server or under vLLM with its variant's `tool_call_parser`, a
-  static seat only as its `tool_call` drill. A node refuses a `serve`
-  carrying `tools` for a seat that does not before any event (`refused`,
-  which is a seat failure), so the coordinator offers it to the next seat.
+  static seat only as its `tool_call` drill. A request that lists `tools`
+  is queued on the `tools` queues, which only such seats consume, and its
+  claim is granted only to one.
   **Coding harnesses run outside voice.** An agentic coding harness run on
   a repository is a client of voice's API, run elsewhere (for a habitat, in
   its organisms' legs): its model calls are requests like any other. Voice

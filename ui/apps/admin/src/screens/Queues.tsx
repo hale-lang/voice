@@ -11,8 +11,7 @@ const TONE: Record<AgeTone, Tone> = { idle: 'quiet', ok: 'active', wait: 'wait',
  * Queue routing's board, as the brain last wrote it (`getQueues`): per model
  * its partitions, each with its tickets waiting and its oldest's age, and
  * the seats consuming it; per seat its plan beside how its node says it
- * pulls. Requests whose seats all pull are queued here; any other is offered
- * through the route table (Routes) until the push path goes.
+ * pulls. Every request is queued here.
  */
 export function Queues(_: ScreenProps) {
   const q = useGet('/admin/v1/queues');

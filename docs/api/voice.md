@@ -105,12 +105,14 @@ operator, through an API.
 **Routing.** For a request, the eligible seats are those that serve the
 model, are up on a connected node, carry the request's data class, and
 spend an account the key permits (narrowed by `voice.account` when the
-request names one). Accounts with no headroom left are skipped, and
-seats at their concurrency are skipped; when every one is, the request
-waits for a slot (see "Rate limits, budgets and quota"). A placement's
-seat's concurrency is what its runtime is started with (`Seat.concurrency`
-in the node protocol); any other seat's is what its operator set. Voice picks the account with the
-most headroom, then the least loaded of its seats.
+request names one). Accounts with no headroom left are skipped. The
+request is queued for its eligible seats, and the first with a free
+slot takes it (`docs/design/queue-routing.md`); when none has one, it
+waits (see "Rate limits, budgets and quota"). A placement's seat's
+concurrency is what its runtime is started with (`Seat.concurrency` in
+the node protocol); any other seat's is what its operator set. Of
+several accounts, voice queues it under the one with the most headroom,
+then the queue with the shorter expected wait.
 
 The coordinator reaches nodes over NATS on the private network, and nodes
 report to it on this plane; `protocol.yaml` and the node plane together
@@ -182,13 +184,12 @@ when the request sets none), and settles on actual usage. A refusal is
 
 Seat saturation is a routing fact, not a failure. When every seat that
 could serve a request is serving its most at once, the request waits
-for a slot, in arrival order among the requests that may go to the
-same seats, and is served by whichever seat frees first; nothing is sent meanwhile, a
-stream included. It waits until its `voice.deadline`, or for 60 s when
-it gives none. One whose deadline passes first is `504
-deadline_exceeded`; one still waiting after 60 s is `429 no_capacity`
-with `Retry-After`. A busy seat never makes a `502`, and a seat that
-refused for capacity is not an attempt in `voice.attempts`.
+in its queue, first in first out, and is served by whichever seat
+frees first; nothing is sent meanwhile, a stream included. It waits
+until its `voice.deadline`, or for 60 s when it gives none. One whose
+deadline passes first is `504 deadline_exceeded`; one still waiting
+after 60 s is `429 no_capacity` with `Retry-After`. A busy seat never
+makes a `502`, and is no attempt in `voice.attempts`.
 
 An account that is out of headroom is not the caller's limit. When every
 provider account that could serve a request is exhausted (a provider
@@ -216,8 +217,8 @@ client can pace itself instead of discovering the wall by failing.
 - [accounts](#tag-accounts) (5)
 - [nodes](#tag-nodes) (14)
 - [changes](#tag-changes) (2)
-- [events](#tag-events) (1)
-- [routes](#tag-routes) (3)
+- [events](#tag-events) (2)
+- [queues](#tag-queues) (1)
 - [tools](#tag-tools) (2)
 - [node](#tag-node) (10)
 - [health](#tag-health) (2)
@@ -388,10 +389,10 @@ Responses:
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 413 | The request body is over 12 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: every seat that could serve the request stayed busy, serving its most at once, for the 60 s the request waited for a slot; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`). `no_capacity`: seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits for a slot, and is `429 no_capacity` if none frees. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 504 | The request's `voice.deadline` passed before it was served: while it waited for a slot, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### POST `/v1/chat/completions`
 
@@ -457,10 +458,10 @@ Responses:
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 413 | The request body is over 12 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: every seat that could serve the request stayed busy, serving its most at once, for the 60 s the request waited for a slot; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`). `no_capacity`: seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits for a slot, and is `429 no_capacity` if none frees. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 504 | The request's `voice.deadline` passed before it was served: while it waited for a slot, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-catalog"></a>
 
@@ -494,7 +495,7 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`). `no_capacity`: seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits for a slot, and is `429 no_capacity` if none frees. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### GET `/v1/models/{model}`
 
@@ -518,7 +519,7 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`). `no_capacity`: seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits for a slot, and is `429 no_capacity` if none frees. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-capabilities"></a>
 
@@ -551,7 +552,7 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`). `no_capacity`: seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits for a slot, and is `429 no_capacity` if none frees. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-projects"></a>
 
@@ -820,7 +821,7 @@ Responses:
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. `Hale-Error-Class: not_found`. | `application/json` [AdminNotFound](#schema-adminnotfound) |
 | 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`). `no_capacity`: seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits for a slot, and is `429 no_capacity` if none frees. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### PUT `/admin/v1/projects/{project}/limits`
 
@@ -2852,8 +2853,8 @@ still holds it; otherwise it receives a `reset` event and should
 reread what it shows. The stream follows the store's rows, so it
 tells what any api instance recorded, within about half a second. A
 comment line keeps an idle stream open every 15 seconds. The stream
-never ends on its own. A `request` event tells a request as it is
-offered; it runs until its `usage` event. The admin UI follows the
+never ends on its own. A `request` event tells a request as a seat
+is granted it; it runs until its `usage` event. The admin UI follows the
 same events on the hub (`GET /admin/v1/hub`) where the hub carries
 them.
 
@@ -2872,64 +2873,6 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
-
-<a id="tag-routes"></a>
-
-## routes
-
-Admin plane. The route table as this api instance holds it.
-
-### GET `/admin/v1/routes`
-
-**The route table, as the brain last wrote it** · `getRoutes`
-
-Authentication: operatorToken
-
-The latest table the brain wrote to Postgres: per model, the seats
-that can serve it ranked best first with the capacity they had,
-and the accounts that are exhausted. A snapshot at the moment of
-the call, not a stream; it is what explains where the next request
-would go. It is read from the store, so it answers at once.
-
-Responses:
-
-| Status | Description | Body |
-|---|---|---|
-| 200 | The route table. | `application/json` [RouteTable](#schema-routetable) |
-| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | No table yet: no brain has written one. `code` is `route_table_unavailable`. | `application/json` [ErrorResponse](#schema-errorresponse) |
-
-### GET `/admin/v1/queues`
-
-**The brain's board, as it last wrote it** · `getQueues`
-
-Authentication: operatorToken
-
-Queue routing's board (`docs/design/queue-routing.md`,
-Observability), the latest the brain wrote to Postgres: each model's
-shape and any change of it in progress; each queue (a model's
-partition, or a seat's own) with its depth, its oldest ticket's age,
-the pulls standing on it, the tickets pulled and not acked, its
-model's recent service time and the seats consuming it; and each
-seat's plan (held and why, or its queues in order), concurrency, in
-flight and conversations held. The queues' readings are the brain's
-keeper's, a tick behind the board. `age_ms` is how old the board is
-by the store's clock; one older than a few seconds says the brain is
-down, and the api reads past it. How each seat pulls as its node
-last reported it, and the plan version it follows, are on the seat
-(`SeatSummary.pull`). Read from the store, so it answers at once.
-
-Responses:
-
-| Status | Description | Body |
-|---|---|---|
-| 200 | The board. | `application/json` [QueueBoard](#schema-queueboard) |
-| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | No board yet: no brain has written one. `code` is `board_unavailable`. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### GET `/admin/v1/hub`
 
@@ -2987,6 +2930,42 @@ Responses:
 | 200 | The hub. | `application/json` [Hub](#schema-hub) |
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+<a id="tag-queues"></a>
+
+## queues
+
+Admin plane. Queue routing's board, as the brain last wrote it.
+
+### GET `/admin/v1/queues`
+
+**The brain's board, as it last wrote it** · `getQueues`
+
+Authentication: operatorToken
+
+Queue routing's board (`docs/design/queue-routing.md`,
+Observability), the latest the brain wrote to Postgres: each model's
+shape and any change of it in progress; each queue (a model's
+partition, or a seat's own) with its depth, its oldest ticket's age,
+the pulls standing on it, the tickets pulled and not acked, its
+model's recent service time and the seats consuming it; and each
+seat's plan (held and why, or its queues in order), concurrency, in
+flight and conversations held. The queues' readings are the brain's
+keeper's, a tick behind the board. `age_ms` is how old the board is
+by the store's clock; one older than a few seconds says the brain is
+down, and the api reads past it. How each seat pulls as its node
+last reported it, and the plan version it follows, are on the seat
+(`SeatSummary.pull`). Read from the store, so it answers at once.
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The board. | `application/json` [QueueBoard](#schema-queueboard) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | No board yet: no brain has written one. `code` is `board_unavailable`. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-tools"></a>
 
@@ -3070,7 +3049,7 @@ Schema: [Registration](#schema-registration)
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `protocol` | integer, one of `2`, `3` | yes | This document's version the node speaks: 3, a node that pulls and still answers `serve`; 2, one from before. The coordinator registers both for one release, then refuses 2. |  |
+| `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
@@ -3483,7 +3462,9 @@ Type: object
 
 ### Attempt
 
-One try on one seat. A retry elsewhere is evidence, never hidden.
+One try on one seat: an attempt granted to it, which it served or
+failed. A seat busy or declined is no attempt. A retry elsewhere is
+evidence, never hidden.
 
 Type: object
 
@@ -4125,7 +4106,7 @@ Type: object
 | `resolved_model` | string |  | The catalog model the request was routed and served as: `requested_model` itself when the caller named a model, the model it named when it is a name the project gives one, read when the request was admitted. Absent from a record written before it was kept, and from an abandoned one (its instance stopped before it settled). |  |
 | `requested_account` | string \| null |  | The account the request named in `voice.account`, if any. |  |
 | `endpoint` | string, one of `responses`, `chat.completions`, `attempt` | yes | `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
-| `status` | string, one of `served`, `incomplete`, `failed`, `rate_limited`, `budget_exhausted`, `no_capacity`, `deadline_exceeded`, `cancelled`, `abandoned` | yes | Every request admitted and offered to a seat has a record, however it ended. `failed`: a seat failed it after output, or every seat it was offered failed it (the `502`), its `attempts` each seat's error, `served` the last seat tried; `no_capacity` and `deadline_exceeded`: it waited for a slot and none freed in time (`429`, `504`); `cancelled`: its caller went away. Such a record's tokens are voice's estimate (`input_tokens_estimated`, and `output_tokens_estimated` once output had come) unless its engine reported usage first, and it is charged nothing. A request refused before it was offered (its key, its model, its limits, its body, every provider account it may spend exhausted) has none. `abandoned`: the api instance serving it stopped before it settled. The brain records it when the instance's heartbeat stops, with the reservation released and tokens as far as they were known. |  |
+| `status` | string, one of `served`, `incomplete`, `failed`, `rate_limited`, `budget_exhausted`, `no_capacity`, `deadline_exceeded`, `cancelled`, `abandoned` | yes | Every request admitted and queued for a seat has a record, however it ended. `failed`: a seat failed it after output, or every seat granted it failed it (the `502`), its `attempts` each seat's error, `served` the last seat tried; `no_capacity` and `deadline_exceeded`: it waited in its queue and no seat took it in time (`429`, `504`); `cancelled`: its caller went away. Such a record's tokens are voice's estimate (`input_tokens_estimated`, and `output_tokens_estimated` once output had come) unless its engine reported usage first, and it is charged nothing. A request refused before it was queued (its key, its model, its limits, its body, every provider account it may spend exhausted) has none. `abandoned`: the api instance serving it stopped before it settled. The brain records it when the instance's heartbeat stops, with the reservation released and tokens as far as they were known. |  |
 | `served` | [Served](#schema-served) \| null | yes |  |  |
 | `data_class` | [DataClass](#schema-dataclass) |  |  |  |
 | `input_tokens` | integer | yes | The input tokens its engine reported, or, when `input_tokens_estimated`, voice's estimate. |  |
@@ -5315,11 +5296,11 @@ Type: object
 
 ### SeatPulls
 
-How the seat pulls its work, as its node (of protocol 3) last
-reported it on its heartbeat: its state, why when held or off, the
-version of the brain's plan it follows (`ConsumePlan.version`, the
-board's; null on its own eligibility) and its queues in the order it
-sweeps them. Left out for a node of protocol 2, and until reported.
+How the seat pulls its work, as its node last reported it on its
+heartbeat: its state, why when held or off, the version of the
+brain's plan it follows (`ConsumePlan.version`, the board's; null on
+its own eligibility) and its queues in the order it sweeps them.
+Left out until reported.
 
 Type: [SeatPull](#schema-seatpull)
 
@@ -5464,7 +5445,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `route_table_unavailable`, `board_unavailable` | yes |  |  |
+| `code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable` | yes |  |  |
 | `message` | string | yes |  |  |
 | `param` | string |  | The request field at fault. |  |
 | `incident` | string |  | The id a store failure was logged under. |  |
@@ -5521,7 +5502,7 @@ Type: object
 | `error` | object | yes |  |  |
 | `error.message` | string | yes |  |  |
 | `error.type` | string, one of `invalid_request`, `not_found`, `too_many_requests`, `server_error`, `model_error`, `authentication_error`, `permission_error` | yes | The standard's types, plus `authentication_error` and `permission_error` for the admin plane and key checks. |  |
-| `error.code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `route_table_unavailable`, `board_unavailable` | yes |  |  |
+| `error.code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable` | yes |  |  |
 | `error.param` | string \| null |  |  |  |
 | `error.voice` | object |  |  |  |
 | `error.voice.request_id` | string |  |  |  |
@@ -6963,8 +6944,8 @@ Type: object
 
 ### SeatPull
 
-How a seat pulls, from a node of protocol 3: on its heartbeat, its
-seats' report and its status; left out by a node of protocol 2.
+How a seat pulls: on its node's heartbeat, its seats' report and its
+status.
 
 Type: object
 
@@ -6988,10 +6969,10 @@ Whether a seat carries `tools` is derived from its kind and its
 config, not declared: an `openai-compatible` seat does; a `managed`
 seat under llama-server does, and one under vLLM when its variant
 names a `tool_call_parser`, which the node starts vLLM with; a
-`static` seat only with its `tool_call` drill; any other never. A `serve` whose
-request lists `tools` for a seat that does not carry them is
-`refused` before any event, a seat failure, so the coordinator
-offers the request to the next seat.
+`static` seat only with its `tool_call` drill; any other never. A
+request that lists `tools` is queued on the `tools` queues, which
+only a seat that carries them consumes, and its claim is granted
+only to such a seat.
 
 Type: object
 
@@ -7091,50 +7072,6 @@ Type: object
 | `enabled` | boolean |  |  | default `true` |
 | `config` | object |  | Engine-specific, valid against the engine's `config_schema`. |  |
 
-<a id="schema-seatroute"></a>
-
-### SeatRoute
-
-Type: object
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `seat` | string | yes | `<node>/<seat>`. |  |
-| `node` | string | yes |  |  |
-| `account` | string | yes |  |  |
-| `engine_model` | string \| null |  | The seat's own name for the model, passed through in `serve`. |  |
-| `rank` | number | yes | Lower is better. Account headroom first, then seat load, with a little jitter so instances spread. |  |
-| `free` | integer | yes | Slots the seat had free as of this table: its concurrency (a placement's seat's, what its runtime is started with) less what it has in flight; a node has no cap of its own. An instance decrements its copy when it sends `serve`; the node's answer is the truth. | ≥ 0 |
-| `data_classes` | array of string | yes |  |  |
-
-<a id="schema-modelroutes"></a>
-
-### ModelRoutes
-
-Type: object
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `model` | string | yes | A catalog model id. |  |
-| `seats` | array of [SeatRoute](#schema-seatroute) | yes | The seats that can serve it now, best first. |  |
-| `exhausted` | array of object | yes | Accounts that could serve it but have no headroom, and when they will again. |  |
-| `exhausted[].account` | string | yes |  |  |
-| `exhausted[].until` | string \| null (date-time) | yes |  |  |
-
-<a id="schema-routetable"></a>
-
-### RouteTable
-
-The route table as `route_table` holds it and `GET /admin/v1/routes` answers it.
-
-Type: object
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `version` | integer | yes | Milliseconds of Postgres's clock when the table was written, and always above the version before it (the stored version plus one when the clock has not passed it), so it increases with every write across a takeover and a clock step. An instance ignores a table older than the one it holds. |  |
-| `at` | string (date-time) | yes |  |  |
-| `models` | array of [ModelRoutes](#schema-modelroutes) | yes |  |  |
-
 <a id="schema-boardmodel"></a>
 
 ### BoardModel
@@ -7216,7 +7153,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `version` | integer | yes | Milliseconds of Postgres's clock when the board was written, and always above the version before it (the stored version plus one when the clock has not passed it), as the route table's. |  |
+| `version` | integer | yes | Milliseconds of Postgres's clock when the board was written, and always above the version before it (the stored version plus one when the clock has not passed it), so it increases with every write across a takeover and a clock step. |  |
 | `at` | string (date-time) | yes |  |  |
 | `models` | array of [BoardModel](#schema-boardmodel) | yes |  |  |
 | `queues` | array of [QueueReading](#schema-queuereading) | yes |  |  |
@@ -7232,7 +7169,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `protocol` | integer, one of `2`, `3` | yes | This document's version the node speaks: 3, a node that pulls and still answers `serve`; 2, one from before. The coordinator registers both for one release, then refuses 2. |  |
+| `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
@@ -7284,7 +7221,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `protocol` | integer, one of `2`, `3` | yes | The protocol the node registered under, its own. |  |
+| `protocol` | integer, one of `3` | yes | The protocol the node registered under, its own. |  |
 | `heartbeat_interval_ms` | integer | yes |  | ≥ 1000 |
 | `nats` | object | yes |  |  |
 | `nats.url` | string | yes | Where NATS is, from the node's side of the private network. |  |
@@ -7310,8 +7247,8 @@ Type: object
 | `context` | integer |  | A managed seat's server, once it answers: the context, in tokens, it took (llama-server's `n_ctx`, vLLM's `max_model_len`). Left out until it says. | ≥ 1 |
 | `in_flight` | integer | yes |  | ≥ 0 |
 | `pull` | [SeatPull](#schema-seatpull) |  |  |  |
-| `conversations` | array of string |  | The conversations the seat's engine holds, as far as its node knows: the `conversation` of each ticket it was granted, the newest first, at most as many as its runtime holds (llama-server its slots, TensorFold 80, vLLM 32 as a floor, a hosted seat none). The api corrects where it records each conversation by it (`seat_conversation`, store.md): this seat's rows older than the heartbeat, but for those listed, go. Left out by a node of protocol 2. | items ≤ 128 |
-| `prefill_rate` | integer |  | How fast the seat's engine reads a prompt: input not cached read a second, as its node measures it from the requests the seat served (each one's input less what its engine's prompt cache held, over its time from the request to its first output; one with less than 256 such tokens is not counted), averaged over the recent ones. The api sets a conversation's window on this seat from it: half the estimated miss, `size / prefill_rate`, at most 10 s and half the time left. Left out until the node has measured one, and by a node of protocol 2. | ≥ 1 |
+| `conversations` | array of string |  | The conversations the seat's engine holds, as far as its node knows: the `conversation` of each ticket it was granted, the newest first, at most as many as its runtime holds (llama-server its slots, TensorFold 80, vLLM 32 as a floor, a hosted seat none). The api corrects where it records each conversation by it (`seat_conversation`, store.md): this seat's rows older than the heartbeat, but for those listed, go. | items ≤ 128 |
+| `prefill_rate` | integer |  | How fast the seat's engine reads a prompt: input not cached read a second, as its node measures it from the requests the seat served (each one's input less what its engine's prompt cache held, over its time from the request to its first output; one with less than 256 such tokens is not counted), averaged over the recent ones. The api sets a conversation's window on this seat from it: half the estimated miss, `size / prefill_rate`, at most 10 s and half the time left. Left out until the node has measured one. | ≥ 1 |
 
 <a id="schema-heartbeat"></a>
 

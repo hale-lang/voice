@@ -1,6 +1,6 @@
 # Queue routing
 
-Implementation status: phase 1 complete except removing the old path (f): groundwork #255, decisions #256, stream #257, node pull #258, api tickets #259, conversations #260, the board and plans #261, the consumer lifecycle, shape switches and fencing #262, observability and the prefill rate #263.
+Implementation status: phase 1 complete, the old path removed (f): groundwork #255, decisions #256, stream #257, node pull #258, api tickets #259, conversations #260, the board and plans #261, the consumer lifecycle, shape switches and fencing #262, observability and the prefill rate #263, the push path removed #268.
 
 Proposed, 2026-11-26.
 
@@ -174,8 +174,10 @@ keeper read its queues empty; the keeper deletes their consumers after the
 longest wait again, still empty (Consumers). The api publishes in the
 board's shape whatever the board's age, and by configuration's rule only
 for a model the board does not hold; while the board says `m`, a request
-that may not spend its one account is offered with `serve`, until the push
-path goes. A seat keeps its place in its order across a change, the order
+that may not spend its one account is published in the `p` shape the brain
+is changing the model to (`next`), whose queues are made and consumed
+beside the `m` one, and with no such change prepared is refused `503
+no_eligible_seat`. A seat keeps its place in its order across a change, the order
 being kept by model, class and need rather than subject. A node with
 no plan (started while the brain is down) consumes, for each seat, both
 the `m` subjects and its own provider account's `p` subjects; a ticket it
@@ -743,8 +745,8 @@ before a brain has written one). How a seat pulls (its state, the plan
 version it follows, its queues in order) and its prefill rate, as its node
 last reported them, are the seat's (`SeatSummary.pull`,
 `SeatSummary.prefill_rate`, kept in `seat_state`, migration 49), so the
-nodes' own lists carry them. The Routes screen stays while the offer path
-does (until (f)); Queues sits beside it in the Models layer: per model its
+nodes' own lists carry them. Queues is in the Models layer (the Routes
+screen went with the route table in step (f), its links opening Queues): per model its
 shape and any change of it, its partitions with their tickets waiting,
 oldest age (by tone: past 5 s waiting, past 30 s long), standing pulls,
 claims in progress, service time and consuming seats; per seat its plan
@@ -853,6 +855,19 @@ flag:
    `route` subject, the Routes screen. A node of protocol 2 is then
    refused at registration, naming the release it needs.
 
+   As built (step (f)): every request is queued. Admission judges the
+   seats it may go to itself (enabled, up, not held by a local control,
+   an account it may spend, not exhausted), as it did with no route table,
+   and with no work stream answers `503` at once; a seat on a node of
+   protocol 2 is none it may be granted to. The node answers no `serve`,
+   and registration refuses protocol 2, naming v0.1.46, the first release
+   whose node pulls. The brain writes node liveness and the board, and no
+   route table; migration 50 drops it. The brain's notice connection went
+   with the `route` subject, so its keeper's is its one NATS connection.
+   A grafted voice's queues are on the habitat's broker, whose heart
+   account has JetStream of its own and whose nodes' account may pull from
+   its consumers and ack (hale's `nerves_heart_conf`).
+
 **The rename is a change of its own.** `account` becomes provider account
 in the API (`/admin/v1/accounts`, `Account`, `voice.account`, a seat's
 and a project's and a key's `account` and `accounts`, `account_not_permitted`),
@@ -879,7 +894,7 @@ Proposed wording:
 
 ### Building phase 1
 
-Phase 1 is built in five steps, each merged on its own, and none changes
+Phase 1 is built in six steps, each merged on its own, and none changes
 how a request is served before (d):
 
 - **(a) Groundwork** (#255): the contract of protocol 3, each channel and
@@ -898,6 +913,8 @@ how a request is served before (d):
   answers claims; it writes `seat_conversation` at the grant, corrects it
   from the heartbeats' conversations, and prunes its old rows.
 - **(e) The controller**: the brain's board and plans (The brain).
+- **(f) The old path removed**: Migration's step 6, the release after the
+  one that shipped both paths (v0.1.46, through v0.1.48).
 
 ## Phase 2: loading and unloading by demand
 

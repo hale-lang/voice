@@ -7,12 +7,12 @@ states in prose, written as SQL. The migrations in the shared store seed
 are its executable form and must match it.
 
 What is *not* here: prompts and responses (never stored), and anything a
-node keeps locally. The route table is here (migration 5); NATS carries
-only the notice of its new version (`internal.yaml`).
+node keeps locally. The brain's board is here (migration 47); NATS
+carries each node's part of it, its plan (`protocol.yaml` `ConsumePlan`).
 
 Postgres 14 or newer: the brain's session relies on
-`idle_session_timeout` to end when a brain stops (Reclaim, The route
-table), and the brain refuses an older server.
+`idle_session_timeout` to end when a brain stops (Reclaim, The board),
+and the brain refuses an older server.
 
 Conventions: ids are the API's slugs and opaque strings (`text`); money is
 integer micros; times are `timestamptz`; JSON the API defines is stored as
@@ -145,7 +145,8 @@ create table policy_change (
 ## The fleet as reported
 
 Written by the node plane and by api instances about themselves. Read by
-the brain to compute the route table, and by the admin plane to show it.
+the brain to judge its seats and plan the board, and by the admin plane
+to show it.
 
 ```sql
 create table node_state (
@@ -425,42 +426,26 @@ when it registers.
 
 ## The brain's read
 
-Each tick, the brain computes the route table from `seat`, `seat_state`,
-`node`, `node_state`, `quota_window`, `account`, `"limit"` and
-`limit_state` (account-scope limits), and `catalog_model`: a seat routes
-when it is enabled, reported `up`, on a node that is `up`, for an account
-that is active and has headroom under its windows and limits. It writes
-the table, with node liveness, in one transaction (The route table,
-below), and reclaims dead api instances (Reclaim, above).
-
-### The route table
-
-One row, written by the working brain each tick in the same transaction
-as node liveness. Its version is milliseconds of Postgres's clock, and
-never below the version before it, so it only grows across a takeover or
-a clock step; `body` is the table's `models`. The brain then publishes
-`{"version"}` on `voice.route`, and `GET /admin/v1/routes` reads the row.
-
-```sql
-insert into route_table (id, version, at, body)
-values (true, (extract(epoch from now()) * 1000)::bigint, now(), $models)
-on conflict (id) do update
-  set version = greatest(route_table.version + 1, (extract(epoch from now()) * 1000)::bigint),
-      at = now(), body = excluded.body
-returning version;
-```
+Each tick, the brain judges each seat from `seat`, `seat_state`, `node`,
+`node_state`, `quota_window` and `account`: a seat that is not enabled,
+reported `up`, on a node that is `up`, for an account that is active and
+not exhausted, is held. It writes the board, with node liveness, in one
+transaction (The board, below), and reclaims dead api instances (Reclaim,
+above).
 
 ### The board
 
-Queue routing's successor of the route table (`docs/design/queue-routing.md`;
-`internal.yaml`, `Board`): one row, each model's shape, each queue's reading
-and each seat's plan, versioned as the route table is. The working brain
-writes it each tick in the same transaction as node liveness, after a
-savepoint, so a failure of its own costs the route table nothing; `body` is
+Queue routing's plan (`docs/design/queue-routing.md`; `internal.yaml`,
+`Board`): one row, each model's shape, each queue's reading and each seat's
+plan. Its version is milliseconds of Postgres's clock, and never below the
+version before it, so it only grows across a takeover or a clock step. The
+working brain writes it each tick in the same transaction as node
+liveness, after a savepoint, so a failure of its own costs liveness
+nothing; `body` is
 the board's `models`, `queues` and `seats`. The api reads it when it
 queues a request, with its age by the store's clock
-(`extract(epoch from now() - at)`), and reads past one older than 5 s. The
-route table stays until the push path goes, and a migration then drops it.
+(`extract(epoch from now() - at)`), and reads past one older than 5 s;
+`GET /admin/v1/queues` reads the row.
 
 ```sql
 insert into board (id, version, at, body)
@@ -550,7 +535,7 @@ alter table api_instance add column reclaimed_at timestamptz;
 ### Migration 5: the route table, in Postgres
 
 The route table moves from NATS into one row the brain writes and the
-api reads (The route table, above): NATS's `max_payload` bounded what the
+api reads (dropped by migration 50): NATS's `max_payload` bounded what the
 table could hold, and a version from the brain host's clock could go
 backwards across a takeover.
 
@@ -1686,4 +1671,19 @@ row holds.
 ```sql
 alter table seat_state add column pull jsonb;            -- how the seat pulls, as its node last reported it (protocol.yaml SeatPull); null for a node of protocol 2
 alter table seat_state add column prefill_rate integer;  -- input not cached read a second, as its node last measured it; null until it has
+```
+
+### Migration 50: the route table goes
+
+Queue routing's step (f) (docs/design/queue-routing.md, Migration): every
+request is queued and seats pull their work, so the brain writes no route
+table and the api reads none. Its row goes with the push path (`serve`,
+`ServeAck`, the offer loop) and `GET /admin/v1/routes`. A brain of an
+older release still running against a store at this migration fails its
+tick at the table's write, and its whole transaction rolls back: it
+writes neither liveness nor the board, and, holding the lock, keeps the
+new brain standing by until it stops. Upgrade the brain with the api.
+
+```sql
+drop table route_table;
 ```

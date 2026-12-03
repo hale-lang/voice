@@ -1,6 +1,5 @@
-// The brain: keeps the route table (../docs/internals.md, "The route table"),
-// and queue routing's board, plans, work stream and consumers (plan.hl,
-// work.hl).
+// The brain: keeps queue routing's board, plans, work stream and consumers
+// (plan.hl, work.hl; ../docs/design/queue-routing.md), and never serves.
 //
 // It shares nothing with the api but Postgres. Only one brain works at a
 // time: it holds a Postgres advisory lock on its connection, and a second
@@ -13,15 +12,9 @@
 // Each tick, while it holds the lock, it reclaims what dead api instances
 // held (each instance in a transaction of its own, a failure logged and
 // left for the next tick), then, in one transaction, writes each node's
-// liveness, the route table (`route_table`, store.md) and the board
-// (`board`, plan.hl), and publishes the table's new version,
-// `RouteWritten`, which a pinned NATS connection tells on `<root>.route`
-// (`voice.route` standalone; internal.yaml) on a thread of its own, so the
-// tick never waits on NATS. The binding keeps only the newest version
-// (pond's `Delivery::Latest`): one that NATS cannot take now is replaced by
-// the next, and the newest is told once NATS is back. The board is written
-// after a savepoint: a failure of its own is rolled back to it and said,
-// and the route table and liveness are written regardless. Then it hands
+// liveness and the board (`board`, store.md; plan.hl). The board is
+// written after a savepoint: a failure of its own is rolled back to it and
+// said, and liveness is written regardless. Then it hands
 // its keeper (work.hl `WorkKeeper`), pinned on a thread of its own with a
 // NATS connection of its own, the queues the seats configured to serve make
 // and each node's plan; the keeper keeps the work stream and a consumer per
@@ -40,12 +33,6 @@ import "../lib/pond/realtime/nats" as nats;
 // voice's constitution (docs/constitution.md), which hale.toml binds to
 // this program
 import "../lib/law" as law;
-
-/// A route table's version, written (internal.yaml `RouteNotice`).
-type Version { version: Int = -1; }
-
-/// The route table's newest version, on `<root>.route`.
-topic RouteWritten { payload: Version; subject: "route"; }
 
 /// The lock every brain asks for: one key for voice's one brain.
 const BRAIN_LOCK: String = "SELECT pg_try_advisory_lock(hashtext('voice.brain'))";
@@ -67,7 +54,7 @@ main locus Brain {
         holding: Bool = false;
         // standby | working | unreachable: said once each time it changes
         said: String = "";
-        // the last trouble writing the table, said once
+        // the last trouble writing node liveness, said once
         trouble: String = "";
         // the root of voice's subjects: `voice`, grafted the broker's
         root: String = "voice";
@@ -90,10 +77,6 @@ main locus Brain {
         // this brain's session, which holds the lock (`LEADER_READ`)
         leader_pid: Int = 0;
         leader_start: Int = 0;
-        // tells NATS each version, on its own thread: grafted, as the
-        // habitat broker's account, its subjects under the broker's root;
-        // with no NATS (`url` ""), it dials nothing and tells no one
-        route_conn: nats::NatsConn = nats::NatsConn { };
         // keeps the work stream and its consumers, on its own thread with
         // its own connection, from the queues each tick hands it (work.hl)
         keeper: WorkKeeper = WorkKeeper { };
@@ -105,16 +88,10 @@ main locus Brain {
     claims { adopt Voice; adopt VoiceBrain; }
 
     placement {
-        route_conn: pinned;
         keeper: pinned;
     }
 
-    bindings {
-        RouteWritten: nats::NatsAdapter { delivery: nats::Delivery::Latest };
-    }
-
     bus {
-        publish RouteWritten;
         publish WorkWanted;
         subscribe QueuesRead as on_read;
     }
@@ -132,7 +109,7 @@ main locus Brain {
 
     run() {
         log_info(
-            "the store, and the route table's version on NATS",
+            "the store, and voice's NATS",
             fields2(
                 std::log::kv("store", self.conn.host + ":" + to_string(self.conn.port)),
                 std::log::kv("nats", if len(self.nats) > 0 { self.nats } else { "none" }),
@@ -222,7 +199,7 @@ main locus Brain {
             self.orders,
             self.drain_ms,
         );
-        if w.version < 0 {
+        if len(w.step) > 0 {
             if w.kind == "io" {
                 self.drop(w.step + ": " + w.detail);
             } else {
@@ -230,8 +207,6 @@ main locus Brain {
             }
             return;
         }
-        // the pinned connection tells NATS; the tick never waits on it
-        RouteWritten <- Version { version: w.version };
         self.trouble_is("");
         self.boarded(w.board);
         // the keeper keeps the queues and publishes the plans on its own
@@ -314,7 +289,7 @@ main locus Brain {
         if len(what) > 0 {
             log_warn(what, "");
         } else {
-            log_info("the route table is written again", "");
+            log_info("node liveness is written again", "");
         }
         self.trouble = what;
     }
@@ -342,10 +317,9 @@ main locus Brain {
 /// where it changed, and never over `revoked`.
 const LIVENESS: String = "UPDATE node n SET status = CASE WHEN ns.last_heartbeat_at > now() - interval '15 seconds' THEN 'up' ELSE 'down' END FROM node_state ns WHERE ns.node = n.id AND n.status <> 'revoked' AND n.status <> CASE WHEN ns.last_heartbeat_at > now() - interval '15 seconds' THEN 'up' ELSE 'down' END";
 
-/// How a tick's write went: the route table's version, or -1 with the step
+/// How a tick's write went: `step` "" when it was written, else the step
 /// that failed, how (`io` for a lost connection) and why; and the board's.
 type Written {
-    version: Int = -1;
     step: String = "";
     kind: String = "";
     detail: String = "";
@@ -368,11 +342,10 @@ type Boarded {
     changed: String = "";
 }
 
-/// Node liveness, the route table and the board, in one transaction (store.md,
-/// "The route table", "The board"); rolled back when a step before the
-/// board fails. The board is written after a savepoint, and a failure of
-/// its own is rolled back to it: the route table and liveness are written
-/// whatever becomes of the board.
+/// Node liveness and the board, in one transaction (store.md, "The
+/// board"); rolled back when a step before the board fails. The board is
+/// written after a savepoint, and a failure of its own is rolled back to
+/// it: liveness is written whatever becomes of the board.
 fn write_tick(
     conn: pq::PgConn,
     root: String,
@@ -390,16 +363,6 @@ fn write_tick(
     let none = db::Args { };
     let rows = conn.query_params(SEAT_READ, none);
     if !rows.ok { return rolled_back(conn, "the fleet's read", rows.err.kind, rows.err.detail); }
-    let models = conn.query_params(MODEL_READ, none);
-    if !models.ok {
-        return rolled_back(conn, "the catalog's read", models.err.kind, models.err.detail);
-    }
-    let a = db::Args { };
-    a.add(route_table(judged(rows.csv), models.csv));
-    let saved = conn.query_params(TABLE_WRITE, a);
-    if !saved.ok {
-        return rolled_back(conn, "the route table's write", saved.err.kind, saved.err.detail);
-    }
     let mark = conn.exec("SAVEPOINT board");
     if !mark.ok {
         return rolled_back(conn, "the board's savepoint", mark.err.kind, mark.err.detail);
@@ -414,7 +377,6 @@ fn write_tick(
     let done = conn.commit();
     if !done.ok { return rolled_back(conn, "the commit", done.err.kind, done.err.detail); }
     return Written {
-        version: std::str::parse_int(std::str::trim(saved.csv)) or - 1,
         board: if b.version >= 0 { b } else { Boarded {
             step: b.step,
             detail: b.detail,
@@ -431,7 +393,7 @@ const LAST_BOARD_READ: String = "SELECT row_to_json(t) FROM (SELECT (extract(epo
 /// and the queues they make, the ledger's service times, the last board's
 /// models (their shapes and changes), the plan (plan.hl `plan`), and the
 /// row written (store.md, "The board"), its version from the store's
-/// clock, as the route table's.
+/// clock, never below the one before it.
 fn write_board(
     conn: pq::PgConn,
     root: String,
@@ -514,27 +476,6 @@ fn session_setting(i: Int) -> String {
     if i == 3 { return "SET tcp_keepalives_count = 3"; }
     if i == 4 { return "SET idle_session_timeout = '10s'"; }
     return "SET idle_in_transaction_session_timeout = '10s'";
-}
-
-/// The table's row (store.md, "The route table"): its version from the
-/// store's clock, and never below the one before it, across a takeover
-/// and a clock step alike.
-const TABLE_WRITE: String = "INSERT INTO route_table (id, version, at, body) VALUES (true, (extract(epoch FROM now()) * 1000)::bigint, now(), $1::jsonb) ON CONFLICT (id) DO UPDATE SET version = greatest(route_table.version + 1, (extract(epoch FROM now()) * 1000)::bigint), at = now(), body = EXCLUDED.body RETURNING version";
-
-/// The seats of a fleet read, judged.
-fn judged(csv: String) -> Ranked {
-    let mut seats = Ranked { };
-    let lines = std::str::bytes_view(csv);
-    let mut start = 0;
-    while start < lines.n {
-        let nl = st::line_end(lines, start);
-        let line = std::str::trim(std::str::slice(lines, start, nl));
-        start = nl + 1;
-        if len(line) > 0 {
-            seats.items.push(judge(line, Float(std::rand::next_int(1000)) / 1000.0)) or discard;
-        }
-    }
-    return seats;
 }
 
 /// The api instances to reclaim: a heartbeat older than three of their
@@ -699,17 +640,6 @@ fn main() {
         database: database,
         nats: b.url,
         root: b.root,
-        route_conn: nats::NatsConn {
-            url: b.url,
-            user: b.user,
-            name: "voice-brain",
-            subject_prefix: b.root + ".",
-            timeout: 2s,
-            // an address that does not answer is dialled again after a
-            // wait that grows to 30 s
-            reconnect_max_ms: 30000,
-            credential: std::secret::Credential { vault: b.vault },
-        },
         keeper: WorkKeeper {
             database: database,
             url: b.url,

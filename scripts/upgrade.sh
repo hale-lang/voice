@@ -155,10 +155,11 @@ assert status == 200, (status, a)
 got = {s["id"]: s["concurrency"] for s in a["seats"]}
 assert got == want and a["max_in_flight"] == sum(want.values()), a
 
-# a node from before registers as it did, its own cap and a local one read past
+# a node that still declares a cap of its own, and a local one, registers,
+# both read past
 caps = {"max_in_flight": 4, "engines": [{"id": "managed", "kind": "managed", "models": None, "config_schema": {"type": "object"}}, {"id": "static", "kind": "static", "models": None, "config_schema": {"type": "object"}}]}
 local = {"paused": False, "paused_seats": [], "max_in_flight": 2, "reason": None}
-status, reg = call("POST", "/node/v1/register", {"protocol": 2, "version": "0.1.0", "capabilities": caps, "local": local}, bearer=token)
+status, reg = call("POST", "/node/v1/register", {"protocol": 3, "version": "0.1.0", "capabilities": caps, "local": local}, bearer=token)
 assert status == 200 and reg["assignment"]["max_in_flight"] == 37, (status, reg)
 status, node = call("GET", "/admin/v1/nodes/node-a")
 assert "max_in_flight" not in json.dumps(node["capabilities"]) and "max_in_flight" not in json.dumps(node["local"]), node
@@ -172,7 +173,7 @@ status, err = call("PATCH", "/admin/v1/nodes/node-a/seats/dsv4", {"concurrency":
 assert status == 422 and err["Invalid"]["param"] == "concurrency", (status, err)
 status, seat = call("PATCH", "/admin/v1/nodes/node-a/seats/relay", {"concurrency": 5})
 assert status == 200 and seat["concurrency"] == 5, (status, seat)
-print("an upgraded api serves the placed seats at their runtime's concurrency, and a node from before as it did")
+print("an upgraded api serves the placed seats at their runtime's concurrency, and reads past a node's own cap")
 PY
 
 # voice's retired system project (migration 34)

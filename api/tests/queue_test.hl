@@ -43,7 +43,6 @@ fn plan(fs: api::SeatFacts, need: String) -> api::QueuePlan {
         "glm-4.7-flash",
         "internal",
         need,
-        1764151200000,
         fs,
         api::BoardShape { },
     );
@@ -56,7 +55,6 @@ fn planned_on(fs: api::SeatFacts, shape: api::BoardShape) -> api::QueuePlan {
         "glm-4.7-flash",
         "internal",
         "any",
-        1764151200000,
         fs,
         shape,
     );
@@ -92,10 +90,21 @@ fn shapes_by_board() {
     let only_hosted = facts(
         [fact("spark/coder", "local", 3, true, false), fact("cloud/up", "hosted", 3, true, true)],
     );
-    let off = planned_on(only_hosted, glm);
+    let changing = planned_on(only_hosted, glm);
     std::test::assert(
-        !off.on && std::str::contains(off.why, "under account local"),
-        "a request that may not spend that account is offered meanwhile: " + off.why,
+        changing.on && changing.several && changing.partitions.count() == 1
+            && (changing.partitions.at(0) or api::Partition { }).subject
+            == "voice.work.p.glm-4%2E7-flash.hosted.internal.any",
+        "a request that may not spend that account goes to the p shape the brain prepared, whose queues are consumed meanwhile",
+    );
+    let unprepared = planned_on(
+        only_hosted,
+        api::BoardShape { shape: "m", account: "local", present: true },
+    );
+    std::test::assert(
+        !unprepared.on && std::str::contains(unprepared.why, "under account local"),
+        "with no change prepared, it cannot be queued, and admission says why: "
+            + unprepared.why,
     );
     // the board flipped to p: one partition per account
     let p = planned_on(two, api::BoardShape { shape: "p", present: true });
@@ -116,7 +125,7 @@ fn shapes_by_board() {
 fn path_choice() {
     let one = facts([fact("spark/coder", "local", 3, true, true)]);
     let p = plan(one, "any");
-    std::test::assert(p.on, "every seat that could serve it pulls: queued");
+    std::test::assert(p.on, "a seat that could serve it pulls: queued");
     std::test::assert(!p.several, "one provider account: the m shape");
     std::test::assert_eq_int(p.partitions.count(), 1, "one partition");
     std::test::assert_eq_str(
@@ -129,25 +138,24 @@ fn path_choice() {
         "",
         "naming no provider account",
     );
-    let none = api::queue_plan_of(
-        "voice",
-        "glm-4.7-flash",
-        "internal",
-        "any",
-        0,
-        one,
-        api::BoardShape { },
-    );
-    std::test::assert(!none.on, "no work stream seen: offered");
-    std::test::assert(std::str::contains(none.why, "work stream"), "saying so: " + none.why);
-
-    // a seat the request may go to on a node of protocol 2: offered
+    // a seat the request may go to on a node of protocol 2, which voice
+    // no longer serves: left out
     let mixed = facts(
         [fact("spark/coder", "local", 3, true, true), fact("mini/coder", "local", 2, true, true)],
     );
     let m = plan(mixed, "any");
-    std::test::assert(!m.on, "a seat of protocol 2 that could serve it: offered");
-    std::test::assert(std::str::contains(m.why, "mini/coder"), "naming it: " + m.why);
+    std::test::assert(
+        m.on && m.seats.count() == 1 && (m.seats.at(0) or api::Candidate { }).seat.ref
+            == "spark/coder",
+        "a seat of protocol 2 is no seat a claim may be granted to",
+    );
+    let old = plan(facts([fact("mini/coder", "local", 2, true, true)]), "any");
+    std::test::assert(
+        !old.on && std::str::contains(old.why, "mini/coder")
+            && std::str::contains(old.why, "v0.1.46"),
+        "with no other, it cannot be queued, naming the seat and the release its node needs: "
+            + old.why,
+    );
     // one it may not go to, or a node never registered, does not count
     let other = facts(
         [fact("spark/coder", "local", 3, true, true), fact("mini/coder", "work", 2, true, false)],

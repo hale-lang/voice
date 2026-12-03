@@ -1,6 +1,6 @@
 # Queue routing
 
-Implementation status: phase 1 complete, the old path removed (f): groundwork #255, decisions #256, stream #257, node pull #258, api tickets #259, conversations #260, the board and plans #261, the consumer lifecycle, shape switches and fencing #262, observability and the prefill rate #263, the push path removed (step (f)).
+Implementation status: phase 1 complete, the old path removed (f): groundwork #255, decisions #256, stream #257, node pull #258, api tickets #259, conversations #260, the board and plans #261, the consumer lifecycle, shape switches and fencing #262, observability and the prefill rate #263, the push path removed #268.
 
 Proposed, 2026-11-26.
 

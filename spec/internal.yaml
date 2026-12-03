@@ -1,41 +1,26 @@
 asyncapi: 3.0.0
 info:
   title: voice internal subjects
-  version: '1'
+  version: '2'
   description: |
     Voice's own NATS subjects: what crosses between the brain and the api
     instances. Not part of the seam a node plugs into; that is
     `protocol.yaml`. Written from an api instance's side.
 
-    The one subject in use today tells the api instances that the route table
-    changed. The brain computes the table from the fleet's reported state
-    (`store.md`, "The brain's read") every second and writes it to Postgres
-    (`route_table`, `store.md`, "The route table"), then publishes the new
-    version here: eight bytes, whatever the table's size, so it never meets
-    NATS's `max_payload`. Only the newest version is ever told: one NATS
-    cannot take now is replaced by the next, and the newest is told once
-    NATS is back. An instance that sees a version newer than the table it
-    holds reads the table from Postgres; `GET /admin/v1/routes` reads it
-    there too. A lost notice costs a second, and a node accepts or refuses
-    every request regardless of what the table said. Today's api instances
-    read the table from Postgres on each request and do not subscribe.
-
-    ## The work stream and the board: protocol 3
+    ## The work stream and the board
 
     Queue routing (`docs/design/queue-routing.md`; `protocol.yaml`,
-    "Pulling: protocol 3") serves a request whose seats all pull, beside
-    the route table's offers; these are its parts on this side of the
-    seam. The api publishes tickets into one JetStream stream
-    over the work subjects, `WorkStream`, consumed by one durable pull
-    consumer per queue, `WorkConsumer`, shared by every seat that consumes
-    it. The brain alone creates them, idempotently each tick for every
-    queue some seat is eligible for, and deletes one no seat has consumed
-    for the longest wait (10 minutes) once it is empty, and only while it
-    still holds its lock; nodes never create one. The brain also
-    writes the board to Postgres each tick (`Board`; `store.md`, "The
-    board"), from which the api chooses a partition and the brain plans
-    each node's seats (`protocol.yaml`, `ConsumePlan`). The route table
-    stays until the push path goes.
+    "Pulling") serves every request; these are its parts on this side of
+    the seam. The api publishes tickets into one JetStream stream over the
+    work subjects, `WorkStream`, consumed by one durable pull consumer per
+    queue, `WorkConsumer`, shared by every seat that consumes it. The brain
+    alone creates them, idempotently each tick for every queue some seat is
+    eligible for, and deletes one no seat has consumed for the longest wait
+    (10 minutes) once it is empty, and only while it still holds its lock;
+    nodes never create one. The brain also writes the board to Postgres
+    each tick (`Board`; `store.md`, "The board"), from which the api chooses
+    a partition and the brain plans each node's seats (`protocol.yaml`,
+    `ConsumePlan`); `GET /admin/v1/queues` reads it there.
 
     The board carries each model's shape, each queue's reading (with its
     model's recent service time) and each seat's plan, and no provider
@@ -60,22 +45,13 @@ servers:
     description: The private network's NATS, shared with the nodes.
 
 channels:
-  route:
-    address: voice.route
-    messages:
-      routeNotice: { $ref: '#/components/messages/routeNotice' }
   queuesReset:
     address: voice.queues.reset
     description: The work stream was created again, from the brain.
-    x-voice-protocol: 3
     messages:
       queuesReset: { $ref: '#/components/messages/queuesReset' }
 
 operations:
-  receiveRouteNotice:
-    action: receive
-    channel: { $ref: '#/channels/route' }
-    summary: The route table's new version, from the brain.
   receiveQueuesReset:
     action: receive
     channel: { $ref: '#/channels/queuesReset' }
@@ -83,101 +59,15 @@ operations:
 
 components:
   messages:
-    routeNotice:
-      name: route_notice
-      contentType: application/octet-stream
-      payload: { $ref: '#/components/schemas/RouteNotice' }
     queuesReset:
       name: queues_reset
-      x-voice-protocol: 3
       payload: { $ref: '#/components/schemas/QueuesReset' }
 
   schemas:
-    RouteNotice:
-      type: string
-      format: binary
-      description: |
-        The route table in Postgres is at a version (`RouteTable.version`):
-        the brain's `RouteWritten { version }` as the Hale bus encodes it,
-        the version as eight bytes, a little-endian signed integer, and
-        nothing else. A reader that is a Hale program declares the same
-        topic (`topic RouteWritten { payload: Version; subject: "route"; }`,
-        `brain/main.hl`) and binds it to a NATS connection under the same
-        root.
-      minLength: 8
-      maxLength: 8
-
-    RouteTable:
-      type: object
-      description: The route table as `route_table` holds it and `GET /admin/v1/routes` answers it.
-      required: [version, at, models]
-      properties:
-        version:
-          type: integer
-          description: |
-            Milliseconds of Postgres's clock when the table was written, and
-            always above the version before it (the stored version plus one
-            when the clock has not passed it), so it increases with every
-            write across a takeover and a clock step. An instance ignores a
-            table older than the one it holds.
-        at: { type: string, format: date-time }
-        models:
-          type: array
-          items: { $ref: '#/components/schemas/ModelRoutes' }
-
-    ModelRoutes:
-      type: object
-      required: [model, seats, exhausted]
-      properties:
-        model:
-          type: string
-          description: A catalog model id.
-        seats:
-          type: array
-          description: The seats that can serve it now, best first.
-          items: { $ref: '#/components/schemas/SeatRoute' }
-        exhausted:
-          type: array
-          description: Accounts that could serve it but have no headroom, and when they will again.
-          items:
-            type: object
-            required: [account, until]
-            properties:
-              account: { type: string }
-              until: { type: [string, 'null'], format: date-time }
-
-    SeatRoute:
-      type: object
-      required: [seat, node, account, rank, free, data_classes]
-      properties:
-        seat:
-          type: string
-          description: '`<node>/<seat>`.'
-        node: { type: string }
-        account: { type: string }
-        engine_model:
-          type: [string, 'null']
-          description: The seat's own name for the model, passed through in `serve`.
-        rank:
-          type: number
-          description: Lower is better. Account headroom first, then seat load, with a little jitter so instances spread.
-        free:
-          type: integer
-          minimum: 0
-          description: |
-            Slots the seat had free as of this table: its concurrency (a
-            placement's seat's, what its runtime is started with) less what it
-            has in flight; a node has no cap of its own. An instance decrements
-            its copy when it sends `serve`; the node's answer is the truth.
-        data_classes:
-          type: array
-          items: { type: string }
-
-    # ---- protocol 3: the work stream and the board ------------------------
+    # ---- the work stream and the board ------------------------------------
 
     QueuesReset:
       type: object
-      x-voice-protocol: 3
       description: |
         The work stream was lost and the brain created it again, with its
         consumers. Published once, on `<root>.queues.reset`. Core NATS
@@ -197,7 +87,6 @@ components:
 
     WorkStream:
       type: object
-      x-voice-protocol: 3
       description: |
         The work stream's configuration, as JetStream's `STREAM.CREATE`
         takes it (durations in nanoseconds); what it does not set is the
@@ -269,7 +158,6 @@ components:
 
     WorkConsumer:
       type: object
-      x-voice-protocol: 3
       description: |
         One queue's consumer, as JetStream's `CONSUMER.CREATE` takes it
         (durations in nanoseconds): durable, pulled, filtered on the
@@ -308,7 +196,6 @@ components:
 
     Board:
       type: object
-      x-voice-protocol: 3
       description: |
         The brain's board as `board` holds it (`store.md`, "The board"),
         written each tick in the same transaction as node liveness: each
@@ -325,7 +212,8 @@ components:
           description: |
             Milliseconds of Postgres's clock when the board was written, and
             always above the version before it (the stored version plus one
-            when the clock has not passed it), as the route table's.
+            when the clock has not passed it), so it increases with every
+            write across a takeover and a clock step.
         at: { type: string, format: date-time }
         models:
           type: array
@@ -339,7 +227,6 @@ components:
 
     BoardModel:
       type: object
-      x-voice-protocol: 3
       description: |
         A model's shape, and a change of it in progress (the design's "A
         model changing shape"). The brain alone changes a model's shape:
@@ -400,7 +287,6 @@ components:
 
     QueueReading:
       type: object
-      x-voice-protocol: 3
       description: |
         One queue, as its consumer was read after the brain's last tick (its
         keeper reads the queues once it has published the plans, so a board
@@ -457,7 +343,6 @@ components:
 
     BoardSeat:
       type: object
-      x-voice-protocol: 3
       required: [seat, hold, consume, concurrency, in_flight, conversations_held]
       properties:
         seat:

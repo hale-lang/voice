@@ -103,12 +103,14 @@ info:
     **Routing.** For a request, the eligible seats are those that serve the
     model, are up on a connected node, carry the request's data class, and
     spend an account the key permits (narrowed by `voice.account` when the
-    request names one). Accounts with no headroom left are skipped, and
-    seats at their concurrency are skipped; when every one is, the request
-    waits for a slot (see "Rate limits, budgets and quota"). A placement's
-    seat's concurrency is what its runtime is started with (`Seat.concurrency`
-    in the node protocol); any other seat's is what its operator set. Voice picks the account with the
-    most headroom, then the least loaded of its seats.
+    request names one). Accounts with no headroom left are skipped. The
+    request is queued for its eligible seats, and the first with a free
+    slot takes it (`docs/design/queue-routing.md`); when none has one, it
+    waits (see "Rate limits, budgets and quota"). A placement's seat's
+    concurrency is what its runtime is started with (`Seat.concurrency` in
+    the node protocol); any other seat's is what its operator set. Of
+    several accounts, voice queues it under the one with the most headroom,
+    then the queue with the shorter expected wait.
 
     The coordinator reaches nodes over NATS on the private network, and nodes
     report to it on this plane; `protocol.yaml` and the node plane together
@@ -180,13 +182,12 @@ info:
 
     Seat saturation is a routing fact, not a failure. When every seat that
     could serve a request is serving its most at once, the request waits
-    for a slot, in arrival order among the requests that may go to the
-    same seats, and is served by whichever seat frees first; nothing is sent meanwhile, a
-    stream included. It waits until its `voice.deadline`, or for 60 s when
-    it gives none. One whose deadline passes first is `504
-    deadline_exceeded`; one still waiting after 60 s is `429 no_capacity`
-    with `Retry-After`. A busy seat never makes a `502`, and a seat that
-    refused for capacity is not an attempt in `voice.attempts`.
+    in its queue, first in first out, and is served by whichever seat
+    frees first; nothing is sent meanwhile, a stream included. It waits
+    until its `voice.deadline`, or for 60 s when it gives none. One whose
+    deadline passes first is `504 deadline_exceeded`; one still waiting
+    after 60 s is `429 no_capacity` with `Retry-After`. A busy seat never
+    makes a `502`, and is no attempt in `voice.attempts`.
 
     An account that is out of headroom is not the caller's limit. When every
     provider account that could serve a request is exhausted (a provider
@@ -235,8 +236,8 @@ tags:
     description: Admin plane. The history of every configuration change.
   - name: events
     description: Admin plane. What changes as it happens, for the admin UI.
-  - name: routes
-    description: Admin plane. The route table as this api instance holds it.
+  - name: queues
+    description: Admin plane. Queue routing's board, as the brain last wrote it.
   - name: tools
     description: Admin plane. The hosted tools voice runs for the operator's own requests.
   - name: node
@@ -3081,8 +3082,8 @@ paths:
         reread what it shows. The stream follows the store's rows, so it
         tells what any api instance recorded, within about half a second. A
         comment line keeps an idle stream open every 15 seconds. The stream
-        never ends on its own. A `request` event tells a request as it is
-        offered; it runs until its `usage` event. The admin UI follows the
+        never ends on its own. A `request` event tells a request as a seat
+        is granted it; it runs until its `usage` event. The admin UI follows the
         same events on the hub (`GET /admin/v1/hub`) where the hub carries
         them.
       security:
@@ -3116,41 +3117,9 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
-  /admin/v1/routes:
-    get:
-      tags: [routes]
-      operationId: getRoutes
-      summary: The route table, as the brain last wrote it
-      description: |
-        The latest table the brain wrote to Postgres: per model, the seats
-        that can serve it ranked best first with the capacity they had,
-        and the accounts that are exhausted. A snapshot at the moment of
-        the call, not a stream; it is what explains where the next request
-        would go. It is read from the store, so it answers at once.
-      security:
-        - operatorToken: []
-      responses:
-        '200':
-          description: The route table.
-          content:
-            application/json:
-              schema:
-                $ref: './internal.yaml#/components/schemas/RouteTable'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '500':
-          $ref: '#/components/responses/InternalError'
-        '503':
-          description: 'No table yet: no brain has written one. `code` is `route_table_unavailable`.'
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorResponse' }
-
   /admin/v1/queues:
     get:
-      tags: [routes]
+      tags: [queues]
       operationId: getQueues
       summary: The brain's board, as it last wrote it
       description: |
@@ -3916,10 +3885,10 @@ components:
       description: |
         A rate limit or the project's budget refuses the request. `code` is
         `rate_limited` or `budget_exhausted`; `voice.limit` names the limit.
-        Or `no_capacity`: every seat that could serve the request stayed
-        busy, serving its most at once, for the 60 s the request waited for
-        a slot; the message names the model, and `voice.attempts` lists any
-        seat that failed it meanwhile.
+        Or `no_capacity`: no seat that could serve the request took it in
+        the 60 s it waited in its queue, every one busy serving its most at
+        once, or its queue was full; the message names the model, and
+        `voice.attempts` lists any seat that failed it meanwhile.
       headers:
         Retry-After:
           $ref: '#/components/headers/Retry-After'
@@ -3949,7 +3918,8 @@ components:
         when it resets; at least 1). Nothing is recorded in the ledger.
         `metering_unavailable`: the ledger cannot record usage, so nothing is
         served until it can. Seat saturation alone never produces this: the
-        request waits for a slot, and is `429 no_capacity` if none frees.
+        request waits in its queue, and is `429 no_capacity` if no seat
+        takes it.
       headers:
         Retry-After:
           $ref: '#/components/headers/Retry-After'
@@ -3959,7 +3929,7 @@ components:
     DeadlineExceeded:
       description: |
         The request's `voice.deadline` passed before it was served: while it
-        waited for a slot, every seat that could serve it busy.
+        waited in its queue, every seat that could serve it busy.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -4104,7 +4074,10 @@ components:
 
     Attempt:
       type: object
-      description: One try on one seat. A retry elsewhere is evidence, never hidden.
+      description: |
+        One try on one seat: an attempt granted to it, which it served or
+        failed. A seat busy or declined is no attempt. A retry elsewhere is
+        evidence, never hidden.
       required: [seat, account, outcome]
       properties:
         seat:
@@ -5196,16 +5169,16 @@ components:
           type: string
           enum: [served, incomplete, failed, rate_limited, budget_exhausted, no_capacity, deadline_exceeded, cancelled, abandoned]
           description: |
-            Every request admitted and offered to a seat has a record,
+            Every request admitted and queued for a seat has a record,
             however it ended. `failed`: a seat failed it after output, or
-            every seat it was offered failed it (the `502`), its `attempts`
+            every seat granted it failed it (the `502`), its `attempts`
             each seat's error, `served` the last seat tried; `no_capacity`
-            and `deadline_exceeded`: it waited for a slot and none freed in
-            time (`429`, `504`); `cancelled`: its caller went away. Such a
+            and `deadline_exceeded`: it waited in its queue and no seat took
+            it in time (`429`, `504`); `cancelled`: its caller went away. Such a
             record's tokens are voice's estimate (`input_tokens_estimated`,
             and `output_tokens_estimated` once output had come) unless its
             engine reported usage first, and it is charged nothing. A request refused before it was
-            offered (its key, its model, its limits, its body, every provider
+            queued (its key, its model, its limits, its body, every provider
             account it may spend exhausted) has none.
             `abandoned`: the api instance serving it stopped before it
             settled. The brain records it when the instance's heartbeat
@@ -7448,11 +7421,11 @@ components:
 
     SeatPulls:
       description: |
-        How the seat pulls its work, as its node (of protocol 3) last
-        reported it on its heartbeat: its state, why when held or off, the
-        version of the brain's plan it follows (`ConsumePlan.version`, the
-        board's; null on its own eligibility) and its queues in the order it
-        sweeps them. Left out for a node of protocol 2, and until reported.
+        How the seat pulls its work, as its node last reported it on its
+        heartbeat: its state, why when held or off, the version of the
+        brain's plan it follows (`ConsumePlan.version`, the board's; null on
+        its own eligibility) and its queues in the order it sweeps them.
+        Left out until reported.
       allOf:
         - $ref: './protocol.yaml#/components/schemas/SeatPull'
 
@@ -7588,7 +7561,7 @@ components:
         - type: object
           required: [id, at, type, data]
           description: |
-            A request offered to a seat, told once for each attempt; it runs
+            A request granted to a seat, told once for each attempt; it runs
             until its `usage` event (same `data.id`) is told. A live view lights
             it meanwhile.
           properties:
@@ -7617,7 +7590,7 @@ components:
                     the caller named a model, the model it named when it is a
                     name the project gives one. Left out by an api from before
                     it was told, whose `requested_model` is that model.
-                seat: { type: string, description: 'The seat it is offered to, `<node>/<seat>`.' }
+                seat: { type: string, description: 'The seat granted it, `<node>/<seat>`.' }
                 account: { type: string }
                 started_at: { type: string, format: date-time }
                 instance:
@@ -7740,7 +7713,6 @@ components:
             - not_found
             - conflict
             - internal_error
-            - route_table_unavailable
             - board_unavailable
         message: { type: string }
         param: { type: string, description: The request field at fault. }
@@ -7829,7 +7801,6 @@ components:
                 - not_found
                 - conflict
                 - internal_error
-                - route_table_unavailable
                 - board_unavailable
             param:
               type: [string, 'null']

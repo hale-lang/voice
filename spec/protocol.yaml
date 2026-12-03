@@ -1,7 +1,7 @@
 asyncapi: 3.0.0
 info:
   title: voice node protocol
-  version: '2'
+  version: '3'
   description: |
     How a node and the coordinator talk. This is the seam a node
     implementation plugs into: a node that speaks this protocol and the
@@ -16,17 +16,18 @@ info:
       its state by HTTP writes: heartbeats, seat states, quota windows,
       capability and local-control changes, what its store holds,
       draining. It can read its current assignment any time.
-    - **NATS, this document:** everything pushed or streamed. The
-      coordinator publishes assignments, requests to serve and cancels on
-      the node's own subject; the node streams each request's events and
-      result to the reply subject that request named.
+    - **NATS, this document:** everything pushed, pulled or streamed. The
+      coordinator publishes assignments, plans and cancels on the node's
+      own subject, and a ticket for each request into the work stream; the
+      node's seats pull tickets, claim each one's request, and stream its
+      events and result to the reply subject the ticket named.
 
     NATS is on the private network with the nodes and the coordinator's
     processes; only the api is exposed. A node connects to NATS with its own
     credentials, and its permissions confine it to its own subject and the
     reply subjects it is handed.
 
-    Inside `serve`, the request and its events are Open Responses
+    Inside a grant (`Serve`), the request and its events are Open Responses
     (`2026-04-24`), taken by reference from the vendored standard. The
     standard's shapes are OpenAPI 3.1 schemas, which AsyncAPI's schema
     formats cannot hold; where a field carries one, `x-voice-schema` points
@@ -98,21 +99,15 @@ info:
 
     ## Serving
 
-    - The coordinator publishes `serve` on `voice.node.<id>.serve` as a NATS
-      request: the node replies at once with `accepted` or `refused`
-      (unknown, paused or refused seat; seat or node full; engine down). No
-      reply within the timeout, or `refused`, is a seat failure and the
-      coordinator claims another slot, except a refusal whose `refusal` is
-      `capacity`: the seat, or its node, is serving its most at once, and a
-      slot frees when one of those requests ends. That seat has not failed;
-      when every seat that could take the request refuses so, the
-      coordinator waits for a slot and offers the request again. It never
-      sends a seat more requests than its `concurrency`, by its own count;
-      the node's is the truth.
-    - The node then publishes the standard's streaming events, in order, to
-      `<reply_to>.event`, and exactly one `result` to `<reply_to>.result`.
-      It uses the `request_id` as the response's `id`. Events for one
-      request never reorder.
+    A seat pulls its work (`docs/design/queue-routing.md`): the api admits a
+    request and publishes a ticket for it to one work queue on JetStream;
+    a seat with a free slot pulls it and claims the request from the api
+    instance that holds the caller, which grants it once (Pulling, below).
+
+    - The granted seat publishes the standard's streaming events, in
+      order, to `<reply_to>.event`, and exactly one `result` to
+      `<reply_to>.result`. It uses the `request_id` as the response's `id`.
+      Events for one request never reorder.
     - While its engine is at work but sends no event (an engine that holds
       a tool call back until it is whole, sending SSE keep-alive comments
       meanwhile), the node publishes `alive` to `<reply_to>.alive`, at most
@@ -129,10 +124,10 @@ info:
     - A node that loses NATS abandons its in-flight requests; the
       coordinator, seeing no result, treats each as a seat failure: retried
       elsewhere if nothing had reached the caller, failed otherwise.
-    - The coordinator retries a failed request on another seat only when
-      `retryable` is true and no output has reached the caller. A
-      `quota_exhausted` failure also marks the account exhausted until the
-      reset in the result's quota windows.
+    - The coordinator retries a failed request, before output, with a new
+      attempt whose ticket avoids the seats that failed it, only when
+      `retryable` is true. A `quota_exhausted` failure also marks the
+      account exhausted until the reset in the result's quota windows.
 
     ## A model across two nodes
 
@@ -141,9 +136,9 @@ info:
     seat of the same id on the second, its follower, runs the other half of
     the model and serves nothing itself. Each seat's config says its part
     (`ManagedConfig.cluster`), and both nodes fetch and verify the variant's
-    files. The coordinator offers requests only to the leader's seat, and
-    only while both seats are `up`: either one down, stopped, drained or
-    replaced takes the model out of service until both run again.
+    files. Only the leader's seat pulls, and the brain holds it while its
+    follower's is not `up`: either one down, stopped, drained or replaced
+    takes the model out of service until both run again.
 
     A model is placed across a link only once the link was checked. The
     coordinator assigns each of the two nodes a `link_check`
@@ -153,42 +148,33 @@ info:
 
     ## Subjects
 
-    `voice.node.<node>.assign`, `voice.node.<node>.serve`,
+    `voice.node.<node>.assign`, `voice.node.<node>.consume` and
     `voice.node.<node>.cancel` are the node's, and it subscribes to
     `voice.node.<node>.>`. `<reply_to>` is chosen by the api instance that
-    published the `serve` and is unique per request. A node's NATS
-    permissions allow subscribing to its own subject and publishing to reply
+    published the ticket and is unique per attempt. A node's NATS
+    permissions allow subscribing to its own subject, pulling from the work
+    consumers and acknowledging, and publishing claims and to reply
     subjects, nothing else.
 
     Grafted into a DNA habitat, voice's NATS is the habitat's broker, and
     every subject is under the prefix its account is granted: `voice.` is
-    replaced by `heart.<id>.` (`heart.<id>.node.<node>.serve`,
-    `heart.<id>.reply.…`, `heart.<id>.route`), and a request's reply inbox is
+    replaced by `heart.<id>.` (`heart.<id>.node.<node>.consume`,
+    `heart.<id>.reply.…`, `heart.<id>.work.…`), and a request's reply inbox is
     under the inbox prefix handed over, or under the same prefix. A node
     learns its subject at registration (`nats.subject`), so it follows.
 
-    ## Pulling: protocol 3
+    ## Pulling
 
-    Protocol 3 is queue routing (`docs/design/queue-routing.md`): a seat
-    pulls its work from queues on JetStream instead of being offered it by
-    `serve`. Its channels and messages are below, each marked
-    `x-voice-protocol: 3`; everything else here is protocol 2, which
-    protocol 3 keeps. A node of protocol 3 pulls, and registers
-    `protocol: 3`; it still answers `serve`, one count of its slots
-    covering both, so a slot serving a `serve` is not pulled for. From the
-    release that ships it, the coordinator registers nodes of protocol 2
-    and 3 alike (`Registration.protocol`) for exactly that one release,
-    and then refuses protocol 2. It queues a request (publishes a ticket
-    for it) when every seat that could serve it is on a node registered
-    with protocol 3, and offers any other with `serve`, chosen per request
-    with no setting (the design's "Building phase 1", step (d)). A node of
-    protocol 3 reports how each seat pulls on its heartbeat and in its
-    status (`SeatState.pull`), on its heartbeat the conversations each
-    seat holds (`SeatState.conversations`), and on both each seat's
-    measured prefill rate (`SeatState.prefill_rate`), which sets a
-    conversation's window on it.
+    A node pulls (`docs/design/queue-routing.md`), and registers
+    `protocol: 3`, this document's version; the coordinator refuses a node
+    of protocol 2, which waited to be offered `serve` (voice v0.1.45 and
+    before), naming the release it needs. A node reports how each seat
+    pulls on its heartbeat and in its status (`SeatState.pull`), on its
+    heartbeat the conversations each seat holds (`SeatState.conversations`),
+    and on both each seat's measured prefill rate (`SeatState.prefill_rate`),
+    which sets a conversation's window on it.
 
-    - **Tickets.** The api admits a request as it does today and publishes
+    - **Tickets.** The api admits a request and publishes
       a `Ticket` for each attempt into the work stream (`VOICE_WORK`
       under voice's own NATS; `internal.yaml`, `WorkStream`), on one of
       the work subjects:
@@ -221,13 +207,13 @@ info:
       ticket from the queues its plan names and claims its request from the
       api instance that holds the caller: a `Claim`, as a NATS request to
       `<reply_to>.claim`. The api grants each attempt once, whichever copy
-      was claimed: a `Grant` (the `serve` message, body and all) to the
+      was claimed: a `Grant` (the `Serve` message, body and all) to the
       first claim, and a `Decline` to any other. A repeat of the granted
       claim itself (the same seat and the same copy, its answer lost) is
       granted again. The node acks the ticket on either answer, except a
       `Decline` for `ineligible`, which it puts back at once for a seat that
-      may serve it; it runs a grant as it runs an accepted `serve`, its
-      events, `alive` and result as above.
+      may serve it; it runs a grant on a slot of its own, its events,
+      `alive` and result as above (Serving).
     - **Plans.** The brain publishes each node's `ConsumePlan` on
       `voice.node.<node>.consume` when it changes and every 30 s: per seat,
       held with a reason, or the queues to consume, in order. A node with no
@@ -268,17 +254,6 @@ channels:
       node: { $ref: '#/components/parameters/node' }
     messages:
       assign: { $ref: '#/components/messages/assign' }
-  serve:
-    address: voice.node.{node}.serve
-    parameters:
-      node: { $ref: '#/components/parameters/node' }
-    messages:
-      serve: { $ref: '#/components/messages/serve' }
-  serveReply:
-    address: null
-    description: The NATS reply inbox of a `serve` request.
-    messages:
-      serveAck: { $ref: '#/components/messages/serveAck' }
   cancel:
     address: voice.node.{node}.cancel
     parameters:
@@ -306,7 +281,6 @@ channels:
   workModel:
     address: voice.work.m.{model}.{class}.{need}
     description: A partition of a model served under one provider account.
-    x-voice-protocol: 3
     parameters:
       model: { $ref: '#/components/parameters/model' }
       class: { $ref: '#/components/parameters/class' }
@@ -316,7 +290,6 @@ channels:
   workProvider:
     address: voice.work.p.{model}.{provider}.{class}.{need}
     description: A partition of a model served under more than one provider account, under one of them.
-    x-voice-protocol: 3
     parameters:
       model: { $ref: '#/components/parameters/model' }
       provider: { $ref: '#/components/parameters/provider' }
@@ -327,7 +300,6 @@ channels:
   workSeat:
     address: voice.work.s.{node}.{seat}
     description: A seat's own queue, for a conversation's turn the api judged it may serve.
-    x-voice-protocol: 3
     parameters:
       node: { $ref: '#/components/parameters/node' }
       seat: { $ref: '#/components/parameters/seat' }
@@ -335,7 +307,6 @@ channels:
       ticket: { $ref: '#/components/messages/ticket' }
   claim:
     address: '{reply_to}.claim'
-    x-voice-protocol: 3
     parameters:
       reply_to: { $ref: '#/components/parameters/reply_to' }
     messages:
@@ -343,13 +314,11 @@ channels:
   claimReply:
     address: null
     description: The NATS reply inbox of a `claim` request.
-    x-voice-protocol: 3
     messages:
       grant: { $ref: '#/components/messages/grant' }
       decline: { $ref: '#/components/messages/decline' }
   consume:
     address: voice.node.{node}.consume
-    x-voice-protocol: 3
     parameters:
       node: { $ref: '#/components/parameters/node' }
     messages:
@@ -360,14 +329,6 @@ operations:
     action: receive
     channel: { $ref: '#/channels/assign' }
     summary: The node's whole desired state, after any change.
-  receiveServe:
-    action: receive
-    channel: { $ref: '#/channels/serve' }
-    summary: Serve one request on one seat; answer accepted or refused at once.
-    reply:
-      channel: { $ref: '#/channels/serveReply' }
-      address:
-        location: '$message.header#/replyTo'
   receiveCancel:
     action: receive
     channel: { $ref: '#/channels/cancel' }
@@ -414,7 +375,7 @@ components:
     node:
       description: The node's id.
     reply_to:
-      description: The reply subject prefix a `serve` or a ticket named.
+      description: The reply subject prefix a ticket named, its attempt's own.
     seat:
       description: The seat's id on its node.
     model:
@@ -431,12 +392,6 @@ components:
     assign:
       name: assign
       payload: { $ref: '#/components/schemas/Assign' }
-    serve:
-      name: serve
-      payload: { $ref: '#/components/schemas/Serve' }
-    serveAck:
-      name: serve_ack
-      payload: { $ref: '#/components/schemas/ServeAck' }
     cancel:
       name: cancel
       payload: { $ref: '#/components/schemas/Cancel' }
@@ -451,23 +406,18 @@ components:
       payload: { $ref: '#/components/schemas/Result' }
     ticket:
       name: ticket
-      x-voice-protocol: 3
       payload: { $ref: '#/components/schemas/Ticket' }
     claim:
       name: claim
-      x-voice-protocol: 3
       payload: { $ref: '#/components/schemas/Claim' }
     grant:
       name: grant
-      x-voice-protocol: 3
       payload: { $ref: '#/components/schemas/Serve' }
     decline:
       name: decline
-      x-voice-protocol: 3
       payload: { $ref: '#/components/schemas/Decline' }
     consumePlan:
       name: consume_plan
-      x-voice-protocol: 3
       payload: { $ref: '#/components/schemas/ConsumePlan' }
 
   schemas:
@@ -740,10 +690,10 @@ components:
         config, not declared: an `openai-compatible` seat does; a `managed`
         seat under llama-server does, and one under vLLM when its variant
         names a `tool_call_parser`, which the node starts vLLM with; a
-        `static` seat only with its `tool_call` drill; any other never. A `serve` whose
-        request lists `tools` for a seat that does not carry them is
-        `refused` before any event, a seat failure, so the coordinator
-        offers the request to the next seat.
+        `static` seat only with its `tool_call` drill; any other never. A
+        request that lists `tools` is queued on the `tools` queues, which
+        only a seat that carries them consumes, and its claim is granted
+        only to such a seat.
       required: [id, kind, config_schema]
       properties:
         id:
@@ -881,7 +831,8 @@ components:
           description: |
             A drill: every request fails this long after it is accepted,
             before any output, as a retryable `engine_failed`, so the
-            coordinator offers it to the next seat. 0 never fails.
+            coordinator queues its next attempt for another seat. 0 never
+            fails.
         tool_call:
           type: object
           description: |
@@ -910,7 +861,7 @@ components:
         comment) is the engine at work: the node publishes `alive` for it. A refused or unreachable
         upstream, an error status, a stream that ends or stays silent for 120 s before its end, or a stream with no output fails the seat
         before any event is published, so the
-        coordinator offers the request to the next seat. A finish reason of
+        coordinator queues the request's next attempt for another seat. A finish reason of
         `length` ends the run `incomplete`. The request's `tools`, `tool_choice` and
         `parallel_tool_calls` are sent as the chat-completions wire names them
         (each tool's JSON Schema byte for byte), `function_call` input items as
@@ -1149,7 +1100,6 @@ components:
           $ref: '#/components/schemas/SeatPull'
         conversations:
           type: array
-          x-voice-protocol: 3
           maxItems: 128
           items: { type: string, pattern: '^[0-9a-f]{32}$' }
           description: |
@@ -1159,12 +1109,10 @@ components:
             its slots, TensorFold 80, vLLM 32 as a floor, a hosted seat
             none). The api corrects where it records each conversation by it
             (`seat_conversation`, store.md): this seat's rows older than the
-            heartbeat, but for those listed, go. Left out by a node of
-            protocol 2.
+            heartbeat, but for those listed, go.
         prefill_rate:
           type: integer
           minimum: 1
-          x-voice-protocol: 3
           description: |
             How fast the seat's engine reads a prompt: input not cached read
             a second, as its node measures it from the requests the seat
@@ -1174,14 +1122,13 @@ components:
             the recent ones. The api sets a conversation's window on this
             seat from it: half the estimated miss, `size / prefill_rate`, at
             most 10 s and half the time left. Left out until the node has
-            measured one, and by a node of protocol 2.
+            measured one.
 
     SeatPull:
       type: object
-      x-voice-protocol: 3
       description: |
-        How a seat pulls, from a node of protocol 3: on its heartbeat, its
-        seats' report and its status; left out by a node of protocol 2.
+        How a seat pulls: on its node's heartbeat, its seats' report and its
+        status.
       required: [state, reason, plan_version, queues]
       properties:
         state:
@@ -1221,6 +1168,10 @@ components:
 
     Serve:
       type: object
+      description: |
+        A grant: the api's answer to the claim it grants (`Claim`), the
+        request whole, for the claiming seat to serve. `type` tells it from
+        a `Decline`.
       required: [type, request_id, seat, model, body, reply_to]
       properties:
         type: { type: string, const: serve }
@@ -1281,7 +1232,7 @@ components:
         request_id: { $ref: '#/components/schemas/RequestId' }
         event:
           description: |
-            Any standard streaming event; for a `serve` with `endpoint:
+            Any standard streaming event; for a grant with `endpoint:
             decision`, the one `decision.answer` event (`DecisionAnswer`).
           type: object
           required: [type]
@@ -1302,7 +1253,7 @@ components:
     DecisionAnswer:
       type: object
       description: |
-        A decision model's answer (`serve` with `endpoint: decision`), the
+        A decision model's answer (a grant with `endpoint: decision`), the
         only event of its run: the upstream's systemone answer, whole. Its
         `model` is the result's `served.model`; the coordinator reads
         `answer.usage.input_tokens` for the request's input tokens (a decision
@@ -1361,10 +1312,10 @@ components:
           properties:
             first_output_ms:
               type: integer
-              description: From `serve` received to the first output event.
+              description: From the grant received to the first output event.
             engine_ms:
               type: integer
-              description: From `serve` received to the result.
+              description: From the grant received to the result.
         quota:
           type: array
           description: The account's provider windows as of this request, when the engine reports them.
@@ -1409,7 +1360,7 @@ components:
           enum: [caller_gone, deadline, node_revoked, abandoned]
           description: |
             `abandoned`: the coordinator stopped waiting for this seat (no
-            ack in time, no result within its wait) and may offer the request
+            result within its wait) and may grant the request's next attempt
             elsewhere.
 
     Assign:
@@ -1419,35 +1370,10 @@ components:
         type: { type: string, const: assign }
         assignment: { $ref: '#/components/schemas/Assignment' }
 
-    ServeAck:
-      type: object
-      description: The node's immediate answer to a `serve`.
-      required: [request_id, outcome]
-      properties:
-        request_id: { $ref: '#/components/schemas/RequestId' }
-        outcome:
-          type: string
-          enum: [accepted, refused]
-        reason:
-          type: [string, 'null']
-          description: Why, for `refused`.
-        refusal:
-          type: [string, 'null']
-          enum: [capacity, unavailable, null]
-          description: |
-            For `refused`, what kind of refusal: `capacity` when the seat
-            is serving its `concurrency`, or the node has no free slot, so
-            a slot frees when a request it serves ends; `unavailable` for
-            any other (no such seat, a seat not `up`, one that cannot carry
-            the request). Null for
-            `accepted`, and left out by a node that does not say: read as
-            `unavailable`.
-
-    # ---- protocol 3: pulling ----------------------------------------------
+    # ---- pulling ----------------------------------------------------------
 
     Ticket:
       type: object
-      x-voice-protocol: 3
       description: |
         A request waiting for a seat, as the api publishes it into the work
         stream: what eligibility needs and where to claim it, never its
@@ -1467,8 +1393,8 @@ components:
           type: string
           description: |
             The attempt's subject prefix, as `Serve.reply_to`: the claim goes
-            to `<reply_to>.claim`, and the events and the result as for
-            `serve`.
+            to `<reply_to>.claim`, and the granted seat's events and result
+            as `Serve.reply_to` says.
         instance:
           type: string
           description: The api instance that holds the caller.
@@ -1535,7 +1461,6 @@ components:
 
     Claim:
       type: object
-      x-voice-protocol: 3
       description: |
         A seat's claim on a ticket's request, a NATS request to
         `<reply_to>.claim` from the slot that pulled it, answered within
@@ -1557,10 +1482,9 @@ components:
 
     Decline:
       type: object
-      x-voice-protocol: 3
       description: |
         The api's answer to a claim it does not grant. A grant is the
-        `serve` message (`Serve`); `type` tells the two apart.
+        `Serve` message; `type` tells the two apart.
       required: [type, reason]
       properties:
         type: { type: string, const: decline }
@@ -1582,7 +1506,6 @@ components:
 
     ConsumePlan:
       type: object
-      x-voice-protocol: 3
       description: |
         Which queues each of the node's seats consumes, from the brain, on
         `<root>.node.<node>.consume`: published when it changes and every
@@ -1607,7 +1530,6 @@ components:
 
     SeatPlan:
       type: object
-      x-voice-protocol: 3
       description: One seat's plan, held with its reason, or the queues it consumes in order.
       required: [seat, hold, consume]
       properties:
@@ -1638,11 +1560,11 @@ components:
       properties:
         protocol:
           type: integer
-          enum: [2, 3]
+          enum: [3]
           description: |
-            This document's version the node speaks: 3, a node that pulls
-            and still answers `serve`; 2, one from before. The coordinator
-            registers both for one release, then refuses 2.
+            This document's version the node speaks: 3, a node that pulls.
+            A node of protocol 2 (voice v0.1.45 and before) is refused
+            (`400`), naming the release it needs.
         version:
           type: string
           description: The node software's version.
@@ -1656,7 +1578,7 @@ components:
       properties:
         protocol:
           type: integer
-          enum: [2, 3]
+          enum: [3]
           description: The protocol the node registered under, its own.
         heartbeat_interval_ms: { type: integer, minimum: 1000 }
         nats:

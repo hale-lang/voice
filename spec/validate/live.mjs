@@ -46,7 +46,7 @@ sample.key = key.id;
 // a second model is left for the create
 const hardware = { os: 'linux', arch: 'arm64', memory_bytes: 137438953472, model_memory_bytes: 120000000000, accelerators: [{ kind: 'cuda', name: 'NVIDIA GB10', memory_bytes: 137438953472, unified: true }], disk_free_bytes: 3500000000000 };
 {
-  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 2, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware }, local: { paused: false, paused_seats: [], reason: null } }) });
+  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware }, local: { paused: false, paused_seats: [], reason: null } }) });
   if (r.status !== 200) { console.log('FAIL setup register', r.status, (await r.text()).slice(0, 200)); process.exit(1); }
 }
 await setup('/admin/v1/recipes', recipe('live-placed'));
@@ -100,7 +100,7 @@ let nodeAuth = { authorization: `Bearer ${nodeToken}` };
 const capabilities = { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object', required: ['text'] } }] };
 const local = { paused: false, paused_seats: [], reason: null };
 const nodeBodies = {
-  registerNode: { protocol: 2, version: 'live', capabilities, local },
+  registerNode: { protocol: 3, version: 'live', capabilities, local },
   nodeHeartbeat: { in_flight: 0, seats: [{ id: 'static', status: 'up', in_flight: 0 }] },
   reportSeatStates: { assignment_version: 1, seats: [{ id: 'static', status: 'up', in_flight: 0 }] },
   reportCapabilities: capabilities,
@@ -119,9 +119,7 @@ const nodeBodies = {
 const refusals = {
   createResponse: { json: [503, 'no_eligible_seat'], stream: [503, 'no_eligible_seat'] },
   createChatCompletion: { json: [503, 'no_eligible_seat'], stream: [503, 'no_eligible_seat'] },
-  // no brain works here, so no route table reaches the api
-  getRoutes: { json: [503, 'route_table_unavailable'] },
-  // nor any board
+  // no brain works here, so no board reaches the api
   getQueues: { json: [503, 'board_unavailable'] },
   // nothing here can serve a request, so the ledger holds no record to read
   getUsage: { json: [404, 'not_found', 'NotFound'] },

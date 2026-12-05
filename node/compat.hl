@@ -1161,14 +1161,29 @@ locus Upstream {
     }
 
     /// The engine ended its answer at once with nothing in it: the stream
-    /// ended cleanly, the model said it was done, and no text, thinking or
-    /// call came, so nothing of it has reached the caller. A TensorFold seat
-    /// answered so (two tokens, `finish_reason` `stop`) to a coding agent's
-    /// prompt resumed from its cache, and, its sampling keyed to the prompt,
-    /// answered the same to every retry of it (hale-lang/voice#269).
+    /// ended cleanly, the model stopped of its own accord (`stop`), and no
+    /// text, thinking or call came, so nothing of it has reached the
+    /// caller. A TensorFold seat answered so (two tokens, `stop`) to a
+    /// coding agent's prompt, and, its sampling keyed to the prompt,
+    /// answered the same to every retry of it (hale-lang/voice#269). Any
+    /// other finish is the upstream's word and is not asked again: `length`
+    /// is the caller's cap, `content_filter` a provider withholding the
+    /// output.
     fn answered_nothing() -> Bool {
         return self.done && len(self.failure) == 0 && !self.began
-            && len(self.finish_reason) > 0 && self.finish_reason != "length";
+            && self.finish_reason == "stop";
+    }
+
+    /// What this stream cost at the seat's prices, as its upstream's usage
+    /// reported it: an answer with nothing in it is paid for too, so a run
+    /// asked again counts both (0 when the upstream reported none).
+    fn spent() -> Int {
+        if self.input < 0 && self.output < 0 { return 0; }
+        return compat_cost(
+            self.cfg,
+            if self.input > 0 { self.input } else { 0 },
+            if self.output > 0 { self.output } else { 0 },
+        );
     }
 
     /// End the run: close the connection and say how it went, with the
@@ -1341,7 +1356,10 @@ fn run_compat(id: String, model: String, body: String, c: CompatConfig) -> Stati
     if !up.answered_nothing() { return run; }
     let again = compat_again(compat_request(body, c), c);
     if len(again) == 0 { return run; }
-    return drain(upstream_sending(id, model, body, again, c));
+    let mut second = drain(upstream_sending(id, model, body, again, c));
+    // the empty answer was paid for as well
+    if second.outcome != "failed" { second.cost_micros = second.cost_micros + up.spent(); }
+    return second;
 }
 
 // ---- decision models ------------------------------------------------

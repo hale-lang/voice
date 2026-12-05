@@ -59,7 +59,8 @@ const HELLO: String = "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"
 
 /// The stub: /v1 answers nothing to a request that names no seed, as the
 /// prompt's own seed drew, and answers one that does; /v2 answers nothing
-/// whatever it is sent; /v3 answers nothing, cut short by its token limit.
+/// whatever it is sent; /v3 answers nothing, cut short by its token limit;
+/// /v4 answers nothing, its output withheld by a filter.
 fn stub_conn(s: std::io::tcp::Stream) {
     let req = read_request(s);
     let he = std::str::index_of(req, "\r\n\r\n");
@@ -68,8 +69,10 @@ fn stub_conn(s: std::io::tcp::Stream) {
         "v1"
     } else if std::str::starts_with(req, "POST /v2/") {
         "v2"
-    } else {
+    } else if std::str::starts_with(req, "POST /v3/") {
         "v3"
+    } else {
+        "v4"
     };
     let kept = std::io::fs::read_file(sent_file()) or "";
     std::io::fs::write_file(sent_file(), kept + path + " " + body + "\n") or discard;
@@ -78,6 +81,8 @@ fn stub_conn(s: std::io::tcp::Stream) {
         stream(OPENED + HELLO, "stop", 1, std::str::contains(body, "\"cache_salt\":"))
     } else if path == "v3" {
         stream(OPENED, "length", 2, false)
+    } else if path == "v4" {
+        stream(OPENED, "content_filter", 0, false)
     } else {
         stream(OPENED, "stop", 2, false)
     };
@@ -218,6 +223,33 @@ main locus App {
         );
         std::test::assert_eq_str(cut.outcome, "failed", "nothing within the limit fails the seat");
         std::test::assert_eq_int(lines(sent()), 1, "asked once");
+
+        // an answer a provider's filter withheld is its word, not a bad
+        // draw: not asked again
+        let filtered = node::run_compat(
+            "resp_e6",
+            "voice-1",
+            ask,
+            node::compat_config("{\"base_url\": \"" + self.base + "/v4\", \"model\": \"stub-7b\"}"),
+        );
+        std::test::assert_eq_str(filtered.outcome, "failed", "a filtered answer fails the seat");
+        std::test::assert_eq_int(lines(sent()), 1, "asked once, never again");
+
+        // a priced seat is paid for both: the empty answer and the one
+        // that served
+        let priced = node::compat_config(
+            "{\"base_url\": \"" + self.base
+                + "/v1\", \"model\": \"stub-7b\", \"input_per_mtok_micros\": 500000, \"output_per_mtok_micros\": 1500000}",
+        );
+        let paid = node::run_compat("resp_e7", "voice-1", ask, priced);
+        std::test::assert_eq_str(paid.outcome, "served", "served: " + paid.failure);
+        std::test::assert_eq_int(
+            paid.cost_micros,
+            node::compat_cost(priced, 10064, 2) + node::compat_cost(priced, 10064, 1),
+            "its cost the empty call's and the answer's",
+        );
+        std::test::assert_eq_int(paid.output_tokens, 1, "its tokens the answer's");
+        sent();
 
         std::io::fs::unlink(sent_file()) or discard;
     }

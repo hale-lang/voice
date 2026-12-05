@@ -1160,6 +1160,17 @@ locus Upstream {
         return output * thought / all;
     }
 
+    /// The engine ended its answer at once with nothing in it: the stream
+    /// ended cleanly, the model said it was done, and no text, thinking or
+    /// call came, so nothing of it has reached the caller. A TensorFold seat
+    /// answered so (two tokens, `finish_reason` `stop`) to a coding agent's
+    /// prompt resumed from its cache, and, its sampling keyed to the prompt,
+    /// answered the same to every retry of it (hale-lang/voice#269).
+    fn answered_nothing() -> Bool {
+        return self.done && len(self.failure) == 0 && !self.began
+            && len(self.finish_reason) > 0 && self.finish_reason != "length";
+    }
+
     /// End the run: close the connection and say how it went, with the
     /// events that close the stream as the script.
     fn finish() -> StaticRun {
@@ -1272,6 +1283,39 @@ fn compat_play(
 
 /// The upstream's events off the wire for `body`, http or https alike.
 fn upstream_over_wire(id: String, model: String, body: String, c: CompatConfig) -> Upstream {
+    return upstream_sending(id, model, body, compat_request(body, c), c);
+}
+
+/// The chat request `request` (`compat_request`'s) asked once more after an
+/// answer with nothing in it (`Upstream.answered_nothing`): with a seed of
+/// its own, since an engine that keys its sampling to the prompt draws the
+/// same answer to the same request (TensorFold does, unless a request names
+/// a seed), and, on a seat whose server is voice's own, with a `cache_salt`
+/// drawn for it, so the engine reads the prompt afresh rather than resuming
+/// it from a state its cache kept (TensorFold's and vLLM's field;
+/// llama-server takes no notice of it). A hosted upstream is sent the seed
+/// alone, the field every openai-compatible server reads. "" when the
+/// kernel gives no random bytes.
+@unbounded
+fn compat_again(request: String, c: CompatConfig) -> String {
+    let b = std::os::getrandom(12) or { return ""; };
+    let h = std::hex::encode(b);
+    // 31 bits: a seed every engine reads as an integer
+    let mut out = request[0..(len(request) - 1)] + ",\"seed\":"
+        + to_string(hex_value(h[0..8]) % 2147483648);
+    if c.managed { out = out + ",\"cache_salt\":" + q("voice-again-" + h[8..24]); }
+    return out + "}";
+}
+
+/// The upstream's events off the wire for the chat request `request`, made
+/// from `body`.
+fn upstream_sending(
+    id: String,
+    model: String,
+    body: String,
+    request: String,
+    c: CompatConfig
+) -> Upstream {
     let up = Upstream {
         cfg: c,
         id: id,
@@ -1282,16 +1326,22 @@ fn upstream_over_wire(id: String, model: String, body: String, c: CompatConfig) 
             url: c.base_url,
             vault: c.key_vault,
             key: c.engine_key,
-            request: compat_request(body, c),
+            request: request,
         },
     };
     up.wire.open();
     return up;
 }
 
-/// Answer one request on the upstream, collecting the events.
+/// Answer one request on the upstream, collecting the events: asked once
+/// more, as `compat_again` asks it, when it answers nothing.
 fn run_compat(id: String, model: String, body: String, c: CompatConfig) -> StaticRun {
-    return drain(upstream_over_wire(id, model, body, c));
+    let up = upstream_over_wire(id, model, body, c);
+    let run = drain(up);
+    if !up.answered_nothing() { return run; }
+    let again = compat_again(compat_request(body, c), c);
+    if len(again) == 0 { return run; }
+    return drain(upstream_sending(id, model, body, again, c));
 }
 
 // ---- decision models ------------------------------------------------

@@ -1,0 +1,232 @@
+// An engine that answers nothing (hale-lang/voice#269): the stream ends
+// cleanly, the model done, with no text, thinking or call, as a TensorFold
+// seat answered a coding agent's prompt resumed from its cache, two tokens
+// and `stop`. The seat asks once more, with a seed of its own, and the
+// prompt read afresh (`cache_salt`) on a seat whose server is voice's own;
+// an engine that answers nothing again fails the seat, and an answer cut
+// short by its token limit is not asked again. A stub upstream in this same
+// program; each request it is sent is kept in a file, one a line.
+import ".." as node;
+
+fn hex(n: Int) -> String {
+    if n < 16 { return std::str::substring("0123456789abcdef", n, n + 1); }
+    return hex(n / 16) + std::str::substring("0123456789abcdef", n % 16, n % 16 + 1);
+}
+
+fn chunk(s: String) -> String {
+    return hex(len(s)) + "\r\n" + s + "\r\n";
+}
+
+fn sent_file() -> String {
+    return "/tmp/voice-empty-answer-" + to_string(std::process::pid()) + ".sent";
+}
+
+/// The request off the connection, whole: the client may send its head and
+/// its body in separate writes.
+fn read_request(s: std::io::tcp::Stream) -> String {
+    let mut req = s.recv(65536) or "";
+    let he = std::str::index_of(req, "\r\n\r\n");
+    if he < 0 { return req; }
+    let lowered = std::str::lower(req[0..he]);
+    let at = std::str::index_of(lowered, "content-length:");
+    if at < 0 { return req; }
+    let rest = lowered[(at + 15)..len(lowered)];
+    let end = std::str::index_of(rest, "\r\n");
+    let want = std::str::parse_int(std::str::trim(if end < 0 { rest } else { rest[0..end] })) or 0;
+    while len(req) < he + 4 + want {
+        let more = s.recv(65536) or "";
+        if len(more) == 0 { break; }
+        req = req + more;
+    }
+    return req;
+}
+
+/// A stream of `deltas`, then the model's finish and its usage: a prompt
+/// of 10064 tokens, 8192 of them resumed from the cache unless `cold`.
+fn stream(deltas: String, finish: String, output: Int, cold: Bool) -> String {
+    return deltas
+        + "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+        + finish + "\"}]}\n\n"
+        + "data: {\"model\":\"stub-7b\",\"choices\":[],\"usage\":{\"prompt_tokens\":10064,\"completion_tokens\":"
+        + to_string(output) + ",\"prompt_tokens_details\":{\"cached_tokens\":"
+        + (if cold { "0" } else { "8192" }) + "}}}\n\n"
+        + "data: [DONE]\n\n";
+}
+
+const OPENED: String = "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+
+const HELLO: String = "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n";
+
+/// The stub: /v1 answers nothing to a request that names no seed, as the
+/// prompt's own seed drew, and answers one that does; /v2 answers nothing
+/// whatever it is sent; /v3 answers nothing, cut short by its token limit.
+fn stub_conn(s: std::io::tcp::Stream) {
+    let req = read_request(s);
+    let he = std::str::index_of(req, "\r\n\r\n");
+    let body = if he < 0 { "" } else { req[(he + 4)..len(req)] };
+    let path = if std::str::starts_with(req, "POST /v1/") {
+        "v1"
+    } else if std::str::starts_with(req, "POST /v2/") {
+        "v2"
+    } else {
+        "v3"
+    };
+    let kept = std::io::fs::read_file(sent_file()) or "";
+    std::io::fs::write_file(sent_file(), kept + path + " " + body + "\n") or discard;
+    let seeded = std::str::contains(body, "\"seed\":");
+    let sse = if path == "v1" && seeded {
+        stream(OPENED + HELLO, "stop", 1, std::str::contains(body, "\"cache_salt\":"))
+    } else if path == "v3" {
+        stream(OPENED, "length", 2, false)
+    } else {
+        stream(OPENED, "stop", 2, false)
+    };
+    s.send(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            + chunk(sse) + "0\r\n\r\n",
+    ) or discard;
+}
+
+/// The requests sent since the file was last cleared, one a line.
+fn sent() -> String {
+    let s = std::io::fs::read_file(sent_file()) or "";
+    std::io::fs::write_file(sent_file(), "") or discard;
+    return s;
+}
+
+fn lines(s: String) -> Int {
+    let mut n = 0;
+    let mut at = std::str::index_of(s, "\n");
+    while at >= 0 {
+        n = n + 1;
+        at = std::str::index_of_from(s, "\n", at + 1);
+    }
+    return n;
+}
+
+/// Takes the stub's connections, one at a time, on a listener the test
+/// bound.
+locus Stub {
+    params { fd: Int = -1; }
+    run() {
+        while true {
+            let conn = std::io::tcp::accept_one(self.fd) or - 1;
+            if conn < 0 { return; }
+            stub_conn(std::io::tcp::Stream { conn_fd: conn, owns_fd: false });
+            std::io::tcp::close_fd(conn);
+        }
+    }
+}
+
+fn free_port() -> Int {
+    let mut port = 21000 + std::process::pid() % 9000;
+    while port < 30000 {
+        let fd = std::io::tcp::__listen_socket("127.0.0.1", port);
+        if fd >= 0 {
+            std::io::tcp::__close_fd(fd);
+            return port;
+        }
+        port = port + 1;
+    }
+    return -1;
+}
+
+main locus App {
+    params {
+        srv: Stub = Stub { };
+        base: String = "";
+    }
+    placement { srv: cooperative(pool = io); }
+    run() {
+        std::time::sleep(200ms);
+        let ask = "{\"model\": \"voice-1\", \"input\": [{\"role\": \"user\", \"content\": \"fix it\"}, {\"type\": \"function_call\", \"call_id\": \"c1\", \"name\": \"shell\", \"arguments\": \"{}\"}, {\"type\": \"function_call_output\", \"call_id\": \"c1\", \"output\": \"ok\"}], \"tools\": [{\"type\": \"function\", \"name\": \"shell\", \"parameters\": {\"type\": \"object\"}}]}";
+        std::io::fs::write_file(sent_file(), "") or discard;
+
+        // a hosted seat: asked once more with a seed, the field every
+        // openai-compatible server reads, and no other
+        let hosted = node::compat_config(
+            "{\"base_url\": \"" + self.base + "/v1\", \"model\": \"stub-7b\"}",
+        );
+        let run = node::run_compat("resp_e1", "voice-1", ask, hosted);
+        std::test::assert_eq_str(
+            run.outcome,
+            "served",
+            "answered when asked again: " + run.failure,
+        );
+        std::test::assert(std::str::contains(run.script, "\"delta\":\"Hello\""), "with the answer");
+        let first = sent();
+        std::test::assert_eq_int(lines(first), 2, "two requests: the first and one more");
+        let at = std::str::index_of(first, "\n");
+        let once = first[0..at];
+        let again = first[(at + 1)..len(first)];
+        std::test::assert(!std::str::contains(once, "\"seed\""), "the first names no seed");
+        std::test::assert(std::str::contains(again, "\"seed\":"), "the second names one");
+        std::test::assert(
+            !std::str::contains(again, "cache_salt"),
+            "and no cache_salt, to a hosted seat",
+        );
+        std::test::assert(
+            std::str::contains(again, "\"role\":\"tool\"")
+                && std::str::contains(again, "\"tools\":"),
+            "the same conversation, its tools with it: " + again,
+        );
+
+        // a seat whose server is voice's own: the prompt read afresh too
+        let own = node::managed_compat(self.base + "/v1", "stub-7b", "engine-key");
+        let fresh = node::run_compat("resp_e2", "voice-1", ask, own);
+        std::test::assert_eq_str(
+            fresh.outcome,
+            "served",
+            "a managed seat answered: " + fresh.failure,
+        );
+        std::test::assert_eq_int(
+            fresh.cached_tokens,
+            0,
+            "its prompt read afresh, none of it cached",
+        );
+        let managed = sent();
+        std::test::assert_eq_int(lines(managed), 2, "asked once more");
+        std::test::assert(
+            std::str::contains(managed, "\"cache_salt\":\"voice-again-"),
+            "with a cache_salt of its own: " + managed,
+        );
+        // each draw its own: another request, another seed and salt
+        let third = node::run_compat("resp_e3", "voice-1", ask, own);
+        std::test::assert_eq_str(third.outcome, "served", "served again");
+        let other = sent();
+        std::test::assert(other != managed, "another retry draws another seed and salt");
+
+        // an engine that answers nothing again fails the seat, asked once
+        // more only
+        let twice = node::run_compat(
+            "resp_e4",
+            "voice-1",
+            ask,
+            node::compat_config("{\"base_url\": \"" + self.base + "/v2\", \"model\": \"stub-7b\"}"),
+        );
+        std::test::assert_eq_str(twice.outcome, "failed", "nothing twice fails the seat");
+        std::test::assert_eq_str(twice.failure, "the upstream sent no output", "and says why");
+        std::test::assert_eq_int(lines(sent()), 2, "after one more request, not more");
+
+        // an answer cut short by its token limit is the caller's limit, not
+        // a bad draw: not asked again
+        let cut = node::run_compat(
+            "resp_e5",
+            "voice-1",
+            ask,
+            node::compat_config("{\"base_url\": \"" + self.base + "/v3\", \"model\": \"stub-7b\"}"),
+        );
+        std::test::assert_eq_str(cut.outcome, "failed", "nothing within the limit fails the seat");
+        std::test::assert_eq_int(lines(sent()), 1, "asked once");
+
+        std::io::fs::unlink(sent_file()) or discard;
+    }
+}
+
+fn main() {
+    let port = free_port();
+    std::test::assert(port > 0, "a free loopback port");
+    let fd = std::io::tcp::listen_socket("127.0.0.1", port) or - 1;
+    std::test::assert(fd >= 0, "the stub listens");
+    App { srv: Stub { fd: fd }, base: "http://127.0.0.1:" + to_string(port) };
+}

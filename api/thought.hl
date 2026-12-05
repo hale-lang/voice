@@ -170,144 +170,128 @@ fn open_thought(k: ThoughtKeys, carrier: String) -> String fallible(ThoughtError
     return std::str::from_bytes(thought_stream(k, nonce, sealed));
 }
 
-/// Whether the quote at `i` opens or closes a JSON string: an even number
-/// of backslashes before it.
+/// A reasoning item as the caller is sent it: a carrier a node wrote in the
+/// open sealed, or, with no keys to seal it, left out (`null`), never sent
+/// open. Any other item, or a carrier that is not a node's, as it is.
+fn sealed_item(item: String, k: ThoughtKeys) -> String {
+    if std::json::find_string_field(item, "type") != "reasoning" { return item; }
+    let c = std::json::string_field(item, "encrypted_content");
+    if c.kind != "string" || !std::str::starts_with(c.text, THOUGHT_OPEN) { return item; }
+    let sealed = if k.on {
+        seal_thought(k, c.text[len(THOUGHT_OPEN)..len(c.text)]) or ""
+    } else {
+        ""
+    };
+    return with_member(
+        item,
+        "encrypted_content",
+        if len(sealed) > 0 { jq(sealed) } else { "null" },
+    );
+}
+
+/// A list of output items, each as `sealed_item` makes it.
 @unbounded
-fn real_quote(v: std::str::ByteView, i: Int) -> Bool {
+fn sealed_items(list: String, k: ThoughtKeys) -> String {
+    let out = std::bytes::BytesBuilder { initial_cap: len(list) + 64 };
+    out.append_str("[");
     let mut n = 0;
-    let mut j = i - 1;
-    while j >= 0 && std::str::byte_at(v, j) == 92 {
+    let mut it = std::json::array_first(std::str::trim(list));
+    while !it.done {
+        if n > 0 { out.append_str(","); }
+        out.append_str(sealed_item(std::str::trim(it.element), k));
         n = n + 1;
-        j = j - 1;
+        it = std::json::array_next(it);
     }
-    return n % 2 == 0;
-}
-
-/// Where the JSON string whose opening quote is at `open` closes: the index
-/// of its closing quote, or -1.
-@unbounded
-fn string_close(v: std::str::ByteView, open: Int) -> Int {
-    let mut i = open + 1;
-    while i < v.n {
-        let c = std::str::byte_at(v, i);
-        if c == 92 {
-            i = i + 2;
-        } else if c == 34 {
-            return i;
-        } else {
-            i = i + 1;
-        }
-    }
-    return -1;
-}
-
-/// Where the value of the `encrypted_content` member whose key's opening
-/// quote is at `at` opens: the index of its opening quote, or -1 when the
-/// value is not a string.
-@unbounded
-fn value_open(v: std::str::ByteView, at: Int) -> Int {
-    let mut i = at + len("\"encrypted_content\"");
-    while i < v.n && (std::str::byte_at(v, i) == 32 || std::str::byte_at(v, i) == 9
-            || std::str::byte_at(v, i) == 10 || std::str::byte_at(v, i) == 13)
-    {
-        i = i + 1;
-    }
-    if i >= v.n || std::str::byte_at(v, i) != 58 { return -1; }
-    i = i + 1;
-    while i < v.n && (std::str::byte_at(v, i) == 32 || std::str::byte_at(v, i) == 9
-            || std::str::byte_at(v, i) == 10 || std::str::byte_at(v, i) == 13)
-    {
-        i = i + 1;
-    }
-    if i >= v.n || std::str::byte_at(v, i) != 34 { return -1; }
-    return i;
-}
-
-/// What a JSON string written from `open` to `close` holds.
-fn string_text(text: String, open: Int, close: Int) -> String {
-    return std::json::string_field("{\"v\":" + text[open..(close + 1)] + "}", "v").text;
-}
-
-/// `text` (an event, or a response) with each carrier a node wrote in the
-/// open sealed for the caller; a carrier that cannot be sealed (no
-/// randomness) is left empty rather than sent open.
-@unbounded
-fn sealed_thoughts(text: String, k: ThoughtKeys) -> String {
-    if !k.on || !std::str::contains(text, THOUGHT_OPEN) { return text; }
-    let v = std::str::bytes_view(text);
-    let out = std::bytes::BytesBuilder { initial_cap: len(text) + 64 };
-    let mut from = 0;
-    let mut at = std::str::index_of_from(text, "\"encrypted_content\"", 0);
-    while at >= 0 {
-        let open = if real_quote(v, at) { value_open(v, at) } else { -1 };
-        let close = if open >= 0 { string_close(v, open) } else { -1 };
-        if close > open && open >= 0 {
-            let carried = string_text(text, open, close);
-            if std::str::starts_with(carried, THOUGHT_OPEN) {
-                let sealed = seal_thought(k, carried[len(THOUGHT_OPEN)..len(carried)]) or "";
-                out.append_str(text[from..open]);
-                out.append_str(jq(sealed));
-                from = close + 1;
-            }
-        }
-        at = std::str::index_of_from(
-            text,
-            "\"encrypted_content\"",
-            if close > at { close + 1 } else { at + 1 },
-        );
-    }
-    out.append_str(text[from..len(text)]);
-    let b = out.finish() or std::bytes::from_string(text);
+    out.append_str("]");
+    let b = out.finish() or std::bytes::from_string(list);
     return std::str::from_bytes(b);
 }
 
-/// A Responses body with each sealed carrier opened for its node, written
-/// as the node reads it. A carrier of voice's that does not open, or one
-/// written in the open (only voice writes those, and it seals them), is
-/// refused: the model is never given thinking the caller made or changed.
-/// Another provider's `encrypted_content` is left as it is.
+/// A response object with its `output` items as `sealed_item` makes them.
+fn sealed_output(response: String, k: ThoughtKeys) -> String {
+    if kind_of(response, "output") != "array" { return response; }
+    return with_member(
+        response,
+        "output",
+        sealed_items(std::json::find_field_raw(response, "output"), k),
+    );
+}
+
+/// An event a node sent, or a whole response, as the caller is sent it:
+/// the reasoning items in it, an event's `item` or a response's `output`,
+/// as `sealed_item` makes them, and nothing else touched (a caller's own
+/// `metadata` is echoed as it was).
+fn sealed_thoughts(text: String, k: ThoughtKeys) -> String {
+    if !std::str::contains(text, THOUGHT_OPEN) || !std::json::valid_object(text) { return text; }
+    let mut out = text;
+    if kind_of(out, "item") == "object" {
+        out = with_member(
+            out,
+            "item",
+            sealed_item(std::str::trim(std::json::find_field_raw(out, "item")), k),
+        );
+    }
+    if kind_of(out, "response") == "object" {
+        out = with_member(
+            out,
+            "response",
+            sealed_output(std::str::trim(std::json::find_field_raw(out, "response")), k),
+        );
+    }
+    return sealed_output(out, k);
+}
+
+/// A reasoning item of the caller's `input` as its node is given it: a
+/// sealed carrier opened, written as the node reads it. One of voice's that
+/// does not open (changed, or another voice's), or one in the open (only
+/// voice writes those, and it seals them), is refused: the model is never
+/// given thinking the caller made or changed. Any other item, or another
+/// provider's `encrypted_content`, as it is.
+fn opened_item(item: String, k: ThoughtKeys) -> String fallible(ApiError) {
+    if std::json::find_string_field(item, "type") != "reasoning" { return item; }
+    let c = std::json::string_field(item, "encrypted_content");
+    if c.kind != "string" { return item; }
+    if std::str::starts_with(c.text, THOUGHT_OPEN) {
+        fail invalid(
+            "a reasoning item's `encrypted_content` is voice's thinking in the open, which voice never sends: send back what voice sent",
+            "input",
+        );
+    }
+    if !std::str::starts_with(c.text, THOUGHT_SEALED) { return item; }
+    if !k.on {
+        fail invalid("a reasoning item's `encrypted_content` cannot be opened here", "input");
+    }
+    let text = open_thought(k, c.text) or fail invalid(
+        "a reasoning item's `encrypted_content` is not voice's sealed thinking as voice sent it: "
+            + err.message,
+        "input",
+    );
+    return with_member(item, "encrypted_content", jq(THOUGHT_OPEN + text));
+}
+
+/// A Responses body with its `input`'s reasoning items as `opened_item`
+/// makes them, and nothing else touched.
 @unbounded
 fn opened_thoughts(body: String, k: ThoughtKeys) -> String fallible(ApiError) {
-    if !std::str::contains(body, "voice.thought.") { return body; }
-    let v = std::str::bytes_view(body);
-    let out = std::bytes::BytesBuilder { initial_cap: len(body) };
-    let mut from = 0;
-    let mut at = std::str::index_of_from(body, "\"encrypted_content\"", 0);
-    while at >= 0 {
-        let open = if real_quote(v, at) { value_open(v, at) } else { -1 };
-        let close = if open >= 0 { string_close(v, open) } else { -1 };
-        if close > open && open >= 0 {
-            let carried = string_text(body, open, close);
-            if std::str::starts_with(carried, THOUGHT_OPEN) {
-                fail invalid(
-                    "a reasoning item's `encrypted_content` is voice's thinking in the open, which voice never sends: send back what voice sent",
-                    "input",
-                );
-            }
-            if std::str::starts_with(carried, THOUGHT_SEALED) {
-                if !k.on {
-                    fail invalid(
-                        "a reasoning item's `encrypted_content` cannot be opened here",
-                        "input"
-                    );
-                }
-                let text = open_thought(k, carried) or fail invalid(
-                    "a reasoning item's `encrypted_content` is not voice's sealed thinking as voice sent it: "
-                        + err.message,
-                    "input",
-                );
-                out.append_str(body[from..open]);
-                out.append_str(jq(THOUGHT_OPEN + text));
-                from = close + 1;
-            }
-        }
-        at = std::str::index_of_from(
-            body,
-            "\"encrypted_content\"",
-            if close > at { close + 1 } else { at + 1 },
-        );
+    if !std::str::contains(body, "voice.thought.") || kind_of(body, "input") != "array" {
+        return body;
     }
-    out.append_str(body[from..len(body)]);
-    let b = out.finish() or std::bytes::from_string(body);
-    return std::str::from_bytes(b);
+    let out = std::bytes::BytesBuilder { initial_cap: len(body) };
+    out.append_str("[");
+    let mut n = 0;
+    let mut changed = false;
+    let mut it = std::json::array_first(std::str::trim(std::json::find_field_raw(body, "input")));
+    while !it.done {
+        let item = std::str::trim(it.element);
+        let given = opened_item(item, k) or raise;
+        if given != item { changed = true; }
+        if n > 0 { out.append_str(","); }
+        out.append_str(given);
+        n = n + 1;
+        it = std::json::array_next(it);
+    }
+    if !changed { return body; }
+    out.append_str("]");
+    let b = out.finish() or std::bytes::from_string("[]");
+    return with_member(body, "input", std::str::from_bytes(b));
 }

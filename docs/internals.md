@@ -1469,7 +1469,11 @@ already there.
   token's signature over a label, never the token itself, so every api of
   the voice opens what another sealed) and opens it as the
   next turn comes in, refusing one it did not seal, one changed since, or
-  one sent in the open; a past turn whose thinking is lost
+  one sent in the open. Only reasoning items are touched: an event's
+  `item`, a response's `output`, the request's `input`; a caller's own
+  `metadata` is never read as a carrier. An api that cannot draw the keys
+  does not start, so a carrier never reaches a caller in the open; a past
+  turn whose thinking is lost
   renders as `<think></think>` before its calls, and a model that sees
   that in its history learns to close its thinking at once
   (hale-lang/voice#269)) and plays

@@ -80,23 +80,43 @@ fn main() {
         + api::jq("voice.thought.1:" + THINKING) + "}}";
     let out = api::sealed_thoughts(event, k);
     std::test::assert(
-        std::str::contains(out, "\"encrypted_content\":\"voice.thought.2:")
+        std::str::contains(out, "\"encrypted_content\": \"voice.thought.2:")
             && !std::str::contains(out, "voice.thought.1:")
             && !std::str::contains(out, "patch it"),
         "the caller is sent the carrier sealed: " + out,
     );
     std::test::assert(
-        std::str::starts_with(
-            out,
-            "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"",
-        )
-            && std::str::ends_with(out, "\"}}"),
-        "the rest of the event as it was",
+        std::str::contains(out, "\"type\":\"response.output_item.done\"")
+            && std::str::contains(out, "\"id\":\"rs_1\"")
+            && std::str::contains(out, "\"content\":[{\"type\":\"reasoning_text\",\"text\":\"x\"}]")
+            && std::json::valid_object(out),
+        "the rest of the event as it was: " + out,
     );
-    std::test::assert_eq_str(
-        api::sealed_thoughts(event, api::thought_keys(b"")),
-        event,
-        "no keys: as it was",
+    let unkeyed = api::sealed_thoughts(event, api::thought_keys(b""));
+    std::test::assert(
+        std::str::contains(unkeyed, "\"encrypted_content\": null")
+            && !std::str::contains(unkeyed, "voice.thought.1:")
+            && !std::str::contains(unkeyed, "patch it"),
+        "no keys: the carrier never reaches the caller, in the open or at all: " + unkeyed,
+    );
+    // the caller's own metadata, echoed in a response, is not a carrier,
+    // nor is another item's encrypted_content
+    let echoed = "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"metadata\":{\"encrypted_content\":\"voice.thought.1:a doc example\"},\"output\":[{\"type\":\"function_call\",\"encrypted_content\":\"voice.thought.1:not thinking\"},{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":"
+        + api::jq("voice.thought.1:" + THINKING) + "}]}}";
+    let completed = api::sealed_thoughts(echoed, k);
+    std::test::assert(
+        std::str::contains(
+            completed,
+            "\"metadata\":{\"encrypted_content\":\"voice.thought.1:a doc example\"}",
+        )
+            && std::str::contains(
+                completed,
+                "{\"type\":\"function_call\",\"encrypted_content\":\"voice.thought.1:not thinking\"}",
+            )
+            && std::str::contains(completed, "\"encrypted_content\": \"voice.thought.2:")
+            && !std::str::contains(completed, "patch it"),
+        "a response's reasoning item sealed, its metadata and other items as they were: "
+            + completed,
     );
     // a model's words that quote the carrier are not a carrier
     let quoted = "{\"delta\":\"see \\\"encrypted_content\\\":\\\"voice.thought.1:x\\\"\"}";
@@ -159,6 +179,20 @@ fn main() {
             && !std::str::contains(streamed, "voice.thought.1:")
             && !std::str::contains(streamed, "patch it"),
         "the stream carries it sealed: " + streamed,
+    );
+    // a request whose own metadata quotes voice's prefixes, with no
+    // reasoning item, and another item's encrypted_content: as they were
+    let documented = "{\"model\": \"coder\", \"input\": [{\"role\": \"user\", \"content\": \"hi\"}], \"metadata\": {\"encrypted_content\": \"voice.thought.2:example\", \"note\": \"voice.thought.1:example\"}}";
+    std::test::assert_eq_str(
+        api::opened_thoughts(documented, k) or "refused",
+        documented,
+        "metadata that quotes a carrier is not one",
+    );
+    let other = "{\"model\": \"coder\", \"input\": [{\"type\": \"function_call\", \"call_id\": \"c\", \"name\": \"x\", \"arguments\": \"{}\", \"encrypted_content\": \"voice.thought.1:x\"}]}";
+    std::test::assert_eq_str(
+        api::opened_thoughts(other, k) or "refused",
+        other,
+        "nor is another item's",
     );
     let plain = "{\"model\": \"coder\", \"input\": \"hi\"}";
     std::test::assert_eq_str(

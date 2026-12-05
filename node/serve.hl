@@ -348,6 +348,49 @@ locus Server {
         }
     }
 
+    /// Relay `up`'s events to `reply_to` as they arrive, until it ends or
+    /// the request is cancelled; the ms from `t0` to its first output, -1
+    /// when none came.
+    @unbounded
+    fn relay(up: Upstream, id: String, reply_to: String, t0: Int) -> Int {
+        let mut first = -1;
+        // monotonic ns of the last `alive` sent (0: none)
+        let mut told_alive = 0;
+        while !up.done && !self.cancelled {
+            let d = up.next_data();
+            // the engine at work but sending nothing yet (a keep-alive
+            // comment): the api told, at most once a second, so its idle
+            // span runs from here
+            if up.heard && std::time::monotonic_ns() - told_alive >= 1000000000 {
+                told_alive = std::time::monotonic_ns();
+                self.send(reply_to + ".alive", "", std::bytes::from_string(alive_message(id)));
+            }
+            if len(d) > 0 {
+                let lines = up.feed(d);
+                let lv = std::str::bytes_view(lines);
+                let mut at = 0;
+                while at < lv.n {
+                    let e = line_end(lv, at);
+                    let ev = std::str::slice(lv, at, e);
+                    at = e + 1;
+                    if first < 0 && is_output(ev) {
+                        first = (std::time::monotonic_ns() - t0) / 1000000;
+                    }
+                    self.send(
+                        reply_to + ".event",
+                        "",
+                        std::bytes::from_string(
+                            "{\"type\":\"event\",\"request_id\":" + q(id) + ",\"event\":" + ev
+                                + "}",
+                        ),
+                    );
+                }
+            }
+            if std::time::monotonic_ns() - self.looked > 50000000 { self.look(); }
+        }
+        return first;
+    }
+
     /// Serve `w` on its seat: its events and its result on the reply
     /// subject, then the session told the slot is free.
     @unbounded
@@ -398,41 +441,35 @@ locus Server {
             // the upstream, http or https, is relayed as it arrives: each
             // event leaves as soon as it is read
             let up = upstream_over_wire(id, model, request, cc);
-            // monotonic ns of the last `alive` sent (0: none)
-            let mut told_alive = 0;
-            while !up.done && !self.cancelled {
-                let d = up.next_data();
-                // the engine at work but sending nothing yet (a keep-alive
-                // comment): the api told, at most once a second, so its
-                // idle span runs from here
-                if up.heard && std::time::monotonic_ns() - told_alive >= 1000000000 {
-                    told_alive = std::time::monotonic_ns();
-                    self.send(reply_to + ".alive", "", std::bytes::from_string(alive_message(id)));
-                }
-                if len(d) > 0 {
-                    let lines = up.feed(d);
-                    let lv = std::str::bytes_view(lines);
-                    let mut at = 0;
-                    while at < lv.n {
-                        let e = line_end(lv, at);
-                        let ev = std::str::slice(lv, at, e);
-                        at = e + 1;
-                        if first < 0 && is_output(ev) {
-                            first = (std::time::monotonic_ns() - t0) / 1000000;
-                        }
-                        self.send(
-                            reply_to + ".event",
-                            "",
-                            std::bytes::from_string(
-                                "{\"type\":\"event\",\"request_id\":" + q(id) + ",\"event\":" + ev
-                                    + "}",
-                            ),
-                        );
-                    }
-                }
-                if std::time::monotonic_ns() - self.looked > 50000000 { self.look(); }
+            first = self.relay(up, id, reply_to, t0);
+            // an answer with nothing in it, none of it relayed, is asked
+            // once more, so that one bad draw does not fail the request
+            // (hale-lang/voice#269)
+            let again = if !self.cancelled && up.answered_nothing() {
+                compat_again(compat_request(request, cc), cc)
+            } else {
+                ""
+            };
+            if len(again) > 0 {
+                log_info(
+                    "the engine answered nothing; asked once more, with a seed of its own"
+                        + (if cc.managed { " and the prompt read afresh" } else { "" }),
+                    fields2(
+                        std::log::kv("request", id),
+                        fields2(
+                            std::log::kv("cached_tokens", to_string(up.cached)),
+                            std::log::kv("output_tokens", to_string(up.output)),
+                        ),
+                    ),
+                );
+                let retry = upstream_sending(id, model, request, again, cc);
+                first = self.relay(retry, id, reply_to, t0);
+                run = retry.finish();
+                // the empty answer was paid for as well
+                if run.outcome != "failed" { run.cost_micros = run.cost_micros + up.spent(); }
+            } else {
+                run = up.finish();
             }
-            run = up.finish();
         } else {
             let engine_model = std::json::string_field(w.msg, "engine_model");
             run = run_static(

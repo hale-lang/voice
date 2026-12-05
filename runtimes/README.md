@@ -105,6 +105,12 @@ address at 3), and rank 1 waits for rank 0 as long as its seat is assigned
 (`TF_TP_CONNECT_SECONDS`; it gave up after 300 s), since each node starts its
 rank when its own inputs are ready. Unset, each behaves as before.
 
+One setting of the engine's own differs from the recipe's: both ranks run
+with `TF_SEED_RANDOM=1`, so a request that names no `seed` is sampled
+afresh, as llama-server and vLLM sample, rather than from a seed keyed to
+its prompt. Keyed so, a prompt the model answers badly is answered the same
+to every retry of it (hale-lang/voice#269).
+
 Measured on node-a and node-b (DGX Spark, GB10, ConnectX-7 link at GID index
 3) on 2026-11-07, each rank started with the arguments and environment the
 node gives it, with this archive (`80fc12b8…`) and the recipe's served shape

@@ -1492,7 +1492,11 @@ already there.
   one sent in the open. Only reasoning items are touched: an event's
   `item`, a response's `output`, the request's `input`; a caller's own
   `metadata` is never read as a carrier. An api that cannot draw the keys
-  does not start, so a carrier never reaches a caller in the open; a past
+  does not start, so a carrier never reaches a caller in the open; what it
+  cannot build to seal fails closed (a whole response refused, a stream
+  ended with an `error`, a request refused), and a stream so ended stops
+  its seat, runs no hosted tool and asks no further turn, the request told
+  as failed; a past
   turn whose thinking is lost
   renders as `<think></think>` before its calls, and a model that sees
   that in its history learns to close its thinking at once

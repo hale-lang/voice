@@ -153,6 +153,10 @@ type Resolution {
 /// How a streamed request ended (`Inference.stream_held`): `over` once the
 /// stream is (answered, failed, or its caller gone); else a hosted request's
 /// call served, its answer and terminal event, the stream left open.
+/// Why a stream ended where a seat's event or its whole response could
+/// not be sealed for the caller (thought.hl, stream.hl).
+const UNSEALED: String = "the response's reasoning could not be sealed";
+
 type Streamed {
     over: Bool = true;
     st: StreamState = StreamState { };
@@ -848,6 +852,35 @@ locus Inference {
                     self.landed(request_id);
                     return Streamed { st: st };
                 }
+                if out.unsealed {
+                    // the stream was ended where an event's reasoning could
+                    // not be sealed (stream.hl): the seat is told to stop,
+                    // the attempt failed, and nothing more is asked of it
+                    offer.finish();
+                    attempts.items.push(Attempt {
+                        seat: c.seat.ref,
+                        account: c.seat.account,
+                        outcome: AttemptOutcome::failed,
+                        error: UNSEALED,
+                        wall_ms: (std::time::monotonic_ns() - t0) / 1000000,
+                    }) or discard;
+                    self.unfinished(
+                        r,
+                        request_id,
+                        k,
+                        m,
+                        c,
+                        "failed",
+                        started,
+                        attempts.items,
+                        candidates.peek,
+                        UNSEALED,
+                        out.text_so_far(),
+                        cut_output(seat, (std::time::monotonic_ns() - t0) / 1000000, o.response),
+                    );
+                    self.landed(request_id);
+                    return Streamed { st: st };
+                }
             }
             offer.finish();
             self.landed(request_id);
@@ -885,6 +918,33 @@ locus Inference {
                     return Streamed { over: false, st: st, served: s, ending: ending };
                 }
                 finish_stream(out, st, ending, s);
+                if out.unsealed {
+                    // its whole response could not be sealed: the caller was
+                    // sent an error in its place, and the request failed, its
+                    // attempt with it
+                    attempts.items.set(attempts.items.count() - 1, Attempt {
+                        seat: c.seat.ref,
+                        account: c.seat.account,
+                        outcome: AttemptOutcome::failed,
+                        error: UNSEALED,
+                        wall_ms: ms,
+                    }) or discard;
+                    self.unfinished(
+                        r,
+                        request_id,
+                        k,
+                        m,
+                        c,
+                        "failed",
+                        started,
+                        attempts.items,
+                        candidates.peek,
+                        UNSEALED,
+                        out.text_so_far(),
+                        cut_output(seat, ms, o.response),
+                    );
+                    return Streamed { st: st };
+                }
                 self.settled(r, s, candidates.peek);
                 return Streamed { st: st };
             }
@@ -1123,7 +1183,8 @@ locus Inference {
             h.calls = h.calls + 1;
             let id = call_id(request_id, h.calls);
             let got = self.stream_held(r, ctx, out, c, st, true, id) or raise;
-            if got.over { return out.end(); }
+            // a stream ended unsealed asks no tool and no further turn
+            if got.over || out.unsealed { return out.end(); }
             st = got.st;
             let s = got.served;
             let turn = hosted_turn(s.response);
@@ -1136,6 +1197,8 @@ locus Inference {
             let mut outputs = "";
             let mut it = std::json::array_first("[" + turn.fetches + "]");
             while !it.done {
+                // a caller gone, or a stream ended unsealed: no tool is run
+                if out.gone || out.unsealed { return out.end(); }
                 h.answered = h.answered + 1;
                 let call = std::str::trim(it.element);
                 let item = fetch_item_id(request_id, h.answered);

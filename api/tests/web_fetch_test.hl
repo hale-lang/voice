@@ -90,6 +90,9 @@ locus Model {
         fetches: Int = 1;
         per_turn: Int = 1;
         mixed: Bool = false;
+        // each turn that calls a tool thinks first: a reasoning item whose
+        // thinking a node carries (`voice.thought.1:`, thought.hl)
+        thinks: Bool = false;
         offers: Int = 0;
         // each offer's standard request, a line each
         bodies: String = "";
@@ -143,6 +146,15 @@ locus Model {
             script = script + call_events(request_id, 1, "lookup", "", seq + 3);
             items = items + "," + call_item(request_id, 1, "lookup", "", "completed");
         } else if offered && outputs < self.fetches {
+            if self.thinks {
+                let thought = "{\"type\":\"reasoning\",\"id\":\"rs_" + request_id
+                    + "\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"fetch it\"}],\"encrypted_content\":\"voice.thought.1:fetch it\"}";
+                script = script
+                    + "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":"
+                    + thought + ",\"sequence_number\":" + to_string(seq) + "}\n";
+                items = thought + ",";
+                seq = seq + 1;
+            }
             while n < self.per_turn {
                 script = script + call_events(request_id, n, "web_fetch", self.url, seq);
                 items = items + (if n > 0 { "," } else { "" })
@@ -837,6 +849,49 @@ main locus App {
         has(sent.text, "User-Agent: voice-web-fetch/", "voice's user agent");
         lacks(std::str::lower(sent.text), "authorization", "no credential");
         lacks(std::str::lower(sent.text), "cookie", "no cookie");
+
+        // ---- a turn whose thinking cannot be sealed for the caller
+        // (thought.hl): the stream ends there, and its call of the hosted
+        // tool is never run, nor another turn asked (the page sleeps 3 s:
+        // a fetch of it would show)
+        let thinker = Model { url: base + "/slow.txt", thinks: true, fetches: 2 };
+        let sealing = api::thought_keys_of("va-test");
+        let broken = api::DataPlane {
+            link: thinker,
+            thought: api::ThoughtKeys { on: true, enc: sealing.enc, mac: sealing.mac, fails: true },
+        };
+        api::Catalog { store: broken.store }.create(
+            api::CatalogModelCreate { id: "echo-1" },
+        ) or discard;
+        api::Accounts { store: broken.store }.create(
+            api::AccountCreate { id: "static", name: "Static" },
+        )
+        or discard;
+        api::Projects { store: broken.store }.create(
+            api::ProjectCreate { id: "work", name: "Work" },
+        )
+        or discard;
+        bring_up(broken, "laptop");
+        let t0 = std::time::monotonic_ns();
+        let cut = ask(
+            broken,
+            "{\"model\": \"echo-1\", \"input\": \"fetch it\", \"stream\": true, \"tools\": [{\"type\": \"web_fetch\"}]}",
+        );
+        let cut_ms = (std::time::monotonic_ns() - t0) / 1000000;
+        has(cut.body, "event: error\n", "the stream ends with an error: " + cut.body);
+        lacks(cut.body, "voice.thought.1:", "the thinking never sent in the open");
+        lacks(cut.body, "web_fetch_call", "no hosted call shown");
+        std::test::assert_eq_int(thinker.offers, 1, "the model asked once: no turn after the cut");
+        std::test::assert(cut_ms < 2500, "the tool never ran: " + to_string(cut_ms) + " ms");
+        // the request is told as failed, not served
+        let failed = broken.store.usage_rows(
+            st::UsageQuery { status: "failed" },
+        ) or st::UsageRows { };
+        std::test::assert_eq_int(failed.rows.count(), 1, "the request recorded failed");
+        let served = broken.store.usage_rows(
+            st::UsageQuery { status: "served" },
+        ) or st::UsageRows { };
+        std::test::assert_eq_int(served.rows.count(), 0, "and not served");
     }
 }
 

@@ -78,7 +78,7 @@ fn main() {
     // an event a node sent: its carrier sealed for the caller
     let event = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"x\"}],\"encrypted_content\":"
         + api::jq("voice.thought.1:" + THINKING) + "}}";
-    let out = api::sealed_thoughts(event, k);
+    let out = api::sealed_thoughts(event, k) or "failed";
     std::test::assert(
         std::str::contains(out, "\"encrypted_content\": \"voice.thought.2:")
             && !std::str::contains(out, "voice.thought.1:")
@@ -92,7 +92,7 @@ fn main() {
             && std::json::valid_object(out),
         "the rest of the event as it was: " + out,
     );
-    let unkeyed = api::sealed_thoughts(event, api::thought_keys(b""));
+    let unkeyed = api::sealed_thoughts(event, api::thought_keys(b"")) or "failed";
     std::test::assert(
         std::str::contains(unkeyed, "\"encrypted_content\": null")
             && !std::str::contains(unkeyed, "voice.thought.1:")
@@ -103,7 +103,7 @@ fn main() {
     // nor is another item's encrypted_content
     let echoed = "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"metadata\":{\"encrypted_content\":\"voice.thought.1:a doc example\"},\"output\":[{\"type\":\"function_call\",\"encrypted_content\":\"voice.thought.1:not thinking\"},{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":"
         + api::jq("voice.thought.1:" + THINKING) + "}]}}";
-    let completed = api::sealed_thoughts(echoed, k);
+    let completed = api::sealed_thoughts(echoed, k) or "failed";
     std::test::assert(
         std::str::contains(
             completed,
@@ -121,7 +121,7 @@ fn main() {
     // a model's words that quote the carrier are not a carrier
     let quoted = "{\"delta\":\"see \\\"encrypted_content\\\":\\\"voice.thought.1:x\\\"\"}";
     std::test::assert_eq_str(
-        api::sealed_thoughts(quoted, k),
+        api::sealed_thoughts(quoted, k) or "failed",
         quoted,
         "text that quotes one is left alone",
     );
@@ -202,6 +202,46 @@ fn main() {
         api::opened_thoughts(other, k) or "refused",
         other,
         "nor is another item's",
+    );
+    // what a carrier's path builds cannot be finished (no memory to be
+    // had): the caller is sent nothing of it, never the node's carrier,
+    // and a request is refused rather than sent on with its history lost
+    let broken = api::ThoughtKeys { on: true, enc: k.enc, mac: k.mac, fails: true };
+    std::test::assert_eq_str(
+        api::sealed_thoughts(event, broken) or "failed",
+        "failed",
+        "an event that cannot be sealed fails",
+    );
+    std::test::assert_eq_str(
+        api::sealed_thoughts(echoed, broken) or "failed",
+        "failed",
+        "and so does a whole response",
+    );
+    let cut = api::EventStream { thought: broken };
+    let cs = api::forward(
+        cut,
+        api::StreamState { endpoint: "responses", request_id: "req_c", begun: true },
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[],\"encrypted_content\":"
+            + api::jq("voice.thought.1:" + THINKING) + "},\"sequence_number\":4}",
+    );
+    api::forward(
+        cut,
+        cs,
+        "{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":1,\"content_index\":0,\"delta\":\"after\",\"sequence_number\":5}",
+    );
+    let ended = cut.end().body;
+    std::test::assert(
+        std::str::contains(ended, "event: error\n")
+            && std::str::ends_with(ended, "data: [DONE]\n\n")
+            && !std::str::contains(ended, "voice.thought.1:")
+            && !std::str::contains(ended, "patch it")
+            && !std::str::contains(ended, "after"),
+        "the stream ends there with an error, nothing of the event or after it sent: " + ended,
+    );
+    std::test::assert_eq_str(
+        api::opened_thoughts(back, broken) or { "status " + to_string(err.status) },
+        "status 500",
+        "a body that cannot be rebuilt is refused, the api's failure, not sent on",
     );
     let plain = "{\"model\": \"coder\", \"input\": \"hi\"}";
     std::test::assert_eq_str(

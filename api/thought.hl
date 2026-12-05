@@ -34,8 +34,10 @@ const THOUGHT_NONCE: Int = 16;
 const THOUGHT_TAG: Int = 32;
 
 /// The keys a carrier is sealed and opened with; `on` false where there is
-/// no root, which seals nothing and opens nothing (a test's api).
-type ThoughtKeys { on: Bool = false; enc: Bytes = b""; mac: Bytes = b""; }
+/// no root, which seals nothing and opens nothing (a test's api). `fails`:
+/// every text a carrier's path builds fails to finish, as one whose memory
+/// cannot be had would (thought_test alone sets it).
+type ThoughtKeys { on: Bool = false; enc: Bytes = b""; mac: Bytes = b""; fails: Bool = false; }
 
 /// HKDF's fixed salt and info (RFC 5869) for the carrier's keys.
 const THOUGHT_SALT: String = "voice.thought.2 salt";
@@ -83,11 +85,54 @@ fn thought_keys_of(token: String) -> ThoughtKeys {
     return thought_keys(std::bytes::from_string(token));
 }
 
+/// What `out` built, finished; fails when it cannot be (its memory not to
+/// be had), never handing back something else in its place.
+fn built(out: std::bytes::BytesBuilder, k: ThoughtKeys) -> Bytes fallible(ThoughtError) {
+    if k.fails {
+        fail ThoughtError { message: "a carrier's text could not be built", kind: "build" };
+    }
+    return out.finish() or fail ThoughtError {
+        message: "a carrier's text could not be built",
+        kind: "build",
+    };
+}
+
+/// `body` with its member `name` given `value` (as `with_member` makes it),
+/// or a failure where it could not be built.
+@unbounded
+fn member_set(
+    body: String,
+    name: String,
+    value: String,
+    k: ThoughtKeys
+) -> String fallible(ThoughtError) {
+    let src = std::bytes::from_string(body);
+    let out = std::bytes::BytesBuilder { initial_cap: len(body) + len(value) + 16 };
+    out.append_str("{");
+    let mut kept = 0;
+    let mut placed = false;
+    let mut it = std::json::object_first(body);
+    while !it.done {
+        if kept > 0 { out.append_str(", "); }
+        if std::json::obj_key_string(it, body) == name {
+            out.append_str(jq(name) + ": " + value);
+            placed = true;
+        } else {
+            out.append_slice(src, it.key_start - 1, it.val_end);
+        }
+        kept = kept + 1;
+        it = std::json::object_next(it, body);
+    }
+    if !placed { out.append_str((if kept > 0 { ", " } else { "" }) + jq(name) + ": " + value); }
+    out.append_str("}");
+    return std::str::from_bytes(built(out, k) or raise);
+}
+
 /// `data` XORed with the key stream of `nonce`: block `i` of it
 /// HMAC(enc, nonce || i as 8 bytes, big-endian), 32 bytes, XORed 4 at a
 /// time. Sealing and opening alike.
 @bounded_by(data)
-fn thought_stream(k: ThoughtKeys, nonce: Bytes, data: Bytes) -> Bytes {
+fn thought_stream(k: ThoughtKeys, nonce: Bytes, data: Bytes) -> Bytes fallible(ThoughtError) {
     let out = std::bytes::BytesBuilder { initial_cap: len(data) + 4 };
     let mut at = 0;
     let mut block = 0;
@@ -99,7 +144,7 @@ fn thought_stream(k: ThoughtKeys, nonce: Bytes, data: Bytes) -> Bytes {
             counter.append(std::bytes::from_int((block >> shift) & 255));
             shift = shift - 8;
         }
-        let ks = std::crypto::hmac_sha256(k.enc, counter.finish() or b"");
+        let ks = std::crypto::hmac_sha256(k.enc, built(counter, k) or raise);
         let mut i = 0;
         while i < 32 && at < len(data) {
             let n = if len(data) - at < 4 { len(data) - at } else { 4 };
@@ -109,7 +154,7 @@ fn thought_stream(k: ThoughtKeys, nonce: Bytes, data: Bytes) -> Bytes {
         }
         block = block + 1;
     }
-    return out.finish() or b"";
+    return built(out, k) or raise;
 }
 
 /// The tag over a sealed carrier's nonce and ciphertext.
@@ -123,14 +168,16 @@ fn thought_tag(k: ThoughtKeys, nonce: Bytes, sealed: Bytes) -> Bytes {
     );
 }
 
-type ThoughtError { message: String = ""; }
+/// Why a carrier could not be sealed or opened; `kind` `build` where the
+/// api could not build its text (its failure, not the caller's).
+type ThoughtError { message: String = ""; kind: String = ""; }
 
 /// `text` sealed: `voice.thought.2:` and base64 of nonce, ciphertext, tag.
 fn seal_thought(k: ThoughtKeys, text: String) -> String fallible(ThoughtError) {
     let nonce = std::os::getrandom(THOUGHT_NONCE) or fail ThoughtError {
         message: "no randomness from the kernel",
     };
-    let sealed = thought_stream(k, nonce, std::bytes::from_string(text));
+    let sealed = thought_stream(k, nonce, std::bytes::from_string(text)) or raise;
     let tag = thought_tag(k, nonce, sealed);
     return THOUGHT_SEALED
         + std::text::base64::encode(std::bytes::concat(nonce, std::bytes::concat(sealed, tag)));
@@ -167,54 +214,45 @@ fn open_thought(k: ThoughtKeys, carrier: String) -> String fallible(ThoughtError
             message: "it was not sealed by this voice, or was changed since",
         };
     }
-    return std::str::from_bytes(thought_stream(k, nonce, sealed));
+    return std::str::from_bytes(thought_stream(k, nonce, sealed) or raise);
 }
 
 /// A reasoning item as the caller is sent it: a carrier a node wrote in the
 /// open sealed, or, with no keys to seal it, left out (`null`), never sent
-/// open. Any other item, or a carrier that is not a node's, as it is.
-fn sealed_item(item: String, k: ThoughtKeys) -> String {
+/// open. Any other item, or a carrier that is not a node's, as it is. Fails
+/// when the sealed item cannot be made: the caller is never sent the item
+/// as the node wrote it instead.
+fn sealed_item(item: String, k: ThoughtKeys) -> String fallible(ThoughtError) {
     if std::json::find_string_field(item, "type") != "reasoning" { return item; }
     let c = std::json::string_field(item, "encrypted_content");
     if c.kind != "string" || !std::str::starts_with(c.text, THOUGHT_OPEN) { return item; }
-    let sealed = if k.on {
-        seal_thought(k, c.text[len(THOUGHT_OPEN)..len(c.text)]) or ""
-    } else {
-        ""
-    };
-    return with_member(
-        item,
-        "encrypted_content",
-        if len(sealed) > 0 { jq(sealed) } else { "null" },
-    );
+    if !k.on { return member_set(item, "encrypted_content", "null", k) or raise; }
+    let sealed = seal_thought(k, c.text[len(THOUGHT_OPEN)..len(c.text)]) or raise;
+    return member_set(item, "encrypted_content", jq(sealed), k) or raise;
 }
 
 /// A list of output items, each as `sealed_item` makes it.
 @unbounded
-fn sealed_items(list: String, k: ThoughtKeys) -> String {
+fn sealed_items(list: String, k: ThoughtKeys) -> String fallible(ThoughtError) {
     let out = std::bytes::BytesBuilder { initial_cap: len(list) + 64 };
     out.append_str("[");
     let mut n = 0;
     let mut it = std::json::array_first(std::str::trim(list));
     while !it.done {
         if n > 0 { out.append_str(","); }
-        out.append_str(sealed_item(std::str::trim(it.element), k));
+        out.append_str(sealed_item(std::str::trim(it.element), k) or raise);
         n = n + 1;
         it = std::json::array_next(it);
     }
     out.append_str("]");
-    let b = out.finish() or std::bytes::from_string(list);
-    return std::str::from_bytes(b);
+    return std::str::from_bytes(built(out, k) or raise);
 }
 
 /// A response object with its `output` items as `sealed_item` makes them.
-fn sealed_output(response: String, k: ThoughtKeys) -> String {
+fn sealed_output(response: String, k: ThoughtKeys) -> String fallible(ThoughtError) {
     if kind_of(response, "output") != "array" { return response; }
-    return with_member(
-        response,
-        "output",
-        sealed_items(std::json::find_field_raw(response, "output"), k),
-    );
+    let items = sealed_items(std::json::find_field_raw(response, "output"), k) or raise;
+    return member_set(response, "output", items, k) or raise;
 }
 
 /// An event a node sent, or a whole response, as the caller is sent it:
@@ -222,25 +260,43 @@ fn sealed_output(response: String, k: ThoughtKeys) -> String {
 /// as `sealed_item` makes them, and nothing else touched (a caller's own
 /// `metadata` is echoed as it was). The text is searched for the open
 /// prefix first: only a node writes one, with `q` (node/engine.hl), which
-/// escapes none of its letters, so an event without it holds none.
-fn sealed_thoughts(text: String, k: ThoughtKeys) -> String {
+/// escapes none of its letters, so an event without it holds none. Fails
+/// when what the caller is sent cannot be made: the caller is then sent
+/// nothing of it (stream.hl, data_plane.hl).
+fn sealed_thoughts(text: String, k: ThoughtKeys) -> String fallible(ThoughtError) {
     if !std::str::contains(text, THOUGHT_OPEN) || !std::json::valid_object(text) { return text; }
     let mut out = text;
     if kind_of(out, "item") == "object" {
-        out = with_member(
-            out,
-            "item",
-            sealed_item(std::str::trim(std::json::find_field_raw(out, "item")), k),
-        );
+        let item = sealed_item(std::str::trim(std::json::find_field_raw(out, "item")), k) or raise;
+        out = member_set(out, "item", item, k) or raise;
     }
     if kind_of(out, "response") == "object" {
-        out = with_member(
-            out,
-            "response",
-            sealed_output(std::str::trim(std::json::find_field_raw(out, "response")), k),
-        );
+        let response = sealed_output(std::str::trim(std::json::find_field_raw(out, "response")), k)
+        or raise;
+        out = member_set(out, "response", response, k) or raise;
     }
-    return sealed_output(out, k);
+    return sealed_output(out, k) or raise;
+}
+
+/// A carrier that did not open: the caller's, refused `400`, unless the api
+/// could not build its text, which is the api's own failure.
+fn refused_thought(e: ThoughtError) -> ApiError {
+    if e.kind == "build" { return thought_failed(e); }
+    return invalid(
+        "a reasoning item's `encrypted_content` is not voice's sealed thinking as voice sent it: "
+            + e.message,
+        "input",
+    );
+}
+
+/// The api's own failure to make what a carrier's path builds.
+fn thought_failed(e: ThoughtError) -> ApiError {
+    return ApiError {
+        status: 500,
+        kind: "server_error",
+        code: ErrorCode::internal_error,
+        message: "the request's reasoning could not be prepared: " + e.message,
+    };
 }
 
 /// A reasoning item of the caller's `input` as its node is given it: a
@@ -263,19 +319,17 @@ fn opened_item(item: String, k: ThoughtKeys) -> String fallible(ApiError) {
     if !k.on {
         fail invalid("a reasoning item's `encrypted_content` cannot be opened here", "input");
     }
-    let text = open_thought(k, c.text) or fail invalid(
-        "a reasoning item's `encrypted_content` is not voice's sealed thinking as voice sent it: "
-            + err.message,
-        "input",
-    );
-    return with_member(item, "encrypted_content", jq(THOUGHT_OPEN + text));
+    let text = open_thought(k, c.text) or fail refused_thought(err);
+    return member_set(item, "encrypted_content", jq(THOUGHT_OPEN + text), k)
+    or fail thought_failed(err);
 }
 
 /// A Responses body with its `input`'s reasoning items as `opened_item`
 /// makes them, and nothing else touched: the body as it came when none
-/// changed. Every reasoning item is read, its field decoded: a caller may
-/// spell a carrier with escapes (`voice...`), so the body's text is
-/// never searched for one.
+/// changed, and a refusal where the body cannot be rebuilt (never one
+/// with its history lost). Every reasoning item is read, its field
+/// decoded: a caller may spell a carrier with `\u` escapes, so the body's
+/// text is never searched for one.
 @unbounded
 fn opened_thoughts(body: String, k: ThoughtKeys) -> String fallible(ApiError) {
     if kind_of(body, "input") != "array" { return body; }
@@ -295,6 +349,6 @@ fn opened_thoughts(body: String, k: ThoughtKeys) -> String fallible(ApiError) {
     }
     if !changed { return body; }
     out.append_str("]");
-    let b = out.finish() or std::bytes::from_string("[]");
-    return with_member(body, "input", std::str::from_bytes(b));
+    let input = built(out, k) or fail thought_failed(err);
+    return member_set(body, "input", std::str::from_bytes(input), k) or fail thought_failed(err);
 }

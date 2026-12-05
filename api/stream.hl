@@ -68,6 +68,9 @@ locus EventStream {
         // the keys the thinking a reasoning item carries is sealed with
         // before the caller is sent it (thought.hl)
         thought: ThoughtKeys = ThoughtKeys { };
+        // an event's reasoning could not be sealed: the stream was ended
+        // there, and nothing more is sent
+        unsealed: Bool = false;
     }
 
     /// The stream's head, once.
@@ -99,7 +102,11 @@ locus EventStream {
     /// One event with an `id:` line when `id` is not "", the thinking its
     /// reasoning items carry sealed (`sealed_thoughts`).
     fn send_with(name: String, id: String, given: String) {
-        let data = sealed_thoughts(given, self.thought);
+        if self.unsealed { return; }
+        let data = sealed_thoughts(given, self.thought) or {
+            self.end_unsealed(err.message);
+            return;
+        };
         self.open();
         self.sent_ns = std::time::monotonic_ns();
         if self.conn_fd < 0 {
@@ -114,6 +121,21 @@ locus EventStream {
         self.w.event(std::http::SseEvent { event: name, data: data, id: id }) or {
             self.gone = true;
         };
+    }
+
+    /// The stream ended where an event's reasoning could not be sealed
+    /// (`sealed_thoughts`): that event is not sent, as the node wrote it or
+    /// at all, nor any after it; the caller is sent an `error` and
+    /// `[DONE]`, text that needs nothing built.
+    fn end_unsealed(why: String) {
+        log_error(
+            "a stream's reasoning could not be sealed; it was ended there",
+            std::log::kv("why", why),
+        );
+        self.unsealed = true;
+        self.raw(
+            "event: error\ndata: {\"type\": \"error\", \"sequence_number\": 0, \"error\": {\"type\": \"server_error\", \"code\": \"internal_error\", \"message\": \"the response's reasoning could not be sealed\", \"param\": null}}\n\ndata: [DONE]\n\n",
+        );
     }
 
     /// A keep-alive when nothing was sent for `every`, opening the stream if

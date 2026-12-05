@@ -1457,7 +1457,14 @@ already there.
   assistant's turn as one message: its reasoning item, its words and the
   calls after them together, as a chat template renders one turn, the
   thinking as `reasoning_content` to a managed seat's server, whose
-  template renders it back where the model wrote it) and plays
+  template renders it back where the model wrote it: from the reasoning
+  item's content, else from its `encrypted_content` when that is voice's,
+  `voice.thought.1:` and the thinking, which each reasoning item carries
+  when the request's `include` asks for it, since Codex sends a reasoning
+  item's text back in no other way; a past turn whose thinking is lost
+  renders as `<think></think>` before its calls, and a model that sees
+  that in its history learns to close its thinking at once
+  (hale-lang/voice#269)) and plays
   the upstream's chunks as the standard's events, reporting the upstream's
   final usage and the cost at the seat's price (0 for a local server); its
   key is read from a vault slot into the request and goes nowhere else. An

@@ -378,6 +378,26 @@ recording of a request that peeks keeps what the engine wrote as
 `tool_arguments_original` beside the response. The caller is never sent
 the original.
 
+An answer with nothing in it is asked once more. When the engine's stream
+ends cleanly, the model stopping of its own accord (`stop`), with no text,
+thinking or call (nothing has
+left the node: the response opens with its first output), the seat sends
+the same request again with a seed of its own, and, on a managed seat, a
+`cache_salt` drawn for it, so the engine reads the prompt afresh instead of
+resuming it from a state its cache kept (TensorFold's and vLLM's field;
+llama-server ignores it); a hosted upstream is sent the seed alone. What the
+second ask answers is the run's: nothing again fails it, `engine_failed`
+("the upstream sent no output"), and the api offers the request to another
+seat. An answer cut short by its token limit, or withheld by a provider's
+filter (`content_filter`), is not asked again. The run's cost is both
+calls', the empty one paid for too; its tokens are the answer's. A
+TensorFold seat once answered a coding agent's prompt, resumed from its
+cache, with two tokens and `stop`, and, its sampling keyed to the prompt,
+the same to every retry, the api's and the agent's, until the agent's
+session ended (hale-lang/voice#269); TensorFold seats are now served with
+`TF_SEED_RANDOM=1`, so each request that names no seed is sampled afresh, as
+llama-server and vLLM sample.
+
 Before a request reaches an openai-compatible or managed seat, each past
 call's arguments are given as `history_args` makes them (`compat_request`,
 for a hosted upstream's messages and a managed seat's one-message turns

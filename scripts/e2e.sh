@@ -44,6 +44,8 @@ NOHEAD_PORT=${NOHEAD_PORT:-14300}
 KEPT_PORT=${KEPT_PORT:-14302}
 # the tool-argument case's strict upstream
 STRICT_PORT=${STRICT_PORT:-14304}
+# the warm-cache conversation's upstream
+CACHED_PORT=${CACHED_PORT:-14306}
 work=$(mktemp -d)
 container=""
 org_container="voice-e2e-org-$$"
@@ -664,6 +666,77 @@ ids = [r["id"] for r in json.load(sys.stdin)["data"]]
 assert os.environ["FAIL_ID"] in ids, ids
 ' || { echo "the failed row is not listed"; exit 1; }
 echo "a call a double cannot read reached the caller repaired and recorded so; its conversation is served again on both wires; a request every seat failed is a failed row"
+
+# a coding agent's conversation, three turns of it, through the Responses
+# API, on a seat whose engine keeps a prompt cache and keys its sampling to
+# the prompt (scripts/cached-upstream.py): the second and third turns resume
+# from the cache, and the third, drawn from its prompt's own seed, is answered
+# with nothing, as a TensorFold seat once answered one (hale-lang/voice#269).
+# The node asks once more with a seed of its own, and the caller's turn is
+# served, on one attempt, none of the empty answer seen
+python3 scripts/cached-upstream.py "$CACHED_PORT" "$work/cached-upstream.log" &
+pids+=($!)
+for i in $(seq 1 50); do (echo > "/dev/tcp/127.0.0.1/$CACHED_PORT") 2>/dev/null && break; sleep 0.1; done
+post /admin/v1/models '{"id": "cached-1"}' >/dev/null
+ctoken=$(post /admin/v1/nodes '{"id": "cached"}' | field enrollment_token)
+post /admin/v1/nodes/cached/seats '{"id": "up", "engine": "openai-compatible", "account": "static", "serves": [{"model": "cached-1"}], "config": {"base_url": "http://127.0.0.1:'"$CACHED_PORT"'/v1", "model": "stub-7b"}}' >/dev/null
+echo '{"engines": [{"id": "openai-compatible", "kind": "openai-compatible"}]}' >"$work/cached-caps.json"
+node/node --id cached --api "$api" --token "$ctoken" --data "$work/cached-data" --capabilities "$work/cached-caps.json" --port "$((QUIET_PORT + 5))" --readings-port "$((QUIET_PORT + 1005))" >"$work/cached.log" 2>&1 &
+pids+=($!)
+for i in $(seq 1 100); do [ "$(curl -H @"$work/admin.h" -fsS "$api/admin/v1/nodes/cached/seats/up" 2>/dev/null | field status 2>/dev/null)" = "up" ] && break; sleep 0.2; done
+last_id=$(python3 - "$api" "$key" <<'PY' || { echo "a three-turn tool conversation on a warm cache was not served: $(tail -c 1500 "$work/cached-upstream.log")"; tail -5 "$work/cached.log"; exit 1; }
+import json, sys, urllib.request
+api, key = sys.argv[1], sys.argv[2]
+instructions = "You are a coding agent. Use the shell tool to run each step, then say what ran. " * 40
+tools = [{"type": "function", "name": "shell", "description": "run a command",
+          "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]
+history = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run both steps"}]}]
+for turn in (1, 2, 3):
+    body = {"model": "cached-1", "instructions": instructions, "input": history, "tools": tools,
+            "tool_choice": "auto", "parallel_tool_calls": False, "stream": True}
+    req = urllib.request.Request(api + "/v1/responses", json.dumps(body).encode(),
+                                 {"authorization": "Bearer " + key, "content-type": "application/json"})
+    events = []
+    with urllib.request.urlopen(req, timeout=30) as r:
+        for line in r.read().decode().split("\n"):
+            if line.startswith("data: {"):
+                events.append(json.loads(line[6:]))
+    names = [e["type"] for e in events]
+    assert names.count("response.created") == 1 and "error" not in names, (turn, names)
+    end = events[-1]
+    assert end["type"] == "response.completed", (turn, names)
+    out = end["response"]["output"]
+    cached = end["response"]["usage"]["input_tokens_details"]["cached_tokens"]
+    if turn > 1:
+        assert cached > 0, (turn, "the prompt resumed from the cache", end["response"]["usage"])
+    calls = [o for o in out if o["type"] == "function_call"]
+    if turn < 3:
+        assert len(calls) == 1 and json.loads(calls[0]["arguments"]) == {"cmd": "step %d" % turn}, (turn, out)
+        for c in calls:
+            history.append({"type": "function_call", "call_id": c["call_id"], "name": c["name"], "arguments": c["arguments"]})
+            history.append({"type": "function_call_output", "call_id": c["call_id"], "output": "ran step %d" % turn})
+    else:
+        said = "".join(p["text"] for o in out if o["type"] == "message" for p in o["content"])
+        assert not calls and said == "Both steps ran.", (turn, out)
+print(end["response"]["voice"]["request_id"])
+PY
+)
+python3 - "$work/cached-upstream.log" <<'PY' || { echo "the engine was not asked once more, with a seed, for the empty turn: $(tail -c 1500 "$work/cached-upstream.log")"; exit 1; }
+import json, sys
+sent = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert len(sent) == 4, len(sent)
+assert ["seed" in r for r in sent] == [False, False, False, True], [sorted(r) for r in sent]
+assert sent[2]["messages"] == sent[3]["messages"], "the same conversation asked again"
+assert "cache_salt" not in sent[3], "a hosted seat is sent the seed alone"
+PY
+grep -q 'the engine answered nothing; asked once more' "$work/cached.log" || { echo "the node did not log its second ask"; tail -5 "$work/cached.log"; exit 1; }
+curl -H @"$work/admin.h" -fsS "$api/admin/v1/usage/$last_id" | python3 -c '
+import json, sys
+u = json.load(sys.stdin)
+assert u["status"] == "served", u
+assert len(u["attempts"]) == 1 and u["attempts"][0]["outcome"] == "served", u
+' || { echo "the third turn is not one served attempt: $(curl -H @"$work/admin.h" -sS "$api/admin/v1/usage/$last_id")"; exit 1; }
+echo "a three-turn tool conversation on a warm cache: the third turn, answered with nothing on its resumed prompt, asked once more with a seed and served on one attempt"
 
 # the node's local API is the machine's own tools': a request that names
 # another host, or that a web page sent, is refused, and a write takes the

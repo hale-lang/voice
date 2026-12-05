@@ -1463,9 +1463,11 @@ already there.
   when the request's `include` asks for it, since Codex sends a reasoning
   item's text back in no other way. Between node and api the carrier is
   in the open; the api seals it before the caller is sent it
-  (`voice.thought.2:`, api/thought.hl: HMAC-SHA256 in counter mode and an
-  HMAC tag, keys drawn from the operator token's signature over a label,
-  so every api of the voice opens what another sealed) and opens it as the
+  (`voice.thought.2:`, api/thought.hl: a stopgap until hale has an AEAD,
+  hale-lang/voice#273, of HMAC-SHA256 in counter mode and an HMAC tag, its
+  keys drawn by HKDF-SHA256 from the operator token, or from a vault
+  token's signature over a label, never the token itself, so every api of
+  the voice opens what another sealed) and opens it as the
   next turn comes in, refusing one it did not seal, one changed since, or
   one sent in the open; a past turn whose thinking is lost
   renders as `<think></think>` before its calls, and a model that sees

@@ -9,16 +9,20 @@
 // the caller keeps nothing it can read, and nothing it can change and have
 // given to the model.
 //
-// The seal: encrypt-then-MAC with HMAC-SHA256 alone, the one keyed
-// primitive hale's stdlib has. A key for each use is drawn from a root
-// (`thought_keys`); a fresh 16-byte nonce; the text XORed with
-// HMAC(enc, nonce || counter) block by block (HMAC as a PRF in counter
-// mode); a tag HMAC(mac, prefix || nonce || ciphertext) over all of it. The
-// carrier is the prefix and base64 of nonce, ciphertext and tag. The root
-// is drawn from the operator token (operator.hl), which every api over a
-// database, or of a habitat, shares, so any instance opens what another
-// sealed: from its signature over a label, which the token is never
-// revealed to make; it never leaves the api.
+// The seal: encrypt-then-MAC with HMAC-SHA256 alone. STOPGAP: hale's
+// stdlib has no AEAD yet; when voice is on a hale with
+// `std::crypto::aead::xchacha20poly1305` and `hkdf_sha256`, the carrier
+// moves to them (a new prefix, `voice.thought.3:`; hale-lang/voice#273).
+// Until then: the two keys come from the operator token by HKDF-SHA256
+// (`thought_keys`, RFC 5869, a fixed salt and info), never the token
+// itself; a fresh 16-byte nonce; the text XORed with HMAC(enc, nonce ||
+// counter) block by block (HMAC as a PRF in counter mode); a tag
+// HMAC(mac, prefix || nonce || ciphertext) over all of it, checked over
+// every byte. The carrier is the prefix and base64 of nonce, ciphertext and
+// tag. Every api over a database, or of a habitat, shares the operator
+// token (operator.hl), so any instance opens what another sealed; the keys
+// never leave the api. A vault's token cannot be revealed, so its
+// signature over a label (`THOUGHT_LABEL`) is HKDF's input there.
 
 /// The carrier as a node writes and reads it, inside voice.
 const THOUGHT_OPEN: String = "voice.thought.1:";
@@ -33,35 +37,50 @@ const THOUGHT_TAG: Int = 32;
 /// no root, which seals nothing and opens nothing (a test's api).
 type ThoughtKeys { on: Bool = false; enc: Bytes = b""; mac: Bytes = b""; }
 
-/// What the root is drawn from: the operator token's Ed25519 signature
-/// over it (`Credential.sign_ed25519`, deterministic, RFC 8032), which only
-/// a holder of the token can make, and which the token never leaves to make.
+/// HKDF's fixed salt and info (RFC 5869) for the carrier's keys.
+const THOUGHT_SALT: String = "voice.thought.2 salt";
+const THOUGHT_INFO: String = "voice.thought.2 carrier keys: encrypt 32, authenticate 32";
+
+/// What a vault's operator token signs to give the keys' input (it cannot
+/// be revealed to be their input itself): its Ed25519 signature over this,
+/// deterministic (RFC 8032), which only a holder of the token can make.
 const THOUGHT_LABEL: String = "voice reasoning carrier, 2";
 
-/// The keys drawn from a token the api holds in the clear (the database's
-/// row, the state directory's file): HMAC(token, `THOUGHT_LABEL`) in place
-/// of the signature a vault's token makes.
-fn thought_keys_of(token: String) -> ThoughtKeys {
-    if len(token) == 0 { return ThoughtKeys { }; }
-    return thought_keys(
-        std::crypto::hmac_sha256(
-            std::bytes::from_string(token),
-            std::bytes::from_string(THOUGHT_LABEL),
-        ),
+/// HKDF-SHA256 (RFC 5869), its output 64 bytes: PRK = HMAC(salt, ikm);
+/// T(1) = HMAC(PRK, info || 0x01); T(2) = HMAC(PRK, T(1) || info || 0x02);
+/// T(1) || T(2). STOPGAP until hale's `std::crypto::hkdf_sha256`.
+fn hkdf_sha256_64(salt: Bytes, ikm: Bytes, info: Bytes) -> Bytes {
+    let prk = std::crypto::hmac_sha256(salt, ikm);
+    let t1 = std::crypto::hmac_sha256(prk, std::bytes::concat(info, std::bytes::from_int(1)));
+    let t2 = std::crypto::hmac_sha256(
+        prk,
+        std::bytes::concat(t1, std::bytes::concat(info, std::bytes::from_int(2))),
     );
+    return std::bytes::concat(t1, t2);
 }
 
-/// The keys drawn from `signed`, the operator token's signature over
-/// `THOUGHT_LABEL`: root SHA-256(signed), each use's key HMAC(root, use).
-/// None from an empty signature (no token to sign with).
-fn thought_keys(signed: Bytes) -> ThoughtKeys {
-    if len(signed) == 0 { return ThoughtKeys { }; }
-    let root = std::crypto::sha256(signed);
+/// The carrier's keys from input keying material `ikm`: HKDF-SHA256 with
+/// the fixed salt and info, the first 32 bytes the encryption key, the last
+/// 32 the authentication key. None from empty `ikm`.
+fn thought_keys(ikm: Bytes) -> ThoughtKeys {
+    if len(ikm) == 0 { return ThoughtKeys { }; }
+    let okm = hkdf_sha256_64(
+        std::bytes::from_string(THOUGHT_SALT),
+        ikm,
+        std::bytes::from_string(THOUGHT_INFO),
+    );
     return ThoughtKeys {
         on: true,
-        enc: std::crypto::hmac_sha256(root, std::bytes::from_string("encrypt")),
-        mac: std::crypto::hmac_sha256(root, std::bytes::from_string("authenticate")),
+        enc: std::bytes::slice(okm, 0, 32),
+        mac: std::bytes::slice(okm, 32, 64),
     };
+}
+
+/// The keys from a token the api holds in the clear (the database's row,
+/// the state directory's file): the token is HKDF's input, never a key.
+fn thought_keys_of(token: String) -> ThoughtKeys {
+    if len(token) == 0 { return ThoughtKeys { }; }
+    return thought_keys(std::bytes::from_string(token));
 }
 
 /// `data` XORed with the key stream of `nonce`: block `i` of it

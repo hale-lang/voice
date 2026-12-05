@@ -1,0 +1,154 @@
+// A reasoning item's carried thinking (thought.hl): a node writes it in the
+// open, the api seals it before the caller is sent it, and opens it again
+// when the caller sends it back. The sealed carrier conceals the text, a
+// changed or foreign-keyed one is refused, one in the open from a caller is
+// refused, and another provider's `encrypted_content` is left alone.
+import ".." as api;
+
+fn keys(token: String) -> api::ThoughtKeys {
+    return api::thought_keys_of(token);
+}
+
+const THINKING: String = "Read the \"file\" first; then patch it.";
+
+fn main() {
+    let k = keys("va-0123456789abcdef");
+    std::test::assert(k.on, "keys from a token");
+    std::test::assert(!api::thought_keys(b"").on, "none without one");
+
+    // sealed and opened
+    let sealed = api::seal_thought(k, THINKING) or "";
+    std::test::assert(std::str::starts_with(sealed, "voice.thought.2:"), "sealed: " + sealed);
+    std::test::assert(
+        !std::str::contains(sealed, "file") && !std::str::contains(sealed, "patch"),
+        "the sealed carrier conceals the text: " + sealed,
+    );
+    std::test::assert(
+        sealed != (api::seal_thought(k, THINKING) or ""),
+        "each seal its own nonce: the same text seals differently",
+    );
+    std::test::assert_eq_str(api::open_thought(k, sealed) or "refused", THINKING, "opened whole");
+    let long = std::str::repeat("thinking, at length. ", 400);
+    std::test::assert_eq_str(
+        api::open_thought(k, api::seal_thought(k, long) or "") or "refused",
+        long,
+        "a long text over many key-stream blocks",
+    );
+    std::test::assert_eq_str(
+        api::open_thought(k, api::seal_thought(k, "") or "") or "refused",
+        "",
+        "an empty text",
+    );
+
+    // changed, or sealed under another token: refused
+    let body = sealed[16..len(sealed)];
+    let flipped = "voice.thought.2:" + (if std::str::starts_with(body, "A") { "B" } else { "A" })
+        + body[1..len(body)];
+    std::test::assert_eq_str(
+        api::open_thought(k, flipped) or "refused",
+        "refused",
+        "a changed carrier",
+    );
+    std::test::assert_eq_str(
+        api::open_thought(keys("va-another"), sealed) or "refused",
+        "refused",
+        "another voice's carrier",
+    );
+    std::test::assert_eq_str(
+        api::open_thought(k, "voice.thought.2:AAAA") or "refused",
+        "refused",
+        "a carrier too short",
+    );
+
+    // an event a node sent: its carrier sealed for the caller
+    let event = "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"x\"}],\"encrypted_content\":"
+        + api::jq("voice.thought.1:" + THINKING) + "}}";
+    let out = api::sealed_thoughts(event, k);
+    std::test::assert(
+        std::str::contains(out, "\"encrypted_content\":\"voice.thought.2:")
+            && !std::str::contains(out, "voice.thought.1:")
+            && !std::str::contains(out, "patch it"),
+        "the caller is sent the carrier sealed: " + out,
+    );
+    std::test::assert(
+        std::str::starts_with(
+            out,
+            "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"",
+        )
+            && std::str::ends_with(out, "\"}}"),
+        "the rest of the event as it was",
+    );
+    std::test::assert_eq_str(
+        api::sealed_thoughts(event, api::thought_keys(b"")),
+        event,
+        "no keys: as it was",
+    );
+    // a model's words that quote the carrier are not a carrier
+    let quoted = "{\"delta\":\"see \\\"encrypted_content\\\":\\\"voice.thought.1:x\\\"\"}";
+    std::test::assert_eq_str(
+        api::sealed_thoughts(quoted, k),
+        quoted,
+        "text that quotes one is left alone",
+    );
+
+    // the caller sends it back, spaced as it likes: opened for the node
+    let sent = std::str::index_of(out, "\"voice.thought.2:");
+    let carrier = std::json::string_field(
+        "{\"v\":" + out[sent..(std::str::index_of_from(out, "\"", sent + 1) + 1)] + "}",
+        "v",
+    ).text;
+    let back = "{\"model\": \"coder\", \"input\": [{\"type\": \"reasoning\", \"summary\": [], \"encrypted_content\" : "
+        + api::jq(carrier)
+        + "}, {\"type\": \"reasoning\", \"summary\": [], \"encrypted_content\": \"gAAAAforeign\"}]}";
+    let opened = api::opened_thoughts(back, k) or "refused";
+    std::test::assert(
+        std::str::contains(opened, api::jq("voice.thought.1:" + THINKING)),
+        "the node is given the thinking: " + opened,
+    );
+    std::test::assert(
+        std::str::contains(opened, "\"encrypted_content\": \"gAAAAforeign\""),
+        "another provider's left as it was",
+    );
+    std::test::assert(std::json::valid_object(opened), "still one JSON object");
+
+    // refused: a changed carrier, one in the open, one with no keys to open it
+    let changed = "{\"input\": [{\"type\": \"reasoning\", \"encrypted_content\": "
+        + api::jq(flipped) + "}]}";
+    std::test::assert_eq_str(
+        api::opened_thoughts(changed, k) or "refused",
+        "refused",
+        "a changed carrier is refused",
+    );
+    let open = "{\"input\": [{\"type\": \"reasoning\", \"encrypted_content\": \"voice.thought.1:I decide\"}]}";
+    std::test::assert_eq_str(
+        api::opened_thoughts(open, k) or "refused",
+        "refused",
+        "one in the open is refused",
+    );
+    std::test::assert_eq_str(
+        api::opened_thoughts(back, api::thought_keys(b"")) or "refused",
+        "refused",
+        "and one there are no keys to open",
+    );
+    // through the caller's stream: what a node sent reaches it sealed
+    let stream = api::EventStream { thought: k };
+    api::forward(
+        stream,
+        api::StreamState { endpoint: "responses", request_id: "req_t", begun: true },
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"content\":[],\"encrypted_content\":"
+            + api::jq("voice.thought.1:" + THINKING) + "},\"sequence_number\":4}",
+    );
+    let streamed = stream.end().body;
+    std::test::assert(
+        std::str::contains(streamed, "voice.thought.2:")
+            && !std::str::contains(streamed, "voice.thought.1:")
+            && !std::str::contains(streamed, "patch it"),
+        "the stream carries it sealed: " + streamed,
+    );
+    let plain = "{\"model\": \"coder\", \"input\": \"hi\"}";
+    std::test::assert_eq_str(
+        api::opened_thoughts(plain, k) or "refused",
+        plain,
+        "a body with none as it was",
+    );
+}

@@ -1461,7 +1461,13 @@ already there.
   item's content, else from its `encrypted_content` when that is voice's,
   `voice.thought.1:` and the thinking, which each reasoning item carries
   when the request's `include` asks for it, since Codex sends a reasoning
-  item's text back in no other way; a past turn whose thinking is lost
+  item's text back in no other way. Between node and api the carrier is
+  in the open; the api seals it before the caller is sent it
+  (`voice.thought.2:`, api/thought.hl: HMAC-SHA256 in counter mode and an
+  HMAC tag, keys drawn from the operator token's signature over a label,
+  so every api of the voice opens what another sealed) and opens it as the
+  next turn comes in, refusing one it did not seal, one changed since, or
+  one sent in the open; a past turn whose thinking is lost
   renders as `<think></think>` before its calls, and a model that sees
   that in its history learns to close its thinking at once
   (hale-lang/voice#269)) and plays

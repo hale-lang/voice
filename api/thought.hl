@@ -1,0 +1,294 @@
+// A model's thinking, carried by the caller from one turn to the next
+// (hale-lang/voice#269). A reasoning item's `encrypted_content` is how the
+// Responses API has a client carry reasoning it is not shown in a form it
+// may keep ("rehydrated on a subsequent request"), and the one form Codex
+// sends back: it sends no `reasoning_text` content back. A node writes the
+// thinking there in the open, `voice.thought.1:` and the text
+// (node/engine.hl `carried_thought`), and reads it back so; between the api
+// and its caller it is sealed, `voice.thought.2:` and the sealed text, so
+// the caller keeps nothing it can read, and nothing it can change and have
+// given to the model.
+//
+// The seal: encrypt-then-MAC with HMAC-SHA256 alone, the one keyed
+// primitive hale's stdlib has. A key for each use is drawn from a root
+// (`thought_keys`); a fresh 16-byte nonce; the text XORed with
+// HMAC(enc, nonce || counter) block by block (HMAC as a PRF in counter
+// mode); a tag HMAC(mac, prefix || nonce || ciphertext) over all of it. The
+// carrier is the prefix and base64 of nonce, ciphertext and tag. The root
+// is drawn from the operator token (operator.hl), which every api over a
+// database, or of a habitat, shares, so any instance opens what another
+// sealed: from its signature over a label, which the token is never
+// revealed to make; it never leaves the api.
+
+/// The carrier as a node writes and reads it, inside voice.
+const THOUGHT_OPEN: String = "voice.thought.1:";
+
+/// The carrier as the caller holds it: sealed.
+const THOUGHT_SEALED: String = "voice.thought.2:";
+
+const THOUGHT_NONCE: Int = 16;
+const THOUGHT_TAG: Int = 32;
+
+/// The keys a carrier is sealed and opened with; `on` false where there is
+/// no root, which seals nothing and opens nothing (a test's api).
+type ThoughtKeys { on: Bool = false; enc: Bytes = b""; mac: Bytes = b""; }
+
+/// What the root is drawn from: the operator token's Ed25519 signature
+/// over it (`Credential.sign_ed25519`, deterministic, RFC 8032), which only
+/// a holder of the token can make, and which the token never leaves to make.
+const THOUGHT_LABEL: String = "voice reasoning carrier, 2";
+
+/// The keys drawn from a token the api holds in the clear (the database's
+/// row, the state directory's file): HMAC(token, `THOUGHT_LABEL`) in place
+/// of the signature a vault's token makes.
+fn thought_keys_of(token: String) -> ThoughtKeys {
+    if len(token) == 0 { return ThoughtKeys { }; }
+    return thought_keys(
+        std::crypto::hmac_sha256(
+            std::bytes::from_string(token),
+            std::bytes::from_string(THOUGHT_LABEL),
+        ),
+    );
+}
+
+/// The keys drawn from `signed`, the operator token's signature over
+/// `THOUGHT_LABEL`: root SHA-256(signed), each use's key HMAC(root, use).
+/// None from an empty signature (no token to sign with).
+fn thought_keys(signed: Bytes) -> ThoughtKeys {
+    if len(signed) == 0 { return ThoughtKeys { }; }
+    let root = std::crypto::sha256(signed);
+    return ThoughtKeys {
+        on: true,
+        enc: std::crypto::hmac_sha256(root, std::bytes::from_string("encrypt")),
+        mac: std::crypto::hmac_sha256(root, std::bytes::from_string("authenticate")),
+    };
+}
+
+/// `data` XORed with the key stream of `nonce`: block `i` of it
+/// HMAC(enc, nonce || i as 8 bytes, big-endian), 32 bytes, XORed 4 at a
+/// time. Sealing and opening alike.
+@bounded_by(data)
+fn thought_stream(k: ThoughtKeys, nonce: Bytes, data: Bytes) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: len(data) + 4 };
+    let mut at = 0;
+    let mut block = 0;
+    while at < len(data) {
+        let counter = std::bytes::BytesBuilder { initial_cap: THOUGHT_NONCE + 8 };
+        counter.append(nonce);
+        let mut shift = 56;
+        while shift >= 0 {
+            counter.append(std::bytes::from_int((block >> shift) & 255));
+            shift = shift - 8;
+        }
+        let ks = std::crypto::hmac_sha256(k.enc, counter.finish() or b"");
+        let mut i = 0;
+        while i < 32 && at < len(data) {
+            let n = if len(data) - at < 4 { len(data) - at } else { 4 };
+            out.xor_mask(std::bytes::slice(data, at, at + n), std::bytes::read_u32_le(ks, i) or 0);
+            i = i + 4;
+            at = at + n;
+        }
+        block = block + 1;
+    }
+    return out.finish() or b"";
+}
+
+/// The tag over a sealed carrier's nonce and ciphertext.
+fn thought_tag(k: ThoughtKeys, nonce: Bytes, sealed: Bytes) -> Bytes {
+    return std::crypto::hmac_sha256(
+        k.mac,
+        std::bytes::concat(
+            std::bytes::from_string(THOUGHT_SEALED),
+            std::bytes::concat(nonce, sealed),
+        ),
+    );
+}
+
+type ThoughtError { message: String = ""; }
+
+/// `text` sealed: `voice.thought.2:` and base64 of nonce, ciphertext, tag.
+fn seal_thought(k: ThoughtKeys, text: String) -> String fallible(ThoughtError) {
+    let nonce = std::os::getrandom(THOUGHT_NONCE) or fail ThoughtError {
+        message: "no randomness from the kernel",
+    };
+    let sealed = thought_stream(k, nonce, std::bytes::from_string(text));
+    let tag = thought_tag(k, nonce, sealed);
+    return THOUGHT_SEALED
+        + std::text::base64::encode(std::bytes::concat(nonce, std::bytes::concat(sealed, tag)));
+}
+
+/// Whether two tags are the same, looking at every byte whatever differs.
+@bounded_by(a)
+fn same_tag(a: Bytes, b: Bytes) -> Bool {
+    if len(a) != len(b) { return false; }
+    let mut diff = 0;
+    let mut i = 0;
+    while i < len(a) {
+        diff = diff | ((std::bytes::at(a, i) or 0) ^ (std::bytes::at(b, i) or 256));
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+/// The text a sealed carrier holds; fails when it was not sealed with these
+/// keys or was changed.
+fn open_thought(k: ThoughtKeys, carrier: String) -> String fallible(ThoughtError) {
+    if !std::str::starts_with(carrier, THOUGHT_SEALED) {
+        fail ThoughtError { message: "it is not voice's sealed thinking" };
+    }
+    let raw = std::text::base64::decode(carrier[len(THOUGHT_SEALED)..len(carrier)]);
+    if len(raw) < THOUGHT_NONCE + THOUGHT_TAG {
+        fail ThoughtError { message: "it is too short to be voice's sealed thinking" };
+    }
+    let nonce = std::bytes::slice(raw, 0, THOUGHT_NONCE);
+    let sealed = std::bytes::slice(raw, THOUGHT_NONCE, len(raw) - THOUGHT_TAG);
+    let tag = std::bytes::slice(raw, len(raw) - THOUGHT_TAG, len(raw));
+    if !same_tag(tag, thought_tag(k, nonce, sealed)) {
+        fail ThoughtError {
+            message: "it was not sealed by this voice, or was changed since",
+        };
+    }
+    return std::str::from_bytes(thought_stream(k, nonce, sealed));
+}
+
+/// Whether the quote at `i` opens or closes a JSON string: an even number
+/// of backslashes before it.
+@unbounded
+fn real_quote(v: std::str::ByteView, i: Int) -> Bool {
+    let mut n = 0;
+    let mut j = i - 1;
+    while j >= 0 && std::str::byte_at(v, j) == 92 {
+        n = n + 1;
+        j = j - 1;
+    }
+    return n % 2 == 0;
+}
+
+/// Where the JSON string whose opening quote is at `open` closes: the index
+/// of its closing quote, or -1.
+@unbounded
+fn string_close(v: std::str::ByteView, open: Int) -> Int {
+    let mut i = open + 1;
+    while i < v.n {
+        let c = std::str::byte_at(v, i);
+        if c == 92 {
+            i = i + 2;
+        } else if c == 34 {
+            return i;
+        } else {
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+/// Where the value of the `encrypted_content` member whose key's opening
+/// quote is at `at` opens: the index of its opening quote, or -1 when the
+/// value is not a string.
+@unbounded
+fn value_open(v: std::str::ByteView, at: Int) -> Int {
+    let mut i = at + len("\"encrypted_content\"");
+    while i < v.n && (std::str::byte_at(v, i) == 32 || std::str::byte_at(v, i) == 9
+            || std::str::byte_at(v, i) == 10 || std::str::byte_at(v, i) == 13)
+    {
+        i = i + 1;
+    }
+    if i >= v.n || std::str::byte_at(v, i) != 58 { return -1; }
+    i = i + 1;
+    while i < v.n && (std::str::byte_at(v, i) == 32 || std::str::byte_at(v, i) == 9
+            || std::str::byte_at(v, i) == 10 || std::str::byte_at(v, i) == 13)
+    {
+        i = i + 1;
+    }
+    if i >= v.n || std::str::byte_at(v, i) != 34 { return -1; }
+    return i;
+}
+
+/// What a JSON string written from `open` to `close` holds.
+fn string_text(text: String, open: Int, close: Int) -> String {
+    return std::json::string_field("{\"v\":" + text[open..(close + 1)] + "}", "v").text;
+}
+
+/// `text` (an event, or a response) with each carrier a node wrote in the
+/// open sealed for the caller; a carrier that cannot be sealed (no
+/// randomness) is left empty rather than sent open.
+@unbounded
+fn sealed_thoughts(text: String, k: ThoughtKeys) -> String {
+    if !k.on || !std::str::contains(text, THOUGHT_OPEN) { return text; }
+    let v = std::str::bytes_view(text);
+    let out = std::bytes::BytesBuilder { initial_cap: len(text) + 64 };
+    let mut from = 0;
+    let mut at = std::str::index_of_from(text, "\"encrypted_content\"", 0);
+    while at >= 0 {
+        let open = if real_quote(v, at) { value_open(v, at) } else { -1 };
+        let close = if open >= 0 { string_close(v, open) } else { -1 };
+        if close > open && open >= 0 {
+            let carried = string_text(text, open, close);
+            if std::str::starts_with(carried, THOUGHT_OPEN) {
+                let sealed = seal_thought(k, carried[len(THOUGHT_OPEN)..len(carried)]) or "";
+                out.append_str(text[from..open]);
+                out.append_str(jq(sealed));
+                from = close + 1;
+            }
+        }
+        at = std::str::index_of_from(
+            text,
+            "\"encrypted_content\"",
+            if close > at { close + 1 } else { at + 1 },
+        );
+    }
+    out.append_str(text[from..len(text)]);
+    let b = out.finish() or std::bytes::from_string(text);
+    return std::str::from_bytes(b);
+}
+
+/// A Responses body with each sealed carrier opened for its node, written
+/// as the node reads it. A carrier of voice's that does not open, or one
+/// written in the open (only voice writes those, and it seals them), is
+/// refused: the model is never given thinking the caller made or changed.
+/// Another provider's `encrypted_content` is left as it is.
+@unbounded
+fn opened_thoughts(body: String, k: ThoughtKeys) -> String fallible(ApiError) {
+    if !std::str::contains(body, "voice.thought.") { return body; }
+    let v = std::str::bytes_view(body);
+    let out = std::bytes::BytesBuilder { initial_cap: len(body) };
+    let mut from = 0;
+    let mut at = std::str::index_of_from(body, "\"encrypted_content\"", 0);
+    while at >= 0 {
+        let open = if real_quote(v, at) { value_open(v, at) } else { -1 };
+        let close = if open >= 0 { string_close(v, open) } else { -1 };
+        if close > open && open >= 0 {
+            let carried = string_text(body, open, close);
+            if std::str::starts_with(carried, THOUGHT_OPEN) {
+                fail invalid(
+                    "a reasoning item's `encrypted_content` is voice's thinking in the open, which voice never sends: send back what voice sent",
+                    "input",
+                );
+            }
+            if std::str::starts_with(carried, THOUGHT_SEALED) {
+                if !k.on {
+                    fail invalid(
+                        "a reasoning item's `encrypted_content` cannot be opened here",
+                        "input"
+                    );
+                }
+                let text = open_thought(k, carried) or fail invalid(
+                    "a reasoning item's `encrypted_content` is not voice's sealed thinking as voice sent it: "
+                        + err.message,
+                    "input",
+                );
+                out.append_str(body[from..open]);
+                out.append_str(jq(THOUGHT_OPEN + text));
+                from = close + 1;
+            }
+        }
+        at = std::str::index_of_from(
+            body,
+            "\"encrypted_content\"",
+            if close > at { close + 1 } else { at + 1 },
+        );
+    }
+    out.append_str(body[from..len(body)]);
+    let b = out.finish() or std::bytes::from_string(body);
+    return std::str::from_bytes(b);
+}

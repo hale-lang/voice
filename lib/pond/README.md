@@ -5,8 +5,12 @@ Copied verbatim from where each says, sources only (not tests or examples). Pond
 
 - `realtime/nats/`: `adapter.hl`, `client.hl`, `jetstream.hl`, `log.hl`,
   `proto.hl`, `pull.hl`, `state.hl` and `types.hl` of pond's
-  `realtime/nats` at main `0e1501f` (2026-11-26, pond #40 merged), the
-  test fake (`fake.hl`) not taken. Pond's main has what voice used to
+  `realtime/nats` at `f9dad19` (2026-12-06, pond #42, which voice needs
+  merged before its own change lands), the test fake (`fake.hl`) not
+  taken. pond #42 brings `tls_options` (`std::io::tls::Options`) on
+  `NatsClient`, `NatsConn` and `NatsPublisher`, a failed handshake's
+  reason in `last_error`, and a library claim that `NatsInbound` may go
+  unsubscribed (hale v0.40.0, #2262). Pond's main has what voice used to
   carry on top of `v0.9.0`: `NatsConn`'s `untyped` prefix and the
   `NatsInbound` topic, `NatsPublisher`, `max_ack_pending`, and voice's
   three patches (`NatsPublisher` logging through `std::log`,
@@ -23,8 +27,9 @@ Copied verbatim from where each says, sources only (not tests or examples). Pond
   `api/queue.hl`, and the organization's events: `api/main.hl`), the node
   (`node/session.hl`) and the brain (its route table's version,
   `brain/main.hl`; the work stream, `brain/work.hl`) import it. Voice's
-  copy carries no change of its own. Its build warns that `NatsInbound`
-  has no subscriber (hale-lang/hale#2207); the warning is harmless.
+  copy carries no change of its own. `NatsInbound`'s orphan-topic warning
+  (hale-lang/hale#2207) is answered by that claim: build, check and
+  verify are quiet.
 - `pq/` and `db/`: taken from hale v0.24.0's `dna/core/pond/`, which is
   pond's `pq` and `db` at `01b8643` (2026-08-12), `db` unchanged and `pq`
   with hale's changes since (among them a password from a `std::secret`
@@ -34,7 +39,10 @@ Copied verbatim from where each says, sources only (not tests or examples). Pond
   into one buffer (`__pump`, `__append_row`) instead of growing the result
   text by `+` per row, which kept every prefix until the caller returned;
   and the plaintext fallback of `sslmode=prefer` is logged through
-  `std::log` (logger `pq`) rather than printed bare.
+  `std::log` (logger `pq`) rather than printed bare. And pond #42's
+  `tls_options` (`std::io::tls::Options`, on `PgConn` and `PgPool`, the
+  upgrade made with `upgrade_with`) with a failed handshake's reason in
+  its error, marked `pond's, #42`; pond's channel binding is not taken.
 - `migrations/`: pond's `migrations` at `e2dfe4e`, which `api migrate`
   runs. One change of voice's own, marked `voice:`: its verbose lines go
   through `std::log` (logger `migrate`) rather than printed bare. A pond issue it works around without changing it: `Migrator`

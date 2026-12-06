@@ -116,7 +116,20 @@ holding it can read every node's requests and answer for another node
 each held to its own subjects, come later. A hand-over is whole or
 refused: any of the broker's variables, or of the head's, set without the
 rest stops the api (and the brain) at start, rather than running it
-standalone; so does a vault without the heart's own broker password. `HALE_DNA_HEAD_URL`, `HALE_DNA_APPLICATION_ID`,
+standalone; so does a vault without the heart's own broker password.
+The habitat runs its Postgres and NATS on TLS 1.3 with a CA of its own
+(hale-lang/hale#2323), and the heart reads that CA directly
+([`lib/tlsca`](../lib/tlsca/tlsca.hl)), never through `SSL_CERT_DIR`: a
+connection verifies against its own CA when it names one (the DSN's
+`sslrootcert`, a NATS URL's `?ca=`, which is taken out of the URL the
+client dials), else `HALE_DNA_TLS_CA`, the CA's path the habitat hands a
+host-run heart, else the system's trust store. The api (its store,
+`api migrate`, its queues' keeper, its link and the organization's
+nerves) and the brain (its store and its work stream's keeper) dial so,
+and each says at start which it verifies against. A CA named and not there
+stops it at start rather than falling back to the system store. The nodes
+dial nothing of the habitat's but the broker URL their registration hands
+them. `HALE_DNA_HEAD_URL`, `HALE_DNA_APPLICATION_ID`,
 `HALE_DNA_OIDC_ISSUER`, `HALE_DNA_OIDC_CLIENT` and
 `HALE_DNA_OIDC_CLIENT_VAULT` replace `--head`, `--application`,
 `--issuer`, `--client` and `--client-vault` when they are set. Voice's

@@ -84,6 +84,13 @@ locus PgConn {
         // free. Validated at open(); an unknown value is rejected.
         sslmode: String = "prefer";
 
+        // tls_options — the TLS the upgrade is made with
+        // (std::io::tls::Options): key-exchange groups, minimum version,
+        // `ca_file` (sslrootcert: verify-full verifies against it instead
+        // of the system store), a client certificate and key, ALPN. TLS 1.2
+        // at least, as before. (pond's, hale-lang/pond#42.)
+        tls_options: std::io::tls::Options = std::io::tls::Options { min_version: "1.2" };
+
         sock: Int = -1;
         connected: Bool = false;
 
@@ -347,8 +354,15 @@ locus PgConn {
         let outcome = classify_ssl_reply(b, self.sslmode);
         if outcome == "upgrade" {
             let verify = sslmode_verify(self.sslmode);
-            let handle = std::io::tls::upgrade(self.sock, self.host, verify)
-            or __on_upgrade_fail(err);
+            // why the handshake failed, as the runtime says it (a
+            // certificate it could not verify, a TLS group the linked
+            // OpenSSL lacks), carried into the error (pond's, #42)
+            let mut why = "";
+            let handle = std::io::tls::upgrade_with(self.sock, self.host, verify, self.tls_options)
+            or {
+                why = err.detail;
+                    -1
+            };
             if handle < 0 {
                 // Handshake failed. std::io::tls::upgrade owns its own SSL
                 // cleanup on EVERY failure path and never closes our fd (it
@@ -372,7 +386,8 @@ locus PgConn {
                 self.sock = -1;
                 return db::Status { ok: false, err: db::DbError { kind: "tls",
                     engine_code: 0, detail: "ssl: TLS handshake failed to " + self.host
-                        + " (sslmode=" + self.sslmode + ")" } };
+                        + " (sslmode=" + self.sslmode + ")"
+                        + (if len(why) > 0 { ": " + why } else { "" }) } };
             }
             self.sock = handle;
             self.tls = true;
@@ -683,13 +698,6 @@ locus PgConn {
 // ===== free-fn helpers (fallible / parsing) =====
 
 fn __on_connect_fail(e: IoError) -> Int {
-    return -1;
-}
-
-// __on_upgrade_fail — `or`-handler for std::io::tls::upgrade. Returns a
-// sentinel -1 so __negotiate_tls can detect the handshake failure and
-// tear down the (still caller-owned) fd itself.
-fn __on_upgrade_fail(e: IoError) -> Int {
     return -1;
 }
 

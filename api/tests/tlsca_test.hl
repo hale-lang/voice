@@ -1,0 +1,147 @@
+// The CA the heart's TLS verifies the habitat's Postgres and NATS against
+// (lib/tlsca, hale-lang/hale#2323): a connection's own (a DSN's
+// sslrootcert, a NATS URL's `ca`) first, then HALE_DNA_TLS_CA, then the
+// system's trust store; a CA named and not there refused; a NATS URL's
+// `ca` taken out of what the client dials, the rest kept.
+import "../../lib/tlsca" as tlsca;
+import "../../lib/broker" as broker;
+import "../../store" as st;
+import "../../lib/pond/realtime/nats" as nats;
+
+fn main() {
+    let ca = std::io::fs::mktemp("/tmp/voice-tlsca-ca-", ".pem") or "/tmp/voice-tlsca-ca.pem";
+    let habitat = std::io::fs::mktemp(
+        "/tmp/voice-tlsca-habitat-",
+        ".pem",
+    ) or "/tmp/voice-tlsca-habitat.pem";
+    std::io::fs::write_file(ca, "-----BEGIN CERTIFICATE-----\n") or discard;
+    std::io::fs::write_file(habitat, "-----BEGIN CERTIFICATE-----\n") or discard;
+
+    // in order: the connection's own, the habitat's, the system's
+    let own = tlsca::trust_from(ca, "sslrootcert", habitat);
+    std::test::assert(
+        own.ca_file == ca && own.source == "sslrootcert" && own.problem == "",
+        "its own first",
+    );
+    let handed = tlsca::trust_from("", "sslrootcert", habitat);
+    std::test::assert(
+        handed.ca_file == habitat && handed.source == "HALE_DNA_TLS_CA" && handed.problem == "",
+        "then HALE_DNA_TLS_CA",
+    );
+    let none = tlsca::trust_from("", "sslrootcert", "");
+    std::test::assert(none.ca_file == "" && none.problem == "", "then the system's trust store");
+    std::test::assert_eq_str(tlsca::trust_said(none), "the system's trust store", "and says so");
+    std::test::assert_eq_str(
+        tlsca::trust_said(own),
+        ca + " (sslrootcert)",
+        "a CA says its path and source",
+    );
+
+    // a CA named and not there is a problem, never the system store
+    let gone = tlsca::trust_from(ca + ".missing.pem", "sslrootcert", habitat);
+    std::test::assert(
+        std::str::contains(gone.problem, "missing.pem")
+            && std::str::contains(gone.problem, "sslrootcert"),
+        "a named CA not there: " + gone.problem,
+    );
+    std::test::assert(
+        len(tlsca::trust_from("", "ca", ca + ".gone.pem").problem) > 0,
+        "nor a HALE_DNA_TLS_CA not there",
+    );
+
+    // the options dialled with: the CA, TLS 1.2 at least, hale's groups
+    let o = tlsca::tls_options(own);
+    std::test::assert(o.ca_file == ca && o.min_version == "1.2", "the options carry the CA");
+    std::test::assert(len(o.groups) > 0, "and hale's default groups");
+
+    // a NATS URL's ca, taken out of what is dialled, decoded, the rest kept
+    let u = tlsca::url_without_ca("tls://hale-broker:4222?ca=%2Fhab%2Ftls%2Fca.pem");
+    std::test::assert(
+        u.url == "tls://hale-broker:4222" && u.ca == "/hab/tls/ca.pem",
+        "ca out: " + u.url + " " + u.ca,
+    );
+    // any other query parameter is refused: pond's client reads no query,
+    // its port everything after the colon
+    let extra = tlsca::url_without_ca("tls://h:14244?ca=/a.pem&x=1");
+    std::test::assert(
+        extra.url == "tls://h:14244"
+            && extra.ca == "/a.pem"
+            && std::str::contains(extra.problem, "`x`"),
+        "another parameter is a problem: " + extra.problem,
+    );
+    let plain = tlsca::url_without_ca("nats://127.0.0.1:4222");
+    std::test::assert(
+        plain.url == "nats://127.0.0.1:4222" && plain.ca == "",
+        "a URL with none as it is",
+    );
+
+    // the broker: its URL's ca taken out, the client's CA it
+    let b = broker::broker_or("tls://localhost:4222?ca=" + ca);
+    std::test::assert(
+        b.url == "tls://localhost:4222" && b.trust.ca_file == ca && b.trust.source == "ca",
+        "the broker dials without the ca, and trusts it: " + b.url);
+    std::test::assert(broker::broker_tls(b).ca_file == ca, "its clients dial with it");
+    // where the client reads it: the host and the port, nothing of the query
+    let client = nats::NatsClient { url: b.url };
+    std::test::assert(client.parse_url(), "the client parses the URL dialled");
+    std::test::assert(
+        client.host == "localhost" && client.port == 4222,
+        "host and port: " + client.host + ":" + to_string(client.port),
+    );
+    let ported = broker::broker_or("tls://localhost:14244?ca=" + ca);
+    let pc = nats::NatsClient { url: ported.url };
+    std::test::assert(pc.parse_url() && pc.port == 14244, "its own port: " + to_string(pc.port));
+    let other = broker::broker_or("tls://localhost:14244?ca=" + ca + "&x=1");
+    std::test::assert(
+        std::str::contains(other.problem, "`x`"),
+        "a broker URL with another parameter is refused: " + other.problem,
+    );
+    let missing = broker::broker_or("tls://localhost:4222?ca=" + ca + ".nope.pem");
+    std::test::assert(
+        std::str::contains(missing.problem, "nope.pem"),
+        "a broker CA not there: " + missing.problem,
+    );
+
+    // a DSN's sslrootcert, decoded, and the trust and options it gives
+    let d = st::parse_dsn(
+        "postgres://h@db:5432/d?vault=pg-h&sslmode=verify-full&sslrootcert=" + ca,
+    );
+    std::test::assert_eq_str(d.sslrootcert, ca, "sslrootcert read");
+    std::test::assert(
+        st::dsn_trust(d).source == "sslrootcert" && st::dsn_tls_options(d).ca_file == ca,
+        "its connection verifies against it");
+
+    // what each sslmode says at start: verification only under verify-full
+    std::test::assert_eq_str(
+        st::dsn_tls_said(d),
+        "the database's TLS verifies the server against " + ca + " (sslrootcert)",
+        "verify-full verifies",
+    );
+    std::test::assert(
+        std::str::contains(
+            st::dsn_tls_said(st::parse_dsn("postgres://u:p@db/d?sslmode=disable")),
+            "without TLS",
+        ),
+        "disable says no TLS",
+    );
+    // the default, prefer: asked, plaintext where declined
+    let pref = st::dsn_tls_said(st::parse_dsn("postgres://u:p@db/d"));
+    std::test::assert(
+        std::str::contains(pref, "sslmode=prefer")
+            && std::str::contains(pref, "plaintext where it declines")
+            && std::str::contains(pref, "nothing is verified"),
+        "the default DSN says plaintext may follow: " + pref,
+    );
+    let req = st::dsn_tls_said(
+        st::parse_dsn("postgres://u:p@db/d?sslmode=require&sslrootcert=" + ca),
+    );
+    std::test::assert(
+        std::str::contains(req, "encrypts and verifies nothing")
+            && std::str::contains(req, "loaded but not verified against")
+            && !std::str::contains(req, "plaintext"),
+        "require encrypts, verifies nothing, its CA loaded: " + req,
+    );
+
+    std::io::fs::unlink(ca) or discard;
+    std::io::fs::unlink(habitat) or discard;
+}

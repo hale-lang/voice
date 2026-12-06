@@ -75,11 +75,11 @@ fail() { echo "FAIL: $*"; exit 1; }
 # api migrate: the DSN's sslrootcert, then HALE_DNA_TLS_CA, then refused
 api/api migrate --database "$dsn&sslrootcert=$ca" --migrations store/migrations >"$work/m1.log" 2>&1 \
   || fail "migrate with sslrootcert: $(tail -3 "$work/m1.log")"
-grep -q "verifies against $ca (sslrootcert)" "$work/m1.log" || fail "migrate did not say its CA: $(cat "$work/m1.log")"
+grep -q "verifies the server against $ca (sslrootcert)" "$work/m1.log" || fail "migrate did not say its CA: $(cat "$work/m1.log")"
 echo "api migrate verified the database against the DSN's sslrootcert"
 HALE_DNA_TLS_CA="$ca" api/api migrate --database "$dsn" --migrations store/migrations >"$work/m2.log" 2>&1 \
   || fail "migrate with HALE_DNA_TLS_CA: $(tail -3 "$work/m2.log")"
-grep -q "verifies against $ca (HALE_DNA_TLS_CA)" "$work/m2.log" || fail "migrate did not say HALE_DNA_TLS_CA: $(cat "$work/m2.log")"
+grep -q "verifies the server against $ca (HALE_DNA_TLS_CA)" "$work/m2.log" || fail "migrate did not say HALE_DNA_TLS_CA: $(cat "$work/m2.log")"
 echo "api migrate verified the database against HALE_DNA_TLS_CA"
 if api/api migrate --database "$dsn" --migrations store/migrations >"$work/m3.log" 2>&1; then
   fail "migrate with no CA was not refused"
@@ -111,11 +111,11 @@ brain_run() { # <name> <nats url> [env assignments...]
   wait "$pid" 2>/dev/null || true
 }
 brain_run brain1 "tls://localhost:$nats_port?ca=$ca"
-grep -q "voice's NATS: its TLS verifies against $ca (ca)" "$work/brain1.log" || fail "the brain did not say its NATS CA: $(head -20 "$work/brain1.log")"
+grep -q "voice's NATS: its TLS verifies the server against $ca (ca)" "$work/brain1.log" || fail "the brain did not say its NATS CA: $(head -20 "$work/brain1.log")"
 grep -q 'the work stream created\|the work stream is kept\|consumers are in place' "$work/brain1.log" || fail "the brain did not keep its work stream: $(tail -10 "$work/brain1.log")"
 echo "the brain kept its work stream on tls:// NATS, its CA from the URL"
 brain_run brain2 "tls://localhost:$nats_port" HALE_DNA_TLS_CA="$ca"
-grep -q "voice's NATS: its TLS verifies against $ca (HALE_DNA_TLS_CA)" "$work/brain2.log" || fail "the brain did not say HALE_DNA_TLS_CA: $(head -20 "$work/brain2.log")"
+grep -q "voice's NATS: its TLS verifies the server against $ca (HALE_DNA_TLS_CA)" "$work/brain2.log" || fail "the brain did not say HALE_DNA_TLS_CA: $(head -20 "$work/brain2.log")"
 grep -q 'the work stream created\|the work stream is kept\|consumers are in place' "$work/brain2.log" || fail "the brain did not keep its work stream with HALE_DNA_TLS_CA: $(tail -10 "$work/brain2.log")"
 echo "the brain kept its work stream with HALE_DNA_TLS_CA"
 brain_run brain3 "tls://localhost:$nats_port"

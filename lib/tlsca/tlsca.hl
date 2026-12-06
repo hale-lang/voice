@@ -65,30 +65,43 @@ fn trust_said(t: TlsTrust) -> String {
     return t.ca_file + " (" + t.source + ")";
 }
 
-/// A NATS URL with its `ca` taken out (the habitat's
-/// `tls://host:port?ca=<path>`): what the client dials, and the CA it
-/// named, percent-decoded ("" for none). The rest of its query is kept.
-type CaUrl { url: String = ""; ca: String = ""; }
+/// A NATS URL with its query taken out (the habitat's
+/// `tls://host:port?ca=<path>`): what the client dials, which reads no
+/// query (its port is everything after the colon), and the CA `ca`
+/// named, percent-decoded ("" for none). Any other query parameter is a
+/// `problem`: dropping it would change what the URL says, and keeping it
+/// would be read as part of the port.
+type CaUrl { url: String = ""; ca: String = ""; problem: String = ""; }
 
 fn url_without_ca(url: String) -> CaUrl {
     let q = std::str::index_of(url, "?");
     if q < 0 { return CaUrl { url: url }; }
-    let base = url[0..q];
-    let query = url[(q + 1)..len(url)];
-    let mut kept = "";
-    let mut ca = "";
-    let mut rest = query;
+    let mut out = CaUrl { url: url[0..q] };
+    let mut rest = url[(q + 1)..len(url)];
     while len(rest) > 0 {
         let amp = std::str::index_of(rest, "&");
         let pair = if amp >= 0 { rest[0..amp] } else { rest };
         rest = if amp >= 0 { rest[(amp + 1)..len(rest)] } else { "" };
         if std::str::starts_with(pair, "ca=") {
-            ca = tls_pct_decode(pair[3..len(pair)]);
-        } else if len(pair) > 0 {
-            kept = kept + (if len(kept) > 0 { "&" } else { "" }) + pair;
+            out.ca = tls_pct_decode(pair[3..len(pair)]);
+        } else if len(pair) > 0 && len(out.problem) == 0 {
+            let eq = std::str::index_of(pair, "=");
+            out.problem = "a NATS URL's query may name only its `ca`, and this one names `"
+                + (if eq >= 0 { pair[0..eq] } else { pair }) + "`";
         }
     }
-    return CaUrl { url: base + (if len(kept) > 0 { "?" + kept } else { "" }), ca: ca };
+    return out;
+}
+
+/// What voice's NATS does about TLS, said at start: `url` the URL dialled
+/// (a `tls://` one always upgrades, a `nats://` one when its server's INFO
+/// says `tls_required`), verifying the server against `t` either way.
+fn nats_tls_said(url: String, t: TlsTrust) -> String {
+    if std::str::starts_with(url, "tls://") {
+        return "its TLS verifies the server against " + trust_said(t);
+    }
+    return "plain, unless its server requires TLS, which then verifies the server against "
+        + trust_said(t);
 }
 
 /// `%XX` decoded; anything else as it is.

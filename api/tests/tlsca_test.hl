@@ -6,6 +6,7 @@
 import "../../lib/tlsca" as tlsca;
 import "../../lib/broker" as broker;
 import "../../store" as st;
+import "../../lib/pond/realtime/nats" as nats;
 
 fn main() {
     let ca = std::io::fs::mktemp("/tmp/voice-tlsca-ca-", ".pem") or "/tmp/voice-tlsca-ca.pem";
@@ -59,10 +60,14 @@ fn main() {
         u.url == "tls://hale-broker:4222" && u.ca == "/hab/tls/ca.pem",
         "ca out: " + u.url + " " + u.ca,
     );
-    let kept = tlsca::url_without_ca("tls://h:1?x=1&ca=/a.pem&y=2");
+    // any other query parameter is refused: pond's client reads no query,
+    // its port everything after the colon
+    let extra = tlsca::url_without_ca("tls://h:14244?ca=/a.pem&x=1");
     std::test::assert(
-        kept.url == "tls://h:1?x=1&y=2" && kept.ca == "/a.pem",
-        "the rest kept: " + kept.url,
+        extra.url == "tls://h:14244"
+            && extra.ca == "/a.pem"
+            && std::str::contains(extra.problem, "`x`"),
+        "another parameter is a problem: " + extra.problem,
     );
     let plain = tlsca::url_without_ca("nats://127.0.0.1:4222");
     std::test::assert(
@@ -76,6 +81,21 @@ fn main() {
         b.url == "tls://localhost:4222" && b.trust.ca_file == ca && b.trust.source == "ca",
         "the broker dials without the ca, and trusts it: " + b.url);
     std::test::assert(broker::broker_tls(b).ca_file == ca, "its clients dial with it");
+    // where the client reads it: the host and the port, nothing of the query
+    let client = nats::NatsClient { url: b.url };
+    std::test::assert(client.parse_url(), "the client parses the URL dialled");
+    std::test::assert(
+        client.host == "localhost" && client.port == 4222,
+        "host and port: " + client.host + ":" + to_string(client.port),
+    );
+    let ported = broker::broker_or("tls://localhost:14244?ca=" + ca);
+    let pc = nats::NatsClient { url: ported.url };
+    std::test::assert(pc.parse_url() && pc.port == 14244, "its own port: " + to_string(pc.port));
+    let other = broker::broker_or("tls://localhost:14244?ca=" + ca + "&x=1");
+    std::test::assert(
+        std::str::contains(other.problem, "`x`"),
+        "a broker URL with another parameter is refused: " + other.problem,
+    );
     let missing = broker::broker_or("tls://localhost:4222?ca=" + ca + ".nope.pem");
     std::test::assert(
         std::str::contains(missing.problem, "nope.pem"),

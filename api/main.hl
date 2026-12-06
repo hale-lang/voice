@@ -15,6 +15,7 @@
 
 import "../lib/logfmt" as logfmt;
 import "../lib/broker" as broker;
+import "../lib/tlsca" as tlsca;
 import "../lib/pond/pq" as pq;
 import "../lib/pond/migrations" as migs;
 import "../lib/concurrency" as concurrency;
@@ -62,6 +63,7 @@ main locus Api {
             vault: self.broker.vault,
             root: self.broker.root,
             inbox: self.broker.inbox,
+            tls: broker::broker_tls(self.broker),
             book: self.book,
         };
         // the limits as the reader last read them, which the request path
@@ -83,12 +85,16 @@ main locus Api {
         nerves_url: String = "";
         nerves_user: String = "";
         nerves_vault: String = "";
+        // the TLS the nerves are dialled with: its URL's `ca`, taken out of
+        // `nerves_url`, else HALE_DNA_TLS_CA, else the system store
+        nerves_tls: std::io::tls::Options = std::io::tls::Options { min_version: "1.2" };
         // with no organization its url is "": it queues and dials nothing
         teller: Teller = Teller {
             url: if len(self.org) > 0 { self.nerves_url } else { "" },
             user: self.nerves_user,
             vault: self.nerves_vault,
             org: self.org,
+            tls: self.nerves_tls,
         };
         // the runtime's own health, readiness and capacity, on a port of
         // their own: what a deployment's healthcheck asks (VOICE_PROBE_PORT)
@@ -174,6 +180,7 @@ fn announce(
             std::log::kv("node_nats", if len(node_nats) > 0 { node_nats } else { b.url }),
         ),
     );
+    log_info("voice's NATS: its TLS verifies against " + tlsca::trust_said(b.trust), "");
     if len(ui) > 0 { log_info("serving the admin ui", std::log::kv("ui", ui)); }
     if len(org) > 0 {
         log_info(
@@ -217,6 +224,7 @@ fn migrate(database: String, dir: String) -> Int {
         vault: d.vault,
         database: d.database,
         sslmode: d.sslmode,
+        tls_options: st::dsn_tls_options(d),
     };
     let st = conn.open();
     if !st.ok {
@@ -607,6 +615,17 @@ fn main() {
             log_error(d.problem, "");
             std::process::exit(2);
         }
+        // the CA its TLS verifies against, read directly (lib/tlsca): the
+        // DSN's sslrootcert, else HALE_DNA_TLS_CA, else the system store
+        let trust = st::dsn_trust(d);
+        if len(trust.problem) > 0 {
+            log_error("the database: " + trust.problem, "");
+            std::process::exit(2);
+        }
+        log_info(
+            "the database's TLS verifies against " + tlsca::trust_said(trust),
+            std::log::kv("sslmode", d.sslmode),
+        );
         if len(d.password) > 0 {
             log_warn(
                 "the database URL carries its password in the open: name its vault entry instead (postgres://user@host/db?vault=ENTRY)",
@@ -663,6 +682,14 @@ fn main() {
     let nerves_url = env_or("HALE_DNA_NATS_URL_APP", "");
     let nerves_user = env_or("HALE_DNA_NATS_USER_APP", "");
     let nerves_vault = env_or("HALE_DNA_NATS_VAULT_APP", "");
+    // its TLS: the URL's `ca`, taken out of the URL dialled, else
+    // HALE_DNA_TLS_CA, else the system store (lib/tlsca)
+    let nerves = tlsca::url_without_ca(nerves_url);
+    let nerves_trust = tlsca::tls_trust(nerves.ca, "ca");
+    if len(org) > 0 && len(nerves_trust.problem) > 0 {
+        log_error("the organization's nerves: " + nerves_trust.problem, "");
+        std::process::exit(2);
+    }
     if len(org) > 0 && (len(nerves_url) == 0 || len(nerves_user) == 0 || len(nerves_vault) == 0) {
         log_error(
             "HALE_DNA_NATS_ORG names an organization, but its server, user or vault entry is missing (HALE_DNA_NATS_URL_APP, HALE_DNA_NATS_USER_APP, HALE_DNA_NATS_VAULT_APP)",
@@ -708,6 +735,7 @@ fn main() {
     let book = QueueBook { };
     let link = NatsLink {
         url: b.url,
+        tls: broker::broker_tls(b),
         node_url: node_nats,
         user: b.user,
         vault: b.vault,
@@ -778,7 +806,8 @@ fn main() {
             client_vault: client_vault,
             limits_every_s: limits_every_s,
             org: org,
-            nerves_url: nerves_url,
+            nerves_url: nerves.url,
+            nerves_tls: tlsca::tls_options(nerves_trust),
             nerves_user: nerves_user,
             nerves_vault: nerves_vault,
             probe_port: probe_port,
@@ -827,7 +856,8 @@ fn main() {
             client_vault: client_vault,
             limits_every_s: limits_every_s,
             org: org,
-            nerves_url: nerves_url,
+            nerves_url: nerves.url,
+            nerves_tls: tlsca::tls_options(nerves_trust),
             nerves_user: nerves_user,
             nerves_vault: nerves_vault,
             probe_port: probe_port,

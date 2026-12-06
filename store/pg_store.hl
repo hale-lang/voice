@@ -10,6 +10,7 @@
 
 import "../lib/pond/pq" as pq;
 import "../lib/pond/db" as db;
+import "../lib/tlsca" as tlsca;
 
 locus PgStore {
     params {
@@ -64,6 +65,7 @@ locus PgStore {
             self.conn.vault = d.vault;
             self.conn.database = d.database;
             self.conn.sslmode = d.sslmode;
+            self.conn.tls_options = dsn_tls_options(d);
         }
         let st = self.conn.open();
         if !st.ok { return false; }
@@ -2777,10 +2779,14 @@ type Dsn {
     vault: String = "";
     database: String = "postgres";
     sslmode: String = "prefer";
+    // the CA its TLS verifies against, a PEM path: libpq's `sslrootcert`,
+    // as the habitat writes it (hale-lang/hale#2323); "" for
+    // `HALE_DNA_TLS_CA`, else the system's trust store (`dsn_trust`)
+    sslrootcert: String = "";
     problem: String = "";
 }
 
-/// `postgres://user[:password]@host[:port]/database[?sslmode=MODE][&vault=ENTRY]`.
+/// `postgres://user[:password]@host[:port]/database[?sslmode=MODE][&vault=ENTRY][&sslrootcert=PATH]`.
 /// The credentials end at the last `@`, so a password may hold one, and
 /// the user, the password and the database are percent-decoded. A DSN the
 /// habitat hands a grafted heart (`HALE_DNA_DATABASE_DSN`) carries no
@@ -2796,6 +2802,7 @@ fn parse_dsn(url: String) -> Dsn {
         let query = rest[(q + 1)..len(rest)];
         d.sslmode = query_value(query, "sslmode", d.sslmode);
         d.vault = pct_decode(query_value(query, "vault", ""));
+        d.sslrootcert = pct_decode(query_value(query, "sslrootcert", ""));
         rest = rest[0..q];
     }
     let at = last_index(rest, "@");
@@ -2849,6 +2856,18 @@ fn database_or_habitat(given: String) -> String {
 }
 
 /// The value of `name` in a URL's query, `otherwise` without it.
+/// The CA a connection to `d` verifies against (lib/tlsca): its
+/// `sslrootcert`, else the habitat's `HALE_DNA_TLS_CA`, else the system's
+/// trust store. `problem` when one is named and not there.
+fn dsn_trust(d: Dsn) -> tlsca::TlsTrust {
+    return tlsca::tls_trust(d.sslrootcert, "sslrootcert");
+}
+
+/// The TLS options a connection to `d` dials with (`dsn_trust`).
+fn dsn_tls_options(d: Dsn) -> std::io::tls::Options {
+    return tlsca::tls_options(dsn_trust(d));
+}
+
 fn query_value(query: String, name: String, otherwise: String) -> String {
     let key = name + "=";
     let at = if std::str::starts_with(query, key) {

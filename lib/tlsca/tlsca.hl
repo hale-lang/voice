@@ -1,0 +1,125 @@
+// Which CA a TLS connection of voice's heart verifies its server against:
+// the habitat's Postgres (memory) and NATS (nerves), which a habitat runs
+// on TLS with a CA of its own (hale-lang/hale#2323). The habitat hands it
+// over three ways: a DSN's `sslrootcert`, a NATS URL's `?ca=`, and
+// `HALE_DNA_TLS_CA`, the CA's path, which a host-run heart is handed
+// beside them. A connection reads its own (the DSN's, the URL's) first,
+// then `HALE_DNA_TLS_CA`, and with neither the system's trust store, as
+// always. The path is read directly (std::io::tls::Options.ca_file), never
+// through `SSL_CERT_DIR`, and a CA named and not there is a problem the
+// program refuses to start on, never a silent fall back to the system
+// store.
+
+/// The variable a habitat names its CA's PEM path in.
+const TLS_CA_ENV: String = "HALE_DNA_TLS_CA";
+
+/// The CA a connection trusts: `ca_file` "" for the system's trust store;
+/// `source` says whence it came (`sslrootcert`, `ca`, `HALE_DNA_TLS_CA`, or
+/// "" for the system store); `problem` why it cannot be used.
+type TlsTrust {
+    ca_file: String = "";
+    source: String = "";
+    problem: String = "";
+}
+
+fn tls_env(name: String) -> String {
+    return if std::env::var_exists(name) { std::str::trim(std::env::var(name)) } else { "" };
+}
+
+/// The CA a connection trusts: `named` when it names one (its DSN's
+/// `sslrootcert`, its URL's `ca`, which `named_as` says), else the
+/// habitat's (`HALE_DNA_TLS_CA`), else the system's trust store.
+fn tls_trust(named: String, named_as: String) -> TlsTrust {
+    return trust_from(named, named_as, tls_env(TLS_CA_ENV));
+}
+
+/// `tls_trust`, the habitat's CA given (`habitat`, "" for none).
+fn trust_from(named: String, named_as: String, habitat: String) -> TlsTrust {
+    if len(named) > 0 { return checked(named, named_as); }
+    if len(habitat) > 0 { return checked(habitat, TLS_CA_ENV); }
+    return TlsTrust { };
+}
+
+/// `path` from `source`, when it is there.
+fn checked(path: String, source: String) -> TlsTrust {
+    if !std::io::fs::file_exists(path) {
+        return TlsTrust {
+            ca_file: path,
+            source: source,
+            problem: "the CA " + source + " names, " + path + ", is not there",
+        };
+    }
+    return TlsTrust { ca_file: path, source: source };
+}
+
+/// The TLS options a connection trusting `t` dials with: its CA, and
+/// otherwise hale's defaults (hybrid post-quantum key exchange first where
+/// the linked OpenSSL has it) with TLS 1.2 at least, as voice always dialled.
+fn tls_options(t: TlsTrust) -> std::io::tls::Options {
+    return std::io::tls::Options { min_version: "1.2", ca_file: t.ca_file };
+}
+
+/// `t` as a start-up line says it.
+fn trust_said(t: TlsTrust) -> String {
+    if len(t.ca_file) == 0 { return "the system's trust store"; }
+    return t.ca_file + " (" + t.source + ")";
+}
+
+/// A NATS URL with its `ca` taken out (the habitat's
+/// `tls://host:port?ca=<path>`): what the client dials, and the CA it
+/// named, percent-decoded ("" for none). The rest of its query is kept.
+type CaUrl { url: String = ""; ca: String = ""; }
+
+fn url_without_ca(url: String) -> CaUrl {
+    let q = std::str::index_of(url, "?");
+    if q < 0 { return CaUrl { url: url }; }
+    let base = url[0..q];
+    let query = url[(q + 1)..len(url)];
+    let mut kept = "";
+    let mut ca = "";
+    let mut rest = query;
+    while len(rest) > 0 {
+        let amp = std::str::index_of(rest, "&");
+        let pair = if amp >= 0 { rest[0..amp] } else { rest };
+        rest = if amp >= 0 { rest[(amp + 1)..len(rest)] } else { "" };
+        if std::str::starts_with(pair, "ca=") {
+            ca = tls_pct_decode(pair[3..len(pair)]);
+        } else if len(pair) > 0 {
+            kept = kept + (if len(kept) > 0 { "&" } else { "" }) + pair;
+        }
+    }
+    return CaUrl { url: base + (if len(kept) > 0 { "?" + kept } else { "" }), ca: ca };
+}
+
+/// `%XX` decoded; anything else as it is.
+@bounded_by(s)
+fn tls_pct_decode(s: String) -> String {
+    let v = std::str::bytes_view(s);
+    let out = std::bytes::BytesBuilder { initial_cap: len(s) };
+    let mut i = 0;
+    while i < v.n {
+        let c = std::str::byte_at(v, i);
+        if c == 37 && i + 2 < v.n {
+            let h = tls_hex(std::str::byte_at(v, i + 1));
+            let l = tls_hex(std::str::byte_at(v, i + 2));
+            if h >= 0 && l >= 0 {
+                out.append(std::bytes::from_int(h * 16 + l));
+                i = i + 3;
+            } else {
+                out.append(std::bytes::from_int(c));
+                i = i + 1;
+            }
+        } else {
+            out.append(std::bytes::from_int(c));
+            i = i + 1;
+        }
+    }
+    return std::str::from_bytes(out.finish() or std::bytes::from_string(s));
+}
+
+fn tls_hex(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}

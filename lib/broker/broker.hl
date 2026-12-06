@@ -21,6 +21,8 @@
 // publishing on `heart.<id>.reply.>` and `heart.<id>._INBOX.>`), which the
 // api hands a node in its registration's answer.
 
+import "../tlsca" as tlsca;
+
 const BROKER_URL_ENV: String = "HALE_DNA_BROKER_URL";
 const BROKER_USER_ENV: String = "HALE_DNA_BROKER_USER";
 const BROKER_VAULT_ENV: String = "HALE_DNA_BROKER_VAULT";
@@ -44,6 +46,10 @@ type Broker {
     node_user: String = "";
     node_vault: String = "";
     grafted: Bool = false;
+    // the CA its TLS verifies against (lib/tlsca): the URL's `ca`, which
+    // is taken out of `url`, else `HALE_DNA_TLS_CA`, else the system's
+    // trust store
+    trust: tlsca::TlsTrust = tlsca::TlsTrust { };
     problem: String = "";
 }
 
@@ -54,7 +60,7 @@ fn env_of(name: String) -> String {
 /// The broker the habitat handed over, or, with none, the server `given`
 /// names (`--nats`), as it always was.
 fn broker_or(given: String) -> Broker {
-    return broker_from(
+    return with_trust(broker_from(
         given,
         env_of(BROKER_URL_ENV),
         env_of(BROKER_USER_ENV),
@@ -63,7 +69,27 @@ fn broker_or(given: String) -> Broker {
         env_of(BROKER_INBOX_ENV),
         env_of(BROKER_NODE_USER_ENV),
         env_of(BROKER_NODE_VAULT_ENV),
-    );
+    ));
+}
+
+/// `b` with the CA its TLS verifies against: its URL's `ca` (the
+/// habitat's `tls://host:port?ca=<path>`, hale-lang/hale#2323), taken out
+/// of the URL the client dials, else `HALE_DNA_TLS_CA`, else the system's
+/// trust store. A CA named and not there is a problem.
+fn with_trust(b: Broker) -> Broker {
+    let mut out = b;
+    let cu = tlsca::url_without_ca(b.url);
+    out.url = cu.url;
+    out.trust = tlsca::tls_trust(cu.ca, "ca");
+    if len(out.problem) == 0 && len(out.trust.problem) > 0 {
+        out.problem = "NATS: " + out.trust.problem;
+    }
+    return out;
+}
+
+/// The TLS options voice's NATS clients dial `b` with (lib/tlsca).
+fn broker_tls(b: Broker) -> std::io::tls::Options {
+    return tlsca::tls_options(b.trust);
 }
 
 /// The broker from a hand-over's variables, `given` when none is set. A

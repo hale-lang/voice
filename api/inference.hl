@@ -153,6 +153,18 @@ type Resolution {
 /// How a streamed request ended (`Inference.stream_held`): `over` once the
 /// stream is (answered, failed, or its caller gone); else a hosted request's
 /// call served, its answer and terminal event, the stream left open.
+/// The attempt a served seat's answer is told as when its reasoning could
+/// not be sealed for the caller.
+fn unsealed_failure(c: Candidate, ms: Int) -> Attempt {
+    return Attempt {
+        seat: c.seat.ref,
+        account: c.seat.account,
+        outcome: AttemptOutcome::failed,
+        error: UNSEALED,
+        wall_ms: ms,
+    };
+}
+
 /// Why a stream ended where a seat's event or its whole response could
 /// not be sealed for the caller (thought.hl, stream.hl).
 const UNSEALED: String = "the response's reasoning could not be sealed";
@@ -203,8 +215,51 @@ locus Inference {
         // `voice.deadline` says (`SLOT_WAIT`, at least
         // `QUEUE_WAIT_LEAST_MS`)
         wait: Duration = SLOT_WAIT;
+        // the keys a served response's reasoning is sealed with before it
+        // is told served (thought.hl), the data plane's
+        thought: ThoughtKeys = ThoughtKeys { };
     }
     bus { publish UsageToTell; }
+
+    /// `s` as its caller is sent it: its response's reasoning items sealed
+    /// (thought.hl); fails where they cannot be.
+    fn sealed_served(s: Served) -> Served fallible(ThoughtError) {
+        let mut t = s;
+        t.response = sealed_output(s.response, self.thought) or raise;
+        return t;
+    }
+
+    /// A served attempt whose reasoning could not be sealed for its caller
+    /// (its place in `attempts` already `unsealed_failure`): the request
+    /// failed with it, its work told once.
+    fn unsealed_attempt(
+        r: InferenceRequest,
+        request_id: String,
+        k: st::KeyRow,
+        m: st::ModelRow,
+        c: Candidate,
+        started: Int,
+        attempts: bounded[Attempt; 8],
+        peek: Bool,
+        ms: Int,
+        partial: String,
+        out: SeatOutput
+    ) {
+        self.unfinished(
+            r,
+            request_id,
+            k,
+            m,
+            c,
+            "failed",
+            started,
+            attempts,
+            peek,
+            UNSEALED,
+            partial,
+            out,
+        );
+    }
 
     /// `createResponse`.
     fn respond(r: InferenceRequest, ctx: std::api::Context) -> Served fallible(ApiError) {
@@ -545,8 +600,34 @@ locus Inference {
                 if len(o.decision) > 0 {
                     s.response = decision_resource(o.response, request_id, r);
                 }
-                self.settled(r, s, candidates.peek);
-                return s;
+                // its reasoning sealed for the caller before it is told as
+                // served (thought.hl): what cannot be sealed is refused, the
+                // request failed
+                let mut sealing = ThoughtError { };
+                let told = self.sealed_served(s) or {
+                    sealing = err;
+                    s
+                };
+                if len(sealing.message) > 0 {
+                    attempts.items.set(attempts.items.count() - 1, unsealed_failure(c, ms))
+                    or discard;
+                    self.unsealed_attempt(
+                        r,
+                        request_id,
+                        k,
+                        m,
+                        c,
+                        started,
+                        attempts.items,
+                        candidates.peek,
+                        ms,
+                        "",
+                        SeatOutput { },
+                    );
+                    fail thought_failed(sealing);
+                }
+                self.settled(r, told, candidates.peek);
+                return told;
             }
             let reason = failure_of(o);
             why = c.seat.ref + ": " + reason;
@@ -912,40 +993,40 @@ locus Inference {
                 if len(o.decision) > 0 {
                     s.response = decision_resource(o.response, request_id, r);
                 }
-                if hosted {
-                    // a hosted request's call: the loop goes on from here
-                    self.settled(r, s, candidates.peek);
-                    return Streamed { over: false, st: st, served: s, ending: ending };
-                }
-                finish_stream(out, st, ending, s);
-                if out.unsealed {
-                    // its whole response could not be sealed: the caller was
-                    // sent an error in its place, and the request failed, its
-                    // attempt with it
-                    attempts.items.set(attempts.items.count() - 1, Attempt {
-                        seat: c.seat.ref,
-                        account: c.seat.account,
-                        outcome: AttemptOutcome::failed,
-                        error: UNSEALED,
-                        wall_ms: ms,
-                    }) or discard;
-                    self.unfinished(
+                // its reasoning sealed for the caller before it is told as
+                // served: what cannot be sealed is never told served, and
+                // nothing sent after this has a carrier left to seal
+                let mut sealing = ThoughtError { };
+                let answered = self.sealed_served(s) or {
+                    sealing = err;
+                    s
+                };
+                if len(sealing.message) > 0 {
+                    out.end_unsealed(sealing.message);
+                    attempts.items.set(attempts.items.count() - 1, unsealed_failure(c, ms))
+                    or discard;
+                    self.unsealed_attempt(
                         r,
                         request_id,
                         k,
                         m,
                         c,
-                        "failed",
                         started,
                         attempts.items,
                         candidates.peek,
-                        UNSEALED,
+                        ms,
                         out.text_so_far(),
                         cut_output(seat, ms, o.response),
                     );
                     return Streamed { st: st };
                 }
-                self.settled(r, s, candidates.peek);
+                if hosted {
+                    // a hosted request's call: the loop goes on from here
+                    self.settled(r, answered, candidates.peek);
+                    return Streamed { over: false, st: st, served: answered, ending: ending };
+                }
+                finish_stream(out, st, ending, answered);
+                self.settled(r, answered, candidates.peek);
                 return Streamed { st: st };
             }
             let reason = failure_of(o);
@@ -1142,7 +1223,13 @@ locus Inference {
             if turn.fetch_count == 0 || turn.caller_calls || !offered {
                 return hosted_answer(h, s, (std::time::monotonic_ns() - started) / 1000000);
             }
-            r.body = continued(r.body, joined_items(turn.kept, outputs));
+            // the turn's reasoning, sealed when it was told served, opened again
+            // for the node's next turn (thought.hl)
+            r.body = opened_thoughts(
+                continued(r.body, joined_items(turn.kept, outputs)),
+                self.thought,
+            )
+            or raise;
             if h.fetched >= t.max_calls {
                 // every fetch it may made: the model answers from them
                 r.body = without_web_fetch(r.body);
@@ -1238,7 +1325,13 @@ locus Inference {
                 finish_stream(out, st, got.ending, answer);
                 return out.end();
             }
-            r.body = continued(r.body, joined_items(turn.kept, outputs));
+            // the turn's reasoning, sealed when it was told served, opened again
+            // for the node's next turn (thought.hl)
+            r.body = opened_thoughts(
+                continued(r.body, joined_items(turn.kept, outputs)),
+                self.thought,
+            )
+            or raise;
             if h.fetched >= t.max_calls {
                 r.body = without_web_fetch(r.body);
                 offered = false;

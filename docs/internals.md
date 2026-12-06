@@ -1496,7 +1496,10 @@ already there.
   cannot build to seal fails closed (a whole response refused, a stream
   ended with an `error`, a request refused), and a stream so ended stops
   its seat, runs no hosted tool and asks no further turn, the request told
-  as failed; a past
+  as failed. A served response is sealed before it is told served, so one
+  that cannot be is told failed, once, and nothing sent after it has a
+  carrier left to seal; a hosted request's loop keeps each turn's
+  reasoning for the next, opened again for its node; a past
   turn whose thinking is lost
   renders as `<think></think>` before its calls, and a model that sees
   that in its history learns to close its thinking at once

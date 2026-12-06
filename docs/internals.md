@@ -1477,7 +1477,33 @@ already there.
   assistant's turn as one message: its reasoning item, its words and the
   calls after them together, as a chat template renders one turn, the
   thinking as `reasoning_content` to a managed seat's server, whose
-  template renders it back where the model wrote it) and plays
+  template renders it back where the model wrote it: from the reasoning
+  item's content, else from its `encrypted_content` when that is voice's,
+  `voice.thought.1:` and the thinking, which each reasoning item carries
+  when the request's `include` asks for it, since Codex sends a reasoning
+  item's text back in no other way. Between node and api the carrier is
+  in the open; the api seals it before the caller is sent it
+  (`voice.thought.2:`, api/thought.hl: a stopgap until hale has an AEAD,
+  hale-lang/voice#273, of HMAC-SHA256 in counter mode and an HMAC tag, its
+  keys drawn by HKDF-SHA256 from the operator token, or from a vault
+  token's signature over a label, never the token itself, so every api of
+  the voice opens what another sealed) and opens it as the
+  next turn comes in, refusing one it did not seal, one changed since, or
+  one sent in the open. Only reasoning items are touched: an event's
+  `item`, a response's `output`, the request's `input`; a caller's own
+  `metadata` is never read as a carrier. An api that cannot draw the keys
+  does not start, so a carrier never reaches a caller in the open; what it
+  cannot build to seal fails closed (a whole response refused, a stream
+  ended with an `error`, a request refused), and a stream so ended stops
+  its seat, runs no hosted tool and asks no further turn, the request told
+  as failed. A served response is sealed before it is told served, so one
+  that cannot be is told failed, once, and nothing sent after it has a
+  carrier left to seal; a hosted request's loop keeps each turn's
+  reasoning for the next, opened again for its node; a past
+  turn whose thinking is lost
+  renders as `<think></think>` before its calls, and a model that sees
+  that in its history learns to close its thinking at once
+  (hale-lang/voice#269)) and plays
   the upstream's chunks as the standard's events, reporting the upstream's
   final usage and the cost at the seat's price (0 for a local server); its
   key is read from a vault slot into the request and goes nowhere else. An

@@ -1496,13 +1496,17 @@ already there.
   when the request's `include` asks for it, since Codex sends a reasoning
   item's text back in no other way. Between node and api the carrier is
   in the open; the api seals it before the caller is sent it
-  (`voice.thought.2:`, api/thought.hl: a stopgap until hale has an AEAD,
-  hale-lang/voice#273, of HMAC-SHA256 in counter mode and an HMAC tag, its
-  keys drawn by HKDF-SHA256 from the operator token, or from a vault
-  token's signature over a label, never the token itself, so every api of
-  the voice opens what another sealed) and opens it as the
-  next turn comes in, refusing one it did not seal, one changed since, or
-  one sent in the open. Only reasoning items are touched: an event's
+  (`voice.thought.3:`, api/thought.hl: XChaCha20-Poly1305 under a fresh
+  24-byte nonce, the prefix its associated data, its key drawn by
+  HKDF-SHA256 (`std::crypto::hkdf_sha256`) from the operator token, or
+  from a vault token's signature over a label, never the token itself, so
+  every api of the voice opens what another sealed) and opens it as the
+  next turn comes in, refusing one it did not seal, one changed since, one
+  sent in the open, or one of the HMAC-SHA256 stopgap's
+  `voice.thought.2:` (hale-lang/voice#273). That one is in no tagged
+  release, but the nightly-2026-12-06 build (676eef7) and untagged main
+  from #271 on sealed with it; a caller resuming such a conversation is
+  refused with a 400 that says to drop the reasoning item or start again. Only reasoning items are touched: an event's
   `item`, a response's `output`, the request's `input`; a caller's own
   `metadata` is never read as a carrier. An api that cannot draw the keys
   does not start, so a carrier never reaches a caller in the open; what it

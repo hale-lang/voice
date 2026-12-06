@@ -5,80 +5,73 @@
 // sends back: it sends no `reasoning_text` content back. A node writes the
 // thinking there in the open, `voice.thought.1:` and the text
 // (node/engine.hl `carried_thought`), and reads it back so; between the api
-// and its caller it is sealed, `voice.thought.2:` and the sealed text, so
+// and its caller it is sealed, `voice.thought.3:` and the sealed text, so
 // the caller keeps nothing it can read, and nothing it can change and have
 // given to the model.
 //
-// The seal: encrypt-then-MAC with HMAC-SHA256 alone. STOPGAP: hale's
-// stdlib has no AEAD yet; when voice is on a hale with
-// `std::crypto::aead::xchacha20poly1305` and `hkdf_sha256`, the carrier
-// moves to them (a new prefix, `voice.thought.3:`; hale-lang/voice#273).
-// Until then: the two keys come from the operator token by HKDF-SHA256
-// (`thought_keys`, RFC 5869, a fixed salt and info), never the token
-// itself; a fresh 16-byte nonce; the text XORed with HMAC(enc, nonce ||
-// counter) block by block (HMAC as a PRF in counter mode); a tag
-// HMAC(mac, prefix || nonce || ciphertext) over all of it, checked over
-// every byte. The carrier is the prefix and base64 of nonce, ciphertext and
-// tag. Every api over a database, or of a habitat, shares the operator
-// token (operator.hl), so any instance opens what another sealed; the keys
-// never leave the api. A vault's token cannot be revealed, so its
+// The seal: XChaCha20-Poly1305 (`std::crypto::aead::xchacha20poly1305`)
+// under a key drawn by HKDF-SHA256 (`std::crypto::hkdf_sha256`, a fixed
+// salt and info) from the operator token, never the token itself; a fresh
+// 24-byte nonce for each; the prefix as its associated data. The carrier
+// is the prefix and base64 of the nonce and the sealed text (its 16-byte
+// tag last). Every api over a database, or of a habitat, shares the
+// operator token (operator.hl), so any instance opens what another sealed;
+// the key never leaves the api. A vault's token cannot be revealed, so its
 // signature over a label (`THOUGHT_LABEL`) is HKDF's input there.
+//
+// `voice.thought.2:`, the HMAC-SHA256 stopgap it replaces (#271, #273),
+// is in no tagged release, but the nightly-2026-12-06 build (676eef7)
+// and untagged builds of main from #271 on sealed with it. A carrier of
+// it is refused (`THOUGHT_RETIRED`), saying so: the caller drops that
+// reasoning item, or starts the conversation again. It is never opened
+// with the stopgap's construction, which is gone, nor passed on as
+// another provider's.
 
 /// The carrier as a node writes and reads it, inside voice.
 const THOUGHT_OPEN: String = "voice.thought.1:";
 
 /// The carrier as the caller holds it: sealed.
-const THOUGHT_SEALED: String = "voice.thought.2:";
+const THOUGHT_SEALED: String = "voice.thought.3:";
 
-const THOUGHT_NONCE: Int = 16;
-const THOUGHT_TAG: Int = 32;
+/// The stopgap's carrier (HMAC-SHA256 in counter mode), sealed by the
+/// nightly-2026-12-06 build and untagged main from #271 on: refused,
+/// never read as another provider's.
+const THOUGHT_RETIRED: String = "voice.thought.2:";
 
-/// The keys a carrier is sealed and opened with; `on` false where there is
-/// no root, which seals nothing and opens nothing (a test's api). `fails`:
-/// every text a carrier's path builds fails to finish, as one whose memory
-/// cannot be had would (thought_test alone sets it).
-type ThoughtKeys { on: Bool = false; enc: Bytes = b""; mac: Bytes = b""; fails: Bool = false; }
+const THOUGHT_NONCE: Int = 24;
+const THOUGHT_TAG: Int = 16;
 
-/// HKDF's fixed salt and info (RFC 5869) for the carrier's keys.
-const THOUGHT_SALT: String = "voice.thought.2 salt";
-const THOUGHT_INFO: String = "voice.thought.2 carrier keys: encrypt 32, authenticate 32";
+/// The key a carrier is sealed and opened with, 32 bytes; `on` false where
+/// there is no root, which seals nothing and opens nothing (a test's api).
+/// `fails`: every text a carrier's path builds fails to finish, as one
+/// whose memory cannot be had would (thought_test alone sets it).
+type ThoughtKeys { on: Bool = false; key: Bytes = b""; fails: Bool = false; }
 
-/// What a vault's operator token signs to give the keys' input (it cannot
-/// be revealed to be their input itself): its Ed25519 signature over this,
+/// HKDF's fixed salt and info (RFC 5869) for the carrier's key.
+const THOUGHT_SALT: String = "voice.thought.3 salt";
+const THOUGHT_INFO: String = "voice.thought.3 carrier key: xchacha20poly1305";
+
+/// What a vault's operator token signs to give the key's input (it cannot
+/// be revealed to be its input itself): its Ed25519 signature over this,
 /// deterministic (RFC 8032), which only a holder of the token can make.
-const THOUGHT_LABEL: String = "voice reasoning carrier, 2";
+const THOUGHT_LABEL: String = "voice reasoning carrier, 3";
 
-/// HKDF-SHA256 (RFC 5869), its output 64 bytes: PRK = HMAC(salt, ikm);
-/// T(1) = HMAC(PRK, info || 0x01); T(2) = HMAC(PRK, T(1) || info || 0x02);
-/// T(1) || T(2). STOPGAP until hale's `std::crypto::hkdf_sha256`.
-fn hkdf_sha256_64(salt: Bytes, ikm: Bytes, info: Bytes) -> Bytes {
-    let prk = std::crypto::hmac_sha256(salt, ikm);
-    let t1 = std::crypto::hmac_sha256(prk, std::bytes::concat(info, std::bytes::from_int(1)));
-    let t2 = std::crypto::hmac_sha256(
-        prk,
-        std::bytes::concat(t1, std::bytes::concat(info, std::bytes::from_int(2))),
-    );
-    return std::bytes::concat(t1, t2);
-}
-
-/// The carrier's keys from input keying material `ikm`: HKDF-SHA256 with
-/// the fixed salt and info, the first 32 bytes the encryption key, the last
-/// 32 the authentication key. None from empty `ikm`.
+/// The carrier's key from input keying material `ikm`: HKDF-SHA256 with
+/// the fixed salt and info, 32 bytes. None from empty `ikm`, or where
+/// HKDF fails.
 fn thought_keys(ikm: Bytes) -> ThoughtKeys {
     if len(ikm) == 0 { return ThoughtKeys { }; }
-    let okm = hkdf_sha256_64(
+    let key = std::crypto::hkdf_sha256(
         std::bytes::from_string(THOUGHT_SALT),
         ikm,
         std::bytes::from_string(THOUGHT_INFO),
-    );
-    return ThoughtKeys {
-        on: true,
-        enc: std::bytes::slice(okm, 0, 32),
-        mac: std::bytes::slice(okm, 32, 64),
-    };
+        32,
+    ) or b"";
+    if len(key) != 32 { return ThoughtKeys { }; }
+    return ThoughtKeys { on: true, key: key };
 }
 
-/// The keys from a token the api holds in the clear (the database's row,
+/// The key from a token the api holds in the clear (the database's row,
 /// the state directory's file): the token is HKDF's input, never a key.
 fn thought_keys_of(token: String) -> ThoughtKeys {
     if len(token) == 0 { return ThoughtKeys { }; }
@@ -128,76 +121,26 @@ fn member_set(
     return std::str::from_bytes(built(out, k) or raise);
 }
 
-/// `data` XORed with the key stream of `nonce`: block `i` of it
-/// HMAC(enc, nonce || i as 8 bytes, big-endian), 32 bytes, XORed 4 at a
-/// time. Sealing and opening alike.
-@bounded_by(data)
-fn thought_stream(k: ThoughtKeys, nonce: Bytes, data: Bytes) -> Bytes fallible(ThoughtError) {
-    let out = std::bytes::BytesBuilder { initial_cap: len(data) + 4 };
-    let mut at = 0;
-    let mut block = 0;
-    while at < len(data) {
-        let counter = std::bytes::BytesBuilder { initial_cap: THOUGHT_NONCE + 8 };
-        counter.append(nonce);
-        let mut shift = 56;
-        while shift >= 0 {
-            counter.append(std::bytes::from_int((block >> shift) & 255));
-            shift = shift - 8;
-        }
-        let ks = std::crypto::hmac_sha256(k.enc, built(counter, k) or raise);
-        let mut i = 0;
-        while i < 32 && at < len(data) {
-            let n = if len(data) - at < 4 { len(data) - at } else { 4 };
-            out.xor_mask(std::bytes::slice(data, at, at + n), std::bytes::read_u32_le(ks, i) or 0);
-            i = i + 4;
-            at = at + n;
-        }
-        block = block + 1;
-    }
-    return built(out, k) or raise;
-}
-
-/// The tag over a sealed carrier's nonce and ciphertext.
-fn thought_tag(k: ThoughtKeys, nonce: Bytes, sealed: Bytes) -> Bytes {
-    return std::crypto::hmac_sha256(
-        k.mac,
-        std::bytes::concat(
-            std::bytes::from_string(THOUGHT_SEALED),
-            std::bytes::concat(nonce, sealed),
-        ),
-    );
-}
-
-/// Why a carrier could not be sealed or opened; `kind` `build` where the
-/// api could not build its text (its failure, not the caller's).
 type ThoughtError { message: String = ""; kind: String = ""; }
 
-/// `text` sealed: `voice.thought.2:` and base64 of nonce, ciphertext, tag.
+/// `text` sealed: `voice.thought.3:` and base64 of nonce and sealed text.
 fn seal_thought(k: ThoughtKeys, text: String) -> String fallible(ThoughtError) {
     let nonce = std::os::getrandom(THOUGHT_NONCE) or fail ThoughtError {
         message: "no randomness from the kernel",
+        kind: "build",
     };
-    let sealed = thought_stream(k, nonce, std::bytes::from_string(text)) or raise;
-    let tag = thought_tag(k, nonce, sealed);
-    return THOUGHT_SEALED
-        + std::text::base64::encode(std::bytes::concat(nonce, std::bytes::concat(sealed, tag)));
+    let key = std::crypto::aead::xchacha20poly1305::Key { key: k.key };
+    let sealed = std::crypto::aead::xchacha20poly1305::seal(
+        key,
+        nonce,
+        std::bytes::from_string(text),
+        std::bytes::from_string(THOUGHT_SEALED),
+    ) or fail ThoughtError { message: "the thinking could not be sealed", kind: "build" };
+    return THOUGHT_SEALED + std::text::base64::encode(std::bytes::concat(nonce, sealed));
 }
 
-/// Whether two tags are the same, looking at every byte whatever differs.
-@bounded_by(a)
-fn same_tag(a: Bytes, b: Bytes) -> Bool {
-    if len(a) != len(b) { return false; }
-    let mut diff = 0;
-    let mut i = 0;
-    while i < len(a) {
-        diff = diff | ((std::bytes::at(a, i) or 0) ^ (std::bytes::at(b, i) or 256));
-        i = i + 1;
-    }
-    return diff == 0;
-}
-
-/// The text a sealed carrier holds; fails when it was not sealed with these
-/// keys or was changed.
+/// The text a sealed carrier holds; fails when it was not sealed with this
+/// key or was changed (the AEAD's tag, which fails closed).
 fn open_thought(k: ThoughtKeys, carrier: String) -> String fallible(ThoughtError) {
     if !std::str::starts_with(carrier, THOUGHT_SEALED) {
         fail ThoughtError { message: "it is not voice's sealed thinking" };
@@ -206,15 +149,14 @@ fn open_thought(k: ThoughtKeys, carrier: String) -> String fallible(ThoughtError
     if len(raw) < THOUGHT_NONCE + THOUGHT_TAG {
         fail ThoughtError { message: "it is too short to be voice's sealed thinking" };
     }
-    let nonce = std::bytes::slice(raw, 0, THOUGHT_NONCE);
-    let sealed = std::bytes::slice(raw, THOUGHT_NONCE, len(raw) - THOUGHT_TAG);
-    let tag = std::bytes::slice(raw, len(raw) - THOUGHT_TAG, len(raw));
-    if !same_tag(tag, thought_tag(k, nonce, sealed)) {
-        fail ThoughtError {
-            message: "it was not sealed by this voice, or was changed since",
-        };
-    }
-    return std::str::from_bytes(thought_stream(k, nonce, sealed) or raise);
+    let key = std::crypto::aead::xchacha20poly1305::Key { key: k.key };
+    let text = std::crypto::aead::xchacha20poly1305::open(
+        key,
+        std::bytes::slice(raw, 0, THOUGHT_NONCE),
+        std::bytes::slice(raw, THOUGHT_NONCE, len(raw)),
+        std::bytes::from_string(THOUGHT_SEALED),
+    ) or fail ThoughtError { message: "it was not sealed by this voice, or was changed since" };
+    return std::str::from_bytes(text);
 }
 
 /// A reasoning item as the caller is sent it: a carrier a node wrote in the
@@ -312,6 +254,12 @@ fn opened_item(item: String, k: ThoughtKeys) -> String fallible(ApiError) {
     if std::str::starts_with(c.text, THOUGHT_OPEN) {
         fail invalid(
             "a reasoning item's `encrypted_content` is voice's thinking in the open, which voice never sends: send back what voice sent",
+            "input",
+        );
+    }
+    if std::str::starts_with(c.text, THOUGHT_RETIRED) {
+        fail invalid(
+            "a reasoning item's `encrypted_content` was sealed the way this voice no longer seals (voice.thought.2:, the nightly-2026-12-06 build's): its thinking cannot be given back; drop the item, or start the conversation again",
             "input",
         );
     }

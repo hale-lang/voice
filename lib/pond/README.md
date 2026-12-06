@@ -5,9 +5,8 @@ Copied verbatim from where each says, sources only (not tests or examples). Pond
 
 - `realtime/nats/`: `adapter.hl`, `client.hl`, `jetstream.hl`, `log.hl`,
   `proto.hl`, `pull.hl`, `state.hl` and `types.hl` of pond's
-  `realtime/nats` at `f9dad19` (2026-12-06, pond #42, which voice needs
-  merged before its own change lands), the test fake (`fake.hl`) not
-  taken. pond #42 brings `tls_options` (`std::io::tls::Options`) on
+  `realtime/nats` at main `9566cb8` (2026-12-06, pond #42 merged), the
+  test fake (`fake.hl`) not taken. pond #42 brings `tls_options` (`std::io::tls::Options`) on
   `NatsClient`, `NatsConn` and `NatsPublisher`, a failed handshake's
   reason in `last_error`, and a library claim that `NatsInbound` may go
   unsubscribed (hale v0.40.0, #2262). Pond's main has what voice used to

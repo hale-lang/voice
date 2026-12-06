@@ -12,28 +12,29 @@ fn keys(token: String) -> api::ThoughtKeys {
 const THINKING: String = "Read the \"file\" first; then patch it.";
 
 fn main() {
-    // HKDF-SHA256 as RFC 5869 has it: its test case 1, the first 42 bytes
-    let okm = api::hkdf_sha256_64(
-        std::hex::decode("000102030405060708090a0b0c") or b"",
-        std::hex::decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") or b"",
-        std::hex::decode("f0f1f2f3f4f5f6f7f8f9") or b"",
+    // the key: HKDF-SHA256 of the token (hale's), 32 bytes, its own per token
+    let k = keys("va-0123456789abcdef");
+    std::test::assert_eq_int(len(k.key), 32, "a 32-byte key");
+    std::test::assert(
+        std::hex::encode(k.key) != std::hex::encode(keys("va-another").key),
+        "another token, another key",
     );
     std::test::assert_eq_str(
-        std::hex::encode(std::bytes::slice(okm, 0, 42)),
-        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
-        "HKDF-SHA256, RFC 5869 test case 1",
-    );
-    let k = keys("va-0123456789abcdef");
-    std::test::assert(
-        std::hex::encode(k.enc) != std::hex::encode(k.mac),
-        "a key for each use",
+        std::hex::encode(k.key),
+        std::hex::encode(std::crypto::hkdf_sha256(
+            std::bytes::from_string("voice.thought.3 salt"),
+            std::bytes::from_string("va-0123456789abcdef"),
+            std::bytes::from_string("voice.thought.3 carrier key: xchacha20poly1305"),
+            32,
+        ) or b""),
+        "HKDF-SHA256 with the fixed salt and info, never the token itself",
     );
     std::test::assert(k.on, "keys from a token");
     std::test::assert(!api::thought_keys(b"").on, "none without one");
 
     // sealed and opened
     let sealed = api::seal_thought(k, THINKING) or "";
-    std::test::assert(std::str::starts_with(sealed, "voice.thought.2:"), "sealed: " + sealed);
+    std::test::assert(std::str::starts_with(sealed, "voice.thought.3:"), "sealed: " + sealed);
     std::test::assert(
         !std::str::contains(sealed, "file") && !std::str::contains(sealed, "patch"),
         "the sealed carrier conceals the text: " + sealed,
@@ -57,7 +58,7 @@ fn main() {
 
     // changed, or sealed under another token: refused
     let body = sealed[16..len(sealed)];
-    let flipped = "voice.thought.2:" + (if std::str::starts_with(body, "A") { "B" } else { "A" })
+    let flipped = "voice.thought.3:" + (if std::str::starts_with(body, "A") { "B" } else { "A" })
         + body[1..len(body)];
     std::test::assert_eq_str(
         api::open_thought(k, flipped) or "refused",
@@ -70,7 +71,7 @@ fn main() {
         "another voice's carrier",
     );
     std::test::assert_eq_str(
-        api::open_thought(k, "voice.thought.2:AAAA") or "refused",
+        api::open_thought(k, "voice.thought.3:AAAA") or "refused",
         "refused",
         "a carrier too short",
     );
@@ -80,7 +81,7 @@ fn main() {
         + api::jq("voice.thought.1:" + THINKING) + "}}";
     let out = api::sealed_thoughts(event, k) or "failed";
     std::test::assert(
-        std::str::contains(out, "\"encrypted_content\": \"voice.thought.2:")
+        std::str::contains(out, "\"encrypted_content\": \"voice.thought.3:")
             && !std::str::contains(out, "voice.thought.1:")
             && !std::str::contains(out, "patch it"),
         "the caller is sent the carrier sealed: " + out,
@@ -113,7 +114,7 @@ fn main() {
                 completed,
                 "{\"type\":\"function_call\",\"encrypted_content\":\"voice.thought.1:not thinking\"}",
             )
-            && std::str::contains(completed, "\"encrypted_content\": \"voice.thought.2:")
+            && std::str::contains(completed, "\"encrypted_content\": \"voice.thought.3:")
             && !std::str::contains(completed, "patch it"),
         "a response's reasoning item sealed, its metadata and other items as they were: "
             + completed,
@@ -127,7 +128,7 @@ fn main() {
     );
 
     // the caller sends it back, spaced as it likes: opened for the node
-    let sent = std::str::index_of(out, "\"voice.thought.2:");
+    let sent = std::str::index_of(out, "\"voice.thought.3:");
     let carrier = std::json::string_field(
         "{\"v\":" + out[sent..(std::str::index_of_from(out, "\"", sent + 1) + 1)] + "}",
         "v",
@@ -184,14 +185,14 @@ fn main() {
     );
     let streamed = stream.end().body;
     std::test::assert(
-        std::str::contains(streamed, "voice.thought.2:")
+        std::str::contains(streamed, "voice.thought.3:")
             && !std::str::contains(streamed, "voice.thought.1:")
             && !std::str::contains(streamed, "patch it"),
         "the stream carries it sealed: " + streamed,
     );
     // a request whose own metadata quotes voice's prefixes, with no
     // reasoning item, and another item's encrypted_content: as they were
-    let documented = "{\"model\": \"coder\", \"input\": [{\"role\": \"user\", \"content\": \"hi\"}], \"metadata\": {\"encrypted_content\": \"voice.thought.2:example\", \"note\": \"voice.thought.1:example\"}}";
+    let documented = "{\"model\": \"coder\", \"input\": [{\"role\": \"user\", \"content\": \"hi\"}], \"metadata\": {\"encrypted_content\": \"voice.thought.3:example\", \"note\": \"voice.thought.1:example\"}}";
     std::test::assert_eq_str(
         api::opened_thoughts(documented, k) or "refused",
         documented,
@@ -206,7 +207,7 @@ fn main() {
     // what a carrier's path builds cannot be finished (no memory to be
     // had): the caller is sent nothing of it, never the node's carrier,
     // and a request is refused rather than sent on with its history lost
-    let broken = api::ThoughtKeys { on: true, enc: k.enc, mac: k.mac, fails: true };
+    let broken = api::ThoughtKeys { on: true, key: k.key, fails: true };
     std::test::assert_eq_str(
         api::sealed_thoughts(event, broken) or "failed",
         "failed",
@@ -242,6 +243,14 @@ fn main() {
         api::opened_thoughts(back, broken) or { "status " + to_string(err.status) },
         "status 500",
         "a body that cannot be rebuilt is refused, the api's failure, not sent on",
+    );
+    // the stopgap's carrier, which no release made: refused, never passed
+    // on as another provider's
+    let retired = "{\"model\": \"coder\", \"input\": [{\"type\": \"reasoning\", \"summary\": [], \"encrypted_content\": \"voice.thought.2:AAAAold\"}]}";
+    std::test::assert_eq_str(
+        api::opened_thoughts(retired, k) or { "status " + to_string(err.status) },
+        "status 400",
+        "a voice.thought.2: carrier is refused",
     );
     let plain = "{\"model\": \"coder\", \"input\": \"hi\"}";
     std::test::assert_eq_str(

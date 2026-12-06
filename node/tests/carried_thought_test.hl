@@ -1,0 +1,94 @@
+// The model's thinking carried in a reasoning item's `encrypted_content`
+// when the request asks (`include: ["reasoning.encrypted_content"]`), and
+// rendered back as the assistant turn's `reasoning_content` from it on a
+// later turn: Codex sends no `reasoning_text` content back, only that
+// (hale-lang/voice#269). Another provider's `encrypted_content` is not
+// voice's, and is not read as thinking.
+import ".." as node;
+
+fn managed() -> node::CompatConfig {
+    return node::managed_compat("http://127.0.0.1:1/v1", "coder", "k");
+}
+
+fn chunk(delta: String, finish: String) -> String {
+    return "data: {\"model\":\"coder\",\"choices\":[{\"index\":0,\"delta\":" + delta
+        + ",\"finish_reason\":"
+        + (if len(finish) > 0 { "\"" + finish + "\"" } else { "null" }) + "}]}\n\n";
+}
+
+const THINKING: String = "data: {\"model\":\"coder\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Read the \\\"file\\\" first.\"},\"finish_reason\":null}]}\n\n";
+
+fn play(body: String) -> node::StaticRun {
+    return node::drain(
+        node::upstream_for(
+            "resp_c1",
+            "coder",
+            body,
+            managed(),
+            200,
+            THINKING + chunk("{\"content\":\"Reading it.\"}", "") + chunk("{}", "stop")
+                + "data: [DONE]\n\n",
+        ),
+    );
+}
+
+/// The reasoning item of the run's final response, as JSON.
+fn reasoning_of(run: node::StaticRun) -> String {
+    let at = std::str::index_of(run.script, "\"type\":\"response.completed\"");
+    let done = run.script[at..len(run.script)];
+    let r = std::str::index_of(done, "{\"type\":\"reasoning\"");
+    let end = std::str::index_of_from(done, "},{\"type\":\"message\"", r);
+    return done[r..(end + 1)];
+}
+
+fn main() {
+    let asked = play(
+        "{\"model\": \"coder\", \"input\": \"read it\", \"include\": [\"reasoning.encrypted_content\"]}",
+    );
+    std::test::assert_eq_str(asked.outcome, "served", "served: " + asked.failure);
+    let item = reasoning_of(asked);
+    std::test::assert(
+        std::str::contains(
+            item,
+            "\"encrypted_content\":\"voice.thought.1:Read the \\\"file\\\" first.\"",
+        ),
+        "asked for, the thinking is carried in encrypted_content: " + item,
+    );
+    std::test::assert(
+        std::str::contains(item, "\"type\":\"reasoning_text\""),
+        "and is the item's content still",
+    );
+    let unasked = play("{\"model\": \"coder\", \"input\": \"read it\"}");
+    std::test::assert(
+        !std::str::contains(reasoning_of(unasked), "encrypted_content"),
+        "unasked, it is not carried: " + reasoning_of(unasked),
+    );
+
+    // the next turn as Codex sends it: the reasoning item without its
+    // content, its encrypted_content whole
+    let replayed = "{\"type\": \"reasoning\", \"id\": \"rs_c1\", \"summary\": [], \"encrypted_content\": "
+        + node::q(std::json::find_string_field(item, "encrypted_content")) + "}";
+    let next = node::compat_request(
+        "{\"model\": \"coder\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": \"read it\"}, "
+            + replayed
+            + ", {\"type\": \"function_call\", \"call_id\": \"c1\", \"name\": \"exec\", \"arguments\": \"{}\"}, {\"type\": \"function_call_output\", \"call_id\": \"c1\", \"output\": \"A\"}]}",
+        managed(),
+    );
+    std::test::assert(
+        std::str::contains(
+            next,
+            "{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"Read the \\\"file\\\" first.\",\"tool_calls\":[",
+        ),
+        "the engine is given the turn's thinking back, from encrypted_content: " + next,
+    );
+
+    // another provider's encrypted reasoning is not voice's
+    let foreign = node::compat_request(
+        "{\"model\": \"coder\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": \"read it\"}, {\"type\": \"reasoning\", \"summary\": [], \"encrypted_content\": \"gAAAAABfoo\"}, {\"type\": \"function_call\", \"call_id\": \"c1\", \"name\": \"exec\", \"arguments\": \"{}\"}, {\"type\": \"function_call_output\", \"call_id\": \"c1\", \"output\": \"A\"}]}",
+        managed(),
+    );
+    std::test::assert(
+        !std::str::contains(foreign, "reasoning_content") && !std::str::contains(foreign, "gAAAA"),
+        "another provider's encrypted_content is not read as thinking: " + foreign,
+    );
+}

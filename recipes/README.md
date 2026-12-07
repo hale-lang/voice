@@ -31,7 +31,9 @@ serve says so (`VLLM_SERVES` in the script): DeepSeek-V4's fp8 weights are
 served from an fp8 KV cache alone (`kv_cache_dtype`), at what a token costs
 in it (`kv_bytes_per_token`, the variant's own, which the fit takes over the
 recipe's 16-bit figure), with DeepSeek-V4's reasoning parser
-(`reasoning_parser`). A model that calls tools names the parser vLLM reads
+(`reasoning_parser`); GLM-4.7-Flash, which thinks, names vLLM's GLM-4.7
+parser (`glm47`), so its thinking comes back as reasoning, not as the
+answer's text. A model that calls tools names the parser vLLM reads
 its calls with (`tool_call_parser`, one vLLM v0.29.0 registers): DeepSeek-V4
 `deepseek_v4`, gpt-oss `openai`, GLM-4.7-Flash `glm47`, the Qwen3-Coders
 `qwen3_coder`, Granite 4.0 `granite4`, and the hand-made `qwen3-0.6b`

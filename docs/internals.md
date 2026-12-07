@@ -1503,9 +1503,8 @@ already there.
   every api of the voice opens what another sealed) and opens it as the
   next turn comes in, refusing one it did not seal, one changed since, one
   sent in the open, or one of the HMAC-SHA256 stopgap's
-  `voice.thought.2:` (hale-lang/voice#273). That one is in no tagged
-  release, but the nightly-2026-12-06 build (676eef7) and untagged main
-  from #271 on sealed with it; a caller resuming such a conversation is
+  `voice.thought.2:` (hale-lang/voice#273). v0.1.50 (676eef7) sealed
+  with that one, as did the nightly-2026-12-06 build; a caller resuming such a conversation is
   refused with a 400 that says to drop the reasoning item or start again. Only reasoning items are touched: an event's
   `item`, a response's `output`, the request's `input`; a caller's own
   `metadata` is never read as a carrier. An api that cannot draw the keys

@@ -86,17 +86,24 @@ replaces this one when it can. Its one variant is ggml-org's Q8_0 GGUF (the
 one repackager the catalog takes; Qwen ships no GGUF), its three parts and
 nothing beside them: the vision projector and the MTP drafter are not served.
 There is no safetensors variant: no vLLM release reads
-`Qwen4MoeForConditionalGeneration`. Its `memory_bytes` (40.0 GB) is less than
-its files (49.0 GB): the 11.5 GB per-layer n-gram table
-(`per_layer_token_embd.weight`) is read from disk on demand by llama.cpp's
-`--lazy-mode auto` (tensors over 4 GiB; the node passes neither `--no-mmap`
-nor `--lazy-mode`) and never resident, so the need is the other 37.5 GB plus
-the usual 5% for buffers and 0.7 GB of KV cache at 32768 tokens
-(`kv_bytes_per_token` 20480: ten full-attention layers of forty, two KV heads
-of 256). It fits a 128 GB DGX Spark beside anything under about 80 GB, and a
-64 GB Mac alone. It needs llama-server b12977 or later (`runtimes/`): the
-build before it knows the GGUF's architecture name, `qwen4exp`, from
-Qwen3.8-Flash-Next, but not this model.
+`Qwen4MoeForConditionalGeneration`. Its `memory_bytes` (52.3 GB) is the
+catalog's rule, its 49.0 GB of files plus 5% for buffers and the KV cache at
+32768 tokens, and counts the 11.5 GB per-layer n-gram table
+(`per_layer_token_embd.weight`) among the weights. On CUDA and Metal
+llama.cpp reads that table from disk on demand (`--lazy-mode auto`, tensors
+over 4 GiB, through mmap) and the seat holds about 12 GB less than reserved;
+on an integrated GPU under Vulkan the backend reports no mmap, so b12977
+turns lazy reading off and the table loads with the rest. One figure must
+hold on every backend the recipe is placed on, so it is the resident one;
+a figure per backend would need the runtime to say whether it lazy-loads,
+which is a later change. Its `kv_bytes_per_token` (25600) is the ordinary
+cache of its ten full-attention layers of forty (two KV heads of 256:
+20480) plus the QSA indexer's (a raw and a pooled 128-wide key per cell on
+each of those layers: 5120), which llama.cpp keeps in a second cache of the
+same cell count. It fits a 128 GB DGX Spark beside anything under about
+70 GB, and a 64 GB Mac alone. It needs llama-server b12977 or later
+(`runtimes/`): the build before it knows the GGUF's architecture name,
+`qwen4exp`, from Qwen3.8-Flash-Next, but not this model.
 
 <!-- recipes -->
 | Recipe | License | Variants (download) | Served by |

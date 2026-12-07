@@ -12,16 +12,27 @@ URL and sha256. A runtime names no command.
 |---|---|---|---|
 | `vllm-26.09` | safetensors | CUDA, linux arm64 and x86_64 | `nvcr.io/nvidia/vllm:26.09-py3` |
 | `tensorfold-0.7.5` | exl3, DeepSeek-V4.1-Flash across two nodes | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and voice's engine archive, built by [`tensorfold/build.sh`](tensorfold/build.sh) |
-| `llama-server-b11913-cuda` | gguf | CUDA, linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-cuda-b11913` |
-| `llama-server-b11913-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-b11913` |
-| `llama-server-b11913-vulkan` | gguf | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-vulkan-b11913` |
-| `llama-server-b11913-metal` | gguf | Metal, macOS arm64 | llama.cpp's b11913 release for macOS arm64 |
+| `llama-server-b12977-cuda` | gguf | CUDA, linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-cuda-v1.1.1` |
+| `llama-server-b12977-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-v1.1.1` |
+| `llama-server-b12977-vulkan` | gguf | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-vulkan-v1.1.1` |
+| `llama-server-b12977-metal` | gguf | Metal, macOS arm64 | llama.cpp's b12977 build (release v1.1.1) for macOS arm64 |
 | `decision-0.3.0-mlx` | mlx, decision models only | Metal, macOS arm64 | voice's own archive, built by [`decision-mlx/build.sh`](decision-mlx/build.sh) |
 | `decision-0.1.2-metal` | gguf, decision models only | Metal, macOS 14+ arm64 | voice's own archive: `voice-decide` and `jev-score-v2`, built by [`decision/build.sh`](decision/build.sh) |
 | `decision-0.1.2-cpu` | gguf, decision models only | CPU, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:cpu-0.1.2` |
 | `decision-0.1.2-vulkan` | gguf, decision models only | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:vulkan-0.1.2` |
 | `decision-0.1.2-rocm` | gguf, decision models only | ROCm (AMD), linux x86_64 | `ghcr.io/hale-lang/voice-decision:rocm-0.1.2` |
 | `decision-0.1.2-cuda` | gguf, decision models only | CUDA, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:cuda-0.1.2` |
+
+The `llama-server-b12977-*` runtimes are llama.cpp's v1.1.1 release, whose
+build number is b12977 (the release's `nightly-tag.txt`; its images carry
+that build's commit as their revision label). llama.cpp tags its images by
+release (`server-cuda-v1.1.1`), with no tag per build, but publishes its
+archives per build; voice names the runtime by the build, which is what the
+Metal archive is fetched by and what `scripts/catalog-recipes.py` reads
+llama.cpp's sources at. A placement keeps the runtime it was placed with: its
+seat's configuration carries that runtime's artifact, by digest, so a seat
+placed on `llama-server-b11913-cuda` runs that image until it is placed
+again, and lists the runtime it was placed with.
 
 `vllm-26.09` spans two nodes (`multi_node: mp`): a model too large for one
 machine is placed across two cabled to each other, and each runs a rank of

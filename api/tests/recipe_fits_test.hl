@@ -187,6 +187,18 @@ fn main() {
             "",
         ),
     );
+    // an integrated GPU under Vulkan, sharing the machine's memory, 44 GB of
+    // it for models: its backend reports no mmap, so llama.cpp b12977 keeps
+    // a lazily read tensor resident there (llama-model.cpp, lazy mode auto)
+    add_node(
+        store,
+        "igpu-box",
+        caps(
+            true,
+            "{\"os\": \"linux\", \"arch\": \"x86_64\", \"memory_bytes\": 64000000000, \"model_memory_bytes\": 44000000000, \"accelerators\": [{\"kind\": \"vulkan\", \"name\": \"AMD Radeon 8060S\", \"memory_bytes\": 64000000000, \"unified\": true}], \"disk_free_bytes\": 500000000000}",
+            "",
+        ),
+    );
 
     // ---- the pair is listed, but judged on only once its link is checked --
     let before = placements.fits(api::RecipeAsk { }) or {
@@ -220,7 +232,7 @@ fn main() {
         account: "local",
         recipe: "granite-4.0-h-tiny",
         variant: "gguf-q8_0",
-        runtime: "llama-server-b11913-rocm",
+        runtime: "llama-server-b12977-rocm",
         leader: "gpu-box",
         seat: "gpu-box/granite",
         has_reserved_bytes: true,
@@ -318,8 +330,26 @@ fn main() {
     );
     let gguf = cell(f, "gpt-oss-20b", "gguf-mxfp4", "node-a");
     std::test::assert(
-        gguf.fits && gguf.runtime == "llama-server-b11913-cuda" && gguf.tools && gguf.reasoning,
+        gguf.fits && gguf.runtime == "llama-server-b12977-cuda" && gguf.tools && gguf.reasoning,
         "its GGUF under llama-server carries tools and reasoning: " + gguf.runtime,
+    );
+
+    // ---- qwen4-35b-a3b: one memory figure, good on every backend ----------
+    // its 11.5 GB n-gram table is read from disk on demand on CUDA and Metal,
+    // but loads with the weights where the backend has no mmap: the recipe
+    // counts it, so 44 GB on an integrated GPU is refused
+    let qwen4_igpu = cell(f, "qwen4-35b-a3b", "gguf-q8_0", "igpu-box");
+    std::test::assert(
+        !qwen4_igpu.fits && !qwen4_igpu.fits_empty && qwen4_igpu.need_bytes > 49000000000
+            && qwen4_igpu.room_bytes == 44000000000,
+        "qwen4-35b-a3b's Q8_0 does not fit 44 GB on an integrated GPU under Vulkan: "
+            + qwen4_igpu.reason,
+    );
+    let qwen4 = cell(f, "qwen4-35b-a3b", "gguf-q8_0", "node-a");
+    std::test::assert(
+        qwen4.fits && qwen4.runtime == "llama-server-b12977-cuda" && qwen4.tools && qwen4.reasoning
+            && qwen4.need_bytes >= 52300000000,
+        "and fits a Spark under llama-server, carrying tools and reasoning: " + qwen4.reason,
     );
 
     // ---- downloaded ------------------------------------------------------
@@ -459,7 +489,7 @@ fn main() {
     // ---- paged as listRecipes is ----------------------------------------
     let page = placements.fits(api::RecipeAsk { limit: 2 }) or api::RecipeFits { };
     std::test::assert(
-        page.data.count() == 2 && page.has_next_cursor && page.nodes.count() == 5,
+        page.data.count() == 2 && page.has_next_cursor && page.nodes.count() == 6,
         "a page of two recipes, every node with it",
     );
     let bad = placements.fits(api::RecipeAsk { cursor: "no-such-recipe" }) or {

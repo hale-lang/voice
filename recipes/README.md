@@ -80,6 +80,24 @@ runs it alone: the fit refuses it beside another seat, and another seat
 beside it. Its server reads DeepSeek's DSML tool calls itself, so its seats
 carry `tools`.
 
+`qwen4-35b-a3b` is hand-made too, for now: llmfit's database does not know
+Qwen4-35B-A3B yet, so the simulation cannot pick it, and the resolver's recipe
+replaces this one when it can. Its one variant is ggml-org's Q8_0 GGUF (the
+one repackager the catalog takes; Qwen ships no GGUF), its three parts and
+nothing beside them: the vision projector and the MTP drafter are not served.
+There is no safetensors variant: no vLLM release reads
+`Qwen4MoeForConditionalGeneration`. Its `memory_bytes` (40.0 GB) is less than
+its files (49.0 GB): the 11.5 GB per-layer n-gram table
+(`per_layer_token_embd.weight`) is read from disk on demand by llama.cpp's
+`--lazy-mode auto` (tensors over 4 GiB; the node passes neither `--no-mmap`
+nor `--lazy-mode`) and never resident, so the need is the other 37.5 GB plus
+the usual 5% for buffers and 0.7 GB of KV cache at 32768 tokens
+(`kv_bytes_per_token` 20480: ten full-attention layers of forty, two KV heads
+of 256). It fits a 128 GB DGX Spark beside anything under about 80 GB, and a
+64 GB Mac alone. It needs llama-server b12977 or later (`runtimes/`): the
+build before it knows the GGUF's architecture name, `qwen4exp`, from
+Qwen3.8-Flash-Next, but not this model.
+
 <!-- recipes -->
 | Recipe | License | Variants (download) | Served by |
 |---|---|---|---|
@@ -104,6 +122,7 @@ carry `tools`.
 | `qwen3-235b-a22b` | apache-2.0 | `gguf-q8_0` (249.9 GB) | llama.cpp, on Metal or CUDA |
 | `qwen3-coder-30b-a3b-instruct` | apache-2.0 | `gguf-q8_0` (32.5 GB), `safetensors-bf16` (61.1 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `qwen3-coder-next` | apache-2.0 | `gguf-q8_0` (84.8 GB), `safetensors-bf16` (159.4 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
+| `qwen4-35b-a3b` | apache-2.0 | `gguf-q8_0` (49.0 GB) | llama.cpp, on Metal or CUDA |
 <!-- /recipes -->
 
 The operator is the authority on which weights may run: they allow more

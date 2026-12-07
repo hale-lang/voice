@@ -19,7 +19,7 @@ const cell = (nodes, over = {}) => ({
   tools: false,
   reasoning: false,
   reason: 'why',
-  runtime: 'llama-server-b11913-rocm',
+  runtime: 'llama-server-b12977-rocm',
   ...over,
 });
 
@@ -47,9 +47,9 @@ const FITS = {
         {
           variant: 'gguf-q8_0',
           on: [
-            cell(['node-b'], { fits: true, fits_empty: true, room_bytes: 122 * GB, held_bytes: 4 * GB, runtime: 'llama-server-b11913-cuda', tools: true, reasoning: true, speed: estimated(235, 385, 273, 273, 0.64, 55, 90, 'NVIDIA GB10') }),
+            cell(['node-b'], { fits: true, fits_empty: true, room_bytes: 122 * GB, held_bytes: 4 * GB, runtime: 'llama-server-b12977-cuda', tools: true, reasoning: true, speed: estimated(235, 385, 273, 273, 0.64, 55, 90, 'NVIDIA GB10') }),
             cell(['gpu-box'], { fits: true, fits_empty: true, room_bytes: 3 * GB, held_bytes: 3 * GB, gpu: true, tools: true, reasoning: true, speed: { kind: 'measured', tps: 410, low: 395, high: 430, requests: 12, first_at: '2026-11-10T09:00:00Z', last_at: '2026-11-16T08:00:00Z' } }),
-            cell(['node-a'], { fits: true, fits_empty: true, room_bytes: 122 * GB, held_bytes: 4 * GB, downloaded: true, runtime: 'llama-server-b11913-cuda', tools: true, reasoning: true }),
+            cell(['node-a'], { fits: true, fits_empty: true, room_bytes: 122 * GB, held_bytes: 4 * GB, downloaded: true, runtime: 'llama-server-b12977-cuda', tools: true, reasoning: true }),
             cell(['node-b', 'node-a'], { runtime: undefined, reason: 'no runtime that spans nodes reads gguf', empty_reason: 'no runtime that spans nodes reads gguf' }),
           ],
         },
@@ -168,7 +168,7 @@ test('the view lives in the URL: what differs from the default, read back the sa
 });
 
 test('choices, toggles and where it is downloaded', () => {
-  assert.deepEqual(choicesOf(rows), { formats: ['gguf', 'safetensors'], runtimes: ['decision-0.1.2-cuda', 'decision-0.1.2-rocm', 'llama-server-b11913-cuda', 'llama-server-b11913-rocm', 'vllm-26.09'] });
+  assert.deepEqual(choicesOf(rows), { formats: ['gguf', 'safetensors'], runtimes: ['decision-0.1.2-cuda', 'decision-0.1.2-rocm', 'llama-server-b12977-cuda', 'llama-server-b12977-rocm', 'vllm-26.09'] });
   assert.deepEqual(toggled(['a'], 'b'), ['a', 'b']);
   assert.deepEqual(toggled(['a', 'b'], 'a'), ['b']);
   assert.deepEqual(downloadedOn(rows[0]), ['node-a']);

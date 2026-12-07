@@ -72,11 +72,11 @@ function placed(id: string, model: string, recipe: string, nodes: string[], vari
 }
 
 export const DEMO_PLACEMENTS: Placement[] = [
-  placed('oss', 'gpt-oss-120b', 'gpt-oss-120b', ['node-a'], 'gguf-mxfp4', 'llama-server-b11913-cuda', 66.0),
-  placed('coder', 'qwen3-coder-next', 'qwen3-coder-next', ['node-f'], 'gguf-q8_0', 'llama-server-b11913-cuda', 86.0),
-  placed('granite', 'granite-4.0-h-small', 'granite-4.0-h-small', ['node-f'], 'gguf-q4_k_m', 'llama-server-b11913-cuda', 16.2),
+  placed('oss', 'gpt-oss-120b', 'gpt-oss-120b', ['node-a'], 'gguf-mxfp4', 'llama-server-b12977-cuda', 66.0),
+  placed('coder', 'qwen3-coder-next', 'qwen3-coder-next', ['node-f'], 'gguf-q8_0', 'llama-server-b12977-cuda', 86.0),
+  placed('granite', 'granite-4.0-h-small', 'granite-4.0-h-small', ['node-f'], 'gguf-q4_k_m', 'llama-server-b12977-cuda', 16.2),
   placed('tiny', 'qwen3-0.6b', 'qwen3-0.6b', ['node-f'], 'safetensors-bf16', 'vllm-0.11-cuda', 5.6),
-  placed('mini', 'phi-4-mini-reasoning', 'phi-4-mini-reasoning', ['mac'], 'gguf-q8_0', 'llama-server-b11913-metal', 4.6),
+  placed('mini', 'phi-4-mini-reasoning', 'phi-4-mini-reasoning', ['mac'], 'gguf-q8_0', 'llama-server-b12977-metal', 4.6),
 ];
 
 const add = (placement: string, model: string, nodes: string[], variant: string, runtime: string, reserved: number, serves: string[], reason: string, download: number) => ({
@@ -100,7 +100,7 @@ export const DEMO_PLAN: Plan = {
   ],
   add: [
     add('deepseek-v4-1-flash-1017-node-a', 'deepseek-v4.1-flash-1017', ['node-a', 'node-b'], 'exl3-2.5bpw', 'tensorfold-0.7.5', 104.6, ['pin deepseek-v4.1-flash-1017'], 'fits: tensorfold-0.7.5 runs exl3 across two GB10s; 106.6 GB of 114.1 GB for models on each; fetches 217.0 GB; needs the node-b–node-a link, which is checked', 202.1),
-    add('jev-style-2b-decision-v3-node-f', 'jev-style-2b-decision-v3', ['node-f'], 'gguf-q8_0', 'llama-server-b11913-cuda', 4.1, ['decider'], 'fits: llama-server-b11913-cuda runs gguf on cuda; 6.1 GB of 18.5 GB left once granite goes; fetches 3.1 GB', 2.9),
+    add('jev-style-2b-decision-v3-node-f', 'jev-style-2b-decision-v3', ['node-f'], 'gguf-q8_0', 'llama-server-b12977-cuda', 4.1, ['decider'], 'fits: llama-server-b12977-cuda runs gguf on cuda; 6.1 GB of 18.5 GB left once granite goes; fetches 3.1 GB', 2.9),
   ],
   aliases: [
     { role: 'coder', alias: 'coding', model: 'qwen3-coder-next' },

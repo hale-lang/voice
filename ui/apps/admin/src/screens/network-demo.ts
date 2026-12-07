@@ -30,7 +30,7 @@ export function demoFleet(tick: number, now: number): Fleet {
   const hosted = (node: string, account: string, models: readonly string[]): SeatSummary => ({ id: account, ref: `${node}/${account}`, node, engine: 'openai-compatible', account, data_classes: ['internal'], serves: models.map(model => ({ model })), status: 'up', in_flight: 0, concurrency: 3, enabled: true, problems: [], reason: null });
   const placed = (model: string, nodes: string[], variant: string, runtime: string, follower = false): Placement => ({ id: model, model, nodes, account: 'local', recipe: model, variant, runtime, chosen_by: 'coordinator', leader: nodes[0]!, seat: `${nodes[0]}/${model}`, ...(follower ? { follower_seat: `${nodes[1]}/${model}` } : {}), fit: [], created_at: at });
   const seatOf = (p: Placement, ref: string, paused = false): SeatSummary => ({ id: p.id, ref, node: ref.split('/')[0]!, engine: 'managed', account: p.account, data_classes: ['internal'], serves: [{ model: p.model }], status: paused ? 'paused' : 'up', in_flight: 0, concurrency: 4, enabled: true, problems: [], reason: paused ? 'Paused by the machine operator.' : null, placement: p.id, runtime: p.runtime, variant: p.variant });
-  const metal = 'llama-server-b11913-metal';
+  const metal = 'llama-server-b12977-metal';
   // each host's hosted accounts, then the models placed on it alone
   const definitions: [string, string, [string, readonly string[]][], [string, string, string][]][] = [
     ['host-1', 'Host 1 · 128 GB unified memory', [], [['gpt-oss-120b', 'gguf-mxfp4', metal], ['jev-style-2b-decision-v3', 'mlx-8bit', 'decision-0.3.0-mlx']]],

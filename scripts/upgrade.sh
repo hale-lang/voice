@@ -108,7 +108,7 @@ INSERT INTO seat (node, id, engine, account, serves, concurrency, config) VALUES
   ('node-a', 'dsv4', 'managed', 'local', '[{"model": "dsv4", "as": null}]', 1,
    '{"placement": "dsv4", "model": "dsv4", "context_length": 1048576, "cache_tokens": 7340032, "reserved_bytes": 1, "variant": {"id": "v"}, "runtime": {"id": "tensorfold-0.7.5", "server": "tensorfold"}}'),
   ('node-a', 'qwen', 'managed', 'local', '[{"model": "qwen", "as": null}]', 1,
-   '{"placement": "qwen", "model": "qwen", "context_length": 131072, "cache_tokens": 65536, "reserved_bytes": 1, "variant": {"id": "v"}, "runtime": {"id": "llama-server-b11913-cuda", "server": "llama-server"}}'),
+   '{"placement": "qwen", "model": "qwen", "context_length": 131072, "cache_tokens": 65536, "reserved_bytes": 1, "variant": {"id": "v"}, "runtime": {"id": "llama-server-b12977-cuda", "server": "llama-server"}}'),
   ('node-a', 'relay', 'static', 'local', '[{"model": "echo-1", "as": null}]', 3, '{"text": "hi"}');
 INSERT INTO node_state (node, version, capabilities, local, registered_at, last_heartbeat_at, applied_version) VALUES
   ('node-a', '0.1.0', '{"max_in_flight": 4, "engines": [{"id": "managed", "kind": "managed", "config_schema": {}}, {"id": "static", "kind": "static", "config_schema": {}}]}',

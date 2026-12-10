@@ -1,5 +1,5 @@
 // An image request on a seat (`endpoint: image`; compat.hl `image_dispatch`,
-// `ImageRun`, `run_images`): one call to `<base_url>/images/generations`
+// `EngineRun`, `run_images`): one call to `<base_url>/images/generations`
 // per image, each for one image of the model served, keyed with the seat's
 // key, the seed `seed + i` when the request gave one (in the prompt's
 // `sd_cpp_extra_args` for sd-server, as the field for any other upstream);
@@ -142,7 +142,7 @@ locus Stub {
     fn conn(s: std::io::tcp::Stream) {
         let req = read_request(s);
         if std::str::starts_with(req, "POST /sd/v1/images/generations ") {
-            let wrong = checked(req, "engine-key", "sd-cpp-local");
+            let wrong = checked(req, "engine-key", "sdxl");
             if len(wrong) > 0 {
                 answer(s, "400 Bad Request", refusal(wrong));
                 return;
@@ -168,7 +168,7 @@ locus Stub {
             return;
         }
         if std::str::starts_with(req, "POST /hosted/v1/images/generations ") {
-            let wrong = checked(req, "hosted-key", "dall-e");
+            let wrong = checked(req, "hosted-key", "pictures");
             if len(wrong) > 0 {
                 answer(s, "400 Bad Request", refusal(wrong));
                 return;
@@ -316,8 +316,8 @@ fn lines_of(script: String) -> Int {
 /// A managed sd-server seat on `base`: its own server on loopback, the key
 /// the node drew for it; its placement's catalog model is `sdxl`, the
 /// server's own name for its weights `sd-cpp-local`.
-fn sd_seat(base: String) -> node::ImageSeat {
-    return node::image_seat(
+fn sd_seat(base: String) -> node::EngineSeat {
+    return node::engine_seat(
         "managed",
         "{\"model\": \"sdxl\", \"runtime\": {\"server\": \"sd-server\"}}",
         node::managed_compat(base, "sd-cpp-local", "engine-key"),
@@ -328,7 +328,7 @@ fn sd_seat(base: String) -> node::ImageSeat {
 /// done first), and how many steps said the engine was at work meanwhile.
 type Stepped { event: String = ""; alive: Int = 0; }
 
-fn step_to_event(run: node::ImageRun) -> Stepped {
+fn step_to_event(run: node::EngineRun) -> Stepped {
     let mut out = Stepped { };
     while !run.done {
         let ev = run.next_event();
@@ -354,7 +354,7 @@ main locus App {
         let seat = "{\"model\": \"sdxl\", \"runtime\": {\"server\": \"sd-server\"}}";
         let grant = "{\"endpoint\": \"image\"}";
         let sd = sd_seat(self.base + "/sd/v1");
-        std::test::assert(sd.sd_server, "an sd-server seat");
+        std::test::assert_eq_str(sd.server, "sd-server", "an sd-server seat");
         std::test::assert_eq_str(sd.catalog, "sdxl", "its catalog model");
         std::test::assert_eq_str(
             node::image_dispatch("managed", seat, grant, "sdxl").outcome,
@@ -404,14 +404,16 @@ main locus App {
         );
 
         // an openai-compatible seat whose upstream serves many models: keyed
-        // from the vault, asked for the seat's model, the seed a field
+        // from the vault, asked for the model the grant selected (its
+        // `model`, the seat having no other name for it: never the seat's
+        // default, `dall-e`), the seed a field
         let hosted = node::compat_config(
             "{\"base_url\": \"" + self.base
                 + "/hosted/v1\", \"model\": \"dall-e\", \"api_key_vault\": \"voice-img-key\"}",
         );
         std::test::assert_eq_str(hosted.problem, "", "a valid config");
-        let hosted_seat = node::image_seat("openai-compatible", "{}", hosted);
-        std::test::assert(!hosted_seat.sd_server, "not an sd-server");
+        let hosted_seat = node::engine_seat("openai-compatible", "{}", hosted);
+        std::test::assert_eq_str(hosted_seat.server, "", "not a managed server's");
         let drawn_there = node::run_images("pictures", "", ASK, hosted_seat, ID, CAP);
         std::test::assert_eq_str(
             drawn_there.outcome,
@@ -419,18 +421,19 @@ main locus App {
             "a hosted seat draws: " + drawn_there.failure,
         );
         std::test::assert_eq_int(drawn_there.images, 2, "two images");
-        std::test::assert_eq_str(drawn_there.model, "dall-e", "the seat's model");
+        std::test::assert_eq_str(drawn_there.model, "pictures", "the model the grant named");
         std::test::assert(
             !std::str::contains(drawn_there.script, "hosted-key"),
             "the key is not played",
         );
-        // a request without a seed asks for none, and `n` is held to the
-        // most a request may draw
+        // a grant naming the seat's own name for the model (`engine_model`)
+        // asks for that; a request without a seed asks for none, and `n` is
+        // held to the most a request may draw
         let many = node::run_images(
             "pictures",
-            "",
+            "dall-e",
             "{\"prompt\":\"a lighthouse at dusk\",\"n\":9,\"size\":\"512x512\",\"output_format\":\"png\"}",
-            node::image_seat(
+            node::engine_seat(
                 "openai-compatible",
                 "{}",
                 node::compat_config(
@@ -442,6 +445,7 @@ main locus App {
             CAP,
         );
         std::test::assert_eq_str(many.outcome, "served", "no seed, nine asked: " + many.failure);
+        std::test::assert_eq_str(many.model, "dall-e", "the seat's own name for the model");
         std::test::assert_eq_int(many.images, 4, "at most four images");
         std::test::assert_eq_int(lines_of(many.script), 4, "one event each");
 
@@ -600,11 +604,11 @@ main locus App {
         );
         let first_out = step_to_event(refused);
         std::test::assert(len(first_out.event) > 0, "the first image handed out and published");
-        std::test::assert_eq_int(refused.images, 1, "counts");
+        std::test::assert_eq_int(refused.went, 1, "counts");
         let mut got_second = refused.next_event();
         while len(got_second) == 0 && !refused.done { got_second = refused.next_event(); }
         std::test::assert(len(got_second) > 0, "the second image handed out");
-        std::test::assert_eq_int(refused.images, 1, "but not counted until published");
+        std::test::assert_eq_int(refused.went, 1, "but not counted until published");
         refused.unpublished("io: payload of 4097 bytes over the server's max_payload 4096");
         let short = refused.finish();
         std::test::assert_eq_str(short.outcome, "incomplete", "a run whose image did not go");
@@ -656,7 +660,7 @@ main locus App {
             "the first image, before the second is drawn: " + got.event,
         );
         std::test::assert(!streamed.done, "the run goes on");
-        std::test::assert_eq_int(streamed.images, 1, "one image so far");
+        std::test::assert_eq_int(streamed.went, 1, "one image so far");
         let waited = streamed.next_event();
         std::test::assert_eq_str(waited, "", "the second is not drawn yet");
         std::test::assert(streamed.heard, "and the engine is at work on it: the api is told");

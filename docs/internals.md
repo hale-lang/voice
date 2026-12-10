@@ -740,11 +740,11 @@ whose endpoint it cannot read, as it does anything that is not a ticket
 (the log names the endpoint). So that a node left behind never silently
 loses requests from a queue it shares, each node registers the endpoints
 it serves (`Registration.endpoints`: lib/work `ENDPOINTS_SERVED`, today
-`responses`, `decision` and `image`; `transcription` joins as its dispatch
-lands, and a ticket of one this release reads but does not serve is
-claimed and failed "this node does not serve transcription requests:
-upgrade it", so the api moves on, as a seat of the wrong kind fails a
-decision), the
+every endpoint it reads, `responses`, `decision`, `transcription` and
+`image`; when next an endpoint joins, a ticket of one this release reads
+but does not yet serve is claimed and failed "this node does not serve
+<endpoint> requests: upgrade it", so the api moves on, as a seat of the
+wrong kind fails a decision), the
 api keeps them with the node (`node_state.endpoints`; a node from before
 sends none; a list without `responses` and `decision` is refused `400`,
 and `knows_endpoint` takes the two as known whatever a list says), and
@@ -774,10 +774,13 @@ with the seat's key); any other seat fails it "this seat serves no image
 model", and an `sd-server` seat fails every other request "this seat
 serves only an image model's requests", so the coordinator moves on
 ([`node/compat.hl`](../node/compat.hl) `image_dispatch`, after
-`decision_dispatch` in the chain). The slot steps the run (`ImageRun`) as
-it relays a chat upstream: one call per image, `POST
-<base_url>/images/generations` with `model` (a hosted upstream serving
-many models draws with the one voice attributes the image to), `n: 1` and
+`decision_dispatch` in the chain). The slot steps the run (`EngineRun`,
+the media runs' one locus, an image request's or a transcription's) as it
+relays a chat upstream (`relay_run`): one call per image, `POST
+<base_url>/images/generations` with `model` (the grant's `engine_model`
+when the seat has its own name for the model, else its `model`, never the
+seat's default: a hosted upstream serving many models draws with the one
+voice attributes the image to), `n: 1` and
 the seed `seed + i` for the i-th when the request gave one; sd-server's
 OpenAI route reads no `seed` of its own, so a managed sd-server seat is
 given it in the prompt as `<sd_cpp_extra_args>{"seed":…}</sd_cpp_extra_args>`,
@@ -803,6 +806,45 @@ result's `usage.images` their count (`served` carries `n`). No engine
 prices an image, so the result carries no cost. A managed seat reports
 the catalog model its placement names, not the server's own name for its
 weights (`sd-cpp-local`).
+
+A transcription (a grant with `endpoint: transcription`, its body a
+`TranscriptionBody`: the audio base64 under `file.data`, its container
+`format` and `name`, and a language, prompt and temperature when the
+caller gave them) is served by an openai-compatible seat whose upstream
+transcribes, or a managed seat whose server is vLLM placed for a
+transcription model (its config's `contract`; vLLM serves text too, so a
+vLLM seat whose config says no contract, or `generative`, fails it "this
+seat serves no transcription model", as any other seat does, and the
+coordinator moves on; [`node/compat.hl`](../node/compat.hl)
+`transcription_dispatch`, after `image_dispatch` in the chain). The node
+decodes the audio (a request whose audio is not base64 fails before any
+call) and posts it to `<base_url>/audio/transcriptions` as
+`multipart/form-data` laid down in a byte buffer, since the audio is
+megabytes and holds bytes no string does: the `model` part (the model the
+grant selected: `engine_model` when the seat has its own name for it,
+else `model`, never the seat's default), `language`, `prompt` and
+`temperature` when
+given, `response_format` always `verbose_json` (the caller's own format is
+the api's business, which shapes `json`, `text`, `srt` and `vtt` from the
+one answer), and last the `file` part with the caller's file name and the
+media type its format maps to (`mp3`, `mpga` and `mpeg` to `audio/mpeg`,
+`m4a` and `mp4` to `audio/mp4`, `wav`, `flac`, `ogg` and `webm` to
+`audio/<format>`). The call is the same `EngineRun` an image's is, with
+one call in all: a deferred `BodyReader` driven a window at a time,
+bounded whole at `TRANSCRIPTION_CALL_MS` (ten minutes), the slot telling
+the api the engine is at work between windows (`alive`) and dropping the
+call on a cancel. The engine's `verbose_json` object (`text`, `language`,
+`duration`, `segments`) becomes the run's one `transcription.answer` event,
+on one line whatever the upstream's layout, judged framed against the
+broker's message limit as an image's is (a long recording's `verbose_json`
+is large too) and published as soon as it is read, and its `duration` in
+seconds, rounded up to milliseconds, the result's `usage.audio_ms` (0 when
+the engine gives none, and the api estimates it), counted only once the
+event went. An upstream that refuses or cannot be reached, or answers
+something that is not a transcription, fails the run with its own error,
+as does an event the broker refused; a run cancelled before the answer
+went out is `incomplete`. No engine prices audio, so the result carries no
+cost.
 
 The node's calls to the api's node plane run on a thread of their own
 (`Plane`), apart from the NATS session (`Session`): the api serves one

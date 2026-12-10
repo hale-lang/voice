@@ -1,0 +1,871 @@
+// A transcription on a seat (`endpoint: transcription`; compat.hl
+// `transcription_dispatch`, `EngineRun`, `run_transcription`): the audio
+// decoded and posted to `<base_url>/audio/transcriptions` as a form, keyed
+// with the seat's key, `response_format` always `verbose_json`; the
+// engine's answer handed out as the one `transcription.answer` event, on
+// one line, judged framed against the broker's limit and counted once it
+// went, the run saying the engine is at work while the call is in flight;
+// the result's `usage.audio_ms` from its `duration`. A request whose audio
+// is not base64 fails before any call; an upstream that fails, fails the
+// run with its own error. A vLLM seat serving text, or a seat of another
+// kind, serves no transcription.
+import ".." as node;
+
+/// The audio asked about: bytes no string holds (a NUL, a 0xFF) among the
+/// text, so the form must carry it as bytes.
+fn audio() -> Bytes {
+    let b = std::bytes::BytesBuilder { initial_cap: 64 };
+    b.append_str("RIFF");
+    b.append_u8(0);
+    b.append_u8(255);
+    b.append_str("WAVEfmt \r\n--voice-not-the-boundary\r\n");
+    b.append_u8(0);
+    b.append_str("data");
+    return b.snapshot() or b"";
+}
+
+/// The engine's `verbose_json` answer, as a stub gives it.
+const ANSWER: String = "{\"text\":\"hello there\",\"language\":\"en\",\"duration\":2.5,\"segments\":[{\"id\":0,\"start\":0.0,\"end\":2.5,\"text\":\"hello there\"}]}";
+
+/// The request every run here is of, whose id frames each event.
+const ID: String = "resp_t1";
+
+/// The broker's message limit most runs here are judged against.
+const CAP: Int = node::COMPAT_EVENT_MAX;
+
+fn answer(s: std::io::tcp::Stream, status: String, body: String) {
+    s.send(
+        "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+            + to_string(len(body)) + "\r\nConnection: close\r\n\r\n" + body,
+    ) or discard;
+}
+
+fn refusal(why: String) -> String {
+    return "{\"error\":{\"message\":" + "\"" + why + "\"}}";
+}
+
+/// Where `needle` first occurs in `hay` at or after `from`; -1 for nowhere.
+fn find_bytes(hay: Bytes, needle: String, from: Int) -> Int {
+    let nv = std::str::bytes_view(needle);
+    let n = len(hay);
+    let mut i = from;
+    while i + nv.n <= n {
+        let mut j = 0;
+        while j < nv.n && (std::bytes::at(hay, i + j) or - 1) == std::str::byte_at(nv, j) {
+            j = j + 1;
+        }
+        if j == nv.n { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn bytes_eq(a: Bytes, b: Bytes) -> Bool {
+    if len(a) != len(b) { return false; }
+    let mut i = 0;
+    while i < len(a) {
+        if (std::bytes::at(a, i) or - 1) != (std::bytes::at(b, i) or - 2) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The request off the connection, whole, as bytes: the client may send
+/// its head and its body in separate writes, and the body holds a NUL.
+fn read_request(s: std::io::tcp::Stream) -> Bytes {
+    let b = std::bytes::BytesBuilder { initial_cap: 65536 };
+    let mut want = -1;
+    while true {
+        let more = s.recv_bytes(65536) or b"";
+        if len(more) == 0 { break; }
+        b.append(more);
+        let all = b.snapshot() or b"";
+        let he = find_bytes(all, "\r\n\r\n", 0);
+        if he < 0 { continue; }
+        if want < 0 {
+            let lowered = std::str::lower(std::str::from_bytes(std::bytes::slice(all, 0, he)));
+            let at = std::str::index_of(lowered, "content-length:");
+            if at < 0 { break; }
+            let rest = lowered[(at + 15)..len(lowered)];
+            let end = std::str::index_of(rest, "\r\n");
+            want = std::str::parse_int(std::str::trim(if end < 0 { rest } else { rest[0..end] }))
+            or 0;
+        }
+        if len(all) >= he + 4 + want { break; }
+    }
+    return b.snapshot() or b"";
+}
+
+/// The request's head, as text, and its body.
+type Request { head: String = ""; body: Bytes = b""; }
+
+fn split_request(req: Bytes) -> Request {
+    let he = find_bytes(req, "\r\n\r\n", 0);
+    if he < 0 { return Request { head: std::str::from_bytes(req) }; }
+    return Request {
+        head: std::str::from_bytes(std::bytes::slice(req, 0, he)),
+        body: std::bytes::slice(req, he + 4, len(req)),
+    };
+}
+
+/// The boundary the request's Content-Type names, "" for none.
+fn boundary_of(head: String) -> String {
+    let at = std::str::index_of(head, "Content-Type: multipart/form-data; boundary=");
+    if at < 0 { return ""; }
+    let rest = head[(at + 44)..len(head)];
+    let end = std::str::index_of(rest, "\r\n");
+    return if end < 0 { rest } else { rest[0..end] };
+}
+
+/// One part of a form: its headers as text and its content as bytes.
+type Part { found: Bool = false; headers: String = ""; content: Bytes = b""; }
+
+fn part(body: Bytes, boundary: String, name: String) -> Part {
+    let delim = "--" + boundary + "\r\n";
+    let mut at = find_bytes(body, delim, 0);
+    while at >= 0 {
+        let start = at + len(delim);
+        let he = find_bytes(body, "\r\n\r\n", start);
+        if he < 0 { return Part { }; }
+        let headers = std::str::from_bytes(std::bytes::slice(body, start, he));
+        let next = find_bytes(body, "\r\n--" + boundary, he + 4);
+        if next < 0 { return Part { }; }
+        if std::str::contains(headers, "name=\"" + name + "\"") {
+            return Part {
+                found: true,
+                headers: headers,
+                content: std::bytes::slice(body, he + 4, next),
+            };
+        }
+        at = find_bytes(body, delim, next);
+    }
+    return Part { };
+}
+
+fn text_part(body: Bytes, boundary: String, name: String) -> String {
+    let p = part(body, boundary, name);
+    return if p.found { std::str::from_bytes(p.content) } else { "" };
+}
+
+/// What every call to the stub must carry: the seat's key, a boundary of
+/// voice's shape named by the Content-Type and closing the form, the model
+/// part, `response_format` `verbose_json`, and the audio under `file`,
+/// named and typed, byte for byte; "" when it does, else what is wrong,
+/// answered as a refusal so the test's assertion names it.
+fn checked(r: Request, key: String, model: String, filename: String, media: String) -> String {
+    let lines = r.head + "\r\n";
+    if !std::str::contains(lines, "\r\nAuthorization: Bearer " + key + "\r\n") { return "no key"; }
+    if !std::str::contains(lines, "\r\nAccept: application/json\r\n") { return "no accept"; }
+    let boundary = boundary_of(r.head);
+    if !std::str::starts_with(boundary, "voice-") || len(boundary) != 30 {
+        return "the boundary is not voice- and 24 hex digits: " + boundary;
+    }
+    let close = "\r\n--" + boundary + "--\r\n";
+    if find_bytes(r.body, close, 0) != len(r.body) - len(close) {
+        return "the form does not close with the boundary";
+    }
+    if text_part(r.body, boundary, "model") != model { return "not the model part"; }
+    if text_part(r.body, boundary, "response_format") != "verbose_json" {
+        return "not verbose_json";
+    }
+    let file = part(r.body, boundary, "file");
+    if !file.found { return "no file part"; }
+    if !std::str::contains(
+        file.headers,
+        "Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n",
+    ) {
+        return "not the file's name: " + file.headers;
+    }
+    if !std::str::contains(file.headers, "\r\nContent-Type: " + media) {
+        return "not the file's media type: " + file.headers;
+    }
+    if !bytes_eq(file.content, audio()) {
+        return "the audio is not the caller's bytes (" + to_string(len(file.content)) + ")";
+    }
+    return "";
+}
+
+/// Takes the stub's connections, one at a time, on a listener the test
+/// bound, counting the calls it answered.
+locus Stub {
+    params {
+        fd: Int = -1;
+        // where a held answer's release is signalled
+        hold_dir: String = "";
+        calls: Int = 0;
+    }
+
+    /// The stub upstream. `/ok` transcribes a managed vLLM seat's request,
+    /// its language, prompt and temperature given; `/hosted` a hosted
+    /// seat's, none of them given, and answers over several lines with no
+    /// duration; `/held/<name>` holds its answer until the test releases it
+    /// (the file `<name>` appears), or five seconds pass; `/down` errs;
+    /// `/odd` answers no transcription.
+    fn conn(s: std::io::tcp::Stream) {
+        let r = split_request(read_request(s));
+        if std::str::starts_with(r.head, "POST /ok/v1/audio/transcriptions ") {
+            let wrong = checked(r, "engine-key", "whisper-large-v3", "talk.mp3", "audio/mpeg");
+            if len(wrong) > 0 {
+                answer(s, "400 Bad Request", refusal(wrong));
+                return;
+            }
+            let boundary = boundary_of(r.head);
+            if text_part(r.body, boundary, "language") != "en" {
+                answer(s, "400 Bad Request", refusal("not the language"));
+                return;
+            }
+            if text_part(r.body, boundary, "prompt") != "Hello." {
+                answer(s, "400 Bad Request", refusal("not the prompt"));
+                return;
+            }
+            if text_part(r.body, boundary, "temperature") != "0.2" {
+                answer(s, "400 Bad Request", refusal("not the temperature"));
+                return;
+            }
+            self.calls = self.calls + 1;
+            answer(s, "200 OK", ANSWER);
+            return;
+        }
+        if std::str::starts_with(r.head, "POST /hosted/v1/audio/transcriptions ") {
+            let wrong = checked(r, "hosted-key", "whisper-1", "audio.wav", "audio/wav");
+            if len(wrong) > 0 {
+                answer(s, "400 Bad Request", refusal(wrong));
+                return;
+            }
+            let boundary = boundary_of(r.head);
+            if part(r.body, boundary, "language").found || part(r.body, boundary, "prompt").found
+                || part(r.body, boundary, "temperature").found
+            {
+                answer(s, "400 Bad Request", refusal("a part the request did not give"));
+                return;
+            }
+            self.calls = self.calls + 1;
+            answer(
+                s,
+                "200 OK",
+                "{\n  \"text\": \"hello there\",\n  \"language\": \"en\",\n  \"segments\": [\n    {\"id\": 0, \"start\": 0.0, \"end\": 2.5, \"text\": \"hello\\nthere\"}\n  ]\n}\n",
+            );
+            return;
+        }
+        if std::str::starts_with(r.head, "POST /held/") {
+            let path = r.head[11..len(r.head)];
+            let name = path[0..std::str::index_of(path, "/")];
+            self.calls = self.calls + 1;
+            // the answer held until released, or for five seconds: the
+            // answer's `duration` says which
+            let until = std::time::monotonic_ns() + 5000000000;
+            let mut released = false;
+            while !released && std::time::monotonic_ns() < until {
+                released = std::io::fs::file_exists(self.hold_dir + "/" + name);
+                if !released { std::time::sleep(20ms); }
+            }
+            answer(
+                s,
+                "200 OK",
+                "{\"text\":\"held\",\"duration\":" + (if released { "1.5" } else { "9" }) + "}",
+            );
+            return;
+        }
+        if std::str::starts_with(r.head, "POST /down/v1/audio/transcriptions ") {
+            answer(s, "500 Internal Server Error", refusal("engine crashed"));
+            return;
+        }
+        if std::str::starts_with(r.head, "POST /odd/v1/audio/transcriptions ") {
+            answer(s, "200 OK", "{\"segments\":[]}");
+            return;
+        }
+        answer(s, "404 Not Found", "{}");
+    }
+
+    run() {
+        while true {
+            let conn = std::io::tcp::accept_one(self.fd) or - 1;
+            if conn < 0 { return; }
+            self.conn(std::io::tcp::Stream { conn_fd: conn, owns_fd: false });
+            std::io::tcp::close_fd(conn);
+        }
+    }
+}
+
+fn free_port() -> Int {
+    let mut port = 21000 + std::process::pid() % 9000;
+    while port < 30000 {
+        let fd = std::io::tcp::__listen_socket("127.0.0.1", port);
+        if fd >= 0 {
+            std::io::tcp::__close_fd(fd);
+            return port;
+        }
+        port = port + 1;
+    }
+    return -1;
+}
+
+fn lines_of(script: String) -> Int {
+    let mut n = 0;
+    let v = std::str::bytes_view(script);
+    let mut i = 0;
+    while i < v.n {
+        if std::str::byte_at(v, i) == 10 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// A transcription's body, the audio base64, under `format`, named `name`
+/// when given, and `more` members after.
+fn ask(format: String, name: String, more: String) -> String {
+    return "{\"file\":{\"data\":\"" + std::text::base64::encode(audio()) + "\",\"format\":\""
+        + format + "\"" + (if len(name) > 0 { ",\"name\":\"" + name + "\"" } else { "" })
+        + "},\"model\":\"whisper\"" + more + "}";
+}
+
+/// A managed vLLM seat on `base` placed for a transcription model: its own
+/// server on loopback, the key the node drew for it, its config's contract
+/// saying what it serves.
+const SEAT: String = "{\"model\": \"whisper-large-v3\", \"contract\": \"transcription\", \"runtime\": {\"server\": \"vllm\"}}";
+
+fn vllm_seat(base: String) -> node::EngineSeat {
+    return node::engine_seat(
+        "managed",
+        SEAT,
+        node::managed_compat(base, "whisper-large-v3", "engine-key"),
+    );
+}
+
+/// `run` stepped until it hands out an event, published, or is done: the
+/// event ("" when done first), and how many steps said the engine was at
+/// work meanwhile.
+type Stepped { event: String = ""; alive: Int = 0; }
+
+fn step_to_event(run: node::EngineRun) -> Stepped {
+    let mut out = Stepped { };
+    while !run.done {
+        let ev = run.next_event();
+        if run.heard { out.alive = out.alive + 1; }
+        if len(ev) > 0 {
+            run.published();
+            out.event = ev;
+            return out;
+        }
+    }
+    return out;
+}
+
+/// `run` stepped until it hands out an event, which is not said published:
+/// the event, "" when the run is done first.
+fn handed_out(run: node::EngineRun) -> String {
+    let mut ev = run.next_event();
+    while len(ev) == 0 && !run.done { ev = run.next_event(); }
+    return ev;
+}
+
+main locus App {
+    params {
+        srv: Stub = Stub { };
+        base: String = "";
+        hold_dir: String = "";
+    }
+    placement { srv: cooperative(pool = io); }
+    run() {
+        std::time::sleep(200ms);
+        let grant = "{\"endpoint\": \"transcription\"}";
+        let body = ask(
+            "mp3",
+            "talk.mp3",
+            ",\"language\":\"en\",\"prompt\":\"Hello.\",\"temperature\":0.2",
+        );
+        let own = vllm_seat(self.base + "/ok/v1");
+        std::test::assert_eq_str(own.server, "vllm", "a vLLM seat");
+        std::test::assert_eq_str(own.catalog, "whisper-large-v3", "its catalog model");
+        std::test::assert_eq_str(
+            node::transcription_dispatch("managed", SEAT, grant, "whisper-large-v3").outcome,
+            "",
+            "a transcription to a vLLM seat placed for one is not refused",
+        );
+        let run = node::run_transcription("whisper-large-v3", "", body, own, ID, CAP);
+        std::test::assert_eq_str(run.outcome, "served", "served: " + run.failure);
+        std::test::assert_eq_str(run.model, "whisper-large-v3", "the catalog model it serves");
+        std::test::assert_eq_int(run.audio_ms, 2500, "the audio's length, from the duration");
+        std::test::assert_eq_int(run.images, 0, "no image");
+        std::test::assert_eq_int(run.cost_micros, -1, "no engine prices audio");
+        std::test::assert_eq_int(lines_of(run.script), 1, "one event: " + run.script);
+        let event = "{\"type\":\"transcription.answer\",\"answer\":" + ANSWER + "}";
+        std::test::assert_eq_str(run.script, event + "\n", "the answer, whole, as the event");
+        std::test::assert(node::is_output(event), "a transcription is the run's first output");
+        let result = node::result_message(ID, run, 1, 2);
+        std::test::assert(
+            std::str::contains(result, "\"outcome\":\"served\"")
+                && std::str::contains(result, "\"usage\":{\"audio_ms\":2500}"),
+            "the result says served, with the audio's length: " + result,
+        );
+        std::test::assert_eq_int(self.srv.calls, 1, "one call");
+
+        // an openai-compatible seat whose upstream transcribes: keyed from
+        // the vault, the grant's own name for the model, a request with no
+        // language, prompt or temperature sends no such part, and a file
+        // with no name is `audio.<format>`; an answer over several lines
+        // with no duration is one line, and the audio's length unknown
+        let hosted = node::compat_config(
+            "{\"base_url\": \"" + self.base
+                + "/hosted/v1\", \"model\": \"stt-hosted\", \"api_key_vault\": \"voice-stt-key\"}",
+        );
+        std::test::assert_eq_str(hosted.problem, "", "a valid config");
+        std::test::assert_eq_str(
+            node::transcription_dispatch("openai-compatible", "{}", grant, "speech").outcome,
+            "",
+            "an openai-compatible seat serves it",
+        );
+        let far = node::run_transcription(
+            "speech",
+            "whisper-1",
+            ask("wav", "", ""),
+            node::engine_seat("openai-compatible", "{}", hosted),
+            ID,
+            CAP,
+        );
+        std::test::assert_eq_str(
+            far.outcome,
+            "served",
+            "a hosted seat transcribes: " + far.failure,
+        );
+        std::test::assert_eq_str(far.model, "whisper-1", "the seat's own name for the model");
+        // a grant with no `engine_model` asks the engine for the model the
+        // grant selected, never the seat's default (`stt-hosted`)
+        let by_grant = node::run_transcription(
+            "whisper-1",
+            "",
+            ask("wav", "", ""),
+            node::engine_seat("openai-compatible", "{}", hosted),
+            ID,
+            CAP,
+        );
+        std::test::assert_eq_str(
+            by_grant.outcome,
+            "served",
+            "the grant's model is the model part: " + by_grant.failure,
+        );
+        std::test::assert_eq_str(by_grant.model, "whisper-1", "and the model reported");
+        let hosted_seat = node::engine_seat("openai-compatible", "{}", hosted);
+        std::test::assert_eq_str(
+            node::transcription_run("speech", "whisper-2", body, hosted_seat, ID, CAP).served,
+            "whisper-2",
+            "the seat's own name for the model when the grant gives one",
+        );
+        std::test::assert_eq_str(
+            node::transcription_run("speech", "", body, hosted_seat, ID, CAP).served,
+            "speech",
+            "else the model the grant named, not the seat's default",
+        );
+        let placed = node::transcription_run("whisper-large-v3", "", body, own, ID, CAP);
+        std::test::assert(
+            placed.served == "whisper-large-v3" && placed.reported == "whisper-large-v3",
+            "a managed seat asks for and reports its catalog model",
+        );
+        std::test::assert_eq_int(far.audio_ms, 0, "no duration: the coordinator estimates");
+        std::test::assert_eq_int(lines_of(far.script), 1, "one event, one line: " + far.script);
+        let flat = far.script[0..(len(far.script) - 1)];
+        std::test::assert(std::json::valid_object(flat), "the event is JSON: " + flat);
+        std::test::assert_eq_str(
+            std::json::find_string_field(flat, "type"),
+            "transcription.answer",
+            "a transcription event",
+        );
+        let got = std::json::find_field_raw(flat, "answer");
+        std::test::assert_eq_str(
+            std::json::find_string_field(got, "text"),
+            "hello there",
+            "the transcript",
+        );
+        std::test::assert(
+            std::str::contains(got, "\"text\": \"hello\\nthere\""),
+            "a line end escaped in a string stays: " + got,
+        );
+        std::test::assert(!std::str::contains(far.script, "hosted-key"), "the key is not played");
+        std::test::assert(
+            !std::str::contains(node::result_message(ID, far, 1, 2), "usage"),
+            "no usage when the run has no length and no cost",
+        );
+        std::test::assert_eq_int(self.srv.calls, 3, "two more calls");
+
+        // the upstream refuses: the run fails with its error, nothing played
+        let crashed = node::run_transcription(
+            "whisper-large-v3",
+            "",
+            body,
+            vllm_seat(self.base + "/down/v1"),
+            ID,
+            CAP,
+        );
+        std::test::assert_eq_str(crashed.outcome, "failed", "an upstream error fails the run");
+        std::test::assert_eq_str(
+            crashed.failure,
+            "the upstream answered 500: engine crashed",
+            "with the upstream's error",
+        );
+        std::test::assert_eq_str(crashed.script, "", "and nothing is played");
+        std::test::assert_eq_int(crashed.audio_ms, 0, "no audio counted");
+        let odd = node::run_transcription(
+            "whisper-large-v3",
+            "",
+            body,
+            vllm_seat(self.base + "/odd/v1"),
+            ID,
+            CAP,
+        );
+        std::test::assert_eq_str(
+            odd.failure,
+            "the upstream's answer is not a transcription",
+            "an answer with no text fails the run",
+        );
+        let nobody = vllm_seat("http://127.0.0.1:1/v1");
+        let away = node::run_transcription("whisper-large-v3", "", body, nobody, ID, CAP);
+        std::test::assert_eq_str(away.outcome, "failed", "an upstream nobody serves fails the run");
+        std::test::assert(
+            std::str::contains(away.failure, "could not be reached"),
+            "saying so: " + away.failure,
+        );
+        // audio that is not base64 fails before any call: the upstream
+        // nobody serves is never asked
+        let garbled = node::run_transcription(
+            "whisper-large-v3",
+            "",
+            "{\"file\":{\"data\":\"not base64!!\",\"format\":\"mp3\",\"name\":\"a.mp3\"},\"model\":\"whisper\"}",
+            nobody,
+            ID,
+            CAP,
+        );
+        std::test::assert_eq_str(garbled.outcome, "failed", "not base64: failed");
+        std::test::assert_eq_str(
+            garbled.failure,
+            "the request's audio is not base64",
+            "before any call",
+        );
+        std::test::assert_eq_int(self.srv.calls, 3, "no call the stub counted");
+
+        // the event goes out as one broker message, framed as the slot
+        // publishes it: an answer whose event just fits the broker's limit
+        // is served, one byte over fails the run with nothing handed out
+        let framed = node::event_framing(ID) + len(event);
+        std::test::assert_eq_int(
+            len(node::event_message(ID, event)),
+            framed,
+            "the event's framed size, as the slot publishes it",
+        );
+        let fits = node::run_transcription("whisper-large-v3", "", body, own, ID, framed);
+        std::test::assert_eq_str(
+            fits.outcome,
+            "served",
+            "an answer that just fits: " + fits.failure,
+        );
+        std::test::assert_eq_int(fits.audio_ms, 2500, "counted");
+        let over = node::run_transcription("whisper-large-v3", "", body, own, ID, framed - 1);
+        std::test::assert_eq_str(over.outcome, "failed", "one byte more fails the run");
+        std::test::assert_eq_str(over.script, "", "with nothing handed out");
+        std::test::assert_eq_int(over.audio_ms, 0, "and no audio counted");
+        std::test::assert_eq_str(
+            over.failure,
+            "the transcription is " + to_string(framed)
+                + " as its event: over the broker's message limit of " + to_string(framed - 1),
+            "saying so",
+        );
+
+        // the answer counts only once its event went: one the broker
+        // refused all the same (the publisher says so) fails the run, the
+        // audio uncounted
+        let refused = node::transcription_run("whisper-large-v3", "", body, own, ID, CAP);
+        std::test::assert_eq_str(handed_out(refused), event, "the answer handed out");
+        std::test::assert(refused.done, "the one call answered");
+        std::test::assert_eq_int(refused.went, 0, "not counted until published");
+        std::test::assert_eq_int(refused.audio_ms, 0, "nor its audio");
+        refused.unpublished("io: payload of 300 bytes over the server's max_payload 256");
+        let none_went = refused.finish();
+        std::test::assert_eq_str(none_went.outcome, "failed", "nothing went: the run failed");
+        std::test::assert_eq_int(none_went.audio_ms, 0, "no audio counts");
+        std::test::assert_eq_str(
+            none_went.failure,
+            "the transcription could not be published: io: payload of 300 bytes over the server's max_payload 256",
+            "saying why",
+        );
+        // handed out and neither published nor refused when the caller
+        // stopped: not whole
+        let unsaid = node::transcription_run("whisper-large-v3", "", body, own, ID, CAP);
+        std::test::assert_eq_str(handed_out(unsaid), event, "the answer handed out");
+        std::test::assert_eq_str(
+            unsaid.finish().outcome,
+            "incomplete",
+            "a run whose answer was not said to have gone is not served",
+        );
+
+        // the engine answers only once the audio is transcribed: while it
+        // works (the stub holds its answer until the test releases it) the
+        // run hands out nothing and says the engine is at work, and the
+        // answer comes the moment it is released
+        let held = node::transcription_run(
+            "whisper-large-v3",
+            "",
+            body,
+            vllm_seat(self.base + "/held/one/v1"),
+            ID,
+            CAP,
+        );
+        std::test::assert(!held.done, "a run ready to step");
+        let waited = held.next_event();
+        std::test::assert_eq_str(waited, "", "nothing before the engine answers");
+        std::test::assert(held.heard, "and the engine is at work: the api is told");
+        std::test::assert(!held.done, "the run goes on");
+        std::test::assert_eq_str(held.next_event(), "", "still nothing");
+        std::test::assert(held.heard, "still at work");
+        std::io::fs::write_file(self.hold_dir + "/one", "") or discard;
+        let came = step_to_event(held);
+        std::test::assert_eq_str(
+            came.event,
+            "{\"type\":\"transcription.answer\",\"answer\":{\"text\":\"held\",\"duration\":1.5}}",
+            "the answer, once released by the test and not by the stub giving up: " + came.event,
+        );
+        std::test::assert(came.alive > 0, "the engine was at work in between");
+        std::test::assert(held.done, "and the run is over");
+        std::test::assert_eq_int(held.went, 1, "the answer went");
+        let whole = held.finish();
+        std::test::assert_eq_str(whole.outcome, "served", "served");
+        std::test::assert_eq_int(whole.audio_ms, 1500, "with the audio's length");
+
+        // a run its caller stops stepping (a cancel) before the answer
+        // reports nothing went
+        let stopped = node::transcription_run(
+            "whisper-large-v3",
+            "",
+            body,
+            vllm_seat(self.base + "/held/two/v1"),
+            ID,
+            CAP,
+        );
+        std::test::assert_eq_str(stopped.next_event(), "", "the engine at work");
+        let left = stopped.finish();
+        std::test::assert_eq_str(left.outcome, "incomplete", "a run stopped early is incomplete");
+        std::test::assert_eq_str(
+            left.failure,
+            "stopped before the transcription went out",
+            "saying so",
+        );
+        std::test::assert_eq_int(left.audio_ms, 0, "no audio counted");
+        std::io::fs::write_file(self.hold_dir + "/two", "") or discard;
+
+        // a vLLM seat serving text (its config saying no contract, or the
+        // generative one) serves no transcription, nor does a seat of
+        // another kind; an image seat refuses it as it refuses every other
+        // request; a transcription seat's other requests are left to their
+        // usual run
+        let text_seat = "{\"model\": \"qwen\", \"runtime\": {\"server\": \"vllm\"}}";
+        let not_here = node::transcription_dispatch("managed", text_seat, grant, "qwen");
+        std::test::assert_eq_str(
+            not_here.failure,
+            "this seat serves no transcription model",
+            "a vLLM seat from before the contract serves text",
+        );
+        std::test::assert_eq_str(not_here.outcome, "failed", "as a failed run");
+        std::test::assert_eq_str(not_here.model, "qwen", "for the model the grant named");
+        let generative = "{\"model\": \"qwen\", \"contract\": \"generative\", \"runtime\": {\"server\": \"vllm\"}}";
+        std::test::assert_eq_str(
+            node::transcription_dispatch("managed", generative, grant, "qwen").failure,
+            "this seat serves no transcription model",
+            "as does one placed for text",
+        );
+        let llama_seat = "{\"model\": \"qwen\", \"runtime\": {\"server\": \"llama-server\"}}";
+        std::test::assert_eq_str(
+            node::transcription_dispatch("managed", llama_seat, grant, "qwen").failure,
+            "this seat serves no transcription model",
+            "and a llama-server seat",
+        );
+        std::test::assert_eq_str(
+            node::transcription_dispatch("static", "{}", grant, "qwen").failure,
+            "this seat serves no transcription model",
+            "and a static one",
+        );
+        let drawer = "{\"model\": \"sdxl\", \"runtime\": {\"server\": \"sd-server\"}}";
+        std::test::assert_eq_str(
+            node::image_dispatch("managed", drawer, grant, "sdxl").failure,
+            "this seat serves only an image model's requests",
+            "an image seat refuses it first in the chain",
+        );
+        std::test::assert_eq_str(
+            node::transcription_dispatch("managed", SEAT, "{}", "whisper-large-v3").outcome,
+            "",
+            "a chat grant is left to the usual run",
+        );
+        std::test::assert_eq_str(
+            node::transcription_dispatch(
+                "openai-compatible",
+                "{}",
+                "{\"endpoint\": \"image\"}",
+                "m",
+            )
+                .outcome,
+            "",
+            "as is an image request",
+        );
+        std::test::assert(
+            node::transcription_grant(grant)
+                && !node::transcription_grant("{\"endpoint\": \"image\"}")
+                && !node::transcription_grant("{}"),
+            "a transcription grant is told by its endpoint",
+        );
+        std::test::assert(
+            node::vllm_transcription_seat("managed", SEAT)
+                && !node::vllm_transcription_seat("managed", text_seat)
+                && !node::vllm_transcription_seat("openai-compatible", SEAT),
+            "a vLLM transcription seat is a managed one whose contract says so",
+        );
+        // the media grant's run is the transcription's
+        let chosen = node::media_run(grant, "whisper-large-v3", "", body, own, ID, CAP);
+        std::test::assert_eq_str(chosen.kind, "transcription", "a transcription grant's run");
+        std::test::assert_eq_int(chosen.calls, 1, "one call");
+        std::test::assert_eq_str(
+            node::media_run(
+                "{\"endpoint\": \"image\"}",
+                "sdxl",
+                "",
+                "{\"prompt\":\"p\",\"n\":2,\"size\":\"64x64\"}",
+                own,
+                ID,
+                CAP,
+            )
+                .kind,
+            "image",
+            "an image grant's an image run",
+        );
+    }
+}
+
+fn main() {
+    // the body read: the audio decoded, the file named and typed, the rest
+    // when given
+    let full = node::transcription_ask(
+        ask("mp3", "talk.mp3", ",\"language\":\"en\",\"prompt\":\"Hello.\",\"temperature\":0.2"),
+    );
+    std::test::assert_eq_str(full.problem, "", "a transcription's body");
+    std::test::assert(bytes_eq(full.audio, audio()), "the audio, decoded");
+    std::test::assert_eq_str(full.name, "talk.mp3", "the caller's file name");
+    std::test::assert_eq_str(full.media, "audio/mpeg", "mp3 is audio/mpeg");
+    std::test::assert_eq_str(full.language, "en", "the language");
+    std::test::assert_eq_str(full.prompt, "Hello.", "the prompt");
+    std::test::assert_eq_str(full.temperature, "0.2", "the temperature as written");
+    let bare = node::transcription_ask(ask("flac", "", ""));
+    std::test::assert_eq_str(bare.name, "audio.flac", "a file with no name is audio.<format>");
+    std::test::assert_eq_str(bare.media, "audio/flac", "flac is audio/flac");
+    std::test::assert(
+        len(bare.language) == 0 && len(bare.prompt) == 0 && len(bare.temperature) == 0,
+        "nothing else given",
+    );
+    std::test::assert_eq_str(
+        node::transcription_ask("{\"model\":\"whisper\"}").problem,
+        "the request has no file",
+        "a file is needed",
+    );
+    std::test::assert_eq_str(
+        node::transcription_ask("{\"file\":{\"format\":\"mp3\"},\"model\":\"whisper\"}").problem,
+        "the request's audio is not base64",
+        "with its audio",
+    );
+    std::test::assert_eq_str(
+        node::transcription_ask("{\"file\":{\"data\":\"aGk=\"},\"model\":\"whisper\"}").problem,
+        "the request names no audio format",
+        "and its format",
+    );
+    std::test::assert_eq_str(
+        node::transcription_ask("{\"file\":{\"data\":\"aGk=\",\"format\":\"aiff\"}}").problem,
+        "the request's audio format is not one the node knows: aiff",
+        "one the node knows",
+    );
+    std::test::assert_eq_str(
+        node::transcription_ask("[]").problem,
+        "the request is not an object",
+        "an object",
+    );
+    // the format map
+    std::test::assert(
+        node::audio_media("mp3") == "audio/mpeg" && node::audio_media("mpga") == "audio/mpeg"
+            && node::audio_media("mpeg") == "audio/mpeg" && node::audio_media("m4a") == "audio/mp4"
+            && node::audio_media("mp4") == "audio/mp4" && node::audio_media("wav") == "audio/wav"
+            && node::audio_media("flac") == "audio/flac" && node::audio_media("ogg") == "audio/ogg"
+            && node::audio_media("webm") == "audio/webm" && node::audio_media("aiff") == "",
+        "every format the protocol names, and none other",
+    );
+    // the form: its parts in order, CRLF everywhere, the file last, closed
+    std::test::assert_eq_str(
+        node::form_quoted("a\"b\\c\r\nd"),
+        "a\\\"b\\\\c" + "d",
+        "a quoted name escapes a quote and a backslash and drops a line end",
+    );
+    let small = node::transcription_ask(
+        "{\"file\":{\"data\":\"aGk=\",\"format\":\"wav\",\"name\":\"hi.wav\"},\"model\":\"m\",\"language\":\"de\",\"temperature\":0}",
+    );
+    std::test::assert_eq_str(small.problem, "", "a small body");
+    std::test::assert_eq_str(
+        std::str::from_bytes(node::transcription_form(small, "whisper-1", "voice-b")),
+        "--voice-b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n"
+            + "--voice-b\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nde\r\n"
+            + "--voice-b\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0\r\n"
+            + "--voice-b\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n"
+            + "--voice-b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hi.wav\"\r\nContent-Type: audio/wav\r\n\r\nhi\r\n"
+            + "--voice-b--\r\n",
+        "the form, whole",
+    );
+    // the event: the answer on one line, a line end inside a string kept
+    std::test::assert_eq_str(
+        node::transcription_event("{\n  \"text\": \"a\\nb\",\r\n  \"duration\": 1\n}"),
+        "{\"type\":\"transcription.answer\",\"answer\":{  \"text\": \"a\\nb\",  \"duration\": 1}}",
+        "one line",
+    );
+    std::test::assert_eq_str(
+        node::transcription_event("{\"text\":\"q\\\"\n\"}"),
+        "{\"type\":\"transcription.answer\",\"answer\":{\"text\":\"q\\\"\n\"}}",
+        "an escaped quote does not end the string",
+    );
+    std::test::assert_eq_str(
+        node::transcription_of(ANSWER).event,
+        "{\"type\":\"transcription.answer\",\"answer\":" + ANSWER + "}",
+        "the engine's answer read as its event",
+    );
+    std::test::assert_eq_int(node::transcription_of(ANSWER).audio_ms, 2500, "and its length");
+    std::test::assert_eq_str(
+        node::transcription_of("[\"hello\"]").failure,
+        "the upstream's answer is not a transcription",
+        "an answer that is no transcription is refused",
+    );
+    // the audio's length: the duration in seconds, rounded up to milliseconds
+    std::test::assert_eq_int(node::audio_ms_of(ANSWER), 2500, "2.5 s");
+    std::test::assert_eq_int(node::audio_ms_of("{\"duration\":2.0004}"), 2001, "rounded up");
+    std::test::assert_eq_int(node::audio_ms_of("{\"duration\":3}"), 3000, "a whole number");
+    std::test::assert_eq_int(node::audio_ms_of("{\"text\":\"\"}"), 0, "none when absent");
+    std::test::assert_eq_int(node::audio_ms_of("{\"duration\":\"2.5\"}"), 0, "or not a number");
+    std::test::assert_eq_int(node::audio_ms_of("{\"duration\":-1}"), 0, "or under nothing");
+    // the result's usage carries the audio's length beside a cost
+    std::test::assert(
+        std::str::contains(
+            node::result_message(
+                "r",
+                node::StaticRun { outcome: "served", model: "m", cost_micros: 5, audio_ms: 2500 },
+                1,
+                2,
+            ),
+            "\"usage\":{\"cost_micros\":5,\"audio_ms\":2500}",
+        ),
+        "a cost and audio together",
+    );
+
+    std::io::fs::write_file(
+        std::secret::vault_local_dir() + "/voice-stt-key",
+        "hosted-key",
+    ) or discard;
+    let hold_dir = "/tmp/voice-transcription-hold-" + to_string(std::time::monotonic_ns());
+    std::io::fs::mkdir(hold_dir) or discard;
+    let port = free_port();
+    std::test::assert(port > 0, "a free loopback port");
+    let fd = std::io::tcp::listen_socket("127.0.0.1", port) or - 1;
+    std::test::assert(fd >= 0, "the stub listens");
+    App {
+        srv: Stub { fd: fd, hold_dir: hold_dir },
+        base: "http://127.0.0.1:" + to_string(port),
+        hold_dir: hold_dir,
+    };
+}

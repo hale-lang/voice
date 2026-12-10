@@ -1735,12 +1735,6 @@ fn image_of(text: String) -> ImageAnswer {
     if !is_base64(b64.text) {
         return ImageAnswer { failure: "the upstream's image is not base64" };
     }
-    // the event goes out as one broker message, under the cap an event has
-    if len(b64.text) + 128 > COMPAT_EVENT_MAX {
-        return ImageAnswer {
-            failure: "the upstream's image is over " + to_string(COMPAT_EVENT_MAX) + " bytes",
-        };
-    }
     let created = std::json::find_int_field(text, "created");
     return ImageAnswer { b64: b64.text, created: if created > 0 { created } else { 0 } };
 }
@@ -1757,23 +1751,34 @@ fn image_of(text: String) -> ImageAnswer {
 /// which it does for the whole of the call: the engine answers only once
 /// the image is done. The exchange is bounded whole at `IMAGE_CALL_MS`. A
 /// hosted seat's key is a `std::secret::Credential` the reader presents as
-/// the bearer itself; a managed seat's is its own server's `key`. An
-/// upstream that refuses or cannot be reached before the first image fails
-/// the run, with the upstream's own error, so the coordinator moves on;
-/// after it, the run is incomplete, with the images drawn so far and
-/// `images` their count. No engine prices an image: the result carries no
-/// cost.
+/// the bearer itself; a managed seat's is its own server's `key`. Each
+/// image goes out as one broker message, so an image whose event, framed
+/// as the slot publishes it (`event_message`, with the request's id), is
+/// over the broker's limit (`payload_max`) fails the run before it is
+/// handed out; and an image counts (`images`) only once the caller says
+/// its event went (`published`), a caller that could not publish it ending
+/// the run (`unpublished`). An upstream that refuses or cannot be reached
+/// before the first image fails the run, with the upstream's own error, so
+/// the coordinator moves on; after it, the run is incomplete, with the
+/// images published so far and `images` their count. No engine prices an
+/// image: the result carries no cost.
 locus ImageRun {
     params {
         seat: ImageSeat = ImageSeat { };
+        // the request served, whose id frames each event
+        request_id: String = "";
+        // the most one broker message holds: the server's `max_payload`
+        payload_max: Int = COMPAT_EVENT_MAX;
         // the model asked of the engine, and the one the run reports
         served: String = "";
         reported: String = "";
         ask: ImageAsk = ImageAsk { };
         url: std::http::Url = std::http::Url { };
-        // the next image's index, and how many are drawn
+        // the next image's index, and how many are published
         i: Int = 0;
         images: Int = 0;
+        // an image handed out and not yet said published or not
+        pending: Bool = false;
         // the run is over: every image drawn, or `failure`
         done: Bool = false;
         failure: String = "";
@@ -1870,8 +1875,8 @@ locus ImageRun {
         self.opened = false;
     }
 
-    /// The call in flight has answered whole: the image's event, or the
-    /// run failed on it.
+    /// The call in flight has answered whole: the image's event, handed out
+    /// to be published (`pending`), or the run failed on it.
     fn drawn() -> String {
         self.drawing = false;
         let text = std::str::trim(std::str::from_bytes(self.rx.snapshot() or b""));
@@ -1881,10 +1886,38 @@ locus ImageRun {
         let a = image_of(text);
         if len(a.failure) > 0 { return self.failed(a.failure); }
         let event = image_event(self.i, a.created, a.b64);
+        // the event goes out as one broker message, framed as the slot
+        // publishes it: one the broker would refuse is not handed out
+        let framed = event_framing(self.request_id) + len(event);
+        if framed > self.payload_max {
+            return self.failed(
+                "image " + to_string(self.i) + " is " + to_string(len(a.b64)) + " bytes of base64, "
+                    + to_string(framed) + " as its event: over the broker's message limit of "
+                    + to_string(self.payload_max),
+            );
+        }
         self.i = self.i + 1;
-        self.images = self.images + 1;
+        self.pending = true;
         if self.i >= self.ask.n { self.done = true; }
         return event;
+    }
+
+    /// The event last handed out went: its image counts.
+    fn published() {
+        if !self.pending { return; }
+        self.pending = false;
+        self.images = self.images + 1;
+    }
+
+    /// The event last handed out could not be published (`why`: the
+    /// broker's, "payload of … bytes over the server's max_payload …" for
+    /// one too large): its image does not count, and the run is over. Said
+    /// at most once a run.
+    @unbounded
+    fn unpublished(why: String) {
+        self.pending = false;
+        self.failure = "image " + to_string(self.i - 1) + " could not be published: " + why;
+        self.done = true;
     }
 
     fn failed(why: String) -> String {
@@ -1895,15 +1928,15 @@ locus ImageRun {
     }
 
     /// What the run's result reports, once the caller stops stepping it:
-    /// `served` with every image drawn; `failed` with the upstream's error
-    /// before the first; else `incomplete`, with the images drawn so far,
-    /// whether the upstream failed on a later one or the caller stopped
-    /// (a cancel) before the last.
+    /// `served` with every image published; `failed` with the upstream's
+    /// error, or the broker's, before the first; else `incomplete`, with
+    /// the images published so far, whether a later one failed or the
+    /// caller stopped (a cancel) before the last.
     fn finish() -> StaticRun {
         if len(self.failure) > 0 && self.images == 0 {
             return compat_failed(self.seat.c, self.reported, self.failure);
         }
-        let whole = self.done && len(self.failure) == 0;
+        let whole = self.done && len(self.failure) == 0 && !self.pending;
         return StaticRun {
             outcome: if whole { "served" } else { "incomplete" },
             failure: if whole {
@@ -1922,16 +1955,31 @@ locus ImageRun {
 }
 
 /// An image request's run on `seat`, ready to step (`ImageRun`): the body
-/// read, the engine's route parsed. A body or seat that cannot be served
-/// is a run already failed, saying why.
-fn image_run(model: String, engine_model: String, body: String, seat: ImageSeat) -> ImageRun {
+/// read, the engine's route parsed; `id` the request's, which frames each
+/// event, and `payload_max` the most the broker's message holds. A body or
+/// seat that cannot be served is a run already failed, saying why.
+fn image_run(
+    model: String,
+    engine_model: String,
+    body: String,
+    seat: ImageSeat,
+    id: String,
+    payload_max: Int
+) -> ImageRun {
     let served = if len(engine_model) > 0 { engine_model } else { seat.c.model };
     // a managed image server is voice's own, started to serve the catalog
     // model its placement names, but it names its weights its own way
     // (`sd-cpp-local`): the model served is the catalog's, as every other
     // managed seat reports it
     let reported = if seat.sd_server && len(seat.catalog) > 0 { seat.catalog } else { served };
-    let mut run = ImageRun { seat: seat, served: served, reported: reported, ask: image_ask(body) };
+    let mut run = ImageRun {
+        seat: seat,
+        request_id: id,
+        payload_max: payload_max,
+        served: served,
+        reported: reported,
+        ask: image_ask(body),
+    };
     if len(seat.c.problem) > 0 {
         run.failure = seat.c.problem;
         run.done = true;
@@ -1951,18 +1999,26 @@ fn image_run(model: String, engine_model: String, body: String, seat: ImageSeat)
 }
 
 /// An image request's run stepped to its end, its events collected as a
-/// script, an event a line: for a caller that plays nothing as it goes
-/// (tests). serve.hl steps the run itself, publishing each image as it is
-/// drawn.
+/// script, an event a line, each counted as published: for a caller that
+/// plays nothing as it goes (tests). serve.hl steps the run itself,
+/// publishing each image as it is drawn.
 @unbounded
-fn run_images(model: String, engine_model: String, body: String, seat: ImageSeat) -> StaticRun {
-    let run = image_run(model, engine_model, body, seat);
+fn run_images(
+    model: String,
+    engine_model: String,
+    body: String,
+    seat: ImageSeat,
+    id: String,
+    payload_max: Int
+) -> StaticRun {
+    let run = image_run(model, engine_model, body, seat, id, payload_max);
     let script = std::bytes::BytesBuilder { initial_cap: 4096 };
     while !run.done {
         let event = run.next_event();
         if len(event) > 0 {
             script.append_str(event);
             script.append_str("\n");
+            run.published();
         }
     }
     let mut out = run.finish();

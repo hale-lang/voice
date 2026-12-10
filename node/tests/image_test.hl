@@ -23,8 +23,29 @@ fn answer(s: std::io::tcp::Stream, status: String, body: String) {
     ) or discard;
 }
 
+/// The request every run here is of, whose id frames each event.
+const ID: String = "resp_i1";
+
+/// The broker's message limit most runs here are judged against.
+const CAP: Int = node::COMPAT_EVENT_MAX;
+
+fn drawn_of(created: Int, b64: String) -> String {
+    return "{\"created\":" + to_string(created) + ",\"data\":[{\"b64_json\":\"" + b64 + "\"}]}";
+}
+
 fn drawn(created: Int) -> String {
-    return "{\"created\":" + to_string(created) + ",\"data\":[{\"b64_json\":\"" + PNG + "\"}]}";
+    return drawn_of(created, PNG);
+}
+
+/// Base64 text `n` bytes long: the image of a size the test chooses.
+fn b64_of(n: Int) -> String {
+    let b = std::bytes::BytesBuilder { initial_cap: n + 1 };
+    let mut i = 0;
+    while i < n {
+        b.append_u8(65);
+        i = i + 1;
+    }
+    return std::str::from_bytes(b.snapshot() or b"");
 }
 
 fn refusal(why: String) -> String {
@@ -105,6 +126,8 @@ locus Stub {
         seedless: Int = 0;
         second: Int = 0;
         held: Int = 0;
+        big: Int = 0;
+        big_run: String = "";
     }
 
     /// The stub upstream. `/sd` is an sd-server: it draws, the seed read
@@ -208,6 +231,24 @@ locus Stub {
             answer(s, "200 OK", drawn(if released { 2 } else { 3 }));
             return;
         }
+        // `/big/<run>/<a>/<b>`: an image of `a` bytes of base64 on the
+        // run's first call, of `b` on the second
+        if std::str::starts_with(req, "POST /big/") {
+            let path = req[10..len(req)];
+            let name = path[0..std::str::index_of(path, "/")];
+            let sizes = path[(len(name) + 1)..len(path)];
+            let a = sizes[0..std::str::index_of(sizes, "/")];
+            let rest = sizes[(len(a) + 1)..len(sizes)];
+            let b = rest[0..std::str::index_of(rest, "/")];
+            if name != self.big_run {
+                self.big_run = name;
+                self.big = 0;
+            }
+            self.big = self.big + 1;
+            let n = std::str::parse_int(if self.big == 1 { a } else { b }) or 0;
+            answer(s, "200 OK", drawn_of(1700000000, b64_of(n)));
+            return;
+        }
         if std::str::starts_with(req, "POST /down/v1/images/generations ") {
             answer(s, "500 Internal Server Error", refusal("engine crashed"));
             return;
@@ -293,6 +334,7 @@ fn step_to_event(run: node::ImageRun) -> Stepped {
         let ev = run.next_event();
         if run.heard { out.alive = out.alive + 1; }
         if len(ev) > 0 {
+            run.published();
             out.event = ev;
             return out;
         }
@@ -319,7 +361,7 @@ main locus App {
             "",
             "an image request to an sd-server seat is not refused",
         );
-        let run = node::run_images("sdxl", "", ASK, sd);
+        let run = node::run_images("sdxl", "", ASK, sd, ID, CAP);
         std::test::assert_eq_str(run.outcome, "served", "served: " + run.failure);
         std::test::assert_eq_str(
             run.model,
@@ -370,7 +412,7 @@ main locus App {
         std::test::assert_eq_str(hosted.problem, "", "a valid config");
         let hosted_seat = node::image_seat("openai-compatible", "{}", hosted);
         std::test::assert(!hosted_seat.sd_server, "not an sd-server");
-        let drawn_there = node::run_images("pictures", "", ASK, hosted_seat);
+        let drawn_there = node::run_images("pictures", "", ASK, hosted_seat, ID, CAP);
         std::test::assert_eq_str(
             drawn_there.outcome,
             "served",
@@ -396,6 +438,8 @@ main locus App {
                         + "/seedless/v1\", \"model\": \"dall-e\", \"api_key_vault\": \"voice-img-key\"}",
                 ),
             ),
+            ID,
+            CAP,
         );
         std::test::assert_eq_str(many.outcome, "served", "no seed, nine asked: " + many.failure);
         std::test::assert_eq_int(many.images, 4, "at most four images");
@@ -403,7 +447,7 @@ main locus App {
 
         // the upstream fails after the first image: the run is incomplete,
         // with the image drawn and the upstream's error
-        let partial = node::run_images("sdxl", "", ASK, sd_seat(self.base + "/second/v1"));
+        let partial = node::run_images("sdxl", "", ASK, sd_seat(self.base + "/second/v1"), ID, CAP);
         std::test::assert_eq_str(
             partial.outcome,
             "incomplete",
@@ -433,7 +477,7 @@ main locus App {
         );
 
         // the upstream fails on the first: the run fails, nothing played
-        let crashed = node::run_images("sdxl", "", ASK, sd_seat(self.base + "/down/v1"));
+        let crashed = node::run_images("sdxl", "", ASK, sd_seat(self.base + "/down/v1"), ID, CAP);
         std::test::assert_eq_str(crashed.outcome, "failed", "an upstream error fails the run");
         std::test::assert_eq_str(
             crashed.failure,
@@ -443,32 +487,166 @@ main locus App {
         std::test::assert_eq_str(crashed.script, "", "and nothing is played");
         std::test::assert_eq_int(crashed.images, 0, "no image");
         std::test::assert_eq_str(
-            node::run_images("sdxl", "", ASK, sd_seat(self.base + "/empty/v1")).failure,
+            node::run_images("sdxl", "", ASK, sd_seat(self.base + "/empty/v1"), ID, CAP).failure,
             "the upstream's answer holds no image",
             "an answer with no image fails the run",
         );
         std::test::assert_eq_str(
-            node::run_images("sdxl", "", ASK, sd_seat(self.base + "/odd/v1")).failure,
+            node::run_images("sdxl", "", ASK, sd_seat(self.base + "/odd/v1"), ID, CAP).failure,
             "the upstream's answer is not an image answer",
             "as does one that is not an image answer",
         );
-        let away = node::run_images("sdxl", "", ASK, sd_seat("http://127.0.0.1:1/v1"));
+        let away = node::run_images("sdxl", "", ASK, sd_seat("http://127.0.0.1:1/v1"), ID, CAP);
         std::test::assert_eq_str(away.outcome, "failed", "an upstream nobody serves fails the run");
         std::test::assert(
             std::str::contains(away.failure, "could not be reached"),
             "saying so: " + away.failure,
         );
         std::test::assert_eq_str(
-            node::run_images("sdxl", "", "{\"prompt\":\"p\"}", sd).failure,
+            node::run_images("sdxl", "", "{\"prompt\":\"p\"}", sd, ID, CAP).failure,
             "the request names no size",
             "a body that is no image request fails before any call",
+        );
+
+        // an image's event goes out as one broker message, framed as the
+        // slot publishes it: the largest that fits the broker's limit is
+        // handed out, one byte more is not, and the run counts what went
+        let cap = 4096;
+        let room = cap - node::event_framing(ID) - len(node::image_event(0, 1700000000, ""));
+        std::test::assert(room > 0 && room < cap, "an image's room under the limit");
+        let fits = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            sd_seat(self.base + "/big/fits/" + to_string(room) + "/" + to_string(room) + "/v1"),
+            ID,
+            cap,
+        );
+        std::test::assert_eq_str(
+            fits.outcome,
+            "served",
+            "two images that just fit: " + fits.failure,
+        );
+        std::test::assert_eq_int(fits.images, 2, "both count");
+        std::test::assert_eq_int(
+            len(node::event_message(ID, nth_line(fits.script, 0))),
+            cap,
+            "the first's event, framed, is the limit exactly",
+        );
+        std::test::assert_eq_int(
+            len(node::event_message(ID, nth_line(fits.script, 1))),
+            cap,
+            "as is the second's",
+        );
+        let over = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            sd_seat(self.base + "/big/over/" + to_string(room + 1) + "/0/v1"),
+            ID,
+            cap,
+        );
+        std::test::assert_eq_str(
+            over.outcome,
+            "failed",
+            "one byte more on the first image fails the run",
+        );
+        std::test::assert_eq_int(over.images, 0, "no image counts");
+        std::test::assert_eq_str(over.script, "", "and none is handed out");
+        std::test::assert_eq_str(
+            over.failure,
+            "image 0 is " + to_string(room + 1) + " bytes of base64, " + to_string(cap + 1)
+                + " as its event: over the broker's message limit of 4096",
+            "saying so",
+        );
+        let second_over = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            sd_seat(
+                self.base + "/big/second/" + to_string(room) + "/" + to_string(room + 1) + "/v1",
+            ),
+            ID,
+            cap,
+        );
+        std::test::assert_eq_str(
+            second_over.outcome,
+            "incomplete",
+            "one byte more on the second leaves the run incomplete",
+        );
+        std::test::assert_eq_int(second_over.images, 1, "with the first counted");
+        std::test::assert_eq_int(lines_of(second_over.script), 1, "and handed out");
+        std::test::assert(
+            std::str::starts_with(second_over.failure, "image 1 is "),
+            "the second named: " + second_over.failure,
+        );
+        // the same limit judged in the fallback: a run told no cap keeps
+        // the event cap
+        std::test::assert_eq_int(
+            node::image_run("sdxl", "", ASK, sd, ID, node::COMPAT_EVENT_MAX).payload_max,
+            16777216,
+            "16 MiB",
+        );
+
+        // an image counts only once its event went: one the broker refused
+        // all the same (the publisher says so) ends the run, uncounted
+        let refused = node::image_run(
+            "sdxl",
+            "",
+            ASK,
+            sd_seat(self.base + "/big/refused/8/8/v1"),
+            ID,
+            cap,
+        );
+        let first_out = step_to_event(refused);
+        std::test::assert(len(first_out.event) > 0, "the first image handed out and published");
+        std::test::assert_eq_int(refused.images, 1, "counts");
+        let mut got_second = refused.next_event();
+        while len(got_second) == 0 && !refused.done { got_second = refused.next_event(); }
+        std::test::assert(len(got_second) > 0, "the second image handed out");
+        std::test::assert_eq_int(refused.images, 1, "but not counted until published");
+        refused.unpublished("io: payload of 4097 bytes over the server's max_payload 4096");
+        let short = refused.finish();
+        std::test::assert_eq_str(short.outcome, "incomplete", "a run whose image did not go");
+        std::test::assert_eq_int(short.images, 1, "counts the one that went");
+        std::test::assert_eq_str(
+            short.failure,
+            "image 1 could not be published: io: payload of 4097 bytes over the server's max_payload 4096",
+            "and says which did not, and why",
+        );
+        let none_went = node::image_run(
+            "sdxl",
+            "",
+            ASK,
+            sd_seat(self.base + "/big/none/8/8/v1"),
+            ID,
+            cap,
+        );
+        let mut only = none_went.next_event();
+        while len(only) == 0 && !none_went.done { only = none_went.next_event(); }
+        std::test::assert(len(only) > 0, "the first image handed out");
+        none_went.unpublished("io: the write failed");
+        let nothing = none_went.finish();
+        std::test::assert_eq_str(nothing.outcome, "failed", "none went: the run failed");
+        std::test::assert_eq_int(nothing.images, 0, "no image counts");
+        std::test::assert_eq_str(
+            nothing.failure,
+            "image 0 could not be published: io: the write failed",
+            "saying why",
         );
 
         // each image leaves as soon as it is drawn: the first is handed out
         // while the second is still being drawn (the stub holds its second
         // answer until the test, the first image in hand, releases it), and
         // the run says the engine is at work meanwhile
-        let streamed = node::image_run("sdxl", "", ASK, sd_seat(self.base + "/held/one/v1"));
+        let streamed = node::image_run(
+            "sdxl",
+            "",
+            ASK,
+            sd_seat(self.base + "/held/one/v1"),
+            ID,
+            CAP,
+        );
         let got = step_to_event(streamed);
         std::test::assert(
             std::str::starts_with(
@@ -502,7 +680,14 @@ main locus App {
         // a run its caller stops stepping (a cancel) begins no more calls:
         // the first image in hand and the second being drawn, the result
         // says what was drawn
-        let stopped = node::image_run("sdxl", "", ASK, sd_seat(self.base + "/held/two/v1"));
+        let stopped = node::image_run(
+            "sdxl",
+            "",
+            ASK,
+            sd_seat(self.base + "/held/two/v1"),
+            ID,
+            CAP,
+        );
         let one = step_to_event(stopped);
         std::test::assert(
             std::str::starts_with(one.event, "{\"type\":\"image.answer\",\"index\":0,"),

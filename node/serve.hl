@@ -156,22 +156,24 @@ locus Server {
     }
 
     /// Publish on the request's broker, connected again and sent once more
-    /// when the connection is gone.
-    fn send(subject: String, reply: String, data: Bytes) {
+    /// when the connection is gone: whether it went (the client's
+    /// `last_error` says why not).
+    fn send(subject: String, reply: String, data: Bytes) -> Bool {
         self.client.pub_msg(subject, reply, data) or {
             self.client.close();
-            if self.reach(self.work) {
-                self.client.pub_msg(subject, reply, data) or {
-                    log_error(
-                        "a slot could not publish its request's answer",
-                        fields2(
-                            std::log::kv("subject", subject),
-                            std::log::kv("why", err.kind + ": " + err.detail),
-                        ),
-                    );
-                };
-            }
+            if !self.reach(self.work) { return false; }
+            self.client.pub_msg(subject, reply, data) or {
+                log_error(
+                    "a slot could not publish its request's answer",
+                    fields2(
+                        std::log::kv("subject", subject),
+                        std::log::kv("why", err.kind + ": " + err.detail),
+                    ),
+                );
+                return false;
+            };
         };
+        return true;
     }
 
     fn on_job(w: ServeWork) {
@@ -379,10 +381,7 @@ locus Server {
                     self.send(
                         reply_to + ".event",
                         "",
-                        std::bytes::from_string(
-                            "{\"type\":\"event\",\"request_id\":" + q(id) + ",\"event\":" + ev
-                                + "}",
-                        ),
+                        std::bytes::from_string(event_message(id, ev)),
                     );
                 }
             }
@@ -394,7 +393,9 @@ locus Server {
     /// Play `draw`'s images to `reply_to` as each is drawn, until all are or
     /// the request is cancelled (a cancel seen mid-draw drops the call, and
     /// one seen between images begins no more); the api told the engine is
-    /// at work, at most once a second, while a call is in flight; the ms
+    /// at work, at most once a second, while a call is in flight. An image
+    /// counts once its event went (`published`); one that could not be
+    /// published ends the run, the run told why (`unpublished`). The ms
     /// from `t0` to the first image, -1 when none came.
     @unbounded
     fn relay_images(draw: ImageRun, id: String, reply_to: String, t0: Int) -> Int {
@@ -408,15 +409,17 @@ locus Server {
                 self.send(reply_to + ".alive", "", std::bytes::from_string(alive_message(id)));
             }
             if len(ev) > 0 {
-                // every image is output: the first is the run's first
-                if first < 0 { first = (std::time::monotonic_ns() - t0) / 1000000; }
-                self.send(
+                if !self.send(
                     reply_to + ".event",
                     "",
-                    std::bytes::from_string(
-                        "{\"type\":\"event\",\"request_id\":" + q(id) + ",\"event\":" + ev + "}",
-                    ),
-                );
+                    std::bytes::from_string(event_message(id, ev)),
+                ) {
+                    draw.unpublished(self.client.last_error);
+                    break;
+                }
+                draw.published();
+                // every image is output: the first is the run's first
+                if first < 0 { first = (std::time::monotonic_ns() - t0) / 1000000; }
             }
             if std::time::monotonic_ns() - self.looked > 50000000 { self.look(); }
         }
@@ -481,11 +484,19 @@ locus Server {
             // an image request this seat serves: each image published as it
             // is drawn, the api told the engine is at work meanwhile
             let engine_model = std::json::string_field(w.msg, "engine_model");
+            // an image's event must fit the broker's message, as its server
+            // said it (the client learned `max_payload` at the connection)
             let draw = image_run(
                 model,
                 if engine_model.kind == "string" { engine_model.text } else { "" },
                 request,
                 image_seat(kind, w.config, cc),
+                id,
+                if self.client.max_payload > 0 {
+                    self.client.max_payload
+                } else {
+                    COMPAT_EVENT_MAX
+                },
             );
             first = self.relay_images(draw, id, reply_to, t0);
             run = draw.finish();
@@ -547,9 +558,7 @@ locus Server {
                 self.send(
                     reply_to + ".event",
                     "",
-                    std::bytes::from_string(
-                        "{\"type\":\"event\",\"request_id\":" + q(id) + ",\"event\":" + line + "}",
-                    ),
+                    std::bytes::from_string(event_message(id, line)),
                 );
                 // a look costs up to a millisecond when nothing waits, so
                 // a run of events looks every 50 ms, not after each

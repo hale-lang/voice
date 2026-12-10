@@ -783,9 +783,13 @@ work (`alive`, at most once a second). As each call answers, its
 `format`, the image), published at once, so the first image leaves while
 the second is drawn; the event is laid down in a byte buffer rather than
 concatenated, since an image is megabytes of base64, and refused if not
-base64 or over the event cap. An upstream that fails before the first
-image fails the run with its own error; one that fails after it leaves
-the run `incomplete`, the images drawn so far already published and the
+base64 or if, framed as the slot publishes it (`event_message`, the one
+shape every publisher uses, with the request's id), it is over the
+broker's message limit (`max_payload`, as the NATS client learned it from
+the server). An image counts only once its event went: one the broker
+refused all the same ends the run, saying why. An upstream that fails
+before the first image fails the run with its own error; one that fails
+after it leaves the run `incomplete`, the images published so far and the
 result's `usage.images` their count (`served` carries `n`). No engine
 prices an image, so the result carries no cost. A managed seat reports
 the catalog model its placement names, not the server's own name for its

@@ -1,0 +1,1 @@
+alter table node_state add column endpoints jsonb;  -- the Serve.endpoints the node last registered as known (protocol.yaml Registration.endpoints); null for one registered before migration 53, which knows responses and decision

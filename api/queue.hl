@@ -291,8 +291,10 @@ locus QueueKeeper {
 /// What admission knows of one seat for queueing a request (`queue_plan_of`):
 /// the seat, the model's name there, whether it serves the request's model
 /// and is enabled, whether its node is revoked, its rank in a pair
-/// (lib/work `rank_of`), the protocol its node registered with, whether it
-/// carries tools (lib/work `carries_tools`), whether the request may go to it
+/// (lib/work `rank_of`), the protocol its node registered with and the
+/// endpoints it registered as known (the fleet row's JSON list, "" for a
+/// node from before: lib/work `knows_endpoint`), whether it carries tools
+/// (lib/work `carries_tools`), whether the request may go to it
 /// (`allowed`), and its provider account's fullest window, whether one is
 /// at 100%, and when none will be (`spent_until_ns`).
 type SeatFact {
@@ -302,6 +304,7 @@ type SeatFact {
     revoked: Bool = false;
     rank: Int = -1;
     protocol: Int = 0;
+    endpoints: String = "";
     tools: Bool = false;
     allowed: Bool = false;
     used: Float = 0.0;
@@ -400,12 +403,22 @@ fn claim_candidate(f: SeatFact) -> Candidate {
 /// published in the `p` shape it is changing to. `on` false, with `why`,
 /// when it cannot be queued; `seats` empty when it lists tools and no seat
 /// carries them, for admission to refuse.
+///
+/// `endpoint` is the request's (`Ticket.endpoint`). A `transcription` or
+/// `image` request is queued only while every seat that consumes the
+/// model's partitions (serves it, enabled, on a node not revoked, makes
+/// queues, protocol 3; whether or not this request may go to it) is on a
+/// node that registered the endpoint (lib/work `knows_endpoint`): a node
+/// from before acks and drops a ticket it cannot read, and on a shared
+/// queue one such node would lose requests. `responses` and `decision`
+/// every node of protocol 3 reads.
 @bounded_by(facts)
 fn queue_plan_of(
     root: String,
     model: String,
     class: String,
     need: String,
+    endpoint: String,
     facts: SeatFacts,
     shape: BoardShape
 ) -> QueuePlan {
@@ -414,6 +427,7 @@ fn queue_plan_of(
     let mut several = false;
     let mut could = 0;
     let mut old = "";
+    let mut behind = "";
     for f in facts.items {
         if f.serves && f.seat.enabled && !f.revoked && work::makes_queues(f.rank) {
             several = work::several_with(first, several, f.seat.account);
@@ -425,6 +439,11 @@ fn queue_plan_of(
                     old = f.seat.ref;
                 }
             }
+            if f.protocol == work::PROTOCOL_PULL && len(behind) == 0
+                && !work::knows_endpoint(f.endpoints, endpoint)
+            {
+                behind = f.seat.ref;
+            }
         }
     }
     out.old = old;
@@ -435,6 +454,13 @@ fn queue_plan_of(
         } else {
             "no seat could serve it"
         };
+        return out;
+    }
+    // an endpoint a node from before does not know: no consumer of the
+    // model's queues may predate it, or that node would drop its ticket
+    if len(behind) > 0 {
+        out.why = "seat " + behind + " is on a node that predates " + endpoint
+            + " requests: upgrade its node";
         return out;
     }
     // the shape the board says, whatever its age, while it holds the model

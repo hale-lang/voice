@@ -43,6 +43,20 @@ fn plan(fs: api::SeatFacts, need: String) -> api::QueuePlan {
         "glm-4.7-flash",
         "internal",
         need,
+        "responses",
+        fs,
+        api::BoardShape { },
+    );
+}
+
+/// `plan`, for a request of `endpoint` (`Ticket.endpoint`).
+fn planned_for(fs: api::SeatFacts, endpoint: String) -> api::QueuePlan {
+    return api::queue_plan_of(
+        "voice",
+        "glm-4.7-flash",
+        "internal",
+        "any",
+        endpoint,
         fs,
         api::BoardShape { },
     );
@@ -55,8 +69,84 @@ fn planned_on(fs: api::SeatFacts, shape: api::BoardShape) -> api::QueuePlan {
         "glm-4.7-flash",
         "internal",
         "any",
+        "responses",
         fs,
         shape,
+    );
+}
+
+/// A transcription or image request is queued only while every seat that
+/// consumes the model's queues is on a node that registered its endpoint:
+/// a node from before (none registered) or one that left the endpoint out
+/// holds it back, named, whether or not the request may go to its seat; a
+/// seat that consumes nothing (protocol 2, revoked, disabled) does not; and
+/// a responses or decision request is never held.
+fn media_endpoints() {
+    let all = "[\"responses\", \"decision\", \"transcription\", \"image\"]";
+    let mut knowing = fact("spark/coder", "local", 3, true, true);
+    knowing.endpoints = all;
+    let before = fact("mini/coder", "local", 3, true, true);
+    let held = planned_for(facts([knowing, before]), "image");
+    std::test::assert(
+        !held.on && std::str::contains(held.why, "seat mini/coder is on a node that predates image requests")
+            && std::str::contains(held.why, "upgrade its node"),
+        "a node that registered no endpoints holds an image request back, by its seat: "
+            + held.why,
+    );
+    let mut partial = fact("mini/coder", "local", 3, true, true);
+    partial.endpoints = "[\"responses\", \"decision\", \"transcription\"]";
+    let still = planned_for(facts([knowing, partial]), "image");
+    std::test::assert(
+        !still.on && std::str::contains(still.why, "mini/coder")
+            && std::str::contains(still.why, "predates image"),
+        "one that left image out holds an image request back: " + still.why,
+    );
+    let speech = planned_for(facts([knowing, partial]), "transcription");
+    std::test::assert(
+        speech.on && speech.seats.count() == 2,
+        "and not a transcription, which it registered: both seats",
+    );
+    let mut other = fact("mini/coder", "work", 3, true, true);
+    other.endpoints = all;
+    let both = planned_for(facts([knowing, other]), "image");
+    std::test::assert(
+        both.on && both.seats.count() == 2 && both.several,
+        "every consumer registered it: queued, under each account",
+    );
+    // a seat this request may not go to still pulls from the model's queues
+    let mut barred = before;
+    barred.allowed = false;
+    let shared = planned_for(facts([knowing, barred]), "image");
+    std::test::assert(
+        !shared.on && std::str::contains(shared.why, "mini/coder"),
+        "a seat it may not go to still consumes the queue, so its node holds it back too: "
+            + shared.why,
+    );
+    // one that consumes nothing does not hold it back
+    let mut revoked = before;
+    revoked.revoked = true;
+    std::test::assert(planned_for(facts([knowing, revoked]), "image").on, "a revoked node pulls nothing");
+    let mut off = before;
+    off.seat.enabled = false;
+    std::test::assert(planned_for(facts([knowing, off]), "image").on, "a disabled seat pulls nothing");
+    let mut two = before;
+    two.protocol = 2;
+    std::test::assert(
+        planned_for(facts([knowing, two]), "transcription").on,
+        "a node of protocol 2 pulls nothing",
+    );
+    // the endpoints from before: every node of protocol 3 reads them
+    std::test::assert(
+        planned_for(facts([knowing, before]), "responses").on
+            && planned_for(facts([knowing, before]), "decision").on
+            && planned_for(facts([before]), "decision").seats.count() == 1,
+        "a responses or decision request is never held by what a node registered",
+    );
+    // the refusals from before come first
+    let none = planned_for(facts([fact("mini/coder", "local", 2, true, true)]), "image");
+    std::test::assert(
+        !none.on && std::str::contains(none.why, "protocol 2"),
+        "with no seat that pulls, that is the reason: " + none.why,
     );
 }
 
@@ -815,6 +905,7 @@ fn turns() {
 fn main() {
     turns();
     path_choice();
+    media_endpoints();
     shapes_by_board();
     partition_choice();
     boards();

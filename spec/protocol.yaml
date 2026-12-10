@@ -1196,7 +1196,7 @@ components:
           format: date-time
         endpoint:
           type: string
-          enum: [responses, decision]
+          enum: [responses, decision, transcription, image]
           default: responses
           description: |
             What `body` is. `responses` (the default): the standard request
@@ -1214,15 +1214,102 @@ components:
             ("this seat serves no decision model") so the coordinator moves on. An upstream that
             refuses it fails the run with its own error, its code kept
             (`the upstream answered 422 (invalid_question): …`).
+            `transcription`: speech to text (the api's `contract:
+            transcription`), a `TranscriptionBody`, answered with one
+            `transcription.answer` event (`TranscriptionAnswer`) and the
+            result. `image`: text to image (`contract: image`), an
+            `ImageBody`, answered with one `image.answer` event
+            (`ImageAnswer`) per image and the result. A node from before
+            these two knows neither: it acks and drops a ticket whose
+            `endpoint` it cannot read, so the api queues such a request
+            only while every node that could pull it has registered the
+            endpoint (`Registration.endpoints`).
         body:
           description: |
             The standard request, as the coordinator will serve it: Chat
             Completions requests arrive converted, and `voice`, `stream`,
             `stream_options` and `background` are removed. It is always
             streamed on this connection. With `endpoint: decision`, a
-            decision model's request instead (see `endpoint`).
+            decision model's request instead (see `endpoint`); with
+            `transcription`, a `TranscriptionBody`; with `image`, an
+            `ImageBody`.
           type: object
           x-voice-schema: './vendor/open-responses/openapi.json#/components/schemas/CreateResponseBody'
+
+    TranscriptionBody:
+      type: object
+      description: |
+        A transcription's request (a grant with `endpoint: transcription`):
+        the audio whole, in the message. The node posts it to its engine's
+        `/v1/audio/transcriptions` as multipart form data, the file under
+        `file` with its `name` and the media type its `format` says, and
+        always asks for `response_format: verbose_json`; the caller's own
+        `response_format` stays with the api, which shapes the answer. The
+        file is at most 10 MiB raw: as base64 (a third more) with the head
+        it fits the broker's 16 MiB message (`deploy/nats/nats.conf`,
+        `max_payload`); the api refuses a larger one before it is queued.
+      required: [file, model]
+      properties:
+        file:
+          type: object
+          required: [data, format, name]
+          properties:
+            data:
+              type: string
+              contentEncoding: base64
+              description: The audio, base64, at most 10 MiB decoded.
+            format:
+              type: string
+              enum: [flac, mp3, mp4, mpeg, mpga, m4a, ogg, wav, webm]
+              description: The container, from the caller's file name or media type.
+            name:
+              type: string
+              description: The file name the caller gave, passed to the engine as the part's filename.
+        model:
+          type: string
+          description: The seat's own name for the model (`Serve.engine_model`, else `Serve.model`).
+        language:
+          type: string
+          description: The audio's language as ISO 639-1, when the caller said.
+        prompt:
+          type: string
+          description: Text to guide the engine's style or continue a prior segment.
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    ImageBody:
+      type: object
+      description: |
+        An image request (a grant with `endpoint: image`). The node calls
+        its engine once per image (`n: 1` each, the seed `seed + i` for the
+        i-th when one is given), and publishes each image as its own
+        `image.answer` event as it is done, so no message nears the
+        broker's payload cap and the caller sees the first before the last
+        is drawn.
+      required: [prompt, n, size, output_format]
+      properties:
+        prompt:
+          type: string
+        n:
+          type: integer
+          minimum: 1
+          maximum: 4
+          description: How many images; each is its own engine call and event.
+        size:
+          type: string
+          pattern: '^[1-9][0-9]*x[1-9][0-9]*$'
+          description: Width by height in pixels, `WxH`.
+          examples: ['1024x1024']
+        seed:
+          type: integer
+          minimum: 0
+          description: The first image's seed; the i-th gets `seed + i`. Absent, the engine picks.
+        output_format:
+          type: string
+          enum: [png]
+          description: What `ImageAnswer.b64_json` encodes; only PNG today.
 
     Event:
       type: object
@@ -1233,7 +1320,10 @@ components:
         event:
           description: |
             Any standard streaming event; for a grant with `endpoint:
-            decision`, the one `decision.answer` event (`DecisionAnswer`).
+            decision`, the one `decision.answer` event (`DecisionAnswer`);
+            with `endpoint: transcription`, the one `transcription.answer`
+            event (`TranscriptionAnswer`); with `endpoint: image`, one
+            `image.answer` event (`ImageAnswer`) per image, in any order.
           type: object
           required: [type]
           x-voice-schema: './vendor/open-responses/openapi.json#/paths/~1responses/post/responses/200/content/text~1event-stream/schema'
@@ -1274,6 +1364,71 @@ components:
               properties:
                 input_tokens: { type: integer, minimum: 0 }
 
+    TranscriptionAnswer:
+      type: object
+      description: |
+        A transcription (a grant with `endpoint: transcription`), the only
+        event of its run: the engine's `verbose_json` answer, whole. The
+        coordinator reads `answer.duration` for the result's
+        `usage.audio_ms` and shapes the caller's answer from it (`text`
+        alone for `json` and `text`, the segments for `srt` and `vtt`).
+      required: [type, answer]
+      properties:
+        type: { type: string, const: transcription.answer }
+        answer:
+          type: object
+          required: [text]
+          properties:
+            text:
+              type: string
+              description: The whole transcript.
+            language:
+              type: string
+              description: The language the engine found or was told, ISO 639-1.
+            duration:
+              type: number
+              minimum: 0
+              description: The audio's length in seconds, as the engine measured it.
+            segments:
+              type: array
+              description: The transcript in timed pieces, as the engine gives them.
+              items:
+                type: object
+                required: [id, start, end, text]
+                properties:
+                  id: { type: integer, minimum: 0 }
+                  start: { type: number, minimum: 0, description: Seconds from the start. }
+                  end: { type: number, minimum: 0 }
+                  text: { type: string }
+
+    ImageAnswer:
+      type: object
+      description: |
+        One image of an image request (a grant with `endpoint: image`), as
+        the engine finished it: the run sends `ImageBody.n` of these, one
+        per engine call, each under the broker's payload cap on its own.
+        The coordinator orders them by `index` for the caller's `data`.
+      required: [type, index, created, format, b64_json]
+      properties:
+        type: { type: string, const: image.answer }
+        index:
+          type: integer
+          minimum: 0
+          maximum: 3
+          description: Which of the `n` images this is, from 0.
+        created:
+          type: integer
+          minimum: 0
+          description: When the engine finished it, Unix seconds.
+        format:
+          type: string
+          enum: [png]
+          description: What `b64_json` encodes (`ImageBody.output_format`).
+        b64_json:
+          type: string
+          contentEncoding: base64
+          description: The image, base64.
+
     Result:
       type: object
       required: [type, request_id, outcome]
@@ -1307,6 +1462,18 @@ components:
                 What the run cost at the seat's own price, in micros, rounded
                 up. Sent by an engine whose seat config carries a price
                 (openai-compatible); 0 for a local server.
+            audio_ms:
+              type: integer
+              minimum: 0
+              description: |
+                A transcription's: the audio's length in milliseconds, the
+                engine's `duration` rounded up. Absent from any other run.
+            images:
+              type: integer
+              minimum: 0
+              description: |
+                An image request's: how many images the run produced (its
+                `image.answer` events). Absent from any other run.
         timing:
           type: object
           properties:
@@ -1415,8 +1582,13 @@ components:
           description: '`tools` when the request lists tools, else `any`.'
         endpoint:
           type: string
-          enum: [responses, decision]
-          description: What the request's body is, as `Serve.endpoint`.
+          enum: [responses, decision, transcription, image]
+          description: |
+            What the request's body is, as `Serve.endpoint`. A node acks
+            and drops a ticket whose endpoint it does not know, as one
+            that is not a ticket, so the api publishes a `transcription`
+            or `image` ticket only to queues every consumer of which
+            registered the endpoint (`Registration.endpoints`).
         conversation:
           type: [string, 'null']
           pattern: '^[0-9a-f]{32}$'
@@ -1568,6 +1740,21 @@ components:
         version:
           type: string
           description: The node software's version.
+        endpoints:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          description: |
+            The `Serve.endpoint`s the node knows, and so the tickets it
+            can read. A node from before sends none and is taken to know
+            `responses` and `decision`; the api queues a request of any
+            other endpoint only while every node that could pull it
+            declares that endpoint, and refuses it (`503
+            no_eligible_seat`, naming the seat whose node predates it)
+            otherwise.
+          items:
+            type: string
+            enum: [responses, decision, transcription, image]
         capabilities: { $ref: '#/components/schemas/Capabilities' }
         local: { $ref: '#/components/schemas/LocalControls' }
 

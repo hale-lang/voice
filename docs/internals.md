@@ -725,6 +725,23 @@ with the conversations its engine holds (`SeatState.conversations`): the
 many as its runtime holds (`lib/concurrency` `conversations_held`:
 llama-server its slots, TensorFold 80, vLLM 32, a hosted seat none).
 
+A ticket says what its request's body is (`Ticket.endpoint`: `responses`,
+`decision`, `transcription` or `image`), and a node acks and drops one
+whose endpoint it does not know, as it does anything that is not a ticket
+(the log names the endpoint). So that a node left behind never silently
+loses requests from a queue it shares, each node registers the endpoints
+it knows (`Registration.endpoints`, every one of lib/work `ENDPOINTS`),
+the api keeps them with the node (`node_state.endpoints`; a node from
+before sends none and is taken to know `responses` and `decision`), and
+admission queues a `transcription` or `image` request only while every
+seat that consumes the model's queues (serving it, enabled, on a node not
+revoked, a pair's leader, protocol 3, whether or not this request may go
+to it) is on a node that registered that endpoint (`queue_plan_of`,
+lib/work `knows_endpoint`). Otherwise the request is refused `503
+no_eligible_seat`, naming the seat whose node predates the endpoint and
+that its node needs upgrading; `responses` and `decision` requests are
+never held this way.
+
 The node's calls to the api's node plane run on a thread of their own
 (`Plane`), apart from the NATS session (`Session`): the api serves one
 caller at a time, so a heartbeat can wait for as long as a request holds

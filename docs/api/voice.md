@@ -3049,6 +3049,7 @@ Schema: [Registration](#schema-registration)
 |---|---|---|---|---|
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
+| `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node knows, and so the tickets it can read. A node from before sends none and is taken to know `responses` and `decision`; the api queues a request of any other endpoint only while every node that could pull it declares that endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 
@@ -7186,6 +7187,7 @@ Type: object
 |---|---|---|---|---|
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
+| `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node knows, and so the tickets it can read. A node from before sends none and is taken to know `responses` and `decision`; the api queues a request of any other endpoint only while every node that could pull it declares that endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 

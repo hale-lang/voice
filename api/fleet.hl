@@ -133,10 +133,14 @@ fn no_capabilities() -> NodeCapabilities {
     return NodeCapabilities { };
 }
 
-/// `Registration`. `local` is the node's own controls.
+/// `Registration`. `local` is the node's own controls. `endpoints` is the
+/// JSON list of the `Serve.endpoint`s the node knows, as the store keeps it
+/// (`node_state.endpoints`); "" when it declared none, a node from before
+/// the field, which knows `responses` and `decision`.
 type Registration {
     protocol: Int = 0;
     version: String = "";
+    endpoints: String = "";
     capabilities: NodeCapabilities = NodeCapabilities { };
     local: LocalControls = LocalControls { paused: false };
 }
@@ -307,6 +311,7 @@ locus NodePlane {
                 local: local_json(r.local),
                 registered_at: now,
                 protocol: r.protocol,
+                endpoints: r.endpoints,
             },
         ) or fail store_failed(err);
         self.store.put_beat(n.id, now, 0) or fail store_failed(err);
@@ -772,11 +777,38 @@ fn read_registration(body: String) -> Registration fallible(ApiError) {
     return Registration {
         protocol: std::json::find_int_field(body, "protocol"),
         version: required_string(body, "version") or raise,
+        endpoints: read_endpoints(body) or raise,
         capabilities: node_capabilities(
             std::str::trim(std::json::find_field_raw(body, "capabilities")),
         ) or raise,
         local: local
     };
+}
+
+/// `Registration.endpoints`, as the store keeps it: the JSON list of the
+/// `Serve.endpoint`s the node declared, each one voice knows (lib/work
+/// `ENDPOINTS`), at most 8; "" when it declared none (a node from before the
+/// field, taken to know `responses` and `decision`).
+fn read_endpoints(body: String) -> String fallible(ApiError) {
+    let kind = kind_of(body, "endpoints");
+    if kind == "missing" || kind == "null" { return ""; }
+    if kind != "array" { fail invalid("`endpoints` is a list of endpoints", "endpoints"); }
+    let names = names_of(std::json::find_field_raw(body, "endpoints"), "endpoints") or raise;
+    if names.items.count() > 8 {
+        fail invalid("`endpoints` names at most 8 endpoints", "endpoints");
+    }
+    for e in names.items {
+        if std::str::contains(e, "\n")
+            || !std::str::contains("\n" + work::ENDPOINTS + "\n", "\n" + e + "\n")
+        {
+            fail invalid(
+                "`endpoints` names an endpoint this coordinator does not know: " + e
+                    + " (one of " + std::str::replace(work::ENDPOINTS, "\n", ", ") + ")",
+                "endpoints",
+            );
+        }
+    }
+    return st::jnames(names.items);
 }
 
 fn read_heartbeat(body: String) -> Heartbeat fallible(ApiError) {

@@ -31,6 +31,7 @@ ARG SD_TAG
 ARG SD_COMMIT
 ARG TARGETARCH
 COPY build.sh NOTICE /build/
+COPY licenses /build/licenses
 RUN /build/build.sh "$TARGETARCH" /out && cp /build/NOTICE /out/NOTICE
 
 # what the image runs on: CUDA's runtime libraries (cudart, cuBLAS) and

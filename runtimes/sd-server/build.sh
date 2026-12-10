@@ -91,45 +91,32 @@ cp "$SRC/thirdparty/libwebp/COPYING" "$OUT/licenses/libwebp.LICENSE"
 cp "$SRC/thirdparty/libwebm/LICENSE.TXT" "$OUT/licenses/libwebm.LICENSE"
 cp "$SRC/thirdparty/oniguruma/COPYING" "$OUT/licenses/oniguruma.LICENSE"
 cp "$SRC/thirdparty/utf8proc/LICENSE.md" "$OUT/licenses/utf8proc.LICENSE"
-cp "$SRC/thirdparty/LICENSE.darts_clone.txt" "$OUT/licenses/darts-clone.LICENSE"
-# and the single-header libraries compiled in, each notice as its header
-# carries it, since thirdparty/README.md (kept beside them) links only to
-# licenses on moving branches: the comment before the first line of code
-# (nlohmann/json's SPDX MIT, cpp-httplib's, zip's, stb_image_resize's
-# public domain), the dual MIT/public-domain block at the end of
-# stb_image.h and stb_image_write.h, and miniz's unlicense and MIT blocks
-# in the middle of its file
-notice() { # notice NAME FILE: FILE's comment before its first directive
-    {
-        echo "$2 of stable-diffusion.cpp $SD_TAG (thirdparty/), the notice the file carries:"
-        echo
-        awk '/^#(include|ifndef|pragma|define)/ { exit } { print }' "$SRC/thirdparty/$2"
-    } > "$OUT/licenses/$1.LICENSE"
+# and the single-header libraries compiled in, whose headers carry a name
+# or a disclaimer and not always the grant, and whose thirdparty/README.md
+# (kept beside them) links only to licenses on moving branches: each
+# license in full, with the vendored header's own notice, is a file of
+# voice's (runtimes/sd-server/licenses, written for this release). Each is
+# held to the header it was written from: the line that names the author
+# or the license must still be in the header, else the pin moved and the
+# file is due a look
+HERE=$(cd "$(dirname "$0")" && pwd)
+cp "$HERE"/licenses/*.LICENSE "$OUT/licenses/"
+held() { # held LIB FILE LINE GRANT: LINE is in the vendored FILE, GRANT in the license shipped
+    grep -qF -- "$3" "$SRC/thirdparty/$2" || { echo "build.sh: $2 no longer says '$3'; licenses/$1.LICENSE is due a look" >&2; exit 1; }
+    grep -qF -- "$4" "$OUT/licenses/$1.LICENSE" || { echo "build.sh: licenses/$1.LICENSE lacks '$4'" >&2; exit 1; }
 }
-from() { # from NAME FILE PATTERN [END]: FILE from the line matching PATTERN to the one matching END, or its end
-    awk -v p="$3" -v e="${4:-}" 'f || $0 ~ p { f = 1; print; if (e != "" && $0 ~ e) exit }' "$SRC/thirdparty/$2" >> "$OUT/licenses/$1.LICENSE"
-}
-notice nlohmann-json json.hpp
-notice cpp-httplib httplib.h
-notice zip zip.h
-notice stb_image_resize stb_image_resize.h
-notice stb_image stb_image.h
-from stb_image stb_image.h 'This software is available under 2 licenses'
-notice stb_image_write stb_image_write.h
-from stb_image_write stb_image_write.h 'This software is available under 2 licenses'
-: > "$OUT/licenses/miniz.LICENSE"
-from miniz miniz.h 'This is free and unencumbered software' '^ [*][*]+/$'
-for f in nlohmann-json cpp-httplib zip stb_image_resize stb_image stb_image_write miniz; do
-    [ -s "$OUT/licenses/$f.LICENSE" ] || { echo "build.sh: no notice found for $f" >&2; exit 1; }
-done
-# miniz's ends at the second block's closing line, not at the file's end
-tail -n 1 "$OUT/licenses/miniz.LICENSE" | grep -q '^ [*][*]*/$'
-grep -q 'SPDX-License-Identifier: MIT' "$OUT/licenses/nlohmann-json.LICENSE"
-grep -q 'MIT License' "$OUT/licenses/cpp-httplib.LICENSE"
-grep -q 'ALTERNATIVE B - Public Domain' "$OUT/licenses/stb_image.LICENSE"
-grep -q 'ALTERNATIVE B - Public Domain' "$OUT/licenses/stb_image_write.LICENSE"
-grep -q 'public domain' "$OUT/licenses/stb_image_resize.LICENSE"
-grep -q 'Permission is hereby granted' "$OUT/licenses/miniz.LICENSE"
+held nlohmann-json json.hpp 'SPDX-FileCopyrightText: 2013-2022 Niels Lohmann' 'Permission is hereby granted'
+held cpp-httplib httplib.h 'Copyright (c) 2025 Yuji Hirose' 'Permission is hereby granted'
+held zip zip.h 'IN NO EVENT SHALL THE AUTHORS BE LIABLE' 'Permission is hereby granted'
+held miniz miniz.h 'Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC' 'This is free and unencumbered software'
+held miniz miniz.h 'Copyright 2013-2014 RAD Game Tools and Valve Software' 'Permission is hereby granted'
+held stb_image stb_image.h 'stb_image - v2.28' 'Permission is hereby granted'
+held stb_image stb_image.h 'ALTERNATIVE B - Public Domain' 'This is free and unencumbered software'
+held stb_image_write stb_image_write.h 'stb_image_write - v1.16' 'Permission is hereby granted'
+held stb_image_write stb_image_write.h 'ALTERNATIVE B - Public Domain' 'This is free and unencumbered software'
+held stb_image_resize stb_image_resize.h 'stb_image_resize - v0.90' 'This software is in the public domain'
+cmp -s "$SRC/thirdparty/LICENSE.darts_clone.txt" "$OUT/licenses/darts-clone.LICENSE" \
+    || { echo "build.sh: thirdparty/LICENSE.darts_clone.txt is not licenses/darts-clone.LICENSE" >&2; exit 1; }
 cp "$SRC/thirdparty/README.md" "$OUT/licenses/thirdparty.README.md"
 
 rm -rf "$OUT/work"

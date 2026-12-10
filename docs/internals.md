@@ -745,12 +745,13 @@ partitions are chosen first (the shape, the accounts it may spend, its
 class and need), and the seats judged are those that consume exactly
 those subjects (serving the model, enabled, on a node not revoked, a
 pair's leader, protocol 3, carrying the request's data class and tools
-when it needs them, under one of the partitions' accounts; whether or
-not this request may go to them, since an ineligible seat sharing the
-subject pulls the ticket all the same). A seat on another data class
-alone, without tools when the request needs them, or under another
-account in the `p` shape consumes no subject the ticket goes to and never
-holds it. Otherwise the request
+when it needs them, and under a `p` partition's account, while an `m`
+subject counts every account's seat, since a node with no plan naming the
+seat yet pulls it on its own eligibility; whether or not this request may
+go to them, since an ineligible seat sharing the subject pulls the ticket
+all the same). A seat on another data class alone, without tools when the
+request needs them, or under another account in the `p` shape consumes no
+subject the ticket goes to and never holds it. Otherwise the request
 is refused `503 no_eligible_seat`, naming the seat whose node predates
 the endpoint and that its node needs upgrading; `responses` and
 `decision` requests are never held this way.

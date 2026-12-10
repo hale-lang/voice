@@ -23,9 +23,11 @@ SD_REPO=https://github.com/leejet/stable-diffusion.cpp
 # architecture-specific code ggml's own default list names for it; a plain
 # 121 ggml would rewrite to 121a anyway) and for Hopper (90, the GH200),
 # whose PTX is the fallback for any other arm64 part. x86_64 is built for
-# Ampere, Ada, Hopper and the RTX 50 series (86, 89, 90, 120a-real), with
-# compute_90's PTX for the rest. So on every GPU voice serves nothing is
-# compiled at run time, and a 12.9 runtime runs on any 12.x driver through
+# Ampere, Ada, Hopper and the RTX 50 series (80, 86, 89, 90, 120a-real;
+# 80 for the A100s voice lists in api/speed.hl, which run no code built
+# for 86 and later), with compute_90's PTX for the rest. So on every GPU
+# voice serves nothing is compiled at run time, and a 12.9 runtime runs on
+# any 12.x driver through
 # CUDA's minor-version compatibility, which holds whenever no PTX needs
 # compiling (the Sparks' own driver is 13.x in any case); a 12.x host with
 # a driver older than 12.9 is covered by the cuda-compat package in the
@@ -34,7 +36,7 @@ SD_REPO=https://github.com/leejet/stable-diffusion.cpp
 # compute_90's PTX, compiled by the driver on first use. CUDA 13 with
 # 121a, as upstream's own Spark image is built, is the one alternative.
 case "$ARCH" in
-    amd64) archs="86;89;90;120a-real" ;;
+    amd64) archs="80;86;89;90;120a-real" ;;
     arm64) archs="90;121a-real" ;;
     *) echo "build.sh: no architecture $ARCH (amd64, arm64)" >&2; exit 2 ;;
 esac
@@ -66,16 +68,68 @@ cmake -S "$SRC" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$SRC/build" --config Release --target sd-server -j"$(nproc)"
 
 cp "$SRC/build/bin/sd-server" "$OUT/sd-server"
+
+# the program holds the machine code asked for, every architecture of the
+# list (120a-real is sm_120a), and compute_90's PTX for the GPUs it does
+# not name; a build that lost one would fail only on that GPU, at run time
+cuobjdump --list-elf "$OUT/sd-server" | sed -n 's/.*\.\(sm_[0-9]*a*\)\.cubin$/\1/p' | sort -u > "$OUT/work/sass"
+cuobjdump --list-ptx "$OUT/sd-server" | sed -n 's/.*\.\(sm_[0-9]*a*\)\.ptx$/\1/p' | sort -u > "$OUT/work/ptx"
+echo "machine code: $(tr '\n' ' ' < "$OUT/work/sass")"
+echo "PTX: $(tr '\n' ' ' < "$OUT/work/ptx")"
+for a in $(echo "$archs" | tr ';' ' '); do
+    sm="sm_${a%-real}"
+    grep -qx "$sm" "$OUT/work/sass" || { echo "build.sh: sd-server holds no $sm machine code" >&2; exit 1; }
+done
+grep -qx sm_90 "$OUT/work/ptx" || { echo "build.sh: sd-server holds no compute_90 PTX" >&2; exit 1; }
+
 cp "$SRC/LICENSE" "$OUT/LICENSE"
-# what is linked into it, each under its license; thirdparty/README.md
-# names the single-header libraries' (nlohmann/json, cpp-httplib, stb, zip,
-# darts-clone)
+# what is linked into it, each under its license: the libraries built from
+# their submodules and upstream's thirdparty/ trees
 cp "$SRC/ggml/LICENSE" "$OUT/licenses/ggml.LICENSE"
 cp "$SRC/thirdparty/cutlass/LICENSE.txt" "$OUT/licenses/cutlass.LICENSE"
 cp "$SRC/thirdparty/libwebp/COPYING" "$OUT/licenses/libwebp.LICENSE"
 cp "$SRC/thirdparty/libwebm/LICENSE.TXT" "$OUT/licenses/libwebm.LICENSE"
 cp "$SRC/thirdparty/oniguruma/COPYING" "$OUT/licenses/oniguruma.LICENSE"
 cp "$SRC/thirdparty/utf8proc/LICENSE.md" "$OUT/licenses/utf8proc.LICENSE"
+cp "$SRC/thirdparty/LICENSE.darts_clone.txt" "$OUT/licenses/darts-clone.LICENSE"
+# and the single-header libraries compiled in, each notice as its header
+# carries it, since thirdparty/README.md (kept beside them) links only to
+# licenses on moving branches: the comment before the first line of code
+# (nlohmann/json's SPDX MIT, cpp-httplib's, zip's, stb_image_resize's
+# public domain), the dual MIT/public-domain block at the end of
+# stb_image.h and stb_image_write.h, and miniz's unlicense and MIT blocks
+# in the middle of its file
+notice() { # notice NAME FILE: FILE's comment before its first directive
+    {
+        echo "$2 of stable-diffusion.cpp $SD_TAG (thirdparty/), the notice the file carries:"
+        echo
+        awk '/^#(include|ifndef|pragma|define)/ { exit } { print }' "$SRC/thirdparty/$2"
+    } > "$OUT/licenses/$1.LICENSE"
+}
+from() { # from NAME FILE PATTERN [END]: FILE from the line matching PATTERN to the one matching END, or its end
+    awk -v p="$3" -v e="${4:-}" 'f || $0 ~ p { f = 1; print; if (e != "" && $0 ~ e) exit }' "$SRC/thirdparty/$2" >> "$OUT/licenses/$1.LICENSE"
+}
+notice nlohmann-json json.hpp
+notice cpp-httplib httplib.h
+notice zip zip.h
+notice stb_image_resize stb_image_resize.h
+notice stb_image stb_image.h
+from stb_image stb_image.h 'This software is available under 2 licenses'
+notice stb_image_write stb_image_write.h
+from stb_image_write stb_image_write.h 'This software is available under 2 licenses'
+: > "$OUT/licenses/miniz.LICENSE"
+from miniz miniz.h 'This is free and unencumbered software' '^ [*][*]+/$'
+for f in nlohmann-json cpp-httplib zip stb_image_resize stb_image stb_image_write miniz; do
+    [ -s "$OUT/licenses/$f.LICENSE" ] || { echo "build.sh: no notice found for $f" >&2; exit 1; }
+done
+# miniz's ends at the second block's closing line, not at the file's end
+tail -n 1 "$OUT/licenses/miniz.LICENSE" | grep -q '^ [*][*]*/$'
+grep -q 'SPDX-License-Identifier: MIT' "$OUT/licenses/nlohmann-json.LICENSE"
+grep -q 'MIT License' "$OUT/licenses/cpp-httplib.LICENSE"
+grep -q 'ALTERNATIVE B - Public Domain' "$OUT/licenses/stb_image.LICENSE"
+grep -q 'ALTERNATIVE B - Public Domain' "$OUT/licenses/stb_image_write.LICENSE"
+grep -q 'public domain' "$OUT/licenses/stb_image_resize.LICENSE"
+grep -q 'Permission is hereby granted' "$OUT/licenses/miniz.LICENSE"
 cp "$SRC/thirdparty/README.md" "$OUT/licenses/thirdparty.README.md"
 
 rm -rf "$OUT/work"

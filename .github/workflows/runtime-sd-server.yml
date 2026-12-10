@@ -104,7 +104,15 @@ jobs:
           if grep -q 'not found' "$RUNNER_TEMP/ldd.txt"; then
             echo "::error::sd-server loads a library the image lacks"; exit 1
           fi
-          run ls -l /sd /sd/licenses
+          # upstream's license, voice's notice, and the license of everything
+          # linked in (build.sh)
+          run ls -l /sd /sd/licenses | tee "$RUNNER_TEMP/files.txt"
+          for f in LICENSE NOTICE thirdparty.README.md \
+                   ggml.LICENSE cutlass.LICENSE libwebp.LICENSE libwebm.LICENSE oniguruma.LICENSE utf8proc.LICENSE \
+                   darts-clone.LICENSE nlohmann-json.LICENSE cpp-httplib.LICENSE zip.LICENSE miniz.LICENSE \
+                   stb_image.LICENSE stb_image_write.LICENSE stb_image_resize.LICENSE; do
+            grep -q " $f\$" "$RUNNER_TEMP/files.txt" || { echo "::error::the image lacks /sd/licenses/$f"; exit 1; }
+          done
 
       # by hand: the image pushed by its digest, joined under one tag below
       - uses: docker/login-action@v3
@@ -139,12 +147,18 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           retention-days: 7
 
-  # by hand: both architectures under one tag, and what the runtime must pin
+  # by hand: both architectures under one tag, and what the runtime must pin.
+  # One publish at a time for this image, whatever the ref: two runs that
+  # pin the same build could otherwise both find the tag absent and both
+  # make it
   publish:
     name: publish
     if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
+    concurrency:
+      group: runtime-sd-server-publish
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -174,9 +188,15 @@ jobs:
           for a in x86_64 arm64; do
             [ -s "digests/cuda-$a" ] || { echo "::error::no digest for cuda $a; nothing published"; exit 1; }
           done
-          # a published runtime never changes: refuse before publishing anything
-          if docker buildx imagetools inspect "$tag" >/dev/null 2>&1; then
+          # a published runtime never changes: refuse before publishing
+          # anything, and publish only once the registry has said the tag is
+          # not there; a registry that could not be asked is not an absence
+          if docker buildx imagetools inspect "$tag" >/dev/null 2> "$RUNNER_TEMP/inspect.err"; then
             echo "::error::$tag exists; another build is another version"; exit 1
+          fi
+          if ! grep -q -i -E 'MANIFEST_UNKNOWN|not found|no such manifest' "$RUNNER_TEMP/inspect.err"; then
+            cat "$RUNNER_TEMP/inspect.err"
+            echo "::error::could not ask the registry about $tag"; exit 1
           fi
           refs=""
           for f in digests/cuda-*; do refs="$refs $IMAGE@$(cat "$f")"; done

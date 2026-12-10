@@ -32,6 +32,14 @@ code conforms to them.
   Caller tags use the standard `metadata` field, which voice stores untouched.
 - `axiom` **Chat Completions is a compatibility surface.** It exists so clients that
   speak only the older format work unchanged.
+- `axiom` **Speech in and images out are compatibility surfaces too.**
+  `POST /v1/audio/transcriptions` and `POST /v1/images/generations` take the
+  shapes clients already send, extended only by the one `voice` object, and
+  answer as they do elsewhere: text, subtitles or JSON for a transcription,
+  base64 images for a generation. What a model answers is its `contract`,
+  one of text, decisions, transcription or images; a request to the wrong
+  surface is refused, never translated ([`openapi.yaml`](./spec/openapi.yaml):
+  `CatalogModel.contract`, `createTranscription`, `createImage`).
 - `axiom` **Every request belongs to one project and one key.** Tokens and spend are
   tracked per project and broken down per key. A project's budget is a hard
   cap on spend per period.
@@ -86,6 +94,10 @@ code conforms to them.
   never holds the credential; the engine does, on its node.
 - `derived` **The catalog** of models is configured on the coordinator. Seats refer to
   its ids, so one model routes across every seat that serves it.
+- `derived` **A model's contract is its unit.** A model is priced in the unit
+  of what it answers (tokens, minutes of audio, images), and its usage record
+  carries that unit ([`openapi.yaml`](./spec/openapi.yaml): `ModelPrice`,
+  `UsageRecord.audio_ms`, `UsageRecord.images`).
 - `axiom` **A local model's weights come only from a recipe the operator
   allows.** A recipe ([`openapi.yaml`](./spec/openapi.yaml): `Recipe`) pins
   one revision of one source and every file's digest, and lists only files
@@ -228,6 +240,9 @@ tooling through voice and see how many tokens each project uses.
   default must change.
 - **Caller-defined tools.** A backend that cannot return tool calls should
   refuse caller tools with a clear error.
+- **Binary request bodies.** A multipart upload (a transcription's audio)
+  cannot be read whole until hale hands the Rest fallback the body as bytes
+  (hale-lang/hale#2356); `/v1/audio/transcriptions` waits for that release.
 - **License.** Not chosen yet.
 - The open questions in issue #1 on residency, coordinator placement and
   fair-share limits still stand.

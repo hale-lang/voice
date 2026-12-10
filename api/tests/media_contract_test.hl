@@ -1,0 +1,105 @@
+// The media contracts on the data plane: a model that transcribes audio or
+// makes images answers its own surface (`/v1/audio/transcriptions`,
+// `/v1/images/generations`, which a later release serves), so a request
+// for text to one is refused where it is admitted, naming the endpoint it
+// belongs on, and is never translated; a text model is served as before.
+import ".." as api;
+import "../../store" as st;
+
+fn ask(e: api::DataPlane, path: String, key: String, body: String) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: "POST",
+            path: path,
+            headers: "Authorization: Bearer " + key,
+            body: body,
+        },
+    );
+}
+
+/// The error of a refused request: `code param message`.
+fn refusal(r: std::http::Response) -> String {
+    let e = std::json::find_field_raw(r.body, "error");
+    return std::json::find_string_field(e, "code") + " " + std::json::find_string_field(e, "param")
+        + " " + std::json::find_string_field(e, "message");
+}
+
+fn main() {
+    let e = api::DataPlane { };
+    let catalog = api::Catalog { store: e.store };
+    let projects = api::Projects { store: e.store };
+    let keys = api::Keys { store: e.store };
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "scribe-1",
+            has_contract: true,
+            contract: api::ModelContract::transcription,
+            has_price: true,
+            price: st::ModelPrice { audio_per_minute_micros: 6000 },
+        },
+    ) or discard;
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "painter-1",
+            has_contract: true,
+            contract: api::ModelContract::image,
+            has_price: true,
+            price: st::ModelPrice { per_image_micros: 40000 },
+        },
+    ) or discard;
+    projects.create(api::ProjectCreate { id: "work", name: "Work" }) or discard;
+    let made = keys.create(
+        api::KeyCreate { project: "work", name: "ci" },
+    ) or api::Key { status: api::KeyStatus::revoked };
+    let key = made.secret;
+
+    let scribe = ask(e, "/v1/responses", key, "{\"model\": \"scribe-1\", \"input\": \"hello\"}");
+    std::test::assert_eq_int(
+        scribe.status,
+        400,
+        "a transcription model refuses text: " + scribe.body,
+    );
+    std::test::assert_eq_str(
+        refusal(scribe),
+        "invalid_request model model scribe-1 transcribes audio: send it to /v1/audio/transcriptions",
+        "on `model`, naming its endpoint",
+    );
+    let painter = ask(
+        e,
+        "/v1/chat/completions",
+        key,
+        "{\"model\": \"painter-1\", \"messages\": [{\"role\": \"user\", \"content\": \"a cat\"}]}",
+    );
+    std::test::assert_eq_int(painter.status, 400, "an image model refuses chat: " + painter.body);
+    std::test::assert_eq_str(
+        refusal(painter),
+        "invalid_request model model painter-1 makes images: send it to /v1/images/generations",
+        "on `model`, naming its endpoint",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(painter.body, "object"),
+        "",
+        "no response was made of it",
+    );
+
+    // the model as callers list it says what it answers and its price
+    let listed = e.handle(
+        std::http::Request {
+            method: "GET",
+            path: "/v1/models/painter-1",
+            headers: "Authorization: Bearer " + key,
+        },
+    );
+    std::test::assert_eq_int(listed.status, 200, "an image model is listed: " + listed.body);
+    let voice = std::json::find_field_raw(listed.body, "voice");
+    std::test::assert_eq_str(
+        std::json::find_string_field(voice, "contract"),
+        "image",
+        "with its contract",
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(voice, "price"), "per_image_micros"),
+        40000,
+        "and its price per image",
+    );
+}

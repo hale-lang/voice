@@ -774,7 +774,8 @@ What a catalog model answers: `generative`, the default, or `decision`, a
 model that answers only structured requests (a JSON schema of choices,
 yes/no questions and scores), with the probability of each answer. A
 request to a decision model is checked against that contract before it is
-routed, whatever serves it.
+routed, whatever serves it. Migration 51 widens the check to the two media
+contracts, `transcription` and `image`.
 
 ```sql
 alter table catalog_model add column contract text not null default 'generative' check (contract in ('generative', 'decision'));
@@ -1686,4 +1687,68 @@ new brain standing by until it stops. Upgrade the brain with the api.
 
 ```sql
 drop table route_table;
+```
+
+### Migration 51: the media contracts
+
+A catalog model may answer audio or make images: its `contract` is
+`transcription` (a model that answers `POST /v1/audio/transcriptions`) or
+`image` (one that answers `POST /v1/images/generations`), beside
+`generative` and `decision` (migration 20). The api refuses a request to
+the wrong surface before it is routed, so the store holds the contract and
+nothing else about it. The check migration 20 made inline, which Postgres
+named for its table and column, is dropped and made again over the four.
+
+```sql
+-- the inline check migration 20 made, named by Postgres for its table and column
+alter table catalog_model drop constraint catalog_model_contract_check;
+alter table catalog_model add constraint catalog_model_contract_check
+  check (contract in ('generative', 'decision', 'transcription', 'image'));
+```
+
+### Migration 52: the ledger's media units
+
+A model is priced in the unit of what it answers, and its row counts that
+unit: `audio_ms`, the milliseconds of audio a transcription's engine
+measured, and `images`, the images an image request made; 0 for any other
+request. The hourly rollup (migration 40) sums both beside the tokens, so
+totals read a transcription model's minutes and an image model's images as
+they read a text model's tokens. As an estimated input is written as 0
+(`input_tokens_estimated`), an audio duration voice measured itself is 0
+in `audio_ms` (`audio_ms_estimated`), so the sums count only what engines
+reported. The trigger is made again, summing the two new columns; the
+rows written before are 0 in both, so the hours already summed are right
+as they stand, and nothing is backfilled.
+
+```sql
+alter table usage add column audio_ms bigint not null default 0;  -- a transcription's audio, in milliseconds, as its engine measured it; 0 for any other request
+alter table usage add column images bigint not null default 0;    -- an image request's images made; 0 for any other request
+alter table usage_hourly add column audio_ms bigint not null default 0;
+alter table usage_hourly add column images bigint not null default 0;
+
+-- the trigger of migration 40, summing the two new columns with the rest;
+-- every row written before this migration is 0 in both, so the hours
+-- already summed need no backfill
+create or replace function usage_hourly_add() returns trigger language plpgsql as '
+begin
+  insert into usage_hourly as h (project, key, model, currency, hour, requests, failed_requests,
+                                 input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, price_micros,
+                                 audio_ms, images)
+  values (new.project, new.key, coalesce(new.served->>''model'', new.requested_model), new.currency,
+          date_trunc(''hour'', new.created_at, ''UTC''), 1,
+          case when new.status in (''served'', ''incomplete'') then 0 else 1 end,
+          new.input_tokens, new.cached_input_tokens, new.output_tokens, new.reasoning_tokens, new.price_micros,
+          new.audio_ms, new.images)
+  on conflict (project, key, model, currency, hour) do update set
+    requests = h.requests + excluded.requests,
+    failed_requests = h.failed_requests + excluded.failed_requests,
+    input_tokens = h.input_tokens + excluded.input_tokens,
+    cached_input_tokens = h.cached_input_tokens + excluded.cached_input_tokens,
+    output_tokens = h.output_tokens + excluded.output_tokens,
+    reasoning_tokens = h.reasoning_tokens + excluded.reasoning_tokens,
+    price_micros = h.price_micros + excluded.price_micros,
+    audio_ms = h.audio_ms + excluded.audio_ms,
+    images = h.images + excluded.images;
+  return null;
+end';
 ```

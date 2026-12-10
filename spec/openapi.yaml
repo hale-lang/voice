@@ -153,11 +153,9 @@ info:
       failure is its class's variant (`{"NotFound": {...}}`, with the class
       in `Hale-Error-Class`), and a request the transport cannot decode is
       `{"refusal": {...}}`.
-    - A request body is at most 1 MiB, the transport's own limit. (The
-      contract meant 12 MiB, `413 request_too_large`, to keep a request,
-      wrapped for a node, inside the node protocol's 16 MiB message; hale's
-      `http::Rest` has no knob for it yet, and refuses a larger body
-      `400 malformed` before the data plane sees it.)
+    - A request body is at most 12 MiB, `413 request_too_large`: the
+      transport's cap (`http::Rest` `max_request_bytes`), set so a request,
+      wrapped for a node, stays inside the node protocol's 16 MiB message.
 
     ## What of the standard is served
 
@@ -4557,11 +4555,28 @@ components:
 
     ModelPrice:
       type: object
-      description: Price per million tokens, in micros of `currency`.
+      description: |
+        Price in micros of `currency`: per million tokens for a generative
+        or decision model, per minute of audio for a transcription model,
+        per image for an image model. A model is priced by its contract's
+        unit; the others are 0, and a transcription or image model's own
+        field is above 0. A price in another unit is refused (`400
+        invalid_request` on `price`), whether the operator set the contract
+        or the model's recipe did.
       required: [input_per_mtok_micros, output_per_mtok_micros, currency]
       properties:
         input_per_mtok_micros: { type: integer }
         output_per_mtok_micros: { type: integer }
+        audio_per_minute_micros:
+          type: integer
+          minimum: 0
+          default: 0
+          description: Per minute of audio transcribed, for a transcription model.
+        per_image_micros:
+          type: integer
+          minimum: 0
+          default: 0
+          description: Per image made, for an image model.
         currency: { type: string, default: USD }
 
     Model:
@@ -4608,8 +4623,15 @@ components:
               description: True when at least one enabled seat on a connected node serves it, spending an account this key may spend, and its account has headroom.
             contract:
               type: string
-              enum: [generative, decision]
-              description: What it answers (`CatalogModel.contract`); a decision model answers only a structured request.
+              enum: [generative, decision, transcription, image]
+              description: |
+                What it answers (`CatalogModel.contract`): a decision model
+                answers only a structured request; a transcription model
+                answers `POST /v1/audio/transcriptions` (audio in, text out)
+                and an image model `POST /v1/images/generations` (a prompt
+                in, images out), two endpoints that come with a later
+                release. A request to the wrong surface is refused, never
+                translated.
             capabilities:
               type: object
               description: What a seat that could serve this key carries through to the model.
@@ -5179,11 +5201,14 @@ components:
           description: The account the request named in `voice.account`, if any.
         endpoint:
           type: string
-          enum: [responses, chat.completions, attempt]
+          enum: [responses, chat.completions, audio.transcriptions, images.generations, attempt]
           description: |
-            `attempt`: a coding attempt's record, written before coding
-            attempts left voice (a harness is a client of this API now, its
-            model calls requests like any other); none is written since.
+            `audio.transcriptions` and `images.generations`: a transcription
+            model's and an image model's requests, once those endpoints are
+            served (a later release). `attempt`: a coding attempt's record,
+            written before coding attempts left voice (a harness is a client
+            of this API now, its model calls requests like any other); none
+            is written since.
         status:
           type: string
           enum: [served, incomplete, failed, rate_limited, budget_exhausted, no_capacity, deadline_exceeded, cancelled, abandoned]
@@ -5231,6 +5256,15 @@ components:
           description: |
             Of `output_tokens`, the model's thinking, as its engine reported
             it, or, when `output_tokens_estimated`, voice's count of it.
+        audio_ms:
+          type: integer
+          description: |
+            Milliseconds of audio transcribed, as the engine measured it
+            (or, when `audio_ms_estimated`, as voice did); 0 for any other
+            request.
+        images:
+          type: integer
+          description: Images made; 0 for any other request.
         price_micros: { type: integer }
         currency: { type: string }
         timing:
@@ -5307,12 +5341,23 @@ components:
             count only the tokens engines reported, so a count is in none.
             False (or absent, in a record from before it was kept) when the
             output is the engine's, or none came.
+        audio_ms_estimated:
+          type: boolean
+          description: |
+            True when a transcription's engine reported no duration and
+            `audio_ms` is voice's own measure of the audio it was sent,
+            never the engine's. Usage summaries count only what engines
+            reported, so an estimate is in none. False (or absent, in a
+            record from before it was kept) when `audio_ms` is the
+            engine's, or the request was no transcription.
 
     UsageRecordSummary:
       type: object
       description: |
         A request as `listUsage` lists it: its `UsageRecord` without its
-        `attempts` or the caller's `metadata`, which `getUsage` answers.
+        `attempts`, the caller's `metadata`, a transcription's `audio_ms` or
+        an image request's `images`, which `getUsage` answers (a page of
+        forty stays under half a frame).
         An internal request (`internal`) says what voice wrote in its
         metadata: the request it annotated (`annotates`) and its stage
         (`side`).
@@ -5342,11 +5387,8 @@ components:
         requested_account: { type: [string, 'null'] }
         endpoint:
           type: string
-          enum: [responses, chat.completions, attempt]
-          description: |
-            `attempt`: a coding attempt's record, written before coding
-            attempts left voice (a harness is a client of this API now, its
-            model calls requests like any other); none is written since.
+          enum: [responses, chat.completions, audio.transcriptions, images.generations, attempt]
+          description: As `UsageRecord.endpoint`.
         status:
           type: string
           enum: [served, incomplete, failed, rate_limited, budget_exhausted, no_capacity, deadline_exceeded, cancelled, abandoned]
@@ -5459,6 +5501,12 @@ components:
                 description: Requests refused by a limit or the budget.
               input_tokens: { type: integer }
               output_tokens: { type: integer }
+              audio_ms:
+                type: integer
+                description: Milliseconds of audio its transcriptions' engines measured; an estimate adds none.
+              images:
+                type: integer
+                description: Images its image requests made.
               price_micros: { type: integer }
               currency: { type: string }
               first_at:
@@ -5521,6 +5569,12 @@ components:
         reasoning_tokens:
           type: integer
           description: Of the output, the models' thinking.
+        audio_ms:
+          type: integer
+          description: Milliseconds of audio the transcriptions' engines measured; an estimate adds none.
+        images:
+          type: integer
+          description: Images the image requests made.
         price_micros: { type: integer }
 
     # ---- admin plane: catalog --------------------------------------------
@@ -5564,9 +5618,15 @@ components:
             and for a recipe there is not. Fixed at creation, like the id.
         contract:
           type: string
-          enum: [generative, decision]
+          enum: [generative, decision, transcription, image]
           description: |
-            What it answers. `generative` (the default): text. `decision`: a
+            What it answers. `generative` (the default): text. `transcription`:
+            a model that answers `POST /v1/audio/transcriptions`, audio in and
+            text out. `image`: one that answers `POST /v1/images/generations`,
+            a prompt in and images out. Both endpoints come with a later
+            release; until then, and after, a request to the wrong surface is
+            refused (`400 invalid_request` on `model`, naming the right one),
+            never translated. `decision`: a
             model that answers only a structured request: `response_format`
             (or `text.format`) a `json_schema` whose every property is a
             question, a string `enum` (or `oneOf` of `{const, description}`)
@@ -5596,7 +5656,7 @@ components:
             - type: 'null'
         contract:
           type: string
-          enum: [generative, decision]
+          enum: [generative, decision, transcription, image]
 
     CatalogModel:
       allOf:
@@ -5682,10 +5742,11 @@ components:
             gives its own (`RecipeVariant.kv_bytes_per_token`).
         contract:
           type: string
-          enum: [generative, decision]
+          enum: [generative, decision, transcription, image]
           description: |
-            What a catalog model made from it answers (`CatalogModel.contract`),
-            unless the model says otherwise. Left out, `generative`.
+            What a catalog model made from it answers (`CatalogModel.contract`):
+            text, decisions, a transcription of audio or images, unless the
+            model says otherwise. Left out, `generative`.
         variants:
           type: array
           minItems: 1
@@ -5743,7 +5804,7 @@ components:
         kv_bytes_per_token: { type: integer, minimum: 1 }
         contract:
           type: string
-          enum: [generative, decision]
+          enum: [generative, decision, transcription, image]
         origin:
           type: string
           enum: [shipped, operator]

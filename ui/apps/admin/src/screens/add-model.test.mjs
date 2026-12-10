@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apiWrites, freshSeatId, nodesOffering, noNodeOffers, priceOf, seatIdFor } from './add-model.ts';
+import { apiWrites, effectiveContract, freshSeatId, nodesOffering, noNodeOffers, priceOf, priceUnit, seatIdFor } from './add-model.ts';
 
 const nodes = [
   { id: 'mac', status: 'up', capabilities: { engines: [{ id: 'managed', kind: 'managed' }, { id: 'lab', kind: 'openai-compatible' }] } },
@@ -31,7 +31,7 @@ test('an api model: priced, its endpoint and upstream name on an openai-compatib
     contextLength: 131072,
   });
   assert.deepEqual(w, {
-    model: { id: 'gpt-oss-120b', owned_by: 'openrouter.ai', kind: 'hosted', context_length: 131072, price: { input_per_mtok_micros: 100000, output_per_mtok_micros: 500000, currency: 'USD' } },
+    model: { id: 'gpt-oss-120b', owned_by: 'openrouter.ai', kind: 'hosted', context_length: 131072, price: { input_per_mtok_micros: 100000, output_per_mtok_micros: 500000, audio_per_minute_micros: 0, per_image_micros: 0, currency: 'USD' } },
     node: 'box',
     seat: { id: 'gpt-oss-120b', engine: 'ollama', account: 'openrouter', serves: [{ model: 'gpt-oss-120b' }], concurrency: 4, enabled: true, config: { base_url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-oss-120b', api_key_vault: 'openrouter-key' } },
   });
@@ -44,6 +44,24 @@ test('an api model: priced, its endpoint and upstream name on an openai-compatib
 test('a price needs both halves', () => {
   assert.equal(priceOf(1, null), null);
   assert.equal(priceOf(null, null), null);
+});
+
+test("the contract a model will have: chosen, else the model's, else its recipe's, else text; its unit follows", () => {
+  assert.equal(effectiveContract('', undefined, undefined), 'generative');
+  assert.equal(effectiveContract('', undefined, 'image'), 'image', "a new model from an image recipe answers images");
+  assert.equal(effectiveContract('generative', undefined, 'image'), 'generative', 'unless the operator says otherwise');
+  assert.equal(effectiveContract('', 'transcription', undefined), 'transcription', "an edited model keeps its own");
+  assert.equal(effectiveContract('decision', 'generative', undefined), 'decision');
+  assert.equal(priceUnit('generative'), 'tokens');
+  assert.equal(priceUnit('decision'), 'tokens');
+  assert.equal(priceUnit('transcription'), 'minutes');
+  assert.equal(priceUnit('image'), 'images');
+});
+
+test('a price in another unit carries that unit alone, the others 0', () => {
+  assert.deepEqual(priceOf(null, null, 0.006), { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: 6000, per_image_micros: 0, currency: 'USD' });
+  assert.deepEqual(priceOf(null, null, null, 0.04), { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: 0, per_image_micros: 40000, currency: 'USD' });
+  assert.equal(priceOf(null, null, null, null), null);
 });
 
 test('seat ids are slugs, fresh on their node', () => {

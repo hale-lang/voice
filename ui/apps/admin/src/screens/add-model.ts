@@ -41,7 +41,25 @@ export function freshSeatId(base: string, taken: Set<string>): string {
   }
 }
 
-type Price = { input_per_mtok_micros: number; output_per_mtok_micros: number; currency: string };
+/** What a model answers (`CatalogModel.contract`). */
+export type Contract = 'generative' | 'decision' | 'transcription' | 'image';
+
+/**
+ * The contract a model will have once saved: the one chosen in the form;
+ * else, editing a model, the one it has; else, making one from a recipe,
+ * the recipe's; else text. The price's unit follows it.
+ */
+export function effectiveContract(chosen: '' | Contract, modelContract: Contract | undefined, recipeContract: Contract | undefined): Contract {
+  return chosen || modelContract || recipeContract || 'generative';
+}
+
+/** The unit a contract is priced in. */
+export function priceUnit(contract: Contract): 'tokens' | 'minutes' | 'images' {
+  return contract === 'transcription' ? 'minutes' : contract === 'image' ? 'images' : 'tokens';
+}
+
+/** `ModelPrice`: a model is priced in its contract's unit, and the other units' fields are 0. */
+type Price = { input_per_mtok_micros: number; output_per_mtok_micros: number; audio_per_minute_micros: number; per_image_micros: number; currency: string };
 
 /** The two writes that add a model: the catalog model, then its seat on `node`. */
 export type AddWrites = {
@@ -58,10 +76,17 @@ export type AddWrites = {
   };
 };
 
-/** A price in USD per million tokens, as micros; null unless both are given. */
-export function priceOf(input: number | null, output: number | null): Price | null {
+/**
+ * A price in USD as micros, in one unit: per million tokens (both halves
+ * given), per minute of audio, or per image; null when its unit is not
+ * given. The other units' fields are 0.
+ */
+export function priceOf(input: number | null, output: number | null, perMinute: number | null = null, perImage: number | null = null): Price | null {
+  const micros = (n: number | null) => (n == null ? 0 : Math.round(n * 1e6));
+  if (perMinute != null) return { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: micros(perMinute), per_image_micros: 0, currency: 'USD' };
+  if (perImage != null) return { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: 0, per_image_micros: micros(perImage), currency: 'USD' };
   return input != null && output != null
-    ? { input_per_mtok_micros: Math.round(input * 1e6), output_per_mtok_micros: Math.round(output * 1e6), currency: 'USD' }
+    ? { input_per_mtok_micros: micros(input), output_per_mtok_micros: micros(output), audio_per_minute_micros: 0, per_image_micros: 0, currency: 'USD' }
     : null;
 }
 

@@ -2057,7 +2057,9 @@ fn main() {
     inventories(st::MemoryStore { }, "memory");
     flights(st::MemoryStore { }, "memory");
     peeks(st::MemoryStore { }, "memory");
-    rollup(st::MemoryStore { }, "memory");
+    let rolled = st::MemoryStore { };
+    rollup(rolled, "memory");
+    media_rollup(rolled, "memory");
     speeds(st::MemoryStore { }, "memory");
     boards(st::MemoryStore { }, "memory");
     conversation_seats(st::MemoryStore { }, "memory");
@@ -2096,6 +2098,7 @@ fn main() {
     peeks(pg, "postgres");
     pg.conn.exec("TRUNCATE usage, usage_hourly RESTART IDENTITY");
     rollup(pg, "postgres");
+    media_rollup(pg, "postgres");
     std::test::assert_eq_int(
         ledger_unlike_rollup(pg),
         0,
@@ -2266,11 +2269,99 @@ fn speeds(s: st::Store, label: String) {
     );
 }
 
+/// The media units (migration 52): a transcription's audio and an image
+/// request's images are summed by the hour beside the tokens, and a
+/// summary over the ledger sums them the same; a request of text has
+/// neither.
+fn media_rollup(s: st::Store, label: String) {
+    let w = "2026-11-03T";
+    let mut heard = ended(
+        "m1",
+        w + "09:05:00Z",
+        "media",
+        "k9",
+        "scribe",
+        "scribe",
+        "served",
+        0,
+        0,
+        0,
+        0,
+        30,
+        "USD",
+    );
+    heard.audio_ms = 90000;
+    s.insert_usage(heard) or discard;
+    let mut drawn = ended(
+        "m2",
+        w + "09:40:00Z",
+        "media",
+        "k9",
+        "painter",
+        "painter",
+        "served",
+        0,
+        0,
+        0,
+        0,
+        80,
+        "USD",
+    );
+    drawn.images = 2;
+    s.insert_usage(drawn) or discard;
+    let mut again = ended(
+        "m3",
+        w + "10:10:00Z",
+        "media",
+        "k9",
+        "painter",
+        "painter",
+        "served",
+        0,
+        0,
+        0,
+        0,
+        40,
+        "USD",
+    );
+    again.images = 1;
+    s.insert_usage(again) or discard;
+    let projects = names("project", "");
+    let totals = s.usage_totals(
+        st::UsageTotalsQuery { by: projects, project: "media" },
+    ) or st::UsageTotals { };
+    let total = totals.rows.at(0) or st::UsageTotal { };
+    std::test::assert_eq_str(
+        totals_said(totals, projects) + " " + to_string(total.audio_ms) + " "
+            + to_string(total.images),
+        "media USD 3 0 0 0 0 0 150 90000 3",
+        label + ": the media units summed by the hour beside the tokens",
+    );
+    let summed = s.usage_summary(
+        st::UsageSummaryQuery { by: projects, q: st::UsageQuery { project: "media" } },
+    ) or st::UsageGroups { };
+    let group = summed.rows.at(0) or st::UsageGroup { };
+    std::test::assert_eq_str(
+        to_string(group.requests) + " " + to_string(group.audio_ms) + " " + to_string(group.images),
+        "3 90000 3",
+        label + ": and a summary over the ledger sums the same",
+    );
+    let text = s.usage_totals(
+        st::UsageTotalsQuery { by: projects, project: "play" },
+    ) or st::UsageTotals { };
+    let play = text.rows.at(0) or st::UsageTotal { };
+    std::test::assert(
+        play.requests > 0 && play.audio_ms == 0 && play.images == 0,
+        label + ": a project of text requests has neither",
+    );
+}
+
 /// How many hours of the rollup differ from what the ledger sums to now,
-/// either way: the sum migration 40's backfill takes.
+/// either way: the sum migration 40's backfill takes, and migration 52's
+/// units beside it.
 fn ledger_unlike_rollup(pg: st::PgStore) -> Int {
-    let fresh = "SELECT project, key, coalesce(served->>'model', requested_model) AS model, currency, date_trunc('hour', created_at, 'UTC') AS hour, count(*) AS requests, count(*) FILTER (WHERE status NOT IN ('served', 'incomplete')) AS failed_requests, sum(input_tokens) AS input_tokens, sum(cached_input_tokens) AS cached_input_tokens, sum(output_tokens) AS output_tokens, sum(reasoning_tokens) AS reasoning_tokens, sum(price_micros) AS price_micros FROM usage GROUP BY 1, 2, 3, 4, 5";
-    let kept = "SELECT project, key, model, currency, hour, requests, failed_requests, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, price_micros FROM usage_hourly";
+    let fresh = "SELECT project, key, coalesce(served->>'model', requested_model) AS model, currency, date_trunc('hour', created_at, 'UTC') AS hour, count(*) AS requests, count(*) FILTER (WHERE status NOT IN ('served', 'incomplete')) AS failed_requests, sum(input_tokens) AS input_tokens, sum(cached_input_tokens) AS cached_input_tokens, sum(output_tokens) AS output_tokens, sum(reasoning_tokens) AS reasoning_tokens, sum(price_micros) AS price_micros, sum(audio_ms) AS audio_ms, sum(images) AS images FROM usage GROUP BY 1, 2, 3, 4, 5";
+    let kept = "SELECT project, key, model, currency, hour, requests, failed_requests, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, price_micros, audio_ms, images FROM usage_hourly";
     let line = pg.row(
         "SELECT row_to_json(t) FROM (SELECT (SELECT count(*) FROM (" + fresh + " EXCEPT " + kept
             + ") a) + (SELECT count(*) FROM (" + kept + " EXCEPT " + fresh + ") b) AS n) t",

@@ -731,10 +731,11 @@ whose endpoint it cannot read, as it does anything that is not a ticket
 (the log names the endpoint). So that a node left behind never silently
 loses requests from a queue it shares, each node registers the endpoints
 it serves (`Registration.endpoints`: lib/work `ENDPOINTS_SERVED`, today
-`responses` and `decision`; the media endpoints join as their dispatch
+`responses`, `decision` and `image`; `transcription` joins as its dispatch
 lands, and a ticket of one this release reads but does not serve is
-claimed and failed "this node does not serve image requests: upgrade it",
-so the api moves on, as a seat of the wrong kind fails a decision), the
+claimed and failed "this node does not serve transcription requests:
+upgrade it", so the api moves on, as a seat of the wrong kind fails a
+decision), the
 api keeps them with the node (`node_state.endpoints`; a node from before
 sends none; a list without `responses` and `decision` is refused `400`,
 and `knows_endpoint` takes the two as known whatever a list says), and
@@ -755,6 +756,29 @@ subject the ticket goes to and never holds it. Otherwise the request
 is refused `503 no_eligible_seat`, naming the seat whose node predates
 the endpoint and that its node needs upgrading; `responses` and
 `decision` requests are never held this way.
+
+An image request (a grant with `endpoint: image`, its body an `ImageBody`:
+a prompt, `n` images, `WxH`, a seed, PNG) is served by an
+openai-compatible seat whose upstream draws images, or a managed seat
+whose server is `sd-server` (stable-diffusion.cpp's, on loopback, asked
+with the seat's key); any other seat fails it "this seat serves no image
+model", and an `sd-server` seat fails every other request "this seat
+serves only an image model's requests", so the coordinator moves on
+([`node/compat.hl`](../node/compat.hl) `image_dispatch`, after
+`decision_dispatch` in the chain). The node calls the engine once per
+image, `POST <base_url>/images/generations` with `n: 1` and the seed
+`seed + i` for the i-th when the request gave one, each call bounded on
+its own (`IMAGE_CALL_MS`, ten minutes: the server answers only once the
+image is drawn); the engine's `data[0].b64_json` becomes one
+`image.answer` event (`index`, `created`, `format`, the image), laid down
+in a byte buffer rather than concatenated, since an image is megabytes of
+base64, and refused if not base64 or over the event cap. An upstream that
+fails before the first image fails the run with its own error; one that
+fails after it leaves the run `incomplete`, the images drawn so far played
+and the result's `usage.images` their count (`served` carries `n`). No
+engine prices an image, so the result carries no cost. A managed seat
+reports the catalog model its placement names, not the server's own name
+for its weights (`sd-cpp-local`).
 
 The node's calls to the api's node plane run on a thread of their own
 (`Plane`), apart from the NATS session (`Session`): the api serves one

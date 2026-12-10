@@ -1551,3 +1551,280 @@ fn run_systemone(model: String, engine_model: String, body: String, c: CompatCon
         cost_micros: compat_cost(c, if input > 0 { input } else { 0 }, 0)
     };
 }
+
+// ---- image models -----------------------------------------------------
+
+/// How long one image's engine call may take, the whole exchange: an image
+/// server answers only once the image is drawn, minutes at a large size on
+/// a small GPU, and a hung one is not waited for for ever.
+const IMAGE_CALL_MS: Int = 600000;
+
+/// The most images one request draws (protocol.yaml `ImageBody.n`).
+const IMAGES_MAX: Int = 4;
+
+/// A JSON request posted whole to an engine's route, the exchange bounded
+/// at `timeout_ms`, keyed with the seat's API key when it has one (a
+/// revealed key is written in the statement that reveals it, as
+/// `HttpSse.whole` does), or a managed seat's with its own server's `key`.
+/// `SystemOnePost` is its sibling for a decision model's answer, at the
+/// stdlib's one-shot bound (30 s). An answer with `status` 0 could not be
+/// had: its `body` says why.
+locus EnginePost {
+    params {
+        vault: String = "";
+        key: String = "";
+        timeout_ms: Int = 0;
+    }
+
+    @unbounded
+    fn post(url: std::http::Url, body: String) -> std::http::ClientResponse {
+        let client = std::http::Client { timeout_ms: self.timeout_ms, max_retries: 0 };
+        if len(self.vault) == 0 {
+            return client.request(
+                std::http::ClientRequest {
+                    method: "POST",
+                    url: url,
+                    headers: "Content-Type: application/json\r\nAccept: application/json"
+                        + (if len(self.key) > 0 { "\r\n" + engine_auth(self.key) } else { "" }),
+                    body: std::bytes::from_string(body),
+                },
+            ) or unanswered(err);
+        }
+        let credential = std::secret::Credential { vault: self.vault };
+        return client.request(
+            std::http::ClientRequest {
+                method: "POST",
+                url: url,
+                headers: "Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer "
+                    + credential.reveal_text(),
+                body: std::bytes::from_string(body),
+            },
+        ) or unanswered(err);
+    }
+}
+
+/// What a client that retries nothing fails with, as the answer: the
+/// upstream's own error answer when it gave one (the client fails a 5xx as
+/// `retries_exhausted`, the answer kept on the error), else `status` 0 and
+/// the failure's kind for a body.
+fn unanswered(e: std::http::HttpError) -> std::http::ClientResponse {
+    if e.status > 0 { return std::http::ClientResponse { status: e.status, body: e.body }; }
+    return std::http::ClientResponse { status: 0, body: std::bytes::from_string(e.kind) };
+}
+
+/// A seat's run when the request is an image request (`endpoint: image`)
+/// or the seat is an image server's: an openai-compatible seat, whose
+/// upstream answers it, and a managed seat whose server is `sd-server`
+/// (stable-diffusion.cpp's) serve an image request; any other seat refuses
+/// one, so the coordinator moves on, and an image seat refuses everything
+/// else. An outcome of "" is no image here: the seat's usual run.
+fn image_dispatch(
+    kind: String,
+    config: String,
+    msg: String,
+    model: String,
+    request: String,
+    cc: CompatConfig
+) -> StaticRun {
+    let ep = std::json::string_field(msg, "endpoint");
+    let image = ep.kind == "string" && ep.text == "image";
+    let drawer = kind == "managed"
+        && std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server")
+        == "sd-server";
+    if !image && !drawer { return StaticRun { outcome: "" }; }
+    if !image {
+        return StaticRun {
+            outcome: "failed",
+            failure: "this seat serves only an image model's requests",
+            model: model,
+        };
+    }
+    if kind != "openai-compatible" && !drawer {
+        return StaticRun {
+            outcome: "failed",
+            failure: "this seat serves no image model",
+            model: model,
+        };
+    }
+    let em = std::json::string_field(msg, "engine_model");
+    let mut run = run_images(model, if em.kind == "string" { em.text } else { "" }, request, cc);
+    // a managed image server is voice's own, started to serve the catalog
+    // model its placement names, but it names its weights its own way
+    // (`sd-cpp-local`): the model served is the catalog's, as every other
+    // managed seat reports it
+    if drawer {
+        let catalog = std::json::find_string_field(config, "model");
+        if len(catalog) > 0 { run.model = catalog; }
+    }
+    return run;
+}
+
+/// An image request's body (protocol.yaml `ImageBody`) read: what each
+/// engine call asks for. `problem` is why it is not one, "" when it is.
+type ImageAsk {
+    prompt: String = "";
+    n: Int = 1;
+    size: String = "";
+    has_seed: Bool = false;
+    seed: Int = 0;
+    problem: String = "";
+}
+
+fn image_ask(body: String) -> ImageAsk {
+    if !std::json::valid_object(body) {
+        return ImageAsk { problem: "the request is not an object" };
+    }
+    let prompt = std::json::string_field(body, "prompt");
+    if prompt.kind != "string" || len(prompt.text) == 0 {
+        return ImageAsk { problem: "the request has no prompt" };
+    }
+    let size = std::json::string_field(body, "size");
+    if size.kind != "string" || len(size.text) == 0 {
+        return ImageAsk { problem: "the request names no size" };
+    }
+    let format = std::json::string_field(body, "output_format");
+    if format.kind == "string" && format.text != "png" {
+        return ImageAsk { problem: "only png images are served, not " + format.text };
+    }
+    let mut ask = ImageAsk { prompt: prompt.text, size: size.text };
+    if std::json::string_field(body, "n").kind == "number" {
+        ask.n = std::json::find_int_field(body, "n");
+    }
+    if ask.n < 1 { ask.n = 1; }
+    if ask.n > IMAGES_MAX { ask.n = IMAGES_MAX; }
+    if std::json::string_field(body, "seed").kind == "number" {
+        ask.has_seed = true;
+        ask.seed = std::json::find_int_field(body, "seed");
+    }
+    return ask;
+}
+
+/// The engine's request for the `i`-th image of `ask`: one image, the seed
+/// `seed + i` when the request gave one, else the engine's own.
+fn image_request(ask: ImageAsk, i: Int) -> String {
+    return "{\"prompt\":" + q(ask.prompt) + ",\"n\":1,\"size\":" + q(ask.size)
+        + ",\"output_format\":\"png\""
+        + (if ask.has_seed { ",\"seed\":" + to_string(ask.seed + i) } else { "" }) + "}";
+}
+
+/// True when `s` is base64 text and nothing else: the alphabet, and `=` to
+/// pad. An image's event carries it between quotes unescaped, so it must be.
+fn is_base64(s: String) -> Bool {
+    let v = std::str::bytes_view(s);
+    let mut i = 0;
+    while i < v.n {
+        let c = std::str::byte_at(v, i);
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43
+            || c == 47 || c == 61;
+        if !ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// One image of an image request's run, as its event (protocol.yaml
+/// `ImageAnswer`), laid down in a buffer: the image is megabytes of
+/// base64, which a concatenation would copy at each `+`.
+fn image_event(index: Int, created: Int, b64: String) -> String {
+    let b = std::bytes::BytesBuilder { initial_cap: len(b64) + 128 };
+    b.append_str(
+        "{\"type\":\"image.answer\",\"index\":" + to_string(index) + ",\"created\":"
+            + to_string(created) + ",\"format\":\"png\",\"b64_json\":\"",
+    );
+    b.append_str(b64);
+    b.append_str("\"}");
+    return std::str::from_bytes(b.snapshot() or b"");
+}
+
+/// What one engine call for an image gave: its event, or why it failed.
+type Drawn { event: String = ""; failure: String = ""; }
+
+/// One image asked of the engine and read back: `<base_url>/images/generations`
+/// answers `{"created", "data": [{"b64_json"}]}` once the image is drawn.
+@unbounded
+fn draw_one(
+    post: EnginePost,
+    url: std::http::Url,
+    c: CompatConfig,
+    ask: ImageAsk,
+    i: Int
+) -> Drawn {
+    let r = post.post(url, image_request(ask, i));
+    if r.status == 0 {
+        let why = std::str::from_bytes(r.body);
+        return Drawn {
+            failure: "the upstream at " + c.base_url + " could not be reached"
+                + (if len(why) > 0 { " (" + why + ")" } else { "" }),
+        };
+    }
+    let text = std::str::trim(std::str::from_bytes(r.body));
+    if r.status < 200 || r.status >= 300 {
+        return Drawn { failure: error_datum(r.status, text).failure };
+    }
+    if !std::json::valid_object(text) || std::json::string_field(text, "data").kind != "array" {
+        return Drawn { failure: "the upstream's answer is not an image answer" };
+    }
+    let first = std::json::array_first(std::str::trim(std::json::find_field_raw(text, "data")));
+    if first.done { return Drawn { failure: "the upstream's answer holds no image" }; }
+    let b64 = std::json::string_field(first.element, "b64_json");
+    if b64.kind != "string" || len(b64.text) == 0 {
+        return Drawn { failure: "the upstream's answer holds no image" };
+    }
+    if !is_base64(b64.text) { return Drawn { failure: "the upstream's image is not base64" }; }
+    // the event goes out as one broker message, under the cap an event has
+    if len(b64.text) + 128 > COMPAT_EVENT_MAX {
+        return Drawn {
+            failure: "the upstream's image is over " + to_string(COMPAT_EVENT_MAX) + " bytes",
+        };
+    }
+    let created = std::json::find_int_field(text, "created");
+    return Drawn { event: image_event(i, if created > 0 { created } else { 0 }, b64.text) };
+}
+
+/// An image request (`serve` with `endpoint: image`; protocol.yaml
+/// `ImageBody`): one call to `<base_url>/images/generations` per image, each
+/// for one image (`n: 1`, the seed `seed + i` when the request gave one),
+/// each image played as its own `image.answer` event, so no event nears the
+/// broker's payload cap. The run's script is laid down in a buffer, an
+/// event a line. An upstream that refuses or cannot be reached before the
+/// first image fails the run, with the upstream's own error, so the
+/// coordinator moves on; after it, the run is incomplete, with the images
+/// drawn so far and `images` their count. No engine prices an image: the
+/// result carries no cost.
+@unbounded
+fn run_images(model: String, engine_model: String, body: String, c: CompatConfig) -> StaticRun {
+    let served = if len(engine_model) > 0 { engine_model } else { c.model };
+    if len(c.problem) > 0 { return compat_failed(c, served, c.problem); }
+    let url = std::http::parse_url(c.base_url + "/images/generations") or {
+        return compat_failed(c, served, "the upstream at " + c.base_url + " is no URL");
+    };
+    let ask = image_ask(body);
+    if len(ask.problem) > 0 { return compat_failed(c, served, ask.problem); }
+    let post = EnginePost { vault: c.key_vault, key: c.engine_key, timeout_ms: IMAGE_CALL_MS };
+    let script = std::bytes::BytesBuilder { initial_cap: 4096 };
+    let mut i = 0;
+    while i < ask.n {
+        let drawn = draw_one(post, url, c, ask, i);
+        if len(drawn.failure) > 0 {
+            if i == 0 { return compat_failed(c, served, drawn.failure); }
+            return StaticRun {
+                script: std::str::from_bytes(script.snapshot() or b""),
+                outcome: "incomplete",
+                failure: drawn.failure,
+                model: served,
+                images: i,
+                cost_micros: -1,
+            };
+        }
+        script.append_str(drawn.event);
+        script.append_str("\n");
+        i = i + 1;
+    }
+    return StaticRun {
+        script: std::str::from_bytes(script.snapshot() or b""),
+        outcome: "served",
+        model: served,
+        images: ask.n,
+        cost_micros: -1,
+    };
+}

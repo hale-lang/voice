@@ -1,0 +1,471 @@
+// An image request on a seat (`endpoint: image`; compat.hl `image_dispatch`,
+// `run_images`): one call to `<base_url>/images/generations` per image,
+// each for one image, keyed with the seat's key, the seed `seed + i` when
+// the request gave one; each image played as its own `image.answer` event;
+// the result's `usage.images`. An upstream that fails before the first
+// image fails the run with its own error, after it leaves the run incomplete
+// with the images drawn. An sd-server seat serves nothing else, and a seat
+// of another kind serves no image.
+import ".." as node;
+
+/// A 1x1 PNG, base64: a valid image, small.
+const PNG: String = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+const ASK: String = "{\"prompt\":\"a lighthouse at dusk\",\"n\":2,\"size\":\"512x512\",\"seed\":100,\"output_format\":\"png\"}";
+
+fn answer(s: std::io::tcp::Stream, status: String, body: String) {
+    s.send(
+        "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+            + to_string(len(body)) + "\r\nConnection: close\r\n\r\n" + body,
+    ) or discard;
+}
+
+fn drawn(created: Int) -> String {
+    return "{\"created\":" + to_string(created) + ",\"data\":[{\"b64_json\":\"" + PNG + "\"}]}";
+}
+
+fn refusal(why: String) -> String {
+    return "{\"error\":{\"message\":" + "\"" + why + "\"}}";
+}
+
+/// The request off the connection, whole: the client may send its head and
+/// its body in separate writes.
+fn read_request(s: std::io::tcp::Stream) -> String {
+    let mut req = s.recv(65536) or "";
+    let he = std::str::index_of(req, "\r\n\r\n");
+    if he < 0 { return req; }
+    let lowered = std::str::lower(req[0..he]);
+    let at = std::str::index_of(lowered, "content-length:");
+    if at < 0 { return req; }
+    let rest = lowered[(at + 15)..len(lowered)];
+    let end = std::str::index_of(rest, "\r\n");
+    let want = std::str::parse_int(std::str::trim(if end < 0 { rest } else { rest[0..end] })) or 0;
+    while len(req) < he + 4 + want {
+        let more = s.recv(65536) or "";
+        if len(more) == 0 { break; }
+        req = req + more;
+    }
+    return req;
+}
+
+/// What every call to the stub must carry: one image a call, the seat's
+/// key, PNG; "" when it does, else what is wrong, answered as a refusal so
+/// the test's assertion names it.
+fn checked(req: String, key: String) -> String {
+    if !std::str::contains(req, "Authorization: Bearer " + key + "\r\n") { return "no key"; }
+    if !std::str::contains(req, "\"n\":1,") { return "not one image a call"; }
+    if !std::str::contains(req, "\"output_format\":\"png\"") { return "not png"; }
+    if !std::str::contains(req, "\"prompt\":\"a lighthouse at dusk\"") { return "not the prompt"; }
+    if !std::str::contains(req, "\"size\":\"512x512\"") { return "not the size"; }
+    return "";
+}
+
+/// Takes the stub's connections, one at a time, on a listener the test
+/// bound, counting the calls on each route.
+locus Stub {
+    params {
+        fd: Int = -1;
+        // calls on `/ok`, `/seedless`, `/second`
+        ok: Int = 0;
+        seedless: Int = 0;
+        second: Int = 0;
+    }
+
+    /// The stub upstream. `/ok` draws, each call's seed one more than the
+    /// last; `/seedless` draws, refusing a seed; `/second` draws once and
+    /// errs after; `/down` errs; `/empty` answers no image; `/odd` answers
+    /// something else.
+    fn conn(s: std::io::tcp::Stream) {
+        let req = read_request(s);
+        if std::str::starts_with(req, "POST /ok/v1/images/generations ") {
+            let wrong = checked(req, "engine-key");
+            if len(wrong) > 0 {
+                answer(s, "400 Bad Request", refusal(wrong));
+                return;
+            }
+            if !std::str::contains(req, "\"seed\":" + to_string(100 + self.ok) + "}") {
+                answer(s, "400 Bad Request", refusal("the seed is not seed + i"));
+                return;
+            }
+            self.ok = self.ok + 1;
+            answer(s, "200 OK", drawn(1700000000 + self.ok));
+            return;
+        }
+        if std::str::starts_with(req, "POST /seedless/v1/images/generations ") {
+            let wrong = checked(req, "hosted-key");
+            if len(wrong) > 0 {
+                answer(s, "400 Bad Request", refusal(wrong));
+                return;
+            }
+            if std::str::contains(req, "\"seed\":") {
+                answer(s, "400 Bad Request", refusal("a seed the request did not give"));
+                return;
+            }
+            self.seedless = self.seedless + 1;
+            answer(s, "200 OK", drawn(1700000000));
+            return;
+        }
+        if std::str::starts_with(req, "POST /second/v1/images/generations ") {
+            self.second = self.second + 1;
+            if self.second == 1 {
+                answer(s, "200 OK", drawn(1700000000));
+            } else {
+                answer(s, "500 Internal Server Error", refusal("out of memory"));
+            }
+            return;
+        }
+        if std::str::starts_with(req, "POST /down/v1/images/generations ") {
+            answer(s, "500 Internal Server Error", refusal("engine crashed"));
+            return;
+        }
+        if std::str::starts_with(req, "POST /empty/v1/images/generations ") {
+            answer(s, "200 OK", "{\"created\":1,\"data\":[]}");
+            return;
+        }
+        if std::str::starts_with(req, "POST /odd/v1/images/generations ") {
+            answer(s, "200 OK", "[\"not an image answer\"]");
+            return;
+        }
+        answer(s, "404 Not Found", "{}");
+    }
+
+    run() {
+        while true {
+            let conn = std::io::tcp::accept_one(self.fd) or - 1;
+            if conn < 0 { return; }
+            self.conn(std::io::tcp::Stream { conn_fd: conn, owns_fd: false });
+            std::io::tcp::close_fd(conn);
+        }
+    }
+}
+
+fn free_port() -> Int {
+    let mut port = 21000 + std::process::pid() % 9000;
+    while port < 30000 {
+        let fd = std::io::tcp::__listen_socket("127.0.0.1", port);
+        if fd >= 0 {
+            std::io::tcp::__close_fd(fd);
+            return port;
+        }
+        port = port + 1;
+    }
+    return -1;
+}
+
+/// The `k`-th line of a script.
+fn nth_line(script: String, k: Int) -> String {
+    let mut rest = script;
+    let mut i = 0;
+    while true {
+        let at = std::str::index_of(rest, "\n");
+        let ln = if at < 0 { rest } else { rest[0..at] };
+        if i == k { return ln; }
+        if at < 0 { return ""; }
+        rest = rest[(at + 1)..len(rest)];
+        i = i + 1;
+    }
+    return "";
+}
+
+fn lines_of(script: String) -> Int {
+    let mut n = 0;
+    let v = std::str::bytes_view(script);
+    let mut i = 0;
+    while i < v.n {
+        if std::str::byte_at(v, i) == 10 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+main locus App {
+    params {
+        srv: Stub = Stub { };
+        base: String = "";
+    }
+    placement { srv: cooperative(pool = io); }
+    run() {
+        std::time::sleep(200ms);
+        // a managed sd-server seat: its own server on loopback, the key the
+        // node drew for it; its placement's catalog model is `sdxl`, the
+        // server's own name for its weights `sd-cpp-local`
+        let seat = "{\"model\": \"sdxl\", \"runtime\": {\"server\": \"sd-server\"}}";
+        let own = node::managed_compat(self.base + "/ok/v1", "sd-cpp-local", "engine-key");
+        let grant = "{\"endpoint\": \"image\"}";
+        let run = node::image_dispatch("managed", seat, grant, "sdxl", ASK, own);
+        std::test::assert_eq_str(run.outcome, "served", "served: " + run.failure);
+        std::test::assert_eq_str(
+            run.model,
+            "sdxl",
+            "a managed image seat reports the catalog model it serves, not its weights' name",
+        );
+        std::test::assert_eq_int(run.images, 2, "two images");
+        std::test::assert_eq_int(lines_of(run.script), 2, "one event each: " + run.script);
+        let first = nth_line(run.script, 0);
+        let second = nth_line(run.script, 1);
+        std::test::assert_eq_str(
+            first,
+            "{\"type\":\"image.answer\",\"index\":0,\"created\":1700000001,\"format\":\"png\",\"b64_json\":\""
+                + PNG + "\"}",
+            "the first image's event, whole",
+        );
+        std::test::assert(std::json::valid_object(second), "the second is JSON: " + second);
+        std::test::assert_eq_int(
+            std::json::find_int_field(second, "index"),
+            1,
+            "the second's index",
+        );
+        std::test::assert_eq_int(
+            std::json::find_int_field(second, "created"),
+            1700000002,
+            "and when the engine finished it",
+        );
+        std::test::assert_eq_str(
+            std::json::find_string_field(second, "b64_json"),
+            PNG,
+            "the image, as the engine gave it",
+        );
+        std::test::assert(node::is_output(first), "an image is the run's first output");
+        std::test::assert_eq_int(run.cost_micros, -1, "no engine prices an image");
+        let result = node::result_message("resp_i1", run, 1, 2);
+        std::test::assert(
+            std::str::contains(result, "\"outcome\":\"served\"")
+                && std::str::contains(result, "\"usage\":{\"images\":2}"),
+            "the result says served, with its images: " + result,
+        );
+
+        // an openai-compatible seat whose upstream draws images: keyed from
+        // the vault; a request without a seed asks for none, and `n` is
+        // held to the most a request may draw
+        let hosted = node::compat_config(
+            "{\"base_url\": \"" + self.base
+                + "/seedless/v1\", \"model\": \"dall-e\", \"api_key_vault\": \"voice-img-key\"}",
+        );
+        std::test::assert_eq_str(hosted.problem, "", "a valid config");
+        let many = node::image_dispatch(
+            "openai-compatible",
+            "{}",
+            grant,
+            "pictures",
+            "{\"prompt\":\"a lighthouse at dusk\",\"n\":9,\"size\":\"512x512\",\"output_format\":\"png\"}",
+            hosted,
+        );
+        std::test::assert_eq_str(many.outcome, "served", "a hosted seat draws: " + many.failure);
+        std::test::assert_eq_int(many.images, 4, "at most four images");
+        std::test::assert_eq_int(lines_of(many.script), 4, "one event each");
+        std::test::assert_eq_str(many.model, "dall-e", "the seat's model");
+        std::test::assert(!std::str::contains(many.script, "hosted-key"), "the key is not played");
+
+        // the upstream fails after the first image: the run is incomplete,
+        // with the image drawn and the upstream's error
+        let partial = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            node::managed_compat(self.base + "/second/v1", "sd-cpp-local", "engine-key"),
+        );
+        std::test::assert_eq_str(
+            partial.outcome,
+            "incomplete",
+            "one image of two: " + partial.failure,
+        );
+        std::test::assert_eq_int(partial.images, 1, "the one drawn");
+        std::test::assert_eq_int(lines_of(partial.script), 1, "and its event");
+        std::test::assert_eq_str(
+            std::json::find_string_field(nth_line(partial.script, 0), "type"),
+            "image.answer",
+            "an image event",
+        );
+        std::test::assert_eq_str(
+            partial.failure,
+            "the upstream answered 500: out of memory",
+            "with the upstream's error",
+        );
+        std::test::assert(
+            std::str::contains(
+                node::result_message("resp_i2", partial, 1, 2),
+                "\"outcome\":\"incomplete\",",
+            ) && std::str::contains(
+                node::result_message("resp_i2", partial, 1, 2),
+                "\"usage\":{\"images\":1}",
+            ),
+            "its result says incomplete, with the one image",
+        );
+
+        // the upstream fails on the first: the run fails, nothing played
+        let crashed = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            node::managed_compat(self.base + "/down/v1", "sd-cpp-local", "engine-key"),
+        );
+        std::test::assert_eq_str(crashed.outcome, "failed", "an upstream error fails the run");
+        std::test::assert_eq_str(
+            crashed.failure,
+            "the upstream answered 500: engine crashed",
+            "with the upstream's error",
+        );
+        std::test::assert_eq_str(crashed.script, "", "and nothing is played");
+        std::test::assert_eq_int(crashed.images, 0, "no image");
+        let empty = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            node::managed_compat(self.base + "/empty/v1", "sd-cpp-local", "engine-key"),
+        );
+        std::test::assert_eq_str(
+            empty.failure,
+            "the upstream's answer holds no image",
+            "an answer with no image fails the run",
+        );
+        let odd = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            node::managed_compat(self.base + "/odd/v1", "sd-cpp-local", "engine-key"),
+        );
+        std::test::assert_eq_str(
+            odd.failure,
+            "the upstream's answer is not an image answer",
+            "as does one that is not an image answer",
+        );
+        let away = node::run_images(
+            "sdxl",
+            "",
+            ASK,
+            node::managed_compat("http://127.0.0.1:1/v1", "sd-cpp-local", "engine-key"),
+        );
+        std::test::assert(
+            std::str::contains(away.failure, "could not be reached"),
+            "an upstream nobody serves: " + away.failure,
+        );
+
+        // an sd-server seat serves nothing but an image request, and a seat
+        // of another kind serves no image
+        let chat_here = node::image_dispatch("managed", seat, "{}", "sdxl", "{}", own);
+        std::test::assert_eq_str(
+            chat_here.failure,
+            "this seat serves only an image model's requests",
+            "an image seat refuses a generative request",
+        );
+        std::test::assert_eq_str(chat_here.outcome, "failed", "as a failed run");
+        let decider = "{\"model\": \"choice\", \"runtime\": {\"server\": \"decision\"}}";
+        let not_here = node::image_dispatch("managed", decider, grant, "sdxl", ASK, own);
+        std::test::assert_eq_str(
+            not_here.failure,
+            "this seat serves no image model",
+            "a decision seat refuses an image request",
+        );
+        let llama_seat = "{\"model\": \"qwen\", \"runtime\": {\"server\": \"llama-server\"}}";
+        std::test::assert_eq_str(
+            node::image_dispatch("managed", llama_seat, grant, "qwen", ASK, own).failure,
+            "this seat serves no image model",
+            "as does a llama-server seat",
+        );
+        std::test::assert_eq_str(
+            node::image_dispatch("static", "{}", grant, "qwen", ASK, own).failure,
+            "this seat serves no image model",
+            "and a static one",
+        );
+        std::test::assert_eq_str(
+            node::image_dispatch("managed", llama_seat, "{}", "qwen", "{}", own).outcome,
+            "",
+            "another seat's own requests are left to their usual run",
+        );
+        std::test::assert_eq_str(
+            node::image_dispatch(
+                "openai-compatible",
+                "{}",
+                "{\"endpoint\": \"decision\"}",
+                "m",
+                "{}",
+                own,
+            )
+                .outcome,
+            "",
+            "as is a decision model's request",
+        );
+    }
+}
+
+fn main() {
+    // the body read: one image when `n` is missing or under one, at most
+    // four, a seed only when given, png alone
+    let one = node::image_ask("{\"prompt\":\"p\",\"size\":\"64x64\"}");
+    std::test::assert_eq_str(one.problem, "", "a body with a prompt and a size");
+    std::test::assert_eq_int(one.n, 1, "one image when n is missing");
+    std::test::assert(!one.has_seed, "no seed when none is given");
+    std::test::assert_eq_str(
+        node::image_request(one, 0),
+        "{\"prompt\":\"p\",\"n\":1,\"size\":\"64x64\",\"output_format\":\"png\"}",
+        "the engine's request asks for one image and no seed",
+    );
+    let seeded = node::image_ask("{\"prompt\":\"p\",\"n\":0,\"size\":\"64x64\",\"seed\":7}");
+    std::test::assert_eq_int(seeded.n, 1, "at least one image");
+    std::test::assert_eq_str(
+        node::image_request(seeded, 2),
+        "{\"prompt\":\"p\",\"n\":1,\"size\":\"64x64\",\"output_format\":\"png\",\"seed\":9}",
+        "the i-th image's seed is seed + i",
+    );
+    std::test::assert_eq_str(
+        node::image_ask("{\"n\":1,\"size\":\"64x64\"}").problem,
+        "the request has no prompt",
+        "a prompt is needed",
+    );
+    std::test::assert_eq_str(
+        node::image_ask("{\"prompt\":\"p\"}").problem,
+        "the request names no size",
+        "and a size",
+    );
+    std::test::assert_eq_str(
+        node::image_ask("{\"prompt\":\"p\",\"size\":\"64x64\",\"output_format\":\"jpeg\"}").problem,
+        "only png images are served, not jpeg",
+        "png alone",
+    );
+    // an image's event is JSON whole, and is base64 or nothing
+    let ev = node::image_event(3, 1700000000, PNG);
+    std::test::assert(std::json::valid_object(ev), "an image event is JSON: " + ev);
+    std::test::assert_eq_int(std::json::find_int_field(ev, "index"), 3, "its index");
+    std::test::assert_eq_str(std::json::find_string_field(ev, "format"), "png", "its format");
+    std::test::assert(node::is_base64(PNG), "a PNG's base64 is base64");
+    std::test::assert(!node::is_base64("a\"b"), "a quote is not");
+    std::test::assert(!node::is_base64("a b"), "nor a space");
+    // the result's usage carries whichever the run has
+    std::test::assert(
+        std::str::contains(
+            node::result_message(
+                "r",
+                node::StaticRun { outcome: "served", model: "m", cost_micros: 5, images: 2 },
+                1,
+                2,
+            ),
+            "\"usage\":{\"cost_micros\":5,\"images\":2}",
+        ),
+        "a cost and images together",
+    );
+    std::test::assert(
+        !std::str::contains(
+            node::result_message("r", node::StaticRun { outcome: "served", model: "m" }, 1, 2),
+            "usage",
+        ),
+        "and no usage when the run has none of them",
+    );
+    std::test::assert(
+        node::is_output("{\"type\":\"image.answer\",\"index\":0}"),
+        "an image is output",
+    );
+    std::test::assert(
+        node::is_output("{\"type\":\"transcription.answer\",\"text\":\"\"}"),
+        "as is a transcription",
+    );
+
+    std::io::fs::write_file(
+        std::secret::vault_local_dir() + "/voice-img-key",
+        "hosted-key",
+    ) or discard;
+    let port = free_port();
+    std::test::assert(port > 0, "a free loopback port");
+    let fd = std::io::tcp::listen_socket("127.0.0.1", port) or - 1;
+    std::test::assert(fd >= 0, "the stub listens");
+    App { srv: Stub { fd: fd }, base: "http://127.0.0.1:" + to_string(port) };
+}

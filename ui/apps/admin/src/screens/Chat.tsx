@@ -180,8 +180,9 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
     if (p) p.scrollTop = p.scrollHeight;
   }, [conv.messages.length, last?.text.length, last?.reasoning?.length]);
 
-  // a chat with no model takes the project's first one that can answer
-  const choices = useMemo(() => (models.data ?? []).filter((m) => m.voice.contract !== 'decision'), [models.data]);
+  // a chat with no model takes the project's first one that can answer:
+  // a text model, not one that answers decisions, transcriptions or images
+  const choices = useMemo(() => (models.data ?? []).filter((m) => (m.voice.contract ?? 'generative') === 'generative'), [models.data]);
   useEffect(() => {
     if (!conv.model && choices.length) save({ ...conv, model: (choices.find((m) => m.voice.available) ?? choices[0]!).id });
   }, [conv, choices]);

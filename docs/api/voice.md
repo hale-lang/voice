@@ -155,11 +155,9 @@ The API is the same in every phase; only what stands behind it changes.
   failure is its class's variant (`{"NotFound": {...}}`, with the class
   in `Hale-Error-Class`), and a request the transport cannot decode is
   `{"refusal": {...}}`.
-- A request body is at most 1 MiB, the transport's own limit. (The
-  contract meant 12 MiB, `413 request_too_large`, to keep a request,
-  wrapped for a node, inside the node protocol's 16 MiB message; hale's
-  `http::Rest` has no knob for it yet, and refuses a larger body
-  `400 malformed` before the data plane sees it.)
+- A request body is at most 12 MiB, `413 request_too_large`: the
+  transport's cap (`http::Rest` `max_request_bytes`), set so a request,
+  wrapped for a node, stays inside the node protocol's 16 MiB message.
 
 ## What of the standard is served
 
@@ -1349,7 +1347,7 @@ Schema: [CatalogModelCreate](#schema-catalogmodelcreate)
 | `max_output_tokens` | integer |  | Default and maximum output; used for reservation when a request sets none. | ≥ 1 |
 | `price` | [ModelPrice](#schema-modelprice) \| null |  | What a request costs. For a subscription account this is the list-price equivalent. Null means free. |  |
 | `recipe` | string |  | The recipe a local model's weights come from (`Recipe`): one voice ships or the operator allowed. Refused for a hosted model and for a recipe there is not. Fixed at creation, like the id. |  |
-| `contract` | string, one of `generative`, `decision` |  | What it answers. `generative` (the default): text. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers. `generative` (the default): text. `transcription`: a model that answers `POST /v1/audio/transcriptions`, audio in and text out. `image`: one that answers `POST /v1/images/generations`, a prompt in and images out. Both endpoints come with a later release; until then, and after, a request to the wrong surface is refused (`400 invalid_request` on `model`, naming the right one), never translated. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
 
 Responses:
 
@@ -1413,7 +1411,7 @@ Schema: [CatalogModelUpdate](#schema-catalogmodelupdate)
 | `context_length` | integer |  |  | ≥ 1 |
 | `max_output_tokens` | integer |  |  | ≥ 1 |
 | `price` | [ModelPrice](#schema-modelprice) \| null |  |  |  |
-| `contract` | string, one of `generative`, `decision` |  |  |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  |  |  |
 
 Responses:
 
@@ -1519,7 +1517,7 @@ Schema: [RecipeCreate](#schema-recipecreate)
 | `license.url` | string (uri) | yes |  | length ≤ 512 |
 | `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). | ≥ 1; ≤ 16777216 |
 | `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). | ≥ 1; ≤ 16777216 |
-| `contract` | string, one of `generative`, `decision` |  | What a catalog model made from it answers (`CatalogModel.contract`), unless the model says otherwise. Left out, `generative`. |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
 | `variants` | array of [RecipeVariant](#schema-recipevariant) | yes |  | items ≥ 1; items ≤ 8 |
 | `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
 | `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
@@ -3774,7 +3772,10 @@ Type: object
 
 ### ModelPrice
 
-Price per million tokens, in micros of `currency`.
+Price in micros of `currency`: per million tokens for a generative
+or decision model, per minute of audio for a transcription model,
+per image for an image model. A model is priced by its contract's
+unit; the others are 0.
 
 Type: object
 
@@ -3782,6 +3783,8 @@ Type: object
 |---|---|---|---|---|
 | `input_per_mtok_micros` | integer | yes |  |  |
 | `output_per_mtok_micros` | integer | yes |  |  |
+| `audio_per_minute_micros` | integer |  | Per minute of audio transcribed, for a transcription model. | default `0`; ≥ 0 |
+| `per_image_micros` | integer |  | Per image made, for an image model. | default `0`; ≥ 0 |
 | `currency` | string | yes |  | default `"USD"` |
 
 <a id="schema-model"></a>
@@ -3804,7 +3807,7 @@ Type: object
 | `voice.data_classes` | array of [DataClass](#schema-dataclass) | yes | Data classes some eligible seat may carry for this model. |  |
 | `voice.price` | [ModelPrice](#schema-modelprice) \| null |  |  |  |
 | `voice.available` | boolean | yes | True when at least one enabled seat on a connected node serves it, spending an account this key may spend, and its account has headroom. |  |
-| `voice.contract` | string, one of `generative`, `decision` |  | What it answers (`CatalogModel.contract`); a decision model answers only a structured request. |  |
+| `voice.contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers (`CatalogModel.contract`): a decision model answers only a structured request; a transcription model answers `POST /v1/audio/transcriptions` (audio in, text out) and an image model `POST /v1/images/generations` (a prompt in, images out), two endpoints that come with a later release. A request to the wrong surface is refused, never translated. |  |
 | `voice.capabilities` | object |  | What a seat that could serve this key carries through to the model. |  |
 | `voice.capabilities.tools` | boolean | yes | A request's `tools` reach the model and come back as tool calls: an openai-compatible seat, a managed seat under llama-server or TensorFold (which reads DeepSeek's DSML calls itself), one under vLLM whose variant names its tool-call parser (`RecipeVariant.tool_call_parser`), or the static engine's tool-call drill. False under vLLM for a variant that names none. |  |
 
@@ -4105,7 +4108,7 @@ Type: object
 | `requested_model` | string | yes | The model the caller named: a catalog model's id, or a name its project gives one (`ModelAlias`). |  |
 | `resolved_model` | string |  | The catalog model the request was routed and served as: `requested_model` itself when the caller named a model, the model it named when it is a name the project gives one, read when the request was admitted. Absent from a record written before it was kept, and from an abandoned one (its instance stopped before it settled). |  |
 | `requested_account` | string \| null |  | The account the request named in `voice.account`, if any. |  |
-| `endpoint` | string, one of `responses`, `chat.completions`, `attempt` | yes | `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
+| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `attempt` | yes | `audio.transcriptions` and `images.generations`: a transcription model's and an image model's requests, once those endpoints are served (a later release). `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
 | `status` | string, one of `served`, `incomplete`, `failed`, `rate_limited`, `budget_exhausted`, `no_capacity`, `deadline_exceeded`, `cancelled`, `abandoned` | yes | Every request admitted and queued for a seat has a record, however it ended. `failed`: a seat failed it after output, or every seat granted it failed it (the `502`), its `attempts` each seat's error, `served` the last seat tried; `no_capacity` and `deadline_exceeded`: it waited in its queue and no seat took it in time (`429`, `504`); `cancelled`: its caller went away. Such a record's tokens are voice's estimate (`input_tokens_estimated`, and `output_tokens_estimated` once output had come) unless its engine reported usage first, and it is charged nothing. A request refused before it was queued (its key, its model, its limits, its body, every provider account it may spend exhausted) has none. `abandoned`: the api instance serving it stopped before it settled. The brain records it when the instance's heartbeat stops, with the reservation released and tokens as far as they were known. |  |
 | `served` | [Served](#schema-served) \| null | yes |  |  |
 | `data_class` | [DataClass](#schema-dataclass) |  |  |  |
@@ -4114,6 +4117,8 @@ Type: object
 | `cache_write_input_tokens` | integer |  | Input tokens written to the provider's cache, as the engine reported them; counted in `input_tokens`. |  |
 | `output_tokens` | integer | yes | The output tokens its engine reported, or, when `output_tokens_estimated`, voice's count of the output its seat sent. |  |
 | `reasoning_tokens` | integer |  | Of `output_tokens`, the model's thinking, as its engine reported it, or, when `output_tokens_estimated`, voice's count of it. |  |
+| `audio_ms` | integer |  | Milliseconds of audio transcribed, as the engine measured it (or, when `audio_ms_estimated`, as voice did); 0 for any other request. |  |
+| `images` | integer |  | Images made; 0 for any other request. |  |
 | `price_micros` | integer | yes |  |  |
 | `currency` | string | yes |  |  |
 | `timing` | [Timing](#schema-timing) | yes |  |  |
@@ -4125,13 +4130,16 @@ Type: object
 | `input_tokens_estimated` | boolean |  | True when its seat reported no usage, the request having been cancelled or having failed first, and `input_tokens` is voice's own estimate from the request's length (its instructions, input and tools, a token per four characters), never an engine's count: it tells a request cut off with a long prompt from one cut off with a short one. Usage summaries count only the tokens engines reported, so an estimate is in none. False (or absent, in a record from before it was kept) when `input_tokens` is the engine's. |  |
 | `tool_arguments_repaired` | boolean |  | True when voice repaired a tool call's arguments its engine wrote before the caller had them (`createResponse`, *Tool call arguments*): a number no double holds, written as a string of its text, say. A recording of the request (`Peek`) keeps what the engine wrote. False (or absent, in a record from before it was kept) otherwise. |  |
 | `output_tokens_estimated` | boolean |  | True when its seat sent output and was cut off before it reported usage (its caller went away, or the seat failed or fell silent mid-answer), and `output_tokens` and `reasoning_tokens` are voice's count of the output deltas the seat sent (text, a refusal, the thinking, a tool call's arguments): a token a delta, as llama-server, vLLM and TensorFold stream them, or a token per four characters of them, rounded up, when that is more, as for a server that streams several a chunk. Its `timing.first_output_ms` is then the first delta's, and `timing.engine_ms` the time to the cut, each from the seat's offer, as the api measured them. Usage summaries count only the tokens engines reported, so a count is in none. False (or absent, in a record from before it was kept) when the output is the engine's, or none came. |  |
+| `audio_ms_estimated` | boolean |  | True when a transcription's engine reported no duration and `audio_ms` is voice's own measure of the audio it was sent, never the engine's. Usage summaries count only what engines reported, so an estimate is in none. False (or absent, in a record from before it was kept) when `audio_ms` is the engine's, or the request was no transcription. |  |
 
 <a id="schema-usagerecordsummary"></a>
 
 ### UsageRecordSummary
 
 A request as `listUsage` lists it: its `UsageRecord` without its
-`attempts` or the caller's `metadata`, which `getUsage` answers.
+`attempts`, the caller's `metadata`, a transcription's `audio_ms` or
+an image request's `images`, which `getUsage` answers (a page of
+forty stays under half a frame).
 An internal request (`internal`) says what voice wrote in its
 metadata: the request it annotated (`annotates`) and its stage
 (`side`).
@@ -4147,7 +4155,7 @@ Type: object
 | `requested_model` | string | yes |  |  |
 | `resolved_model` | string |  | As `UsageRecord.resolved_model`. |  |
 | `requested_account` | string \| null |  |  |  |
-| `endpoint` | string, one of `responses`, `chat.completions`, `attempt` | yes | `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
+| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `attempt` | yes | As `UsageRecord.endpoint`. |  |
 | `status` | string, one of `served`, `incomplete`, `failed`, `rate_limited`, `budget_exhausted`, `no_capacity`, `deadline_exceeded`, `cancelled`, `abandoned` | yes |  |  |
 | `served` | [Served](#schema-served) \| null | yes |  |  |
 | `data_class` | [DataClass](#schema-dataclass) |  |  |  |
@@ -4214,6 +4222,8 @@ Type: object
 | `data[].refused` | integer |  | Requests refused by a limit or the budget. |  |
 | `data[].input_tokens` | integer | yes |  |  |
 | `data[].output_tokens` | integer | yes |  |  |
+| `data[].audio_ms` | integer |  | Milliseconds of audio its transcriptions' engines measured; an estimate adds none. |  |
+| `data[].images` | integer |  | Images its image requests made. |  |
 | `data[].price_micros` | integer | yes |  |  |
 | `data[].currency` | string | yes |  |  |
 | `data[].first_at` | string (date-time) | yes | When the group's earliest request was made. |  |
@@ -4253,6 +4263,8 @@ Type: object
 | `cached_input_tokens` | integer | yes | Of the input, what the seats' prompt caches held. |  |
 | `output_tokens` | integer | yes | What the engines reported; an output voice counted adds none. |  |
 | `reasoning_tokens` | integer | yes | Of the output, the models' thinking. |  |
+| `audio_ms` | integer |  | Milliseconds of audio the transcriptions' engines measured; an estimate adds none. |  |
+| `images` | integer |  | Images the image requests made. |  |
 | `price_micros` | integer | yes |  |  |
 
 <a id="schema-catalogmodelcreate"></a>
@@ -4270,7 +4282,7 @@ Type: object
 | `max_output_tokens` | integer |  | Default and maximum output; used for reservation when a request sets none. | ≥ 1 |
 | `price` | [ModelPrice](#schema-modelprice) \| null |  | What a request costs. For a subscription account this is the list-price equivalent. Null means free. |  |
 | `recipe` | string |  | The recipe a local model's weights come from (`Recipe`): one voice ships or the operator allowed. Refused for a hosted model and for a recipe there is not. Fixed at creation, like the id. |  |
-| `contract` | string, one of `generative`, `decision` |  | What it answers. `generative` (the default): text. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers. `generative` (the default): text. `transcription`: a model that answers `POST /v1/audio/transcriptions`, audio in and text out. `image`: one that answers `POST /v1/images/generations`, a prompt in and images out. Both endpoints come with a later release; until then, and after, a request to the wrong surface is refused (`400 invalid_request` on `model`, naming the right one), never translated. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
 
 <a id="schema-catalogmodelupdate"></a>
 
@@ -4287,7 +4299,7 @@ Type: object
 | `context_length` | integer |  |  | ≥ 1 |
 | `max_output_tokens` | integer |  |  | ≥ 1 |
 | `price` | [ModelPrice](#schema-modelprice) \| null |  |  |  |
-| `contract` | string, one of `generative`, `decision` |  |  |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  |  |  |
 
 <a id="schema-catalogmodel"></a>
 
@@ -4324,7 +4336,7 @@ Type: object
 | `license.url` | string (uri) | yes |  | length ≤ 512 |
 | `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). | ≥ 1; ≤ 16777216 |
 | `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). | ≥ 1; ≤ 16777216 |
-| `contract` | string, one of `generative`, `decision` |  | What a catalog model made from it answers (`CatalogModel.contract`), unless the model says otherwise. Left out, `generative`. |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
 | `variants` | array of [RecipeVariant](#schema-recipevariant) | yes |  | items ≥ 1; items ≤ 8 |
 | `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
 | `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
@@ -4358,7 +4370,7 @@ Type: object
 | `license.url` | string | yes |  |  |
 | `context_length` | integer |  |  | ≥ 1 |
 | `kv_bytes_per_token` | integer |  |  | ≥ 1 |
-| `contract` | string, one of `generative`, `decision` | yes |  |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` | yes |  |  |
 | `origin` | string, one of `shipped`, `operator` | yes |  |  |
 | `created_at` | string (date-time) |  | When the operator allowed it; left out for a shipped recipe. |  |
 | `variants` | array of [RecipeVariantSummary](#schema-recipevariantsummary) | yes |  | items ≤ 8 |

@@ -1030,7 +1030,16 @@ when it cannot reach the coordinator.
 
 1. **Admit.** The api reads the key and finds its project. It checks that
    the model is visible to the key, the data class is one the project may
-   send, and the named account, if any, is one the key may spend.
+   send, and the named account, if any, is one the key may spend. It reads
+   what the model answers, its `contract`: a decision model's request is
+   checked against that contract and asked as the decision server asks it;
+   a transcription or image model answers only its own surface
+   (`/v1/audio/transcriptions`, `/v1/images/generations`, which a later
+   release serves), so a request for text to one is refused `400` on
+   `model`, naming the right endpoint, never translated. The contract is
+   also the model's unit: it is priced per minute of audio or per image as
+   a text model is per million tokens, and its usage record counts
+   `audio_ms` or `images` beside the tokens.
 2. **Reserve,** in one transaction. The api reserves the estimated input
    plus the requested maximum output against every limit that applies
    (project, key, model and account) and against the project's budget, at
@@ -1237,7 +1246,9 @@ seat served or began, streamed or not, as an event: a `UsageEvent` on
 `app.voice.usage.recorded` ([`api/events.hl`](../api/events.hl)), its `id`
 the request's, its `status` how it ended (`served`, `incomplete`,
 `cancelled` when the caller left, `failed` when the seat failed after
-output; a token count the seat did not report is left out). It goes out on the organization's own nerves, a
+output; a token count the seat did not report is left out, and so are a
+transcription's `audio_ms` and an image request's `images` when they are
+0). It goes out on the organization's own nerves, a
 JetStream stream, not voice's NATS: the attach hands the api its server,
 its user, the vault entry of that user's password and the organization's
 token (`HALE_DNA_NATS_URL_APP`, `HALE_DNA_NATS_USER_APP`,

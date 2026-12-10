@@ -48,9 +48,36 @@ function Availability({ m, short }: { m: CatalogModel; short?: boolean }) {
   return <span className={st.state === 'starting' ? 'c-wait' : 'c-fail'}>{st.label}: {st.detail}</span>;
 }
 
-/** A price, or free. */
+/** A price in its contract's unit (per Mtok in · out, per minute of audio, per image), or free. */
 function priceText(m: CatalogModel) {
-  return m.price ? `${micros(m.price.input_per_mtok_micros, m.price.currency)} · ${micros(m.price.output_per_mtok_micros, m.price.currency)}` : <span className="faint">free</span>;
+  if (!m.price) return <span className="faint">free</span>;
+  if (m.contract === 'transcription') return `${micros(m.price.audio_per_minute_micros ?? 0, m.price.currency)}/min`;
+  if (m.contract === 'image') return `${micros(m.price.per_image_micros ?? 0, m.price.currency)}/image`;
+  return `${micros(m.price.input_per_mtok_micros, m.price.currency)} · ${micros(m.price.output_per_mtok_micros, m.price.currency)}`;
+}
+
+/** A price as the inspector spells it out, in its contract's unit. */
+function priceLine(m: CatalogModel): string {
+  if (!m.price) return 'free';
+  if (m.contract === 'transcription') return `${micros(m.price.audio_per_minute_micros ?? 0, m.price.currency)} per minute of audio`;
+  if (m.contract === 'image') return `${micros(m.price.per_image_micros ?? 0, m.price.currency)} per image`;
+  return `${micros(m.price.input_per_mtok_micros, m.price.currency)} in · ${micros(m.price.output_per_mtok_micros, m.price.currency)} out, per Mtok`;
+}
+
+/** What a model answers, as the table suffixes it after its source. */
+function contractSuffix(contract: CatalogModel['contract']): string {
+  if (contract === 'decision') return ' · decisions';
+  if (contract === 'transcription') return ' · transcription';
+  if (contract === 'image') return ' · images';
+  return '';
+}
+
+/** What a model answers, as the inspector says it. */
+function answersText(contract: CatalogModel['contract']): string {
+  if (contract === 'decision') return 'decisions: a structured request only, with probabilities';
+  if (contract === 'transcription') return 'transcriptions of audio (POST /v1/audio/transcriptions)';
+  if (contract === 'image') return 'images for a prompt (POST /v1/images/generations)';
+  return 'text';
 }
 
 /** What a model's seats carry: tools, reasoning, both or neither. */
@@ -106,7 +133,7 @@ export function Models({ route, setInspector }: ScreenProps) {
             { key: 'avail', header: 'Status', render: (m) => <Availability m={m} short /> },
             { key: 'ctx', header: 'Context', num: true, render: (m) => <ContextWindow served={m.served_context_length} native={m.context_length} /> },
             { key: 'carries', header: 'Carries', render: carries },
-            { key: 'price', header: 'Price / Mtok in · out', num: true, render: (m) => priceText(m) },
+            { key: 'price', header: 'Price / Mtok in · out, /min, /image', num: true, render: (m) => priceText(m) },
             { key: 'load', header: 'In flight', num: true, render: (m) => sources.get(m.id)?.inFlight ?? '–' },
           ]}
           empty="No models. Add one: place a local model, or serve a remote API."
@@ -122,7 +149,7 @@ export function Models({ route, setInspector }: ScreenProps) {
 function sourceText(src: ModelSource | undefined, contract: CatalogModel['contract']) {
   if (!src) return <span className="faint">–</span>;
   const words = src.sources.length ? src.sources.map(sourceLabel).join(' + ') : 'nothing serves it';
-  return <span className={src.sources.length ? undefined : 'faint'}>{words}{contract === 'decision' ? ' · decisions' : ''}</span>;
+  return <span className={src.sources.length ? undefined : 'faint'}>{words}{contractSuffix(contract)}</span>;
 }
 
 type Path = 'local' | 'api';
@@ -249,13 +276,17 @@ function ModelForm({ model, local }: { model?: CatalogModel; local?: boolean }) 
   const [kind, setKind] = useState<'local' | 'hosted'>(local ? 'local' : model?.kind ?? 'local');
   const [recipe, setRecipe] = useState(model?.recipe ?? '');
   // what it answers; "" is its recipe's (else generative) on create
-  const [contract, setContract] = useState<'' | 'generative' | 'decision'>(model?.contract ?? '');
+  const [contract, setContract] = useState<'' | NonNullable<CatalogModel['contract']>>(model?.contract ?? '');
   const recipes = useRecipes();
   const [ctx, setCtx] = useState<number | null>(model?.context_length ?? null);
   const [maxOut, setMaxOut] = useState<number | null>(model?.max_output_tokens ?? null);
+  // the price in the contract's unit: per Mtok in and out, per minute of
+  // audio, or per image; the fields of the other units go as 0
   const [priceIn, setPriceIn] = useState<number | null>(model?.price ? model.price.input_per_mtok_micros / 1e6 : null);
   const [priceOut, setPriceOut] = useState<number | null>(model?.price ? model.price.output_per_mtok_micros / 1e6 : null);
-  const price = priceIn != null && priceOut != null ? { input_per_mtok_micros: Math.round(priceIn * 1e6), output_per_mtok_micros: Math.round(priceOut * 1e6), currency: 'USD' } : null;
+  const [pricePerMinute, setPricePerMinute] = useState<number | null>(model?.price ? (model.price.audio_per_minute_micros ?? 0) / 1e6 : null);
+  const [pricePerImage, setPricePerImage] = useState<number | null>(model?.price ? (model.price.per_image_micros ?? 0) / 1e6 : null);
+  const price = contract === 'transcription' ? priceOf(null, null, pricePerMinute, null) : contract === 'image' ? priceOf(null, null, null, pricePerImage) : priceOf(priceIn, priceOut);
   return (
     <>
       {local ? (
@@ -300,11 +331,11 @@ function ModelForm({ model, local }: { model?: CatalogModel; local?: boolean }) 
         <Field label="owned by" help="the provider, or local">
           <TextInput value={ownedBy} onChange={setOwnedBy} />
         </Field>
-        <Field label="answers" help="decision: only a structured request (a JSON schema of choices, yes/no and scores), with each answer's probability; for a Jev-style model, local or behind a service">
+        <Field label="answers" help="decision: only a structured request (a JSON schema of choices, yes/no and scores), with each answer's probability; for a Jev-style model, local or behind a service. transcription and image: audio in, text out, and a prompt in, images out, on their own endpoints, which come with a later release">
           <Select
             value={contract}
             onChange={(v) => setContract(v as typeof contract)}
-            options={[...(model ? [] : [{ value: '', label: "its recipe's, else text" }]), { value: 'generative', label: 'text (generative)' }, { value: 'decision', label: 'decisions' }]}
+            options={[...(model ? [] : [{ value: '', label: "its recipe's, else text" }]), { value: 'generative', label: 'text (generative)' }, { value: 'decision', label: 'decisions' }, { value: 'transcription', label: 'transcribes audio (transcription)' }, { value: 'image', label: 'makes images (image)' }]}
           />
         </Field>
         <Field label="context length" help="tokens the model is made for; one made from a recipe takes the recipe's when left empty">
@@ -313,12 +344,24 @@ function ModelForm({ model, local }: { model?: CatalogModel; local?: boolean }) 
         <Field label="max output tokens" help="the default and maximum; reserved when a request sets none">
           <NumberInput value={maxOut} onChange={setMaxOut} min={1} />
         </Field>
-        <Field label="price per million input tokens (USD)" help="empty on both for free">
-          <NumberInput value={priceIn} onChange={setPriceIn} min={0} step={0.01} />
-        </Field>
-        <Field label="price per million output tokens (USD)">
-          <NumberInput value={priceOut} onChange={setPriceOut} min={0} step={0.01} />
-        </Field>
+        {contract === 'transcription' ? (
+          <Field label="price per minute of audio (USD)" help="empty for free">
+            <NumberInput value={pricePerMinute} onChange={setPricePerMinute} min={0} step={0.0001} />
+          </Field>
+        ) : contract === 'image' ? (
+          <Field label="price per image (USD)" help="empty for free">
+            <NumberInput value={pricePerImage} onChange={setPricePerImage} min={0} step={0.001} />
+          </Field>
+        ) : (
+          <>
+            <Field label="price per million input tokens (USD)" help="empty on both for free">
+              <NumberInput value={priceIn} onChange={setPriceIn} min={0} step={0.01} />
+            </Field>
+            <Field label="price per million output tokens (USD)">
+              <NumberInput value={priceOut} onChange={setPriceOut} min={0} step={0.01} />
+            </Field>
+          </>
+        )}
       </Form>
     </>
   );
@@ -347,11 +390,11 @@ function ModelInspector({ model: m }: { model: CatalogModel }) {
           { k: 'placements', v: placed.length ? placed.map((p) => <div key={p.id}><a href={href('placements', p.id)}><Mono>{p.id}</Mono></a></div>) : '–' },
           { k: 'carries', v: carries(m) },
           { k: 'recipe', v: m.recipe ? <a href={href('recipes', m.recipe)}><Mono>{m.recipe}</Mono></a> : '–' },
-          { k: 'answers', v: m.contract === 'decision' ? 'decisions: a structured request only, with probabilities' : 'text' },
+          { k: 'answers', v: answersText(m.contract) },
           { k: 'context', v: m.context_length ? `${m.context_length.toLocaleString()} tokens, made for` : '–' },
           { k: 'served', v: m.served_context_length ? <ContextWindow served={m.served_context_length} native={m.context_length} /> : <span className="faint">no seat has said</span> },
           { k: 'max output', v: m.max_output_tokens?.toLocaleString() ?? '–' },
-          { k: 'price', v: m.price ? `${micros(m.price.input_per_mtok_micros, m.price.currency)} in · ${micros(m.price.output_per_mtok_micros, m.price.currency)} out, per Mtok` : 'free' },
+          { k: 'price', v: priceLine(m) },
           { k: 'available', v: <Availability m={m} /> },
           { k: 'seats', v: m.seats.length ? m.seats.map((s) => <div key={s}><a href={href('nodes', s.split('/')[0] ?? '', s.split('/')[1] ?? '')}><Mono>{s}</Mono></a></div>) : 'none' },
           { k: 'named by', v: <NamedByList names={named.get(m.id)} /> },

@@ -22,7 +22,10 @@ fn usage_row(
     currency: String,
     timing: String,
     attempts: bounded[Attempt; 8],
-    repaired: Bool = false
+    repaired: Bool = false,
+    audio_ms: Int = 0,
+    images: Int = 0,
+    audio_ms_estimated: Bool = false
 ) -> st::UsageRow {
     let at = now_seconds();
     let meta = std::str::trim(std::json::find_field_raw(r.body, "metadata"));
@@ -38,7 +41,8 @@ fn usage_row(
         + ", \"data_class\": " + jq(r.data_class) + ", \"input_tokens\": " + to_string(t.input)
         + ", \"cached_input_tokens\": " + to_string(t.cached)
         + ", \"cache_write_input_tokens\": 0, \"output_tokens\": " + to_string(t.output)
-        + ", \"reasoning_tokens\": " + to_string(t.reasoning) + ", \"price_micros\": "
+        + ", \"reasoning_tokens\": " + to_string(t.reasoning) + ", \"audio_ms\": "
+        + to_string(audio_ms) + ", \"images\": " + to_string(images) + ", \"price_micros\": "
         + to_string(price_micros) + ", \"currency\": " + jq(currency)
         + ", \"timing\": " + timing + ", \"attempts\": " + attempts_json(attempts)
         + ", \"conversation\": " + jstring_or_null(len(conversation) > 0, conversation)
@@ -46,7 +50,7 @@ fn usage_row(
         + ", \"internal\": " + jbool(key == st::system_key(project))
         + ", \"metadata\": " + metadata + ", \"input_tokens_estimated\": " + jbool(t.estimated)
         + ", \"tool_arguments_repaired\": " + jbool(repaired) + ", \"output_tokens_estimated\": "
-        + jbool(t.output_estimated) + "}";
+        + jbool(t.output_estimated) + ", \"audio_ms_estimated\": " + jbool(audio_ms_estimated) + "}";
     return st::UsageRow {
         id: request_id,
         created_at: at,
@@ -63,6 +67,8 @@ fn usage_row(
         cached_input_tokens: t.cached,
         output_tokens: if t.output_estimated { 0 } else { t.output },
         reasoning_tokens: if t.output_estimated { 0 } else { t.reasoning },
+        audio_ms: if audio_ms_estimated { 0 } else { audio_ms },
+        images: images,
         price_micros: price_micros,
         currency: currency,
         served: served,
@@ -384,7 +390,9 @@ fn served_usage(r: InferenceRequest, s: Served) -> st::UsageRow {
         v.currency,
         timing_json(v.wall_ms, v.queue_ms, v.has_engine_timing, v.first_output_ms, v.engine_ms),
         v.attempts,
-        len(s.repairs) > 0
+        len(s.repairs) > 0,
+        s.audio_ms,
+        s.images
     );
 }
 
@@ -472,6 +480,11 @@ type UsageRecord {
     cache_write_input_tokens: Int = 0;
     output_tokens: Int = 0;
     reasoning_tokens: Int = 0;
+    // a transcription's audio, in milliseconds, as its engine measured it
+    // (or, when `audio_ms_estimated`, voice's measure); an image request's
+    // images made: each 0 for any other request
+    audio_ms: Int = 0;
+    images: Int = 0;
     price_micros: Int = 0;
     currency: String = "USD";
     timing: UsageTiming = UsageTiming { };
@@ -496,11 +509,16 @@ type UsageRecord {
     // output its seat sent before it was cut off, the seat having reported
     // no usage (`cut_tokens`); false in a record from before it was kept
     output_tokens_estimated: Bool = false;
+    // `audio_ms` is voice's measure of the audio, its engine having
+    // reported none; false in a record from before it was kept
+    audio_ms_estimated: Bool = false;
 }
 
 /// `UsageRecordSummary`: a request as `listUsage` lists it, without its
-/// attempts or the caller's `metadata` (`getUsage` has them both); an
-/// internal request's own `annotates` and `side`, from its metadata.
+/// attempts or the caller's `metadata` (`getUsage` has them both), nor a
+/// transcription's `audio_ms` or an image request's `images` (a page of
+/// forty stays under half a frame); an internal request's own `annotates`
+/// and `side`, from its metadata.
 type UsageRecordSummary {
     id: String = "";
     created_at: Time = `1970-01-01T00:00:00Z`;
@@ -643,6 +661,8 @@ type UsageGroupOut {
     requests: Int = 0;
     input_tokens: Int = 0;
     output_tokens: Int = 0;
+    audio_ms: Int = 0;
+    images: Int = 0;
     price_micros: Int = 0;
     currency: String = "USD";
     first_at: Time = `1970-01-01T00:00:00Z`;
@@ -681,6 +701,8 @@ type UsageTotal {
     cached_input_tokens: Int = 0;
     output_tokens: Int = 0;
     reasoning_tokens: Int = 0;
+    audio_ms: Int = 0;
+    images: Int = 0;
     price_micros: Int = 0;
 }
 
@@ -794,6 +816,8 @@ locus Usage {
                 requests: g.requests,
                 input_tokens: g.input_tokens,
                 output_tokens: g.output_tokens,
+                audio_ms: g.audio_ms,
+                images: g.images,
                 price_micros: g.price_micros,
                 currency: g.currency,
                 first_at: g.first_at,
@@ -861,6 +885,8 @@ locus Usage {
                 cached_input_tokens: r.cached_input_tokens,
                 output_tokens: r.output_tokens,
                 reasoning_tokens: r.reasoning_tokens,
+                audio_ms: r.audio_ms,
+                images: r.images,
                 price_micros: r.price_micros,
             }) or discard;
         }

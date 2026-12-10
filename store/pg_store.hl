@@ -1660,8 +1660,10 @@ locus PgStore {
         a.add(row.record);
         a.add(to_string(row.cached_input_tokens));
         a.add(to_string(row.reasoning_tokens));
+        a.add(to_string(row.audio_ms));
+        a.add(to_string(row.images));
         self.write(
-            "INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens) VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8::jsonb, $9::bigint, $10::bigint, $11::bigint, $12, $13::jsonb, $14::bigint, $15::bigint) ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens, audio_ms, images) VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8::jsonb, $9::bigint, $10::bigint, $11::bigint, $12, $13::jsonb, $14::bigint, $15::bigint, $16::bigint, $17::bigint) ON CONFLICT (id) DO NOTHING",
             a,
         ) or raise;
     }
@@ -1777,7 +1779,7 @@ locus PgStore {
         let cond = usage_where(s.q, a);
         let all = self.rows(
             "SELECT row_to_json(t) FROM (SELECT jsonb_build_object(" + exprs
-                + ")::text AS grp, count(*) AS requests, coalesce(sum(input_tokens), 0)::bigint AS input_tokens, coalesce(sum(output_tokens), 0)::bigint AS output_tokens, coalesce(sum(price_micros), 0)::bigint AS price_micros, currency, min(created_at) AS first_at, max(created_at) AS last_at, (array_agg(id ORDER BY seq DESC))[1] AS last_request FROM usage WHERE "
+                + ")::text AS grp, count(*) AS requests, coalesce(sum(input_tokens), 0)::bigint AS input_tokens, coalesce(sum(output_tokens), 0)::bigint AS output_tokens, coalesce(sum(audio_ms), 0)::bigint AS audio_ms, coalesce(sum(images), 0)::bigint AS images, coalesce(sum(price_micros), 0)::bigint AS price_micros, currency, min(created_at) AS first_at, max(created_at) AS last_at, (array_agg(id ORDER BY seq DESC))[1] AS last_request FROM usage WHERE "
                 + cond + " GROUP BY 1, currency ORDER BY max(seq) DESC LIMIT "
                 + to_string(SUMMARY_GROUPS) + ") t",
             a,
@@ -1795,6 +1797,8 @@ locus PgStore {
                 requests: std::json::find_int_field(line, "requests"),
                 input_tokens: std::json::find_int_field(line, "input_tokens"),
                 output_tokens: std::json::find_int_field(line, "output_tokens"),
+                audio_ms: std::json::find_int_field(line, "audio_ms"),
+                images: std::json::find_int_field(line, "images"),
                 price_micros: std::json::find_int_field(line, "price_micros"),
                 currency: pg_text(line, "currency"),
                 first_at: pg_time(pg_text(line, "first_at")),
@@ -1839,7 +1843,7 @@ locus PgStore {
         a.add(if q.include_internal { "true" } else { "false" });
         let all = self.rows(
             "SELECT row_to_json(t) FROM (SELECT jsonb_build_object(" + exprs
-                + ")::text AS grp, currency, sum(requests)::bigint AS requests, sum(failed_requests)::bigint AS failed, sum(input_tokens)::bigint AS input_tokens, sum(cached_input_tokens)::bigint AS cached_input_tokens, sum(output_tokens)::bigint AS output_tokens, sum(reasoning_tokens)::bigint AS reasoning_tokens, sum(price_micros)::bigint AS price_micros FROM usage_hourly WHERE ($1 = '' OR project = $1) AND ($2 = '' OR key = $2) AND ($3 = '' OR model = $3) AND ($4::timestamptz IS NULL OR hour >= date_trunc('hour', $4::timestamptz, 'UTC')) AND ($5::timestamptz IS NULL OR hour <= $5::timestamptz)"
+                + ")::text AS grp, currency, sum(requests)::bigint AS requests, sum(failed_requests)::bigint AS failed, sum(input_tokens)::bigint AS input_tokens, sum(cached_input_tokens)::bigint AS cached_input_tokens, sum(output_tokens)::bigint AS output_tokens, sum(reasoning_tokens)::bigint AS reasoning_tokens, sum(audio_ms)::bigint AS audio_ms, sum(images)::bigint AS images, sum(price_micros)::bigint AS price_micros FROM usage_hourly WHERE ($1 = '' OR project = $1) AND ($2 = '' OR key = $2) AND ($3 = '' OR model = $3) AND ($4::timestamptz IS NULL OR hour >= date_trunc('hour', $4::timestamptz, 'UTC')) AND ($5::timestamptz IS NULL OR hour <= $5::timestamptz)"
             // a project's system key's hours, voice's own requests for
             // it: left out unless asked for, or unless the key asked for
             // is one
@@ -1865,6 +1869,8 @@ locus PgStore {
                 cached_input_tokens: std::json::find_int_field(line, "cached_input_tokens"),
                 output_tokens: std::json::find_int_field(line, "output_tokens"),
                 reasoning_tokens: std::json::find_int_field(line, "reasoning_tokens"),
+                audio_ms: std::json::find_int_field(line, "audio_ms"),
+                images: std::json::find_int_field(line, "images"),
                 price_micros: std::json::find_int_field(line, "price_micros")
             }) or discard;
         }
@@ -3167,6 +3173,8 @@ fn model_row(j: String) -> ModelRow {
             ModelPrice {
                 input_per_mtok_micros: std::json::find_int_field(price, "input_per_mtok_micros"),
                 output_per_mtok_micros: std::json::find_int_field(price, "output_per_mtok_micros"),
+                audio_per_minute_micros: std::json::find_int_field(price, "audio_per_minute_micros"),
+                per_image_micros: std::json::find_int_field(price, "per_image_micros"),
                 currency: pg_text(price, "currency"),
             }
         } else {
@@ -3176,7 +3184,7 @@ fn model_row(j: String) -> ModelRow {
         removed: removed,
         removed_at: pg_time(pg_text(j, "removed_at")),
         recipe: pg_text(j, "recipe"),
-        contract: if pg_text(j, "contract") == "decision" { "decision" } else { "generative" },
+        contract: contract_kept(pg_text(j, "contract")),
         present: true
     };
 }
@@ -3260,7 +3268,7 @@ fn model_args(r: ModelRow) -> db::Args {
     a.add(std::time::iso8601(r.created_at));
     if r.removed { a.add(std::time::iso8601(r.removed_at)); } else { a.add_null(); }
     if len(r.recipe) > 0 { a.add(r.recipe); } else { a.add_null(); }
-    a.add(if r.contract == "decision" { "decision" } else { "generative" });
+    a.add(contract_kept(r.contract));
     return a;
 }
 

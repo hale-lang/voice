@@ -1,0 +1,218 @@
+# Voice's image-generation runtime (runtimes/sd-server): stable-diffusion.cpp's
+# sd-server, built for CUDA on both architectures a node runs, here, never
+# on someone's machine. Upstream publishes no Linux CUDA build, and its own
+# image carries a web UI voice does not run. A pull request that touches the
+# runtime builds it on each architecture's runner and checks the program
+# starts: `sd-server --help` needs no GPU, and ldd shows every library it
+# loads is in the image. The GPU code is checked on the GPUs it serves.
+#
+# Run by hand (Actions, "runtime: sd-server", Run workflow), it builds the
+# same, then publishes once: ghcr.io/hale-lang/voice-sd-server:cuda-<build>,
+# one tag over both architectures, <build> the release's build number
+# (master-1218-1f84309 is 1218). A tag that exists is refused: what a
+# runtime pins never changes. The run's summary is what the runtime
+# definition (runtimes/sd-server-<build>-cuda.json) must pin.
+
+name: "runtime: sd-server"
+
+on:
+  pull_request:
+    paths:
+      - runtimes/sd-server/**
+      - .github/workflows/runtime-sd-server.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-sd-server-${{ github.event_name }}-${{ github.ref }}
+
+env:
+  # the release built: its tag, and the commit the tag named when pinned;
+  # the Dockerfile's defaults, which a step holds these to
+  SD_TAG: master-1218-1f84309
+  SD_COMMIT: 1f843098c1f25f432846aa7e4fc11011b53ff51c
+  IMAGE: ghcr.io/hale-lang/voice-sd-server
+
+jobs:
+  build:
+    name: ${{ matrix.backend }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { backend: cuda, arch: x86_64, runner: ubuntu-24.04 }
+          - { backend: cuda, arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The pins agree
+        run: |
+          set -eu
+          for v in SD_TAG SD_COMMIT; do
+            want=$(printenv "$v")
+            got=$(sed -n "s/^ARG $v=//p" runtimes/sd-server/Dockerfile)
+            [ "$got" = "$want" ] || { echo "::error::$v is $want here, $got in runtimes/sd-server/Dockerfile"; exit 1; }
+          done
+
+      # the CUDA toolchain is tens of gigabytes unpacked
+      - name: Room for the builder
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+          df -h /
+
+      # one builder per architecture, its layers cached, so the push (by
+      # hand, below) reuses what the build compiled instead of compiling it
+      # again
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: runtimes/sd-server
+          file: runtimes/sd-server/Dockerfile
+          build-args: |
+            SD_TAG=${{ env.SD_TAG }}
+            SD_COMMIT=${{ env.SD_COMMIT }}
+          platforms: linux/${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}
+          tags: voice-sd-server:check
+          load: true
+          cache-from: type=gha,scope=sd-server-${{ matrix.backend }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=sd-server-${{ matrix.backend }}-${{ matrix.arch }}
+
+      # the program starts without a GPU: --version and --help read no
+      # device. The driver's library, libcuda.so.1, is the host's at run
+      # time; here the base image's compat copy stands in for it, so the
+      # loader resolves every library sd-server names and ldd shows nothing
+      # missing. The help names the options the node starts it with
+      - name: The program starts, on the image's libraries alone
+        run: |
+          set -eu
+          lib=/usr/local/cuda/compat:/usr/local/cuda/lib64
+          run() { program=$1; shift; docker run --rm -e "LD_LIBRARY_PATH=$lib" --entrypoint "$program" voice-sd-server:check "$@"; }
+          run /sd/sd-server --version
+          run /sd/sd-server --help > "$RUNNER_TEMP/help.txt"
+          for opt in --diffusion-model --llm --vae --api-key-file --listen-port; do
+            grep -q -- "$opt" "$RUNNER_TEMP/help.txt" || { echo "::error::sd-server --help names no $opt"; exit 1; }
+          done
+          run ldd /sd/sd-server | tee "$RUNNER_TEMP/ldd.txt"
+          if grep -q 'not found' "$RUNNER_TEMP/ldd.txt"; then
+            echo "::error::sd-server loads a library the image lacks"; exit 1
+          fi
+          # upstream's license, voice's notice, and the license of everything
+          # linked in (build.sh)
+          run ls -l /sd /sd/licenses | tee "$RUNNER_TEMP/files.txt"
+          for f in LICENSE NOTICE thirdparty.README.md \
+                   ggml.LICENSE cutlass.LICENSE libwebp.LICENSE libwebm.LICENSE oniguruma.LICENSE utf8proc.LICENSE \
+                   darts-clone.LICENSE nlohmann-json.LICENSE cpp-httplib.LICENSE zip.LICENSE miniz.LICENSE \
+                   stb_image.LICENSE stb_image_write.LICENSE stb_image_resize.LICENSE; do
+            grep -q " $f\$" "$RUNNER_TEMP/files.txt" || { echo "::error::the image lacks /sd/licenses/$f"; exit 1; }
+          done
+
+      # by hand: the image pushed by its digest, joined under one tag below
+      - uses: docker/login-action@v3
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image by its digest
+        if: github.event_name == 'workflow_dispatch'
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: runtimes/sd-server
+          file: runtimes/sd-server/Dockerfile
+          build-args: |
+            SD_TAG=${{ env.SD_TAG }}
+            SD_COMMIT=${{ env.SD_COMMIT }}
+          platforms: linux/${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}
+          provenance: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=sd-server-${{ matrix.backend }}-${{ matrix.arch }}
+      - name: Its digest
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "${{ steps.push.outputs.digest }}" > "$RUNNER_TEMP/digests/${{ matrix.backend }}-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: digest-${{ matrix.backend }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          retention-days: 7
+
+  # by hand: both architectures under one tag, and what the runtime must pin.
+  # One publish at a time for this image, whatever the ref: two runs that
+  # pin the same build could otherwise both find the tag absent and both
+  # make it
+  publish:
+    name: publish
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: runtime-sd-server-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish
+        run: |
+          set -eu
+          # the tag carries the release's build number (master-1218-1f84309 is 1218)
+          build=${SD_TAG#master-}; build=${build%%-*}
+          case "$build" in
+            ''|*[!0-9]*) echo "::error::no build number in $SD_TAG"; exit 1 ;;
+          esac
+          tag="$IMAGE:cuda-$build"
+          # both architectures are here before the tag is made: a tag
+          # missing one could never be made whole
+          for a in x86_64 arm64; do
+            [ -s "digests/cuda-$a" ] || { echo "::error::no digest for cuda $a; nothing published"; exit 1; }
+          done
+          # a published runtime never changes: refuse before publishing
+          # anything, and publish only once the registry has said the tag is
+          # not there; a registry that could not be asked is not an absence
+          if docker buildx imagetools inspect "$tag" >/dev/null 2> "$RUNNER_TEMP/inspect.err"; then
+            echo "::error::$tag exists; another build is another version"; exit 1
+          fi
+          if ! grep -q -i -E 'MANIFEST_UNKNOWN|not found|no such manifest' "$RUNNER_TEMP/inspect.err"; then
+            cat "$RUNNER_TEMP/inspect.err"
+            echo "::error::could not ask the registry about $tag"; exit 1
+          fi
+          refs=""
+          for f in digests/cuda-*; do refs="$refs $IMAGE@$(cat "$f")"; done
+          # shellcheck disable=SC2086 # refs is a list
+          docker buildx imagetools create -t "$tag" $refs
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)
+          {
+            echo "## sd-server $build (cuda): what the runtime pins"
+            echo
+            echo "\`$tag\` (linux x86_64 and arm64; $SD_TAG, $SD_COMMIT), the artifact of \`runtimes/sd-server-$build-cuda.json\`:"
+            echo
+            echo '```json'
+            echo '"artifact": {'
+            echo '  "kind": "container",'
+            echo "  \"image\": \"$IMAGE\","
+            echo "  \"digest\": \"$digest\""
+            echo '}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

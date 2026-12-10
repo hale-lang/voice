@@ -16,6 +16,7 @@ URL and sha256. A runtime names no command.
 | `llama-server-b12977-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-v1.1.1` |
 | `llama-server-b12977-vulkan` | gguf | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-vulkan-v1.1.1` |
 | `llama-server-b12977-metal` | gguf | Metal, macOS arm64 | llama.cpp's b12977 build (release v1.1.1) for macOS arm64 |
+| `sd-server-1218-cuda` | safetensors and gguf, image models | CUDA, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-sd-server:cuda-1218`, voice's own image, built by [`sd-server/build.sh`](sd-server/build.sh); pinned once published |
 | `decision-0.3.0-mlx` | mlx, decision models only | Metal, macOS arm64 | voice's own archive, built by [`decision-mlx/build.sh`](decision-mlx/build.sh) |
 | `decision-0.1.2-metal` | gguf, decision models only | Metal, macOS 14+ arm64 | voice's own archive: `voice-decide` and `jev-score-v2`, built by [`decision/build.sh`](decision/build.sh) |
 | `decision-0.1.2-cpu` | gguf, decision models only | CPU, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:cpu-0.1.2` |
@@ -142,6 +143,50 @@ files in 1 s, the 93 GB weight file and the token map in 108 to 117 s, their
 check against the pins in 52 s), and each rank's output was the recipe's,
 byte for byte (rank 1's weight file, made on both nodes, came out the same).
 Rank 0 answered `/v1/models` 29 s after it started, 20 s on a restart.
+
+## `sd-server`
+
+Image generation:
+[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s
+`sd-server`, which voice builds itself. Upstream publishes Linux builds for
+CPU, Vulkan and ROCm on x86_64 alone, no Linux CUDA build, and its own CUDA
+image is built for one architecture at a time with a web UI compiled in;
+voice's nodes run CUDA on arm64 (the DGX Spark) and x86_64, and no browser.
+So the [`runtime: sd-server`](../.github/workflows/runtime-sd-server.yml)
+workflow builds the server alone from upstream's source at a pinned release
+([`sd-server/build.sh`](sd-server/build.sh) in
+[`sd-server/Dockerfile`](sd-server/Dockerfile)'s builder: the release
+`master-1218-1f84309`, held to its commit), as it builds the decision
+runtime: a pull request that touches it builds both architectures and checks
+the program starts on the image's libraries alone, and, run by hand, it
+publishes `ghcr.io/hale-lang/voice-sd-server:cuda-1218` once, one tag over
+both architectures. Its summary is the manifest-list digest the runtime
+pins. `runtimes/sd-server-1218-cuda.json`, with `sd-server` among the
+contract's servers, follows once the image is published: the digest does
+not exist before CI publishes it, so the row above is pinned once published.
+
+The image is CUDA 12.9, the first toolkit that knows the DGX Spark's GB10
+(sm_121), where voice's decision image and llama.cpp's own CUDA images are
+12.8: it carries the GB10's own machine code, so the Spark compiles no PTX
+at start, and Hopper's (the GH200) for any other arm64 part; on x86_64,
+Ampere, Ada, Hopper and the RTX 50 series. With nothing to compile at run
+time it runs on any 12.x driver, by CUDA's minor-version compatibility, and
+the image's `cuda-compat` package covers a host whose driver predates 12.9;
+`build.sh` says so in full. It links no TLS library and carries no web UI:
+voice places every weight, and the node is its only client.
+
+It serves an image recipe's components, which the node places and names on
+the command line: the diffusion model (`--diffusion-model`), its text encoder
+(`--llm`) and its VAE (`--vae`), each a `safetensors` or `gguf` file. The
+node hands it the seat's key as a file (`--api-key-file`, one key per line),
+never on the command line, and it answers every request to that key alone
+(`Authorization: Bearer`): OpenAI's images API
+(`POST /v1/images/generations`, `GET /v1/models`) and its own job API.
+
+The weights load on the first job, not at start: the server listens as soon
+as it starts, and loads each component when a request first needs it. So
+the node's smoke test, a first job through to an image, is the readiness
+check, and its time is the model's load.
 
 ## `decision-0.3.0-mlx`
 

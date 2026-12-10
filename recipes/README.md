@@ -129,6 +129,27 @@ reports what its seat holds); the node's share formula (`node/run.hl`,
 `gpu_share`) gives vLLM about 6 % of a GB10's memory for it. Qwen3-ASR
 follows as the next transcription recipe once this path serves.
 
+`z-image-turbo` is hand-made, and the first image recipe: a model that
+answers `POST /v1/images/generations`, which sd-server serves
+(`runtimes/sd-server-1218-cuda.json`), started on the variant's three
+components. Z-Image-Turbo is Tongyi's 6 B parameter S3-DiT with Qwen3-4B as
+its text encoder and FLUX's VAE, drawn in 8 steps at cfg 1.0, Apache 2.0. Its
+one variant is Comfy-Org's repackaging of it, taken for its layout: one
+source holding the three components as separate files, which `components`
+names; Tongyi's own repository is a diffusers layout, the transformer sharded
+and each part in its own folder with its config, which sd-server does not
+read. That repository has no LICENSE file; its card states Apache 2.0, and
+the weights are Tongyi-MAI/Z-Image-Turbo's (Apache 2.0) converted, so the
+recipe's license URL is the card at the pinned revision. Its `memory_bytes`
+(26 GB) is the seat's peak working set, as a recipe with no context counts
+it: 20.7 GB of weights (the bf16 transformer, the text encoder and the VAE),
+5 % over them, and about 4 GB of activations at 1024² with flash attention
+and tiled VAE decoding. That is an estimate until it is measured on a Spark
+(a node reports what its seat holds). The same repository holds smaller
+transformers (int8, 6.2 GB; nvfp4, 4.5 GB) beside the same text encoder and
+VAE, and leejet publishes a GGUF of the transformer alone: each is a later
+variant, once a variant may draw its components from a second source.
+
 <!-- recipes -->
 | Recipe | License | Variants (download) | Served by |
 |---|---|---|---|
@@ -155,6 +176,7 @@ follows as the next transcription recipe once this path serves.
 | `qwen3-coder-next` | apache-2.0 | `gguf-q8_0` (84.8 GB), `safetensors-bf16` (159.4 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `qwen4-35b-a3b` | apache-2.0 | `gguf-q8_0` (49.0 GB) | llama.cpp, on Metal or CUDA |
 | `whisper-large-v3-turbo` | mit | `safetensors-fp16` (1.6 GB) | vLLM, on CUDA (transcription) |
+| `z-image-turbo` | apache-2.0 | `safetensors-bf16` (20.7 GB) | stable-diffusion.cpp (sd-server), on CUDA |
 <!-- /recipes -->
 
 The operator is the authority on which weights may run: they allow more

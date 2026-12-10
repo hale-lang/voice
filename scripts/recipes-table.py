@@ -12,7 +12,10 @@ SERVED = {"gguf": "llama.cpp, on Metal or CUDA", "safetensors": "vLLM, on CUDA",
           "exl3": "TensorFold, on CUDA across two nodes"}
 # a model that answers no text is served by the runtime its contract names
 # (lib/work serves_contract), said with the contract
-SERVED_AS = {("transcription", "safetensors"): "vLLM, on CUDA (transcription)"}
+SERVED_AS = {
+    ("transcription", "safetensors"): "vLLM, on CUDA (transcription)",
+    ("image", "safetensors"): "stable-diffusion.cpp (sd-server), on CUDA",
+}
 
 
 def served_by(r, v):

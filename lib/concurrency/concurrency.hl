@@ -19,13 +19,23 @@
 //     resumes a sequence when the cache is full rather than failing it; the
 //     context it serves a request is fitted to the placement's budget
 //     (`--max-model-len auto`), so the count is its batch, not a share.
+//   - vLLM serving a transcription model (the config's `contract`,
+//     lib/work `seat_contract`): `--max-num-seqs` `VLLM_TRANSCRIPTION_SEQS`:
+//     each request's audio is encoded whole before its text is decoded, so
+//     its batch is bounded by the encoder's work, not its paged cache.
 //   - the decision server: one.
+//   - sd-server (an image model's): one; it draws one image at a time.
+
+import "../work" as work;
 
 /// TensorFold's requests at once: its `--parallel`, its streams.
 const TENSORFOLD_PARALLEL: Int = 32;
 
-/// vLLM's most sequences at once (`--max-num-seqs`).
+/// vLLM's most sequences at once (`--max-num-seqs`), serving text.
 const VLLM_MAX_SEQS: Int = 32;
+
+/// vLLM's most sequences at once serving a transcription model.
+const VLLM_TRANSCRIPTION_SEQS: Int = 8;
 
 /// The most slots a llama-server seat is started with: the conversations
 /// its placement sized the prompt cache for (api placements.hl, `CACHED`).
@@ -58,12 +68,15 @@ fn llama_slots(cache_tokens: Int, native: Int) -> Int {
     return if n > LLAMA_SLOTS_MAX { LLAMA_SLOTS_MAX } else { n };
 }
 
-/// The requests a runtime of `server` serves at once, started for a cache
-/// of `cache_tokens` and a model made for `native` tokens.
-fn of_runtime(server: String, cache_tokens: Int, native: Int) -> Int {
+/// The requests a runtime of `server` serves at once, serving a model of
+/// `contract` (lib/work `seat_contract`), started for a cache of
+/// `cache_tokens` and a model made for `native` tokens.
+fn of_runtime(server: String, contract: String, cache_tokens: Int, native: Int) -> Int {
     if server == "tensorfold" { return TENSORFOLD_PARALLEL; }
-    if server == "vllm" { return VLLM_MAX_SEQS; }
-    if server == "decision" { return 1; }
+    if server == "vllm" {
+        return if contract == "transcription" { VLLM_TRANSCRIPTION_SEQS } else { VLLM_MAX_SEQS };
+    }
+    if server == "decision" || server == "sd-server" { return 1; }
     return llama_slots(cache_tokens, native);
 }
 
@@ -74,6 +87,7 @@ fn placed(config: String) -> Int {
     if std::json::string_field(config, "placement").kind != "string" { return -1; }
     return of_runtime(
         std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server"),
+        work::seat_contract(config),
         std::json::find_int_field(config, "cache_tokens"),
         std::json::find_int_field(config, "context_length"),
     );
@@ -91,8 +105,10 @@ fn placed(config: String) -> Int {
 //     prompt's length, four per conversation, in its 2 GiB prompt cache:
 //     `TENSORFOLD_CONVERSATIONS`.
 //   - vLLM: prefix caching over paged blocks, evicted least recently used,
-//     so not a count: its batch, `VLLM_MAX_SEQS`, as a floor.
+//     so not a count: its batch, `VLLM_MAX_SEQS`, as a floor; serving a
+//     transcription model, none (each request's audio is whole).
 //   - the decision server: none (each question is whole).
+//   - sd-server: none (each image's prompt is whole).
 //   - an openai-compatible (hosted) seat: none, its provider's prompt cache
 //     being the provider account's, not the seat's.
 //   - the static engine: its concurrency, a drill standing in for a runtime.
@@ -102,19 +118,22 @@ fn placed(config: String) -> Int {
 const TENSORFOLD_CONVERSATIONS: Int = 80;
 
 /// The conversations a seat of engine kind `kind` holds: a managed seat's
-/// by its runtime's `server` (its cache `cache_tokens`, its model made for
-/// `native` tokens); a static seat its `concurrency`; any other none.
+/// by its runtime's `server` and the `contract` it serves (lib/work
+/// `seat_contract`; its cache `cache_tokens`, its model made for `native`
+/// tokens), none unless it serves text; a static seat its `concurrency`;
+/// any other none.
 fn conversations_held(
     kind: String,
     server: String,
+    contract: String,
     cache_tokens: Int,
     native: Int,
     concurrency: Int
 ) -> Int {
     if kind == "static" { return if concurrency > 0 { concurrency } else { 1 }; }
     if kind != "managed" { return 0; }
+    if contract != "generative" { return 0; }
     if server == "tensorfold" { return TENSORFOLD_CONVERSATIONS; }
     if server == "vllm" { return VLLM_MAX_SEQS; }
-    if server == "decision" { return 0; }
     return llama_slots(cache_tokens, native);
 }

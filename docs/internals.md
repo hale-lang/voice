@@ -557,7 +557,16 @@ with).
 capabilities file at start (refusing a kind it cannot run), measures the
 machine's hardware once (`hardware.hl`: `uname`, `/proc/meminfo` or
 `sysctl`, `nvidia-smi`, `df` under its data directory) and declares it with
-the engines. A managed seat (a placement's) is fetched on a thread of its
+the engines. A placement's runtime is picked by its model's contract: the
+api judges a recipe's variants only against runtimes whose server serves
+that contract ([`lib/work`](../lib/work/work.hl) `serves_contract`: vLLM
+generative and transcription models, llama-server and TensorFold
+generative ones, the decision server decision models, sd-server image
+models), and writes the contract into the seat's config
+(`ManagedConfig.contract`), which the node, the brain and the api read
+rather than infer from the server; a config from before the field reads as
+`generative`, or `decision` under a decision server. A managed seat (a
+placement's) is fetched on a thread of its
 own (`fetch.hl`): each of its files from the hub, following the hub's
 redirect to its CDN and resuming a part already on disk, into
 `blobs/<sha256>`, kept only once its size and sha256 match; the seat is

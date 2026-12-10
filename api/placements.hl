@@ -495,7 +495,7 @@ locus Placements {
                 recipe.variants.text,
                 judging,
                 usable,
-                recipe.contract == ModelContract::decision,
+                model_contract_name(recipe.contract),
             );
             if judged.best < 0 {
                 why = id + ": " + reasons(judged.fit);
@@ -680,14 +680,11 @@ locus Placements {
                 "runtime"
             );
         }
-        let mut fitted = fit_recipe(
-            recipe,
-            judging,
-            usable,
-            // the model's own contract, which may differ from its recipe's
-            // default: it is what its requests are served as
-            m.contract == "decision",
-        );
+        // the model's own contract, which may differ from its recipe's
+        // default: it is what its requests are served as, and what its
+        // runtime is picked by
+        let contract = contract_of(m.contract);
+        let mut fitted = fit_recipe(recipe, judging, usable, contract);
         out.fit = fitted.judged.fit;
         let best = fitted.judged.best;
         let mut named = -1;
@@ -710,7 +707,7 @@ locus Placements {
             out.variant = c.variant;
             out.runtime = chosen.runtime;
             out.chosen_by = PlacementChooser::operator;
-            fitted = reserve(fitted, recipe, c.variant, chosen.runtime, judging, usable);
+            fitted = reserve(fitted, recipe, c.variant, chosen.runtime, judging, usable, contract);
         } else {
             if best < 0 {
                 fail bad(
@@ -748,6 +745,7 @@ locus Placements {
             lead.managed,
             out,
             recipe,
+            contract,
             all,
             if parts == 2 { cluster_json(0, follower, master, lead_link) } else { "" },
         ) or raise;
@@ -760,6 +758,7 @@ locus Placements {
                 follow.managed,
                 out,
                 recipe,
+                contract,
                 all,
                 cluster_json(1, leader, master, follow_link),
             ) or {
@@ -847,14 +846,15 @@ locus Placements {
     }
 
     /// Placement `out`'s seat on `node`, on its managed engine `engine`, its
-    /// config its variant and runtime pinned and, across two nodes, its part
-    /// (`cluster`, "" for none).
+    /// config its variant and runtime pinned, the `contract` its model is
+    /// served as and, across two nodes, its part (`cluster`, "" for none).
     fn make_seat(
         c: PlacementCreate,
         node: String,
         engine: String,
         out: Placement,
         recipe: Recipe,
+        contract: String,
         all: RuntimeList,
         cluster: String
     ) -> Bool fallible(CtlError) {
@@ -867,6 +867,7 @@ locus Placements {
                 managed_config(
                     c.id,
                     c.model,
+                    contract,
                     recipe.context_length,
                     out.cache_tokens,
                     out.reserved_bytes,
@@ -1296,9 +1297,9 @@ locus Placements {
         for r in rows.rows {
             if !r.removed {
                 let p = placement_of(r) or raise;
-                let mut decision = false;
+                let mut contract = "generative";
                 for m in catalog.rows {
-                    if m.id == p.model { decision = m.contract == "decision"; }
+                    if m.id == p.model { contract = contract_of(m.contract); }
                 }
                 out.items.push(ArrangePlaced {
                     id: p.id,
@@ -1307,7 +1308,8 @@ locus Placements {
                     variant: p.variant,
                     nodes: node_set(p.nodes),
                     held: self.held_by(r) or raise,
-                    decision: decision,
+                    decision: contract == "decision",
+                    contract: contract,
                 }) or discard;
             }
         }
@@ -1405,6 +1407,7 @@ locus Placements {
                     model: row.id,
                     in_catalog: true,
                     decision: row.contract == "decision",
+                    contract: contract_of(row.contract),
                     recipe: recipe,
                 };
             }
@@ -1417,6 +1420,7 @@ locus Placements {
                     model: row.id,
                     in_catalog: true,
                     decision: row.contract == "decision",
+                    contract: contract_of(row.contract),
                     recipe: recipe,
                 };
             }
@@ -1424,6 +1428,7 @@ locus Placements {
         return ArrangeModel {
             model: id,
             decision: recipe.contract == ModelContract::decision,
+            contract: model_contract_name(recipe.contract),
             recipe: recipe,
         };
     }
@@ -1592,39 +1597,47 @@ type PlacementFit {
 }
 
 /// Recipe `recipe` judged on the nodes of `j` for the runtimes of `usable`,
-/// its requests served as a decision model's when `decision`; with the
-/// variant voice picks reserved there.
-fn fit_recipe(recipe: Recipe, j: Judging, usable: RuntimeList, decision: Bool) -> PlacementFit {
-    let judged = judge_on(recipe.variants.text, j, usable, decision);
+/// its requests served as `contract`'s (`ModelContract`, as named); with
+/// the variant voice picks reserved there.
+fn fit_recipe(recipe: Recipe, j: Judging, usable: RuntimeList, contract: String) -> PlacementFit {
+    let judged = judge_on(recipe.variants.text, j, usable, contract);
     let out = PlacementFit { judged: judged };
     if judged.best < 0 { return out; }
     let chosen = judged.fit.at(judged.best) or VariantFit { };
-    return reserve(out, recipe, chosen.variant, chosen.runtime, j, usable);
+    return reserve(out, recipe, chosen.variant, chosen.runtime, j, usable, contract);
 }
 
-/// `f` with variant `variant` of `recipe`, served by `runtime`, reserved
-/// on the nodes of `j`: its seat's prompt cache, room for CACHED
-/// conversations of the model's context (at most CONVERSATION_MAX), from
-/// at most half the room the variant leaves on the node with the least
-/// (`least_room`, where `runtime`, among `rts`, runs), never less than the
-/// context it was fitted with; and what each node reserves, its share of
-/// the variant and the whole cache (`part_need`).
+/// `f` with variant `variant` of `recipe`, served by `runtime` as
+/// `contract`'s, reserved on the nodes of `j`: its seat's prompt cache,
+/// room for CACHED conversations of the model's context (at most
+/// CONVERSATION_MAX), from at most half the room the variant leaves on the
+/// node with the least (`least_room`, where `runtime`, among `rts`, runs),
+/// never less than the context it was fitted with; and what each node
+/// reserves, its share of the variant and the whole cache (`part_need`). A
+/// model that answers no text (a decision, transcription or image model)
+/// keeps no prompt cache: its seat reserves its share of the variant alone.
 fn reserve(
     f: PlacementFit,
     recipe: Recipe,
     variant: String,
     runtime: String,
     j: Judging,
-    rts: RuntimeList
+    rts: RuntimeList,
+    contract: String
 ) -> PlacementFit {
     let mut out = f;
     let v = variant_body_of(recipe.variants.text, variant);
     let need = part_need(v, j.hw.count());
+    out.variant = variant;
+    out.runtime = runtime;
+    if contract != "generative" {
+        out.cache_tokens = 0;
+        out.reserved_bytes = need;
+        return out;
+    }
     let per_token = kv_per_token(v, recipe.kv_bytes_per_token);
     let room = least_room(j, runtime_on(rts, runtime));
     let pool = cache_pool(room - footprint(need), per_token, recipe.context_length, need);
-    out.variant = variant;
-    out.runtime = runtime;
     out.cache_tokens = pool;
     out.reserved_bytes = need + (pool - fitted_context(recipe.context_length)) * per_token;
     return out;
@@ -1748,10 +1761,13 @@ fn runtime_body_of(rts: RuntimeList, id: String) -> String {
     return "{}";
 }
 
-/// A managed seat's config (protocol.yaml `ManagedConfig`).
+/// A managed seat's config (protocol.yaml `ManagedConfig`): what it serves
+/// (`contract`, always written, which the node starts and checks its
+/// server by), its variant and runtime pinned.
 fn managed_config(
     placement: String,
     model: String,
+    contract: String,
     context_length: Int,
     cache_tokens: Int,
     reserved_bytes: Int,
@@ -1762,6 +1778,7 @@ fn managed_config(
     // the most context the model is made for, which a server is not
     // started past (node/run.hl); left out when the recipe does not say
     return "{\"placement\": " + jq(placement) + ", \"model\": " + jq(model)
+        + ", \"contract\": " + jq(contract)
         + (
             if context_length > 0 {
                 ", \"context_length\": " + to_string(context_length)
@@ -1855,18 +1872,21 @@ fn accelerator_rank(on: String) -> Int {
 }
 
 /// The runtime among `rts` that reads `format` on a machine, as its
-/// hardware says: one for its platform, on the best of its accelerators it
-/// runs on (`accelerator_rank`), its processors last; "" when none does.
+/// hardware says, and serves models of `contract` (lib/work
+/// `serves_contract`): one for its platform, on the best of its
+/// accelerators it runs on (`accelerator_rank`), its processors last; ""
+/// when none does.
 @bounded_by(rts)
-fn runtime_for(format: String, hw: String, rts: RuntimeList, decision: Bool) -> String {
+fn runtime_for(format: String, hw: String, rts: RuntimeList, contract: String) -> String {
     let os = std::json::find_string_field(hw, "os");
     let arch = std::json::find_string_field(hw, "arch");
     let accel = accelerator_kinds(hw);
     let mut best = "";
     let mut best_rank = 3;
     for r in rts.data {
-        // a decision model's server serves decision models, and only it does
-        if (r.server == "decision") != decision { continue; }
+        // a server serves the contracts it does: the decision server
+        // decision models and only those, vLLM text and transcription
+        if !work::serves_contract(r.server, contract) { continue; }
         let mut reads = false;
         for f in r.formats {
             if model_format_name(f) == format { reads = true; }
@@ -2130,11 +2150,11 @@ fn judge_recipe(
     rts: RuntimeList,
     room: Int,
     held: Int,
-    decision: Bool
+    contract: String
 ) -> Judged {
     let mut j = judging_add(Judging { }, "", hw, held);
     j.room.set(0, room) or discard;
-    return judge_on(variants, j, rts, decision);
+    return judge_on(variants, j, rts, contract);
 }
 
 /// True when runtime `r` may serve a placement on `parts` nodes: across two,
@@ -2147,7 +2167,7 @@ fn serves_on(r: Runtime, parts: Int) -> Bool {
 
 /// A recipe judged against the nodes of `j`.
 @bounded_by(variants)
-fn judge_on(variants: String, j: Judging, all: RuntimeList, decision: Bool) -> Judged {
+fn judge_on(variants: String, j: Judging, all: RuntimeList, contract: String) -> Judged {
     let mut out = Judged { };
     let mut rts = RuntimeList { };
     for r in all.data {
@@ -2161,7 +2181,7 @@ fn judge_on(variants: String, j: Judging, all: RuntimeList, decision: Bool) -> J
     let mut it = std::json::array_first(variants);
     while !it.done {
         let v = it.element;
-        let judged = judge_variant(v, j, rts, decision);
+        let judged = judge_variant(v, j, rts, contract);
         out.fit.push(judged) or discard;
         let rank = format_rank(std::json::find_string_field(v, "format"), hw, small)
             + (if judged.has_runtime && runs_on_cpu(rts, judged.runtime) { 10 } else { 0 });
@@ -2182,24 +2202,29 @@ fn judge_on(variants: String, j: Judging, all: RuntimeList, decision: Bool) -> J
 /// One variant judged against the nodes of `j` and the runtimes that may
 /// serve it: a runtime reads its format there, each node's share of it
 /// (`part_need`) fits what models may use of its memory, and its files fit
-/// each node's disk (every rank reads the files whole). A decision recipe's
-/// (`decision`) is served only by a decision server (`decision`), and a
-/// generative one never. Across two nodes, `rts` holds only runtimes that
-/// span nodes, and each node is named in the reason.
+/// each node's disk (every rank reads the files whole). A variant is served
+/// only by a runtime whose server serves its model's `contract`
+/// (lib/work `serves_contract`): a decision model's by a decision server,
+/// and a generative one's never by one. Across two nodes, `rts` holds only
+/// runtimes that span nodes, and each node is named in the reason.
 @bounded_by(v)
-fn judge_variant(v: String, j: Judging, rts: RuntimeList, decision: Bool) -> VariantFit {
+fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> VariantFit {
     let parts = j.hw.count();
     let hw = j.hw.at(0) or "{}";
     let id = std::json::find_string_field(v, "id");
     let format = std::json::find_string_field(v, "format");
-    let rt = runtime_for(format, hw, rts, decision);
+    let rt = runtime_for(format, hw, rts, contract);
     if len(rt) == 0 {
         return VariantFit {
             variant: id,
             fits: false,
             reason: (
-                if decision {
+                if contract == "decision" {
                     "no decision runtime (a decision model's server)"
+                } else if contract == "transcription" {
+                    "no transcription runtime (vLLM)"
+                } else if contract == "image" {
+                    "no image runtime (sd-server)"
                 } else if parts > 1 {
                     "no runtime that spans nodes"
                 } else {

@@ -739,14 +739,18 @@ api keeps them with the node (`node_state.endpoints`; a node from before
 sends none; a list without `responses` and `decision` is refused `400`,
 and `knows_endpoint` takes the two as known whatever a list says), and
 admission queues a `transcription` or `image` request only while every
-seat that could pull its ticket (serving the model, enabled, on a node
-not revoked, a pair's leader, protocol 3, consuming a subject the ticket
-enters: the request's data class, and tools when it needs them; whether
-or not this request may go to it, since an ineligible seat sharing the
-subject pulls the ticket all the same) is on a node that registered that
-endpoint (`queue_plan_of`, lib/work `knows_endpoint`). A seat on another
-data class alone, or without tools when the request needs them, consumes
-no subject the ticket goes to and never holds it. Otherwise the request
+seat that could pull its ticket is on a node that registered that
+endpoint (`queue_plan_of`, lib/work `knows_endpoint`): the request's
+partitions are chosen first (the shape, the accounts it may spend, its
+class and need), and the seats judged are those that consume exactly
+those subjects (serving the model, enabled, on a node not revoked, a
+pair's leader, protocol 3, carrying the request's data class and tools
+when it needs them, under one of the partitions' accounts; whether or
+not this request may go to them, since an ineligible seat sharing the
+subject pulls the ticket all the same). A seat on another data class
+alone, without tools when the request needs them, or under another
+account in the `p` shape consumes no subject the ticket goes to and never
+holds it. Otherwise the request
 is refused `503 no_eligible_seat`, naming the seat whose node predates
 the endpoint and that its node needs upgrading; `responses` and
 `decision` requests are never held this way.

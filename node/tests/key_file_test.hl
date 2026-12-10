@@ -1,0 +1,76 @@
+// sd-server reads its key from a file, not its environment (run.hl
+// `key_file`, `write_key_file`): the node writes the seat's key under its
+// run directory, readable by its own user alone (0600) before the key is
+// in it, and removes the file when the seat's server is stopped
+// (`stop_run`), when the server ends on its own, and when a node starts
+// after one that stopped left it (`stop_left`).
+import ".." as node;
+
+/// `ls -l`'s first column for `path`: its mode.
+fn mode_of(path: String) -> String {
+    let listed = node::run_out("ls\n-l\n" + path);
+    return if len(listed) >= 10 { listed[0..10] } else { listed };
+}
+
+fn main() {
+    let data = "/tmp/voice-key-file-test-" + to_string(std::process::pid());
+    std::io::fs::mkdir(data) or discard;
+    std::io::fs::mkdir(data + "/run") or discard;
+    let key = node::engine_key();
+
+    // ---- written, closed to others, holding the key ------------------------------
+    let path = node::key_file(data, "s1");
+    std::test::assert_eq_str(path, data + "/run/s1.key", "the seat's key file, under run/");
+    std::test::assert(node::write_key_file(path, key), "the key is written");
+    std::test::assert_eq_str(
+        std::io::fs::read_file(path) or "",
+        key + "\n",
+        "the file holds the key and a newline",
+    );
+    std::test::assert_eq_str(mode_of(path), "-rw-------", "readable by the node's user alone");
+
+    // a file left from before with a wider mode is replaced, not written into
+    let stale = node::key_file(data, "s2");
+    std::io::fs::write_file(stale, "an old key\n") or discard;
+    node::run_out("chmod\n644\n" + stale);
+    std::test::assert_eq_str(mode_of(stale), "-rw-r--r--", "a stale file others may read");
+    std::test::assert(node::write_key_file(stale, key), "written over");
+    std::test::assert_eq_str(
+        mode_of(stale),
+        "-rw-------",
+        "closed to others before the key is in it",
+    );
+    std::test::assert_eq_str(
+        std::io::fs::read_file(stale) or "",
+        key + "\n",
+        "and holding the new key",
+    );
+
+    // ---- gone when its server is stopped ---------------------------------------
+    // a process standing in for the server, started as a seat's is
+    let pid = node::launch(data, data + "/stand-in.log", "sleep\n60", "sd-server", key);
+    std::test::assert(pid > 0 && node::alive(pid), "a server running");
+    node::stop_run(
+        data,
+        node::Run { seat: "s1", pid: pid, log: data + "/stand-in.log", server: "sd-server" },
+    );
+    std::test::assert(!node::alive(pid), "its server is stopped");
+    std::test::assert(!std::io::fs::file_exists(path), "and its key file is gone");
+    std::test::assert(std::io::fs::file_exists(stale), "another seat's is left");
+
+    // ---- gone when a node starts after one that left it --------------------------
+    node::stop_left("key-file-test", data);
+    std::test::assert(
+        !std::io::fs::file_exists(stale),
+        "a key file a stopped node left is removed",
+    );
+
+    // the key itself is on no command line and in no log
+    let everyone = node::run_out("ps\n-A\n-ww\n-o\ncommand=");
+    std::test::assert(!std::str::contains(everyone, key), "no command line holds the key");
+    std::test::assert(
+        !std::str::contains(std::io::fs::read_file(data + "/stand-in.log") or "", key),
+        "nor the server's log",
+    );
+    node::run_out("rm\n-rf\n" + data);
+}

@@ -1,15 +1,22 @@
 // A seat is up only once its server's first answers are right (smoke.hl):
-// its tokenizer gives a fixed text back as it was, and a tiny completion is
-// plain text. Stub servers here answer as llama-server, vLLM (and
-// TensorFold, which answers as vLLM does) and the decision server do, each
-// with a key, some right and some wrong: a broken detokenize, a completion
-// in raw byte-level pieces, a decision with no answer. Then a runner looks
-// at two seats starting, one served right and one with a broken
-// detokenize: the first goes up, the second down with why, its server
-// stopped.
+// a text seat's tokenizer gives a fixed text back as it was and a tiny
+// completion is plain text; an image seat's first image is a PNG; a
+// transcription seat's first transcription answers. Stub servers here
+// answer as llama-server, vLLM (and TensorFold, which answers as vLLM
+// does), the decision server, sd-server and vLLM serving a transcription
+// model do, each with a key, some right and some wrong: a broken
+// detokenize, a completion in raw byte-level pieces, a decision with no
+// answer, an image that is no PNG, a server that fails its job. Then a
+// runner looks at two seats starting, one served right and one with a
+// broken detokenize: the first goes up, the second down with why, its
+// server stopped.
 import ".." as node;
 
 const TEXT: String = "Hello world,\nsecond line: café";
+
+/// A PNG of one pixel, and the start of a JPEG, each as base64.
+const PNG: String = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const JPEG: String = "/9j/4AAQSkZJRgABAQ==";
 
 fn answer(s: std::io::tcp::Stream, status: String, body: String) {
     s.send(
@@ -18,40 +25,97 @@ fn answer(s: std::io::tcp::Stream, status: String, body: String) {
     ) or discard;
 }
 
-/// The request's head and body, whole.
-fn read_request(s: std::io::tcp::Stream) -> String {
-    let mut req = s.recv(65536) or "";
-    let he = std::str::index_of(req, "\r\n\r\n");
+/// Where `needle` first is in `b` from `from`, -1 for nowhere.
+fn find_in(b: Bytes, needle: String, from: Int) -> Int {
+    let nv = std::str::bytes_view(needle);
+    let mut i = from;
+    while i + nv.n <= len(b) {
+        let mut k = 0;
+        while k < nv.n && (std::bytes::at(b, i + k) or - 1) == std::str::byte_at(nv, k) {
+            k = k + 1;
+        }
+        if k == nv.n { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// The request's head and body, whole, as bytes: a transcription's body
+/// is audio, which holds zero bytes a String would end at.
+fn read_request(s: std::io::tcp::Stream) -> Bytes {
+    let mut req = s.recv_bytes(65536) or b"";
+    let he = find_in(req, "\r\n\r\n", 0);
     if he < 0 { return req; }
-    let lowered = std::str::lower(req[0..he]);
+    let lowered = std::str::lower(std::str::from_bytes(std::bytes::slice(req, 0, he)));
     let at = std::str::index_of(lowered, "content-length:");
     if at < 0 { return req; }
     let rest = lowered[(at + 15)..len(lowered)];
     let end = std::str::index_of(rest, "\r\n");
     let want = std::str::parse_int(std::str::trim(if end < 0 { rest } else { rest[0..end] })) or 0;
     while len(req) < he + 4 + want {
-        let more = s.recv(65536) or "";
+        let more = s.recv_bytes(65536) or b"";
         if len(more) == 0 { break; }
-        req = req + more;
+        req = std::bytes::concat(req, more);
     }
     return req;
+}
+
+/// Why a transcription's form (`body`, its boundary from the request's
+/// `content_type`) is not the one the node sends, "" when it is: its parts
+/// apart by the boundary it names, closed by it; `model` and
+/// `response_format` (verbose_json) as text; `file` a WAV named silence.wav.
+fn form_problem(content_type: String, body: Bytes) -> String {
+    let marker = "multipart/form-data; boundary=";
+    if !std::str::starts_with(content_type, marker) { return "not a form: " + content_type; }
+    let boundary = content_type[len(marker)..len(content_type)];
+    if len(boundary) == 0 || std::str::contains(boundary, " ") { return "no boundary"; }
+    let close = "\r\n--" + boundary + "--\r\n";
+    if find_in(body, "--" + boundary + "\r\n", 0) != 0 {
+        return "it does not open with its boundary";
+    }
+    if find_in(body, close, 0) != len(body) - len(close) { return "it does not close with it"; }
+    if find_in(body, "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n--", 0) < 0 {
+        return "no model part";
+    }
+    if find_in(
+        body,
+        "\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n--",
+        0,
+    )
+        < 0
+    {
+        return "no response_format part saying verbose_json";
+    }
+    if find_in(
+        body,
+        "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"silence.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF",
+        0,
+    ) < 0 {
+        return "no file part holding a WAV";
+    }
+    return "";
 }
 
 /// A server as the key a request presents says, `<key>.<mode>`: `llama`
 /// (llama-server's tokenizer fields, a SentencePiece start), `vllm`,
 /// `broken` (its detokenize loses spaces and newlines), `garbled` (its
 /// completion in raw byte-level pieces), `notok` (no tokenizer routes),
-/// `decision`, `undecided` (an answer without one). Its health is open;
-/// every other route needs a key of `key`'s.
+/// `decision`, `undecided` (an answer without one), `sd` (sd-server, an
+/// image as a PNG), `blank` (an image that is no PNG), `whisper` (vLLM
+/// serving a transcription model, which checks the form it is sent),
+/// `deaf` (a server that fails its job). Its health is open; every other
+/// route needs a key of `key`'s.
 fn engine_conn(s: std::io::tcp::Stream, key: String) {
-    let req = read_request(s);
+    let raw = read_request(s);
+    let he = find_in(raw, "\r\n\r\n", 0);
+    let req = std::str::from_bytes(if he < 0 { raw } else { std::bytes::slice(raw, 0, he) });
     if std::str::starts_with(req, "GET /health") {
         answer(s, "200 OK", "{\"status\":\"ok\"}");
         return;
     }
-    let he = std::str::index_of(req, "\r\n\r\n");
-    let head = std::str::lower(if he < 0 { req } else { req[0..he] }) + "\r\n";
-    let body = if he < 0 { "" } else { req[(he + 4)..len(req)] };
+    let head = std::str::lower(req) + "\r\n";
+    let body_bytes = if he < 0 { b"" } else { std::bytes::slice(raw, he + 4, len(raw)) };
+    let body = std::str::from_bytes(body_bytes);
     let at = std::str::index_of(head, "\r\nauthorization: bearer " + key + ".");
     if at < 0 {
         answer(s, "401 Unauthorized", "{\"error\":{\"message\":\"Invalid API Key\"}}");
@@ -60,6 +124,43 @@ fn engine_conn(s: std::io::tcp::Stream, key: String) {
     let rest = head[(at + 24 + len(key) + 1)..len(head)];
     let mode = rest[0..std::str::index_of(rest, "\r\n")];
     let llama = mode == "llama";
+    if std::str::starts_with(req, "GET /v1/models ") {
+        answer(s, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"m\"}]}");
+        return;
+    }
+    if std::str::starts_with(req, "POST /v1/images/generations ") {
+        if mode == "deaf" {
+            answer(s, "500 Internal Server Error", "{\"error\":\"the job failed\"}");
+            return;
+        }
+        if std::json::find_int_field(body, "n") != 1
+            || std::json::find_string_field(body, "size") != "256x256"
+            || std::json::find_string_field(body, "output_format") != "png"
+            || len(std::json::find_string_field(body, "prompt")) == 0
+        {
+            answer(s, "400 Bad Request", "{\"error\":\"unexpected\"}");
+            return;
+        }
+        let image = if mode == "blank" { JPEG } else { PNG };
+        answer(s, "200 OK", "{\"created\":1,\"data\":[{\"b64_json\":\"" + image + "\"}]}");
+        return;
+    }
+    if std::str::starts_with(req, "POST /v1/audio/transcriptions ") {
+        if mode == "deaf" {
+            answer(s, "500 Internal Server Error", "{\"error\":\"the audio could not be read\"}");
+            return;
+        }
+        let ct = std::str::index_of(req, "\r\nContent-Type: ");
+        let after = if ct < 0 { "" } else { req[(ct + 16)..len(req)] };
+        let end = std::str::index_of(after, "\r\n");
+        let wrong = form_problem(if end < 0 { after } else { after[0..end] }, body_bytes);
+        if len(wrong) > 0 {
+            answer(s, "400 Bad Request", "{\"error\":" + node::q(wrong) + "}");
+            return;
+        }
+        answer(s, "200 OK", "{\"text\":\"\"}");
+        return;
+    }
     if std::str::starts_with(req, "POST /tokenize ") && mode != "notok" {
         let field = if llama { "content" } else { "prompt" };
         let special = if llama { "add_special" } else { "add_special_tokens" };
@@ -174,61 +275,131 @@ main locus App {
 
         // ---- each server's first answers --------------------------------------------
         std::test::assert_eq_str(
-            node::smoke_problem("llama-server", port, key + ".llama", "m"),
+            node::smoke_problem("llama-server", port, key + ".llama", "m", "generative"),
             "",
             "llama-server's: its tokenizer gives the text back (a SentencePiece start's one space is no change) and it completes in plain text",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("vllm", port, key + ".vllm", "m"),
+            node::smoke_problem("vllm", port, key + ".vllm", "m", "generative"),
             "",
             "vLLM's",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("tensorfold", port, key + ".vllm", "m"),
+            node::smoke_problem("tensorfold", port, key + ".vllm", "m", "generative"),
             "",
             "TensorFold's, which answers as vLLM does",
         );
-        let broken = node::smoke_problem("vllm", port, key + ".broken", "m");
+        let broken = node::smoke_problem("vllm", port, key + ".broken", "m", "generative");
         std::test::assert(
             std::str::starts_with(broken, "its tokenizer does not round-trip: ")
                 && std::str::contains(broken, "Helloworld,secondline:café"),
             "a detokenize that loses spaces and newlines is a tokenizer that does not round-trip: "
                 + broken,
         );
-        let garbled = node::smoke_problem("vllm", port, key + ".garbled", "m");
+        let garbled = node::smoke_problem("vllm", port, key + ".garbled", "m", "generative");
         std::test::assert(
             std::str::starts_with(garbled, "its first generation is garbled: ")
                 && std::str::contains(garbled, "ĠParis"),
             "a completion in raw byte-level pieces is garbled: " + garbled,
         );
         std::test::assert_eq_str(
-            node::smoke_problem("vllm", port, key + ".notok", "m"),
+            node::smoke_problem("vllm", port, key + ".notok", "m", "generative"),
             "",
             "a server with no tokenizer routes is checked by its completion alone",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("decision", port, key + ".decision", "jev"),
+            node::smoke_problem("decision", port, key + ".decision", "jev", "decision"),
             "",
             "a decision server answers its question",
         );
-        let undecided = node::smoke_problem("decision", port, key + ".undecided", "jev");
+        let undecided = node::smoke_problem(
+            "decision",
+            port,
+            key + ".undecided",
+            "jev",
+            "decision",
+        );
         std::test::assert(
             std::str::starts_with(undecided, "its first decision is wrong: "),
             "one that does not answer it is wrong: " + undecided,
         );
-        let unkeyed = node::smoke_problem("vllm", port, "another.vllm", "m");
+        let unkeyed = node::smoke_problem("vllm", port, "another.vllm", "m", "generative");
         std::test::assert(
             std::str::contains(unkeyed, "answered 401"),
             "every call presents the seat's key: " + unkeyed,
         );
         std::test::assert(!std::str::contains(unkeyed, key), "and says no key");
-        let gone = node::smoke_problem("vllm", listen_from(port + 1), key + ".vllm", "m");
+        let gone = node::smoke_problem(
+            "vllm",
+            listen_from(port + 1),
+            key + ".vllm",
+            "m",
+            "generative",
+        );
         std::test::assert(len(gone) > 0, "a server that does not answer fails: " + gone);
         std::test::assert(
             node::garbled("aĊb") && node::garbled("a�b"),
             "a newline's raw piece, a replacement character",
         );
         std::test::assert(!node::garbled("Paris — café, 東京"), "text outside ASCII is not garbled");
+
+        // ---- an image seat's, and a transcription seat's ------------------------------
+        std::test::assert_eq_str(
+            node::smoke_problem("sd-server", port, key + ".sd", "m", "image"),
+            "",
+            "an image seat's first image comes back as a PNG",
+        );
+        std::test::assert_eq_str(
+            node::smoke_problem("sd-server", port, key + ".blank", "m", "image"),
+            "its first image is not a PNG",
+            "one whose image is no PNG is wrong",
+        );
+        let unmade = node::smoke_problem("sd-server", port, key + ".deaf", "m", "image");
+        std::test::assert(
+            std::str::starts_with(unmade, "it made no image: ")
+                && std::str::contains(unmade, "answered 500"),
+            "a job that fails made no image, with what the server said: " + unmade,
+        );
+        let unkeyed_image = node::smoke_problem("sd-server", port, "another.sd", "m", "image");
+        std::test::assert(
+            std::str::contains(unkeyed_image, "answered 401"),
+            "an image is asked for with the seat's key: " + unkeyed_image,
+        );
+        std::test::assert(
+            node::is_png(std::text::base64::decode(PNG))
+                && !node::is_png(std::text::base64::decode(JPEG))
+                && !node::is_png(b""),
+            "a PNG is known by its first eight bytes",
+        );
+        std::test::assert_eq_str(
+            node::smoke_problem("vllm", port, key + ".whisper", "m", "transcription"),
+            "",
+            "a transcription seat's silence is transcribed, the form as the server expects it",
+        );
+        let deaf = node::smoke_problem("vllm", port, key + ".deaf", "m", "transcription");
+        std::test::assert(
+            std::str::starts_with(deaf, "it transcribed nothing: ")
+                && std::str::contains(deaf, "answered 500"),
+            "one that fails transcribed nothing: " + deaf,
+        );
+        let wav = node::silence_wav();
+        std::test::assert_eq_int(
+            len(wav),
+            8044,
+            "a quarter second of 16 kHz mono PCM16, with its 44-byte header",
+        );
+        std::test::assert(
+            find_in(wav, "RIFF", 0) == 0
+                && find_in(wav, "WAVEfmt ", 8) == 8
+                && find_in(wav, "data", 36) == 36,
+            "a RIFF/WAVE header",
+        );
+        std::test::assert(
+            (std::bytes::at(wav, 22) or 0) == 1 && (std::bytes::at(wav, 24) or 0) == 128
+                && (std::bytes::at(wav, 25) or 0) == 62 && (std::bytes::at(wav, 34) or 0) == 16
+                && (std::bytes::at(wav, 100) or 1) == 0,
+            "one channel, 16000 Hz, sixteen bits, silence",
+        );
 
         // ---- a runner's seats ---------------------------------------------------------
         // its looks run twice a second; a few of them

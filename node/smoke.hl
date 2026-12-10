@@ -13,7 +13,8 @@
 //   template, so no thinking), greedy and a few tokens long, must come back
 //   as text with no raw byte-level piece and no replacement character.
 //
-// Per server:
+// Per server, for a seat that serves text (its config's contract, lib/work
+// `seat_contract`, `generative`):
 // - llama-server: `/tokenize` and `/detokenize` (`content`), then
 //   `/v1/completions`;
 // - vLLM: `/tokenize` and `/detokenize` (`prompt`), then `/v1/completions`;
@@ -23,6 +24,18 @@
 // - the decision server (voice-decide, and the MLX build's launcher)
 //   generates no text and offers no tokenizer: it answers one yes-or-no
 //   question, which must come back answered.
+//
+// Per contract, for a seat that answers no text, whose server has no
+// tokenizer to round-trip and completes nothing:
+// - `image` (sd-server): one small image of a fixed prompt
+//   (`/v1/images/generations`), which must come back as a PNG. sd-server
+//   answers its health as soon as it listens and loads its weights on its
+//   first job, so this image is what says the seat serves, and may take
+//   minutes (`SMOKE_IMAGE_MS`);
+// - `transcription` (vLLM): a quarter second of silence, a WAV made here
+//   (`silence_wav`), posted as a transcription (`/v1/audio/transcriptions`,
+//   multipart), which must come back as JSON with a `text`, whatever it
+//   says: a model that hears silence may write nothing, or a word.
 //
 // A seat that fails is taken down, its server stopped, with why: never up.
 // Every call is bounded, the whole of it (`std::http::Client`, no retry).
@@ -42,12 +55,33 @@ const SMOKE_TOKENS: Int = 4;
 const SMOKE_TOKENIZE_MS: Int = 5000;
 const SMOKE_GENERATE_MS: Int = 30000;
 
+/// How long an image seat's first image may take: sd-server loads its
+/// weights (some 21 GB of them) on its first job, before it draws.
+const SMOKE_IMAGE_MS: Int = 300000;
+
+/// How long a transcription seat's first transcription may take: the model
+/// is loaded, and the audio is a quarter second.
+const SMOKE_TRANSCRIBE_MS: Int = 60000;
+
+/// The image a seat draws: small, of a prompt any model draws.
+const SMOKE_IMAGE_PROMPT: String = "a red square";
+const SMOKE_IMAGE_SIZE: String = "256x256";
+
 /// Why a seat's server, which answers its health check, is not to be up:
 /// "" when its first answers are right. `port` is its port on loopback,
-/// `key` the key it answers to and `model` the name it serves as.
+/// `key` the key it answers to, `model` the name it serves as and
+/// `contract` what its requests are (lib/work `seat_contract`).
 @unbounded
-fn smoke_problem(server: String, port: Int, key: String, model: String) -> String {
+fn smoke_problem(
+    server: String,
+    port: Int,
+    key: String,
+    model: String,
+    contract: String
+) -> String {
     let base = "http://127.0.0.1:" + to_string(port);
+    if contract == "image" { return image_problem(base, key); }
+    if contract == "transcription" { return transcription_problem(base, key, model); }
     if server == "decision" {
         let wrong = decision_problem(base, key);
         return if len(wrong) > 0 { "its first decision is wrong: " + wrong } else { "" };
@@ -155,6 +189,111 @@ fn decision_problem(base: String, key: String) -> String {
     return "";
 }
 
+/// Why an image seat's server made no image, "" when it made one: one
+/// image of `SMOKE_IMAGE_PROMPT` at `SMOKE_IMAGE_SIZE`, as PNG, must come
+/// back (200, `data[0].b64_json`) and decode to a PNG (`is_png`).
+@unbounded
+fn image_problem(base: String, key: String) -> String {
+    let r = smoke_post(
+        base + "/v1/images/generations",
+        key,
+        "{\"prompt\":" + q(SMOKE_IMAGE_PROMPT) + ",\"n\":1,\"size\":" + q(SMOKE_IMAGE_SIZE)
+            + ",\"output_format\":\"png\"}",
+        SMOKE_IMAGE_MS,
+    );
+    if r.status != 200 {
+        return "it made no image: /v1/images/generations " + answered(r, SMOKE_IMAGE_MS);
+    }
+    let first = std::json::array_first(
+        std::json::find_field_raw(std::str::from_bytes(r.body), "data"),
+    );
+    if first.done { return "it made no image: /v1/images/generations answered no data"; }
+    let image = std::json::string_field(first.element, "b64_json");
+    if image.kind != "string" || len(image.text) == 0 {
+        return "it made no image: /v1/images/generations answered no b64_json";
+    }
+    if !is_png(std::text::base64::decode(image.text)) { return "its first image is not a PNG"; }
+    return "";
+}
+
+/// True when `b` begins as every PNG does: its eight-byte signature,
+/// `89 50 4E 47 0D 0A 1A 0A`.
+fn is_png(b: Bytes) -> Bool {
+    if len(b) < 8 { return false; }
+    let mut i = 0;
+    for want in [137, 80, 78, 71, 13, 10, 26, 10] {
+        if (std::bytes::at(b, i) or - 1) != want { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Why a transcription seat's server transcribed nothing, "" when it
+/// answered: `silence_wav`, posted as `model`'s transcription
+/// (`/v1/audio/transcriptions`, multipart, the form the request path sends,
+/// compat.hl `transcription_form`: `model`, `response_format`
+/// `verbose_json`, `file` as `silence.wav`), must come back (200) as a JSON
+/// object with a `text`, of any content.
+@unbounded
+fn transcription_problem(base: String, key: String, model: String) -> String {
+    let r = smoke_post_raw(
+        base + "/v1/audio/transcriptions",
+        key,
+        "multipart/form-data; boundary=" + SMOKE_BOUNDARY,
+        transcription_form(silence(), model, SMOKE_BOUNDARY),
+        SMOKE_TRANSCRIBE_MS,
+    );
+    if r.status != 200 {
+        return "it transcribed nothing: /v1/audio/transcriptions "
+            + answered(r, SMOKE_TRANSCRIBE_MS);
+    }
+    let body = std::str::from_bytes(r.body);
+    if std::json::string_field(body, "text").kind != "string" {
+        return "it transcribed nothing: /v1/audio/transcriptions answered no text: "
+            + clip_utf8(body, 200);
+    }
+    return "";
+}
+
+/// The boundary between the parts of a transcription's form: a string no
+/// part holds (the audio is zeros, the rest fixed text).
+const SMOKE_BOUNDARY: String = "voice-smoke-7f3a9c1e";
+
+/// A quarter second of silence as a WAV: a 44-byte RIFF/WAVE header for
+/// 16 kHz mono PCM16 and `SILENCE_BYTES` of zero samples.
+const SILENCE_RATE: Int = 16000;
+const SILENCE_BYTES: Int = 8000;
+
+/// `silence_wav` as a transcription's audio, a WAV named `silence.wav`.
+fn silence() -> TranscriptionAsk {
+    return TranscriptionAsk { audio: silence_wav(), name: "silence.wav", media: "audio/wav" };
+}
+
+fn silence_wav() -> Bytes {
+    let b = std::bytes::BytesBuilder { initial_cap: 44 + SILENCE_BYTES };
+    b.append_str("RIFF");
+    b.append_u32_le(36 + SILENCE_BYTES);
+    b.append_str("WAVE");
+    b.append_str("fmt ");
+    b.append_u32_le(16);
+    // PCM, one channel, its rate, its byte rate (two bytes a sample), a
+    // sample's two bytes, sixteen bits
+    b.append_u16_le(1);
+    b.append_u16_le(1);
+    b.append_u32_le(SILENCE_RATE);
+    b.append_u32_le(SILENCE_RATE * 2);
+    b.append_u16_le(2);
+    b.append_u16_le(16);
+    b.append_str("data");
+    b.append_u32_le(SILENCE_BYTES);
+    let mut i = 0;
+    while i < SILENCE_BYTES {
+        b.append_u8(0);
+        i = i + 1;
+    }
+    return b.snapshot() or b"";
+}
+
 /// What a call answered that is not its answer: its status and the start
 /// of its body, or that it did not answer in `ms`.
 fn answered(r: std::http::ClientResponse, ms: Int) -> String {
@@ -163,10 +302,25 @@ fn answered(r: std::http::ClientResponse, ms: Int) -> String {
         + clip_utf8(std::str::from_bytes(r.body), 200);
 }
 
-/// A POST of `body` to `url` on a seat's server, presenting its `key`,
+/// A POST of JSON `body` to `url` on a seat's server, presenting its `key`,
 /// bounded at `ms` the whole of it and never tried twice; status 0 when it
 /// did not answer in that time.
 fn smoke_post(url: String, key: String, body: String, ms: Int) -> std::http::ClientResponse {
+    return smoke_post_raw(url, key, "application/json", std::bytes::from_string(body), ms);
+}
+
+/// A POST of `body`, of `content_type`, to `url` on a seat's server,
+/// presenting its `key`, bounded at `ms` the whole of it and never tried
+/// twice; status 0 when it did not answer in that time. A 5xx is the
+/// server's answer, handed back as it came: the client gives up on one as
+/// an attempt it would try again, and hands it over as its error.
+fn smoke_post_raw(
+    url: String,
+    key: String,
+    content_type: String,
+    body: Bytes,
+    ms: Int
+) -> std::http::ClientResponse {
     let parsed = std::http::parse_url(url) or {
         return std::http::ClientResponse { status: 0, body: b"" };
     };
@@ -176,11 +330,13 @@ fn smoke_post(url: String, key: String, body: String, ms: Int) -> std::http::Cli
         std::http::ClientRequest {
             method: "POST",
             url: parsed,
-            headers: "Content-Type: application/json"
+            headers: "Content-Type: " + content_type
                 + (if len(auth) > 0 { "\r\n" + auth } else { "" }),
-            body: std::bytes::from_string(body),
+            body: body,
         },
-    ) or std::http::ClientResponse { status: 0, body: b"" };
+    ) or {
+        return std::http::ClientResponse { status: err.status, body: err.body };
+    };
 }
 
 /// `s` cut to at most `n` bytes, at a character's start.

@@ -477,23 +477,24 @@ text request to an image model is. Voice stores nothing, so it
 returns no URL: `response_format` is `b64_json`, and `url` is
 refused `400 unsupported`. The answer comes whole once every image
 is drawn (`stream` is refused `400 unsupported`); each image is the
-seat's own engine call, and the seat is waited for up to the
-request's `voice.deadline`, at most ten minutes, to each image: a
-deadline that passes while the seat works is `504
-deadline_exceeded`, whatever the seat sends meanwhile. An image
-model is priced per image (`ModelPrice.per_image_micros`):
-`voice.price_micros` is the images received at that price, never
-more than `data` holds, and the usage record counts them
-(`images`) on the endpoint `images.generations`; a seat that
-claims more images than reached voice leaves the request
-`incomplete`. One api instance serves at most 8 image requests at
-once; a ninth is refused `503 no_capacity` with `Retry-After: 1`.
+seat's own engine call, and the seat has ten minutes to each. The
+request's `voice.deadline`, when set, bounds the whole: a deadline
+that passes while the seat works is `504 deadline_exceeded`,
+whatever the seat sends meanwhile, and an image that lands after
+it is not taken. An image model is priced per image
+(`ModelPrice.per_image_micros`): `voice.price_micros` is the
+images received at that price, never more than `data` holds, and
+the usage record counts them (`images`) on the endpoint
+`images.generations`; a seat that claims more images than reached
+voice leaves the request `incomplete`. One api instance serves at
+most 8 image requests at once; a ninth is refused `503 no_capacity`
+with `Retry-After: 1`. This path takes no `Idempotency-Key`: voice
+stores no result to replay, so a retry draws and bills again.
 
 Parameters:
 
 | Name | In | Type | Required | Description |
 |---|---|---|---|---|
-| `Idempotency-Key` | header | string |  | When a client retries with the same key within the retention window, voice returns the original result instead of serving and billing again. |
 | `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
 
 Request body
@@ -517,7 +518,7 @@ Responses:
 
 | Status | Description | Body |
 |---|---|---|
-| 200 | The images, base64, in the order of their index. | `application/json` [ImageGenerationResponse](#schema-imagegenerationresponse) |
+| 200 | The images received, base64, each once in ascending order of index; an image the seat never sent is not there. | `application/json` [ImageGenerationResponse](#schema-imagegenerationresponse) |
 | 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |

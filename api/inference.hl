@@ -237,6 +237,9 @@ locus Inference {
         // the image and transcription requests this instance is serving
         // now, at most `MEDIA_IN_FLIGHT` (`image`)
         media_in_flight: Int = 0;
+        // how long a media seat may take to each message (`MEDIA_FIRST`):
+        // to its first output, and an image seat to each image after
+        media_first: Duration = MEDIA_FIRST;
     }
     bus { publish UsageToTell; }
 
@@ -317,27 +320,25 @@ locus Inference {
         return s;
     }
 
-    /// How long a seat granted a media request may take to its first
-    /// output, and an image seat between images: the engine answers only
-    /// when the image or the transcript is done and sends no `alive`
-    /// meanwhile, so the wait is the request's own deadline where it
-    /// names one (`by_deadline`), else `MEDIA_FIRST`, never more than that
-    /// and at least a second. `cutoff` is the instant the wait ends,
-    /// whatever the seat sends meanwhile (link.hl `read_over`).
+    /// The instant a media request's seat is no longer waited for, whatever
+    /// it sends meanwhile (link.hl `read_over`'s cutoff): the request's
+    /// `voice.deadline`, exactly as much of it as is left (nothing rounded:
+    /// a deadline already passed is a cutoff already passed), and none when
+    /// the caller set none. The per-message waits are apart from it
+    /// (`media_first`): an engine answers only when an image or the
+    /// transcript is done and sends no `alive` meanwhile, so each image may
+    /// take that long, however many there are, unless a deadline says
+    /// otherwise.
     fn media_wait(r: InferenceRequest) -> MediaWait {
-        let mut out = MediaWait { wait_ns: MEDIA_FIRST / 1ns };
+        let mut out = MediaWait { };
         if len(r.deadline) > 0 {
             let at = rfc3339(r.deadline) or std::time::from_nanos(0);
             if std::time::nanos(at) > 0 {
                 let left = std::time::nanos(at) - std::time::nanos(std::time::current());
-                if left < out.wait_ns {
-                    out.wait_ns = left;
-                    out.by_deadline = true;
-                }
+                out.by_deadline = true;
+                out.cutoff = std::time::monotonic_ns() + left;
             }
         }
-        if out.wait_ns < 1s / 1ns { out.wait_ns = 1s / 1ns; }
-        out.cutoff = std::time::monotonic_ns() + out.wait_ns;
         return out;
     }
 
@@ -646,13 +647,15 @@ locus Inference {
             w.queue_ms = (g.at_ns - w.since_ns) / 1000000;
             self.flying(request_id, k, r, c);
             // a media seat answers only when an image or the transcript is
-            // done, and an image seat is as quiet again between images; its
-            // wait ends at the cutoff whatever it sends meanwhile
+            // done, and an image seat is as quiet again between images: it
+            // has `media_first` to each, renewed as any seat's wait is, and
+            // the caller's deadline, when there is one, ends the wait
+            // whatever it sends meanwhile
             let image = r.seat_endpoint == "image";
             let media = image || r.seat_endpoint == "transcription";
             let mw = if media { self.media_wait(r) } else { MediaWait { } };
-            let first = if media { mw.wait_ns * 1ns } else { self.first };
-            let idle = if image { first } else { self.idle };
+            let first = if media { self.media_first } else { self.first };
+            let idle = if image { self.media_first } else { self.idle };
             let o = read_over(
                 offer,
                 ServeOutcome {
@@ -2287,11 +2290,12 @@ fn allowed(s: st::SeatRow, p: st::ProjectRow, k: st::KeyRow, r: InferenceRequest
 const SLOT_WAIT: Duration = 60s;
 
 /// How long a seat granted an image or transcription request may take to
-/// its first output, and an image seat between images, unless the request's
-/// deadline is nearer (`Inference.media_wait`): the engine answers only
-/// when the image or the transcript is done, and sends no `alive`
-/// meanwhile, so the text seats' first-output span (`--seat-first-s`) would
-/// fail a slow drawing.
+/// its first output, and an image seat to each image after, renewed on
+/// each message as any seat's wait is (`Inference.media_first`): the engine
+/// answers only when the image or the transcript is done, and sends no
+/// `alive` meanwhile, so the text seats' first-output span
+/// (`--seat-first-s`) would fail a slow drawing. The caller's
+/// `voice.deadline` alone bounds the whole (`Inference.media_wait`).
 const MEDIA_FIRST: Duration = 600s;
 
 /// The most image and transcription requests one api instance serves at
@@ -2299,11 +2303,10 @@ const MEDIA_FIRST: Duration = 600s;
 /// answered.
 const MEDIA_IN_FLIGHT: Int = 8;
 
-/// A media seat's wait (`Inference.media_wait`): how long, whether the
-/// request's deadline set it, and the instant it ends (monotonic ns; 0 for
-/// no cutoff, a text seat's).
+/// A media request's cutoff (`Inference.media_wait`): whether the caller
+/// set a deadline, and the instant it is (monotonic ns; 0 for none, as a
+/// text seat's or a request with no deadline).
 type MediaWait {
-    wait_ns: Int = 0;
     by_deadline: Bool = false;
     cutoff: Int = 0;
 }

@@ -115,9 +115,11 @@ type LinkMsg { kind: String = "none"; json: String = ""; }
 /// next until its first output, and `idle` once output has come; `alive`
 /// is a message, so a seat at work on what it sends at the end is waited
 /// for while it says so. `cutoff`, when not 0, is an instant (monotonic
-/// ns) no wait runs past, however many messages renew it: a media
-/// request's deadline (inference.hl `media_wait`), which a seat that keeps
-/// saying it is alive must not stretch.
+/// ns) no wait runs past, however many messages renew it, and past which
+/// nothing is taken, not even a result already read: the caller's
+/// `voice.deadline` (inference.hl `media_wait`), which a seat that keeps
+/// saying it is alive must not stretch, and which a result that lands
+/// after it does not beat. Each read is bound to what is left.
 fn read_over(
     offer: Offer,
     accepted: ServeOutcome,
@@ -129,7 +131,10 @@ fn read_over(
     let mut deadline = cut_at(std::time::monotonic_ns() + first / 1ns, cutoff);
     let mut done = false;
     while !done && std::time::monotonic_ns() < deadline {
-        let m = offer.next(1s);
+        let left = deadline - std::time::monotonic_ns();
+        let m = offer.next(if left < 1s / 1ns { left * 1ns } else { 1s });
+        // the deadline passed while the read ran: whatever came is not taken
+        if cutoff > 0 && std::time::monotonic_ns() >= cutoff { break; }
         if m.kind == "event" {
             out = take_event(out, m.json);
         } else if m.kind == "result" {

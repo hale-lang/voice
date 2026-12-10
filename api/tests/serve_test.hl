@@ -44,9 +44,13 @@ locus Nodes {
         busy_for: Int = 0;
         busy_looks: Int = 0;
         // an image seat sends this many of the images asked (-1: all),
-        // its result claiming them all; a node named `drawing` says it is
-        // at work on an image every wait, and never sends one
+        // never the index `image_skip` (-1: none skipped), each image
+        // `image_late_ms` after it is asked for (0: at once), its result
+        // claiming them all; a node named `drawing` says it is at work on
+        // an image every wait, and never sends one
         image_sent: Int = -1;
+        image_skip: Int = -1;
+        image_late_ms: Int = 0;
         drawing: String = "";
         // when set, every seat answers as an openai-compatible one whose
         // upstream streamed this SSE (a tool call in fragments)
@@ -137,9 +141,12 @@ locus Nodes {
             let sent = if self.image_sent >= 0 { self.image_sent } else { n };
             let mut i = sent - 1;
             while i >= 0 {
-                script = script + "{\"type\":\"image.answer\",\"index\":" + to_string(i)
-                    + ",\"created\":" + to_string(1760000000 + i)
-                    + ",\"format\":\"png\",\"b64_json\":\"" + IMAGE_B64 + to_string(i) + "\"}\n";
+                if i != self.image_skip {
+                    script = script + "{\"type\":\"image.answer\",\"index\":" + to_string(i)
+                        + ",\"created\":" + to_string(1760000000 + i)
+                        + ",\"format\":\"png\",\"b64_json\":\"" + IMAGE_B64 + to_string(i)
+                        + "\"}\n";
+                }
                 i = i - 1;
             }
             result = "{\"type\":\"result\",\"request_id\":\"" + id
@@ -150,6 +157,7 @@ locus Nodes {
                 script: script,
                 result: result,
                 hold: hold,
+                late_ms: self.image_late_ms,
                 ended: false,
             };
         }
@@ -237,6 +245,10 @@ locus Scripted {
         said: Bool = false;
         // a seat at work on what never comes: `alive` every wait, no end
         alive_forever: Bool = false;
+        // an image seat whose engine takes this long to each image: the
+        // event comes after it, whatever the wait asked (as a result read
+        // off the wire after the caller's deadline does)
+        late_ms: Int = 0;
     }
     /// The script's next event, then its result.
     @unbounded
@@ -244,6 +256,9 @@ locus Scripted {
         if self.alive_forever {
             std::time::sleep(wait);
             return api::LinkMsg { kind: "alive" };
+        }
+        if self.late_ms > 0 && self.at < len(self.script) {
+            std::time::sleep(self.late_ms * 1ms);
         }
         while self.at < len(self.script) {
             let rest = self.script[self.at..len(self.script)];
@@ -1655,6 +1670,82 @@ fn images(e: api::DataPlane, key: String, nodes: Nodes) {
         short_row.status == "incomplete" && short_row.images == 1
             && short_row.price_micros == 40000,
         "recorded incomplete, one image, its price: " + short_row.status,
+    );
+
+    // a seat that never sends one of the indices asked: the images that
+    // came, each once, in order of index, priced as two, incomplete
+    nodes.image_skip = 0;
+    let sparse = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 3}",
+    );
+    nodes.image_skip = -1;
+    expect(sparse, 200, "indices 1 and 2 of three, 0 never sent");
+    let sparse_data = std::json::find_field_raw(sparse.body, "data");
+    let sparse_first = std::json::array_first(sparse_data);
+    let sparse_second = std::json::array_next(sparse_first);
+    std::test::assert(
+        std::json::find_string_field(sparse_first.element, "b64_json") == IMAGE_B64 + "1"
+            && std::json::find_string_field(sparse_second.element, "b64_json") == IMAGE_B64 + "2"
+            && std::json::array_next(sparse_second).done,
+        "two distinct images, in order of index, no image twice: " + sparse_data,
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(sparse.body, "voice"), "price_micros"),
+        80000,
+        "priced as two",
+    );
+
+    // no deadline: each image has the media span to itself, however many
+    // there are and however long the whole takes
+    e.inference.media_first = 2s;
+    nodes.image_late_ms = 1500;
+    let t_slow = std::time::monotonic_ns();
+    let slow = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 2}",
+    );
+    let slow_ms = (std::time::monotonic_ns() - t_slow) / 1000000;
+    expect(slow, 200, "two images each within the span, the whole past it");
+    std::test::assert(
+        slow_ms >= 3000
+            && std::json::array_next(
+                std::json::array_first(std::json::find_field_raw(slow.body, "data")),
+            ).element
+            != "",
+        "both images, after " + to_string(slow_ms) + " ms",
+    );
+    std::test::assert(
+        !(e.inference.media_wait(api::InferenceRequest { })).by_deadline
+            && (e.inference.media_wait(api::InferenceRequest { })).cutoff == 0,
+        "a request with no deadline has no cutoff",
+    );
+    e.inference.media_first = api::MEDIA_FIRST;
+
+    // a result that lands after the deadline, inside the read that was
+    // waiting for it: not taken, the deadline failure
+    let soon_s = std::time::nanos(std::time::current()) / 1000000000 + 2;
+    let soon_exact = std::time::iso8601(std::time::from_nanos(soon_s * 1000000000));
+    nodes.image_late_ms = 2500;
+    let t_late = std::time::monotonic_ns();
+    let too_late = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"voice\": {\"deadline\": \""
+            + soon_exact + "\"}}",
+    );
+    let too_late_ms = (std::time::monotonic_ns() - t_late) / 1000000;
+    nodes.image_late_ms = 0;
+    expect(too_late, 504, "an image drawn after the deadline is not taken");
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(too_late.body, "error"), "code"),
+        "deadline_exceeded",
+        "deadline_exceeded, " + to_string(too_late_ms) + " ms",
     );
 
     // a seat at work past the request's deadline, saying so every second:

@@ -175,10 +175,11 @@ fn estimated_images(body: String) -> Int {
 }
 
 /// A served image request as `ImageGenerationResponse`: when the engine
-/// finished the first image, each image as `b64_json` with its format, in
-/// the order of its index (`picture_at`), and voice's `voice` object.
-/// Written through a builder: the images are megabytes each, and are
-/// copied once, escaped, where they are written.
+/// finished the first image, each image received as `b64_json` with its
+/// format, once each in ascending order of index (an index the seat never
+/// sent is simply not there: `data` holds what came), and voice's `voice`
+/// object. Written through a builder: the images are megabytes each, and
+/// are copied once, escaped, where they are written.
 fn image_response(s: Served) -> String {
     let voice = voice_json(s.voice);
     let mut cap = 64 + len(voice);
@@ -188,31 +189,40 @@ fn image_response(s: Served) -> String {
     let out = std::bytes::BytesBuilder { initial_cap: cap };
     out.append_str("{\"created\": " + to_string(s.created) + ", \"data\": [");
     let n = s.pictures.b64.count();
-    let mut i = 0;
-    while i < n {
-        if i > 0 { out.append_str(", "); }
+    let mut written = 0;
+    let mut last = -1;
+    while written < n {
+        let at = picture_after(s.pictures, last);
+        if at < 0 { break; }
+        if written > 0 { out.append_str(", "); }
         out.append_str("{\"b64_json\": \"");
-        out.append_str(
-            std::json::escape_string(s.pictures.b64.at(picture_at(s.pictures, i)) or ""),
-        );
+        out.append_str(std::json::escape_string(s.pictures.b64.at(at) or ""));
         out.append_str("\", \"format\": \"png\"}");
-        i = i + 1;
+        last = s.pictures.index.at(at) or last;
+        written = written + 1;
     }
     out.append_str("], \"voice\": " + voice + "}");
     let b = out.finish() or b"{}";
     return std::str::from_bytes(b);
 }
 
-/// Where the i-th image of `p` in the order of its index is: the one that
-/// said index `i`, or, none saying so, the i-th to come.
-fn picture_at(p: Pictures, i: Int) -> Int {
+/// Where the image of `p` with the smallest index above `last` is, -1 for
+/// none: the indices are distinct (link.hl `take_event`), so walking from
+/// -1 visits each image once, in ascending order of index.
+fn picture_after(p: Pictures, last: Int) -> Int {
     let n = p.index.count();
+    let mut best = -1;
+    let mut best_index = -1;
     let mut j = 0;
     while j < n {
-        if (p.index.at(j) or - 1) == i { return j; }
+        let index = p.index.at(j) or - 1;
+        if index > last && (best < 0 || index < best_index) {
+            best = j;
+            best_index = index;
+        }
         j = j + 1;
     }
-    return i;
+    return best;
 }
 
 /// What a served image request's response says of itself, where its

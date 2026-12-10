@@ -10,6 +10,14 @@ root = pathlib.Path(__file__).resolve().parent.parent
 readme = root / "recipes" / "README.md"
 SERVED = {"gguf": "llama.cpp, on Metal or CUDA", "safetensors": "vLLM, on CUDA", "mlx": "MLX, on Metal",
           "exl3": "TensorFold, on CUDA across two nodes"}
+# a model that answers no text is served by the runtime its contract names
+# (lib/work serves_contract), said with the contract
+SERVED_AS = {("transcription", "safetensors"): "vLLM, on CUDA (transcription)"}
+
+
+def served_by(r, v):
+    """What serves a variant: by its recipe's contract and its format, else by its format alone."""
+    return SERVED_AS.get((r.get("contract", "generative"), v["format"])) or SERVED.get(v["format"])
 
 
 def download(v):
@@ -26,8 +34,9 @@ for path in sorted((root / "recipes").glob("*.json")):
     for v in r["variants"]:
         gb = download(v) / 1e9
         variants.append(f"`{v['id']}` ({gb:.1f} GB)")
-        if SERVED.get(v["format"]) and SERVED[v["format"]] not in served:
-            served.append(SERVED[v["format"]])
+        by = served_by(r, v)
+        if by and by not in served:
+            served.append(by)
     rows.append(f"| `{r['id']}` | {r['license']['name']} | {', '.join(variants)} | {'; '.join(served)} |")
 
 text = readme.read_text()

@@ -110,6 +110,25 @@ same cell count. It fits a 128 GB DGX Spark beside anything under about
 (`runtimes/`): the build before it knows the GGUF's architecture name,
 `qwen4exp`, from Qwen3.8-Flash-Next, but not this model.
 
+`whisper-large-v3-turbo` is hand-made, and the first transcription recipe:
+a model that answers `POST /v1/audio/transcriptions`, which vLLM serves (the
+node asks it for `verbose_json`, so an answer carries its segments and their
+timestamps). Whisper large-v3-turbo is the model vLLM's transcription API is
+written against: 99 languages, segment timestamps, MIT. Its repository has
+no LICENSE file; its card states the license, so the recipe's license URL is
+the card at the pinned revision. It is taken over large-v3 for its decoder,
+four layers against thirty-two over the same encoder, which transcribes
+several times faster at near the same accuracy; it does not translate, which
+voice does not offer. Its one variant is OpenAI's fp16 safetensors, 1.62 GB
+of weights with the tokenizer and settings beside them. Its `memory_bytes`
+(4.8 GB) is the seat's peak working set, as a recipe with no context counts
+it: the weights, 5 % over them, and about 3 GB for vLLM's encoder
+activations, the cross-attention KV of the eight sequences it batches and
+its CUDA graphs. That is an estimate until it is measured on a Spark (a node
+reports what its seat holds); the node's share formula (`node/run.hl`,
+`gpu_share`) gives vLLM about 6 % of a GB10's memory for it. Qwen3-ASR
+follows as the next transcription recipe once this path serves.
+
 <!-- recipes -->
 | Recipe | License | Variants (download) | Served by |
 |---|---|---|---|
@@ -135,6 +154,7 @@ same cell count. It fits a 128 GB DGX Spark beside anything under about
 | `qwen3-coder-30b-a3b-instruct` | apache-2.0 | `gguf-q8_0` (32.5 GB), `safetensors-bf16` (61.1 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `qwen3-coder-next` | apache-2.0 | `gguf-q8_0` (84.8 GB), `safetensors-bf16` (159.4 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `qwen4-35b-a3b` | apache-2.0 | `gguf-q8_0` (49.0 GB) | llama.cpp, on Metal or CUDA |
+| `whisper-large-v3-turbo` | mit | `safetensors-fp16` (1.6 GB) | vLLM, on CUDA (transcription) |
 <!-- /recipes -->
 
 The operator is the authority on which weights may run: they allow more

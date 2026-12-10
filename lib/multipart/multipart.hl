@@ -29,12 +29,14 @@
 // `text` answers "" for a part longer than `TEXT_MAX`, as for the file part
 // and an absent name. The boundary is 1..70 bytes of RFC 2046's
 // bcharsnospace set. The search is a plain byte scan, the body's length by
-// the boundary's. A quoted parameter's value reads two quoted pairs, `\"` a
-// quote and `\\` a backslash (RFC 9110 § 5.6.4), as Go's multipart writer
-// escapes a filename; a backslash before any other byte is itself, as a
-// browser writes one (the HTML multipart/form-data encoding escapes only a
-// quote, as %22, and line breaks), and so is a backslash right before the
-// quote that closes the value, which then closes it.
+// the boundary's. A `Content-Disposition`'s parameters are read twice over
+// at most: first with the quoted pairs of RFC 9110 § 5.6.4, `\"` a quote and
+// `\\` a backslash (what Go's multipart writer escapes) and a backslash
+// before any other byte itself; and when that reading fails (a quote left
+// unclosed, a parameter without `=`), again with every backslash itself, as
+// a browser writes one (the HTML multipart/form-data encoding escapes only
+// a quote, as %22, and line breaks), so a filename ending in a backslash
+// closes at its quote. When both fail, the first reading's error is told.
 
 /// The most parts a form holds.
 const PARTS_MAX: Int = 8;
@@ -179,8 +181,9 @@ type Disposition {
 /// A part's `Content-Disposition` value: `form-data`, then its parameters,
 /// `name=` and `filename=` each bare or quoted; anything else a parameter
 /// (`filename*`) is passed over. Refused when it is not `form-data` or a
-/// parameter is not `name=value`.
-@bounded_by(value)
+/// parameter is not `name=value`. The parameters are read with quoted
+/// pairs first (Go's writer), and again with every backslash itself (a
+/// browser's) when that fails; when both readings fail, the first's error.
 fn disposition_of(value: String) -> Disposition fallible(MultipartError) {
     let semi = std::str::index_of(value, ";");
     let kind = std::str::lower(std::str::trim(if semi < 0 { value } else { value[0..semi] }));
@@ -190,9 +193,25 @@ fn disposition_of(value: String) -> Disposition fallible(MultipartError) {
                 + "`",
         };
     }
-    let mut d = Disposition { };
-    if semi < 0 { return d; }
+    if semi < 0 { return Disposition { }; }
     let rest = value[(semi + 1)..len(value)];
+    let mut first = "";
+    let mut failed = false;
+    let d = parse_params(rest, true) or {
+        first = err.message;
+        failed = true;
+        Disposition { }
+    };
+    if !failed { return d; }
+    return parse_params(rest, false) or fail MultipartError { message: first };
+}
+
+/// The parameters in `rest` (`; name="..."; filename="..."`), a quoted
+/// value read with quoted pairs (`pairs`: `\"` a quote, `\\` a backslash,
+/// any other backslash itself) or with every backslash itself.
+@bounded_by(rest)
+fn parse_params(rest: String, pairs: Bool) -> Disposition fallible(MultipartError) {
+    let mut d = Disposition { };
     let v = std::str::bytes_view(rest);
     let mut i = 0;
     while i < v.n {
@@ -219,16 +238,14 @@ fn disposition_of(value: String) -> Disposition fallible(MultipartError) {
         }
         let mut pvalue = "";
         if i < v.n && std::str::byte_at(v, i) == 34 {
-            // a quoted string: to the closing quote; `\\` a backslash, `\"`
-            // a quote unless that quote closes the value, any other
-            // backslash itself
+            // a quoted string, to the closing quote
             i = i + 1;
             let out = std::bytes::BytesBuilder { initial_cap: v.n };
             while i < v.n && std::str::byte_at(v, i) != 34 {
                 let c = std::str::byte_at(v, i);
-                let d = if i + 1 < v.n { std::str::byte_at(v, i + 1) } else { -1 };
-                if c == 92 && (d == 92 || (d == 34 && !closes(rest, i + 2))) {
-                    out.append_u8(d);
+                let next = if i + 1 < v.n { std::str::byte_at(v, i + 1) } else { -1 };
+                if pairs && c == 92 && (next == 92 || next == 34) {
+                    out.append_u8(next);
                     i = i + 2;
                 } else {
                     out.append_u8(c);
@@ -276,17 +293,6 @@ fn disposition_of(value: String) -> Disposition fallible(MultipartError) {
         }
     }
     return d;
-}
-
-/// True when a quote before `from` closes its value: from there to the
-/// end, or to the `;` of the next parameter, there are only spaces.
-fn closes(s: String, from: Int) -> Bool {
-    let v = std::str::bytes_view(s);
-    let mut i = from;
-    while i < v.n && (std::str::byte_at(v, i) == 32 || std::str::byte_at(v, i) == 9) {
-        i = i + 1;
-    }
-    return i >= v.n || std::str::byte_at(v, i) == 59;
 }
 
 /// True when `b` may stand in a header's name (RFC 9110's tchar).

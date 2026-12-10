@@ -271,9 +271,77 @@ fn refusals() {
     refused(b"nothing here", "opens with no `--" + BOUNDARY + "`", "no boundary at all");
 }
 
+/// The form in `body`, which parses.
+fn parsed(body: Bytes, what: String) -> mp::Form {
+    return mp::parse(body, BOUNDARY) or {
+        std::test::assert(false, what + ": " + err.message);
+        mp::Form { }
+    };
+}
+
+/// One text part, `model`, and then `tail` as the body's end.
+fn ending(tail: String) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    text_part(out, "model", "a");
+    out.append_str(tail);
+    return out.finish() or b"";
+}
+
+fn closings() {
+    let at_end = parsed(ending("--" + BOUNDARY + "--"), "closing at the body's end");
+    std::test::assert_eq_int(at_end.parts.count(), 1, "read to the closing line at the end");
+    let epilogue = parsed(ending("--" + BOUNDARY + "--\r\nepilogue"), "closing then epilogue");
+    std::test::assert_eq_int(epilogue.parts.count(), 1, "the epilogue is not read");
+    refused(ending("--" + BOUNDARY + "--\n"), "the closing line is `--", "closing then LF");
+    refused(ending("--" + BOUNDARY + "--junk"), "and CRLF or the body's end", "closing then text");
+}
+
+/// A file part whose `filename` parameter is `quoted`, as written.
+fn with_filename(quoted: String) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    out.append_str("--" + BOUNDARY + "\r\n");
+    out.append_str("Content-Disposition: form-data; name=\"file\"; filename=" + quoted + "\r\n");
+    out.append_str("Content-Type: audio/wav\r\n\r\nRIFF\r\n");
+    closing(out);
+    return out.finish() or b"";
+}
+
+fn quoted_pairs() {
+    let plain = parsed(with_filename("\"take.wav\""), "a plain filename");
+    std::test::assert_eq_str(mp::file_part(plain).filename, "take.wav", "as written");
+    let quotes = parsed(with_filename("\"take \\\"two\\\".wav\""), "quotes escaped, as Go writes");
+    std::test::assert_eq_str(mp::file_part(quotes).filename, "take \"two\".wav", "the quotes");
+    let slashes = parsed(with_filename("\"a\\\\b\""), "a backslash escaped");
+    std::test::assert_eq_str(mp::file_part(slashes).filename, "a\\b", "one backslash");
+    let mut message = "";
+    mp::parse(with_filename("\"trailing\\\""), BOUNDARY) or {
+        message = err.message;
+        mp::Form { }
+    };
+    std::test::assert(
+        std::str::contains(message, "is not closed"),
+        "a lone backslash before the closing quote: refused as unclosed, got `" + message + "`",
+    );
+}
+
+fn preamble() {
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    out.append_str("this body uses --" + BOUNDARY + " as its marker\r\n");
+    out.append_str("and so does this line: --" + BOUNDARY + "\r\n");
+    text_part(out, "model", "whisper-1");
+    closing(out);
+    let body = out.finish() or b"";
+    let form = parsed(body, "a preamble mentioning the marker");
+    std::test::assert_eq_int(form.parts.count(), 1, "one part");
+    std::test::assert_eq_str(mp::text(form, body, "model"), "whisper-1", "read past the preamble");
+}
+
 fn main() {
     boundaries();
     transcription();
     text_limit();
     refusals();
+    closings();
+    quoted_pairs();
+    preamble();
 }

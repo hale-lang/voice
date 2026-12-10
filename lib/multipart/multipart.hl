@@ -8,13 +8,16 @@
 // `boundary_of` reads the request's `Content-Type`, `parse` the body, and
 // `text`, `has`, `file` and `file_part` read the form back. What `parse`
 // accepts is the one shape every client writes, and nothing looser:
-//   - a preamble, then `--<boundary>` at the body's start or after a line;
+//   - a preamble, then `--<boundary>` as a line of its own: at the body's
+//     start or after a CRLF, and followed by CRLF or `--`; a preamble line
+//     that mentions the marker in passing is passed over;
 //   - each part: `--<boundary>` CRLF, header lines to an empty line,
 //     `Content-Disposition: form-data; name="..."` among them, with an
 //     optional `; filename="..."` (which makes the part the file) and an
 //     optional `Content-Type`; its bytes to the next `CRLF--<boundary>`;
-//   - the closing `--<boundary>--`, which is required: a body cut short is
-//     refused rather than read in part.
+//   - the closing `--<boundary>--`, then CRLF (an epilogue after it is not
+//     read) or the body's end; it is required: a body cut short is refused
+//     rather than read in part.
 // CRLF only: a line ending in LF alone is refused, saying so.
 //
 // Refused, each with its reason: more than `PARTS_MAX` parts, more than one
@@ -26,8 +29,10 @@
 // `text` answers "" for a part longer than `TEXT_MAX`, as for the file part
 // and an absent name. The boundary is 1..70 bytes of RFC 2046's
 // bcharsnospace set. The search is a plain byte scan, the body's length by
-// the boundary's; a quoted parameter's value is taken as written (RFC 7578
-// says nothing is escaped in one).
+// the boundary's. A quoted parameter's value reads its quoted pairs, `\"` a
+// quote and `\\` a backslash (RFC 9110 § 5.6.4), as Go's multipart writer
+// escapes a filename; a lone backslash before the closing quote leaves the
+// value unclosed, and is refused as that.
 
 /// The most parts a form holds.
 const PARTS_MAX: Int = 8;
@@ -212,17 +217,24 @@ fn disposition_of(value: String) -> Disposition fallible(MultipartError) {
         }
         let mut pvalue = "";
         if i < v.n && std::str::byte_at(v, i) == 34 {
+            // a quoted string: to the closing quote, `\x` the byte x
             i = i + 1;
-            let open = i;
+            let out = std::bytes::BytesBuilder { initial_cap: v.n };
             while i < v.n && std::str::byte_at(v, i) != 34 {
-                i = i + 1;
+                if std::str::byte_at(v, i) == 92 {
+                    if i + 1 < v.n { out.append_u8(std::str::byte_at(v, i + 1)); }
+                    i = i + 2;
+                } else {
+                    out.append_u8(std::str::byte_at(v, i));
+                    i = i + 1;
+                }
             }
             if i >= v.n {
                 fail MultipartError {
                     message: "a quoted value in a part's `Content-Disposition` is not closed",
                 };
             }
-            pvalue = rest[open..i];
+            pvalue = std::str::from_bytes(out.finish() or b"");
             i = i + 1;
         } else {
             let open = i;
@@ -299,6 +311,27 @@ fn part_named(form: Form, name: String) -> Int {
     return -1;
 }
 
+/// Where the first delimiter line stands: `dash` (`--<boundary>`) at the
+/// body's start or right after a CRLF, and followed by a line end (CRLF; or
+/// LF, which `parse` then refuses as such) or the closing `--`. A mention
+/// of the marker inside a preamble line is passed over. -1 when there is
+/// none.
+fn first_delimiter(body: Bytes, dash: Bytes) -> Int {
+    let n = len(body);
+    let mut from = 0;
+    while from <= n {
+        let at = find(body, dash, from);
+        if at < 0 { return -1; }
+        let p = at + len(dash);
+        let opens = at == 0 || (byte(body, at - 2) == 13 && byte(body, at - 1) == 10);
+        let next = byte(body, p);
+        let ends = next == 13 || next == 10 || (next == 45 && byte(body, p + 1) == 45);
+        if opens && ends { return at; }
+        from = at + 1;
+    }
+    return -1;
+}
+
 /// The form in `body`, its parts delimited by `boundary` (`boundary_of`), or
 /// refused with what is wrong, as the header says.
 @bounded_by(body)
@@ -314,20 +347,22 @@ fn parse(body: Bytes, boundary: String) -> Form fallible(MultipartError) {
     let crlf = b"\r\n";
     let n = len(body);
     let mut form = Form { };
-    let mut pos = find(body, dash, 0);
+    let mut pos = first_delimiter(body, dash);
     if pos < 0 {
         fail MultipartError { message: "the body opens with no `--" + boundary + "` line" };
-    }
-    if pos > 0 && !(byte(body, pos - 2) == 13 && byte(body, pos - 1) == 10) {
-        fail MultipartError {
-            message: "the first `--" + boundary + "` stands at the body's start or after a line",
-        };
     }
     let mut parts = 0;
     while parts <= PARTS_MAX {
         let p = pos + len(dash);
-        // the closing delimiter: `--<boundary>--`; the epilogue is not read
-        if byte(body, p) == 45 && byte(body, p + 1) == 45 { return form; }
+        if byte(body, p) == 45 && byte(body, p + 1) == 45 {
+            // the closing line: `--<boundary>--`, then CRLF (the epilogue is
+            // not read) or the body's end
+            let q = p + 2;
+            if q == n || (byte(body, q) == 13 && byte(body, q + 1) == 10) { return form; }
+            fail MultipartError {
+                message: "the closing line is `--" + boundary + "--` and CRLF or the body's end",
+            };
+        }
         if !(byte(body, p) == 13 && byte(body, p + 1) == 10) {
             if byte(body, p) == 10 {
                 fail MultipartError {

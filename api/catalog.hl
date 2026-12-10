@@ -82,6 +82,7 @@ locus Catalog {
             if context == 0 { context = r.context_length; }
             if !m.has_contract { contract = model_contract_name(r.contract); }
         }
+        check_price(contract, m.has_price, m.price) or raise;
         let row = st::ModelRow {
             id: m.id,
             owned_by: if len(m.owned_by) > 0 { m.owned_by } else { "local" },
@@ -158,6 +159,7 @@ locus Catalog {
             row.price = u.price;
         }
         check_model_fields(row.context_length, row.max_output_tokens) or raise;
+        check_price(row.contract, row.priced, row.price) or raise;
         if len(row.recipe) > 0 && row.kind == "hosted" {
             fail bad("a model with a recipe is local", "kind");
         }
@@ -401,6 +403,44 @@ fn check_model_fields(context_length: Int, max_output_tokens: Int) -> Bool falli
     if context_length < 0 { fail bad("`context_length` is at least 1", "context_length"); }
     if max_output_tokens < 0 {
         fail bad("`max_output_tokens` is at least 1", "max_output_tokens");
+    }
+    return true;
+}
+
+/// A priced model is priced in its contract's unit, and in no other: a
+/// transcription model per minute of audio, an image model per image, each
+/// above 0 with the other fields 0; a generative or decision model per
+/// million tokens, its audio and image fields 0 (either token rate may be
+/// 0, as it always could). Checked once the contract is known, whether
+/// the operator set it or its recipe did, so a recipe's contract and a
+/// price in another unit never meet in a row.
+fn check_price(contract: String, priced: Bool, p: st::ModelPrice) -> Bool fallible(CtlError) {
+    if !priced { return true; }
+    let tokens = p.input_per_mtok_micros != 0 || p.output_per_mtok_micros != 0;
+    if contract == "transcription" {
+        if p.audio_per_minute_micros <= 0 || tokens || p.per_image_micros != 0 {
+            fail bad(
+                "a transcription model is priced per minute of audio: `audio_per_minute_micros` above 0, the token and image fields 0",
+                "price"
+            );
+        }
+        return true;
+    }
+    if contract == "image" {
+        if p.per_image_micros <= 0 || tokens || p.audio_per_minute_micros != 0 {
+            fail bad(
+                "an image model is priced per image: `per_image_micros` above 0, the token and audio fields 0",
+                "price"
+            );
+        }
+        return true;
+    }
+    if p.audio_per_minute_micros != 0 || p.per_image_micros != 0 {
+        fail bad(
+            "a " + contract
+                + " model is priced per million tokens: `input_per_mtok_micros` and `output_per_mtok_micros`, the audio and image fields 0",
+            "price"
+        );
     }
     return true;
 }

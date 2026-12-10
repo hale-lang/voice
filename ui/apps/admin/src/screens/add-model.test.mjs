@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apiWrites, freshSeatId, nodesOffering, noNodeOffers, priceOf, seatIdFor } from './add-model.ts';
+import { apiWrites, effectiveContract, freshSeatId, nodesOffering, noNodeOffers, priceOf, priceUnit, seatIdFor } from './add-model.ts';
 
 const nodes = [
   { id: 'mac', status: 'up', capabilities: { engines: [{ id: 'managed', kind: 'managed' }, { id: 'lab', kind: 'openai-compatible' }] } },
@@ -44,6 +44,18 @@ test('an api model: priced, its endpoint and upstream name on an openai-compatib
 test('a price needs both halves', () => {
   assert.equal(priceOf(1, null), null);
   assert.equal(priceOf(null, null), null);
+});
+
+test("the contract a model will have: chosen, else the model's, else its recipe's, else text; its unit follows", () => {
+  assert.equal(effectiveContract('', undefined, undefined), 'generative');
+  assert.equal(effectiveContract('', undefined, 'image'), 'image', "a new model from an image recipe answers images");
+  assert.equal(effectiveContract('generative', undefined, 'image'), 'generative', 'unless the operator says otherwise');
+  assert.equal(effectiveContract('', 'transcription', undefined), 'transcription', "an edited model keeps its own");
+  assert.equal(effectiveContract('decision', 'generative', undefined), 'decision');
+  assert.equal(priceUnit('generative'), 'tokens');
+  assert.equal(priceUnit('decision'), 'tokens');
+  assert.equal(priceUnit('transcription'), 'minutes');
+  assert.equal(priceUnit('image'), 'images');
 });
 
 test('a price in another unit carries that unit alone, the others 0', () => {

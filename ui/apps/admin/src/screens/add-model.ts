@@ -41,6 +41,23 @@ export function freshSeatId(base: string, taken: Set<string>): string {
   }
 }
 
+/** What a model answers (`CatalogModel.contract`). */
+export type Contract = 'generative' | 'decision' | 'transcription' | 'image';
+
+/**
+ * The contract a model will have once saved: the one chosen in the form;
+ * else, editing a model, the one it has; else, making one from a recipe,
+ * the recipe's; else text. The price's unit follows it.
+ */
+export function effectiveContract(chosen: '' | Contract, modelContract: Contract | undefined, recipeContract: Contract | undefined): Contract {
+  return chosen || modelContract || recipeContract || 'generative';
+}
+
+/** The unit a contract is priced in. */
+export function priceUnit(contract: Contract): 'tokens' | 'minutes' | 'images' {
+  return contract === 'transcription' ? 'minutes' : contract === 'image' ? 'images' : 'tokens';
+}
+
 /** `ModelPrice`: a model is priced in its contract's unit, and the other units' fields are 0. */
 type Price = { input_per_mtok_micros: number; output_per_mtok_micros: number; audio_per_minute_micros: number; per_image_micros: number; currency: string };
 

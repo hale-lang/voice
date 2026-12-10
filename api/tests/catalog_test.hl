@@ -257,5 +257,146 @@ fn main() {
         "transcription",
         "so is transcription",
     );
-    std::test::assert_eq_str(api::contract_of("oracle"), "generative", "anything else is generative");
+    std::test::assert_eq_str(
+        api::contract_of("oracle"),
+        "generative",
+        "anything else is generative",
+    );
+
+    // a price is in the contract's unit, whether the operator set the
+    // contract or the model's recipe did
+    let mut why = "";
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "painter-2",
+            has_contract: true,
+            contract: api::ModelContract::image,
+            has_price: true,
+            price: st::ModelPrice {
+                input_per_mtok_micros: 3000000,
+                output_per_mtok_micros: 15000000,
+            },
+        },
+    ) or {
+        why = api::ctl_class(err) + " " + api::ctl_problem(err).param + ": "
+            + api::ctl_problem(err).message;
+    };
+    std::test::assert_eq_str(
+        why,
+        "invalid price: an image model is priced per image: `per_image_micros` above 0, the token and audio fields 0",
+        "an image model priced per token is refused, naming its unit",
+    );
+    why = "";
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "scribe-2",
+            has_contract: true,
+            contract: api::ModelContract::transcription,
+            has_price: true,
+            price: st::ModelPrice { audio_per_minute_micros: 6000, per_image_micros: 1 },
+        },
+    ) or {
+        why = api::ctl_class(err) + " " + api::ctl_problem(err).param;
+    };
+    std::test::assert_eq_str(why, "invalid price", "a transcription model priced per image too");
+    why = "";
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "echo-9",
+            has_price: true,
+            price: st::ModelPrice { input_per_mtok_micros: 3000000, per_image_micros: 40000 },
+        },
+    ) or {
+        why = api::ctl_class(err) + " " + api::ctl_problem(err).param;
+    };
+    std::test::assert_eq_str(why, "invalid price", "a text model priced per image");
+    // a priced text model (echo-1 is removed by now)
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "priced-2",
+            has_price: true,
+            price: st::ModelPrice {
+                input_per_mtok_micros: 3000000,
+                output_per_mtok_micros: 15000000,
+            },
+        },
+    ) or discard;
+    why = "";
+    catalog.update(
+        api::CatalogModelUpdate {
+            model: "priced-2",
+            has_contract: true,
+            contract: api::ModelContract::image,
+        },
+    ) or {
+        why = api::ctl_class(err) + " " + api::ctl_problem(err).param;
+    };
+    std::test::assert_eq_str(
+        why,
+        "invalid price",
+        "a priced text model cannot become an image model with its token price",
+    );
+    let still = catalog.get(api::ModelRef { model: "priced-2" }) or blank();
+    std::test::assert(still.contract == api::ModelContract::generative, "and is as it was");
+    why = "";
+    catalog.update(
+        api::CatalogModelUpdate {
+            model: "painter-1",
+            has_price: true,
+            price: st::ModelPrice { per_image_micros: 50000 },
+        },
+    ) or {
+        why = api::ctl_class(err);
+    };
+    std::test::assert_eq_str(why, "", "an image model's price per image may change");
+
+    // a recipe's contract is the model's when the operator sets none, and
+    // the price is held to it
+    let brush = shelf.create(
+        api::RecipeCreate {
+            id: "brush-1",
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            has_contract: true,
+            contract: api::ModelContract::image,
+            variants: std::json::Value::parse(
+                "[{\"id\": \"q8\", \"format\": \"gguf\", \"quantization\": \"q8_0\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/m\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"m.gguf\", \"bytes\": 1, \"sha256\": \""
+                    + std::str::repeat("a", 64) + "\"}], \"memory_bytes\": 2}]",
+            ) or std::json::Value::null(),
+        },
+    ) or api::Recipe { id: "refused" };
+    std::test::assert_eq_str(brush.id, "brush-1", "an image recipe the operator allows");
+    let inherited = shipped.create(
+        api::CatalogModelCreate {
+            id: "brush-model",
+            has_recipe: true,
+            recipe: "brush-1",
+            has_price: true,
+            price: st::ModelPrice { per_image_micros: 40000 },
+        },
+    ) or blank();
+    std::test::assert(
+        inherited.contract == api::ModelContract::image
+            && inherited.price.per_image_micros == 40000,
+        "a model made from it answers images and is priced per image",
+    );
+    why = "";
+    shipped.create(
+        api::CatalogModelCreate {
+            id: "brush-model-2",
+            has_recipe: true,
+            recipe: "brush-1",
+            has_price: true,
+            price: st::ModelPrice {
+                input_per_mtok_micros: 3000000,
+                output_per_mtok_micros: 15000000,
+            },
+        },
+    ) or {
+        why = api::ctl_class(err) + " " + api::ctl_problem(err).param;
+    };
+    std::test::assert_eq_str(
+        why,
+        "invalid price",
+        "one priced per token is refused: its recipe makes it an image model",
+    );
 }

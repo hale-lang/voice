@@ -3775,7 +3775,10 @@ Type: object
 Price in micros of `currency`: per million tokens for a generative
 or decision model, per minute of audio for a transcription model,
 per image for an image model. A model is priced by its contract's
-unit; the others are 0.
+unit; the others are 0, and a transcription or image model's own
+field is above 0. A price in another unit is refused (`400
+invalid_request` on `price`), whether the operator set the contract
+or the model's recipe did.
 
 Type: object
 

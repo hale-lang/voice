@@ -258,8 +258,6 @@ create table usage (
   cache_write_input_tokens bigint not null default 0,
   output_tokens bigint not null default 0,
   reasoning_tokens bigint not null default 0,
-  audio_ms     bigint not null default 0,  -- a transcription's audio, in milliseconds (migration 52)
-  images       bigint not null default 0,  -- an image request's images made (migration 52)
   price_micros bigint not null default 0,
   currency     text not null default 'USD',
   record       jsonb not null          -- the whole UsageRecord, as the API returns it
@@ -1448,8 +1446,6 @@ create table usage_hourly (
   cached_input_tokens bigint not null default 0,
   output_tokens       bigint not null default 0,
   reasoning_tokens    bigint not null default 0,
-  audio_ms            bigint not null default 0,    -- a transcription's audio, in milliseconds (migration 52)
-  images              bigint not null default 0,    -- an image request's images made (migration 52)
   price_micros        bigint not null default 0,
   primary key (project, key, model, currency, hour)
 );
@@ -1704,6 +1700,7 @@ nothing else about it. The check migration 20 made inline, which Postgres
 named for its table and column, is dropped and made again over the four.
 
 ```sql
+-- the inline check migration 20 made, named by Postgres for its table and column
 alter table catalog_model drop constraint catalog_model_contract_check;
 alter table catalog_model add constraint catalog_model_contract_check
   check (contract in ('generative', 'decision', 'transcription', 'image'));
@@ -1724,11 +1721,14 @@ rows written before are 0 in both, so the hours already summed are right
 as they stand, and nothing is backfilled.
 
 ```sql
-alter table usage add column audio_ms bigint not null default 0;
-alter table usage add column images bigint not null default 0;
+alter table usage add column audio_ms bigint not null default 0;  -- a transcription's audio, in milliseconds, as its engine measured it; 0 for any other request
+alter table usage add column images bigint not null default 0;    -- an image request's images made; 0 for any other request
 alter table usage_hourly add column audio_ms bigint not null default 0;
 alter table usage_hourly add column images bigint not null default 0;
 
+-- the trigger of migration 40, summing the two new columns with the rest;
+-- every row written before this migration is 0 in both, so the hours
+-- already summed need no backfill
 create or replace function usage_hourly_add() returns trigger language plpgsql as '
 begin
   insert into usage_hourly as h (project, key, model, currency, hour, requests, failed_requests,

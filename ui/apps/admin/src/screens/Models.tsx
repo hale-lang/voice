@@ -9,7 +9,7 @@ import { ContextWindow } from '../context';
 import { NamedByList, useAliasesByModel } from '../aliases';
 import { modelState } from './placement-state';
 import { modelSource, sourceLabel, type EngineKindOf, type ModelSource, type SeatInfo } from './model-source';
-import { apiWrites, freshSeatId, noNodeOffers, nodesOffering, priceOf, type AddWrites, type Offer } from './add-model';
+import { apiWrites, effectiveContract, freshSeatId, noNodeOffers, nodesOffering, priceOf, priceUnit, type AddWrites, type Contract, type Offer } from './add-model';
 
 /**
  * What the Models screen reads besides the catalog: every node's seats (a
@@ -276,17 +276,23 @@ function ModelForm({ model, local }: { model?: CatalogModel; local?: boolean }) 
   const [kind, setKind] = useState<'local' | 'hosted'>(local ? 'local' : model?.kind ?? 'local');
   const [recipe, setRecipe] = useState(model?.recipe ?? '');
   // what it answers; "" is its recipe's (else generative) on create
-  const [contract, setContract] = useState<'' | NonNullable<CatalogModel['contract']>>(model?.contract ?? '');
+  const [contract, setContract] = useState<'' | Contract>(model?.contract ?? '');
   const recipes = useRecipes();
   const [ctx, setCtx] = useState<number | null>(model?.context_length ?? null);
   const [maxOut, setMaxOut] = useState<number | null>(model?.max_output_tokens ?? null);
-  // the price in the contract's unit: per Mtok in and out, per minute of
-  // audio, or per image; the fields of the other units go as 0
+  // the contract the model will have: the one chosen, else the model's,
+  // else the recipe's (which the api gives a model made from it), else text
+  const recipeContract = (recipes.data?.data ?? []).find((r) => r.id === recipe)?.contract;
+  const effective = effectiveContract(contract, model?.contract, model ? undefined : recipeContract);
+  const unit = priceUnit(effective);
+  // the price in that contract's unit: per Mtok in and out, per minute of
+  // audio, or per image; the fields of the other units go as 0, as the api
+  // requires of a priced model
   const [priceIn, setPriceIn] = useState<number | null>(model?.price ? model.price.input_per_mtok_micros / 1e6 : null);
   const [priceOut, setPriceOut] = useState<number | null>(model?.price ? model.price.output_per_mtok_micros / 1e6 : null);
   const [pricePerMinute, setPricePerMinute] = useState<number | null>(model?.price ? (model.price.audio_per_minute_micros ?? 0) / 1e6 : null);
   const [pricePerImage, setPricePerImage] = useState<number | null>(model?.price ? (model.price.per_image_micros ?? 0) / 1e6 : null);
-  const price = contract === 'transcription' ? priceOf(null, null, pricePerMinute, null) : contract === 'image' ? priceOf(null, null, null, pricePerImage) : priceOf(priceIn, priceOut);
+  const price = unit === 'minutes' ? priceOf(null, null, pricePerMinute, null) : unit === 'images' ? priceOf(null, null, null, pricePerImage) : priceOf(priceIn, priceOut);
   return (
     <>
       {local ? (
@@ -344,12 +350,12 @@ function ModelForm({ model, local }: { model?: CatalogModel; local?: boolean }) 
         <Field label="max output tokens" help="the default and maximum; reserved when a request sets none">
           <NumberInput value={maxOut} onChange={setMaxOut} min={1} />
         </Field>
-        {contract === 'transcription' ? (
-          <Field label="price per minute of audio (USD)" help="empty for free">
+        {unit === 'minutes' ? (
+          <Field label="price per minute of audio (USD)" help={`empty for free${contract ? '' : "; the unit is its recipe's contract's"}`}>
             <NumberInput value={pricePerMinute} onChange={setPricePerMinute} min={0} step={0.0001} />
           </Field>
-        ) : contract === 'image' ? (
-          <Field label="price per image (USD)" help="empty for free">
+        ) : unit === 'images' ? (
+          <Field label="price per image (USD)" help={`empty for free${contract ? '' : "; the unit is its recipe's contract's"}`}>
             <NumberInput value={pricePerImage} onChange={setPricePerImage} min={0} step={0.001} />
           </Field>
         ) : (

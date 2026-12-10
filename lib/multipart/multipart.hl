@@ -1,0 +1,525 @@
+// A strict multipart/form-data reader over `Bytes` (RFC 7578 on RFC 2046):
+// what an OpenAI client posts to `/v1/audio/transcriptions`, text parts
+// (`model`, `language`, `prompt`, `response_format`, `temperature`, a `voice`
+// JSON) beside one binary `file` part. A Hale String is a NUL-terminated
+// view, so the body is read as `Bytes` end to end and a part is a pair of
+// offsets into it: the file's bytes are a slice of the body, never a String.
+//
+// `boundary_of` reads the request's `Content-Type`, `parse` the body, and
+// `text`, `has`, `file` and `file_part` read the form back. What `parse`
+// accepts is the one shape every client writes, and nothing looser:
+//   - a preamble, then `--<boundary>` as a line of its own: at the body's
+//     start or after a CRLF, and followed by CRLF or `--`; a preamble line
+//     that mentions the marker in passing is passed over;
+//   - each part: `--<boundary>` CRLF, header lines to an empty line,
+//     `Content-Disposition: form-data; name="..."` among them, with an
+//     optional `; filename="..."` (which makes the part the file) and an
+//     optional `Content-Type`; its bytes to the next `CRLF--<boundary>`;
+//   - the closing `--<boundary>--`, then CRLF (an epilogue after it is not
+//     read) or the body's end; it is required: a body cut short is refused
+//     rather than read in part.
+// CRLF only: a line ending in LF alone is refused, saying so.
+//
+// Refused, each with its reason: more than `PARTS_MAX` parts, more than one
+// part with a filename, a part whose `Content-Type` is `multipart/...` (a
+// nested body), a name given twice, a part naming no `name`, headers that
+// are not `Name: value` lines (a control byte in one; a filename may be
+// UTF-8 as written, RFC 7578 § 4.2), and a part's header block (one line or
+// all, the empty line included) past `PART_HEAD_MAX` bytes.
+// `text` answers "" for a part longer than `TEXT_MAX`, as for the file part
+// and an absent name. The boundary is 1..70 bytes of RFC 2046's
+// bcharsnospace set. The search is a plain byte scan, the body's length by
+// the boundary's. A `Content-Disposition`'s parameters are read twice over
+// at most: first with the quoted pairs of RFC 9110 § 5.6.4, `\"` a quote and
+// `\\` a backslash (what Go's multipart writer escapes) and a backslash
+// before any other byte itself; and when that reading fails (a quote left
+// unclosed, a parameter without `=`), again with every backslash itself, as
+// a browser writes one (the HTML multipart/form-data encoding escapes only
+// a quote, as %22, and line breaks), so a filename ending in a backslash
+// closes at its quote. When both fail, the first reading's error is told.
+
+/// The most parts a form holds.
+const PARTS_MAX: Int = 8;
+/// The most bytes a part's header block takes, the empty line included.
+const PART_HEAD_MAX: Int = 1024;
+/// The longest text part `text` reads back.
+const TEXT_MAX: Int = 8192;
+/// A boundary's most bytes (RFC 2046 § 5.1.1).
+const BOUNDARY_MAX: Int = 70;
+
+/// What is wrong with a body or a `Content-Type` that is refused.
+type MultipartError { message: String; }
+
+/// One part: its `name`, its `filename` and `content_type` as its headers
+/// say ("" when they do not), `is_file` when a filename was given, and its
+/// bytes as offsets into the body, `start` to `end` (half-open).
+type Part {
+    name: String;
+    filename: String = "";
+    content_type: String = "";
+    is_file: Bool = false;
+    start: Int;
+    end: Int;
+}
+
+/// A form read: its parts in order, and `file` the index of the one part
+/// with a filename, -1 for none.
+type Form {
+    parts: bounded[Part; 8];
+    file: Int = -1;
+}
+
+// ---- the Content-Type ------------------------------------------------------
+
+/// The boundary a `Content-Type` names: the type `multipart/form-data` (in
+/// any case, as its parameters' names), `boundary=` bare or quoted, among
+/// any other parameters; refused when the type is another, when no boundary
+/// is given, or when the boundary is not 1..70 characters of the set RFC
+/// 2046 allows.
+@bounded_by(content_type)
+fn boundary_of(content_type: String) -> String fallible(MultipartError) {
+    let semi = std::str::index_of(content_type, ";");
+    let kind = std::str::lower(
+        std::str::trim(if semi < 0 { content_type } else { content_type[0..semi] }),
+    );
+    if kind != "multipart/form-data" {
+        fail MultipartError {
+            message: "the request's `Content-Type` is `multipart/form-data`, not `" + kind + "`",
+        };
+    }
+    let mut rest = if semi < 0 { "" } else { content_type[(semi + 1)..len(content_type)] };
+    let mut i = 0;
+    while i <= len(content_type) && len(std::str::trim(rest)) > 0 {
+        let next = std::str::index_of(rest, ";");
+        let param = std::str::trim(if next < 0 { rest } else { rest[0..next] });
+        rest = if next < 0 { "" } else { rest[(next + 1)..len(rest)] };
+        let eq = std::str::index_of(param, "=");
+        if eq > 0 && std::str::lower(std::str::trim(param[0..eq])) == "boundary" {
+            let raw = std::str::trim(param[(eq + 1)..len(param)]);
+            let value = if len(raw) >= 2 && std::str::starts_with(raw, "\"")
+                && std::str::ends_with(raw, "\"")
+            {
+                raw[1..(len(raw) - 1)]
+            } else {
+                raw
+            };
+            if len(value) < 1 || len(value) > BOUNDARY_MAX || !boundary_chars(value) {
+                fail MultipartError {
+                    message: "the boundary is 1 to " + to_string(BOUNDARY_MAX)
+                        + " characters of digits, letters and '()+_,-./:=?",
+                };
+            }
+            return value;
+        }
+        i = i + 1;
+    }
+    fail MultipartError { message: "the request's `Content-Type` names no boundary" };
+}
+
+/// True when every byte of `s` is of RFC 2046's bcharsnospace: a digit, a
+/// letter, or one of `'()+_,-./:=?`.
+fn boundary_chars(s: String) -> Bool {
+    let v = std::str::bytes_view(s);
+    let mut i = 0;
+    while i < v.n {
+        let b = std::str::byte_at(v, i);
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 39 || b == 40 || b == 41 || b == 43 || b == 95 || b == 44 || b == 45
+            || b == 46 || b == 47 || b == 58 || b == 61 || b == 63;
+        if !ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- the body --------------------------------------------------------------
+
+/// The byte of `b` at `i`, -1 outside it.
+fn byte(b: Bytes, i: Int) -> Int {
+    if i < 0 || i >= len(b) { return -1; }
+    return std::bytes::at(b, i) or 0;
+}
+
+/// The first index at or after `from` where `needle` stands whole in
+/// `body`, -1 when none: `find_byte` to each candidate first byte, then the
+/// rest compared one by one. A plain scan, the body's length by the
+/// needle's at worst, and the needle is at most 74 bytes (`CRLF--` and a
+/// boundary).
+fn find(body: Bytes, needle: Bytes, from: Int) -> Int {
+    return find_within(body, needle, from, len(body));
+}
+
+/// `find`, with the needle's start before `to`.
+fn find_within(body: Bytes, needle: Bytes, from: Int, to: Int) -> Int {
+    let n = len(body);
+    let m = len(needle);
+    if m == 0 { return if from <= n { from } else { -1 }; }
+    let first = byte(needle, 0);
+    let last = if to < n { to } else { n };
+    let mut i = if from < 0 { 0 } else { from };
+    while i < last && i + m <= n {
+        let at = std::bytes::find_byte(body, i, first);
+        if at < 0 || at >= last || at + m > n { return -1; }
+        let mut j = 1;
+        while j < m && byte(body, at + j) == byte(needle, j) {
+            j = j + 1;
+        }
+        if j == m { return at; }
+        i = at + 1;
+    }
+    return -1;
+}
+
+/// A `Content-Disposition` read: `has_name` when it named its part.
+type Disposition {
+    name: String = "";
+    filename: String = "";
+    has_name: Bool = false;
+    has_filename: Bool = false;
+}
+
+/// A part's `Content-Disposition` value: `form-data`, then its parameters,
+/// `name=` and `filename=` each bare or quoted; anything else a parameter
+/// (`filename*`) is passed over. Refused when it is not `form-data` or a
+/// parameter is not `name=value`. The parameters are read with quoted
+/// pairs first (Go's writer), and again with every backslash itself (a
+/// browser's) when that fails; when both readings fail, the first's error.
+fn disposition_of(value: String) -> Disposition fallible(MultipartError) {
+    let semi = std::str::index_of(value, ";");
+    let kind = std::str::lower(std::str::trim(if semi < 0 { value } else { value[0..semi] }));
+    if kind != "form-data" {
+        fail MultipartError {
+            message: "a part's `Content-Disposition` is `form-data; name=\"...\"`, not `" + kind
+                + "`",
+        };
+    }
+    if semi < 0 { return Disposition { }; }
+    let rest = value[(semi + 1)..len(value)];
+    let mut first = "";
+    let mut failed = false;
+    let d = parse_params(rest, true) or {
+        first = err.message;
+        failed = true;
+        Disposition { }
+    };
+    if !failed { return d; }
+    return parse_params(rest, false) or fail MultipartError { message: first };
+}
+
+/// The parameters in `rest` (`; name="..."; filename="..."`), a quoted
+/// value read with quoted pairs (`pairs`: `\"` a quote, `\\` a backslash,
+/// any other backslash itself) or with every backslash itself.
+@bounded_by(rest)
+fn parse_params(rest: String, pairs: Bool) -> Disposition fallible(MultipartError) {
+    let mut d = Disposition { };
+    let v = std::str::bytes_view(rest);
+    let mut i = 0;
+    while i < v.n {
+        // past spaces and the `;` before a parameter
+        while i < v.n && (std::str::byte_at(v, i) == 32 || std::str::byte_at(v, i) == 9
+                || std::str::byte_at(v, i) == 59)
+        {
+            i = i + 1;
+        }
+        if i >= v.n { break; }
+        let start = i;
+        while i < v.n && std::str::byte_at(v, i) != 61 && std::str::byte_at(v, i) != 59 {
+            i = i + 1;
+        }
+        if i >= v.n || std::str::byte_at(v, i) != 61 {
+            fail MultipartError {
+                message: "a parameter of a part's `Content-Disposition` is `name=value`",
+            };
+        }
+        let pname = std::str::lower(std::str::trim(rest[start..i]));
+        i = i + 1;
+        while i < v.n && std::str::byte_at(v, i) == 32 {
+            i = i + 1;
+        }
+        let mut pvalue = "";
+        if i < v.n && std::str::byte_at(v, i) == 34 {
+            // a quoted string, to the closing quote
+            i = i + 1;
+            let out = std::bytes::BytesBuilder { initial_cap: v.n };
+            while i < v.n && std::str::byte_at(v, i) != 34 {
+                let c = std::str::byte_at(v, i);
+                let next = if i + 1 < v.n { std::str::byte_at(v, i + 1) } else { -1 };
+                if pairs && c == 92 && (next == 92 || next == 34) {
+                    out.append_u8(next);
+                    i = i + 2;
+                } else {
+                    out.append_u8(c);
+                    i = i + 1;
+                }
+            }
+            if i >= v.n {
+                fail MultipartError {
+                    message: "a quoted value in a part's `Content-Disposition` is not closed",
+                };
+            }
+            pvalue = std::str::from_bytes(out.finish() or b"");
+            i = i + 1;
+        } else {
+            let open = i;
+            while i < v.n && std::str::byte_at(v, i) != 59 {
+                i = i + 1;
+            }
+            pvalue = std::str::trim(rest[open..i]);
+        }
+        while i < v.n && std::str::byte_at(v, i) == 32 {
+            i = i + 1;
+        }
+        if i < v.n && std::str::byte_at(v, i) != 59 {
+            fail MultipartError {
+                message: "a parameter of a part's `Content-Disposition` is `name=value`",
+            };
+        }
+        if pname == "name" {
+            if d.has_name {
+                fail MultipartError {
+                    message: "a part's `Content-Disposition` gives `name` twice",
+                };
+            }
+            d.has_name = true;
+            d.name = pvalue;
+        } else if pname == "filename" {
+            if d.has_filename {
+                fail MultipartError {
+                    message: "a part's `Content-Disposition` gives `filename` twice",
+                };
+            }
+            d.has_filename = true;
+            d.filename = pvalue;
+        }
+    }
+    return d;
+}
+
+/// True when `b` may stand in a header's name (RFC 9110's tchar).
+fn tchar(b: Int) -> Bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 33
+        || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45
+        || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126;
+}
+
+/// True when `body[from..to)` is a header line: a name of tchars, `:`, and
+/// a value without a control byte (a tab allowed; bytes past ASCII too, a
+/// filename's UTF-8).
+fn header_line(body: Bytes, from: Int, to: Int) -> Bool {
+    let mut i = from;
+    let mut colon = -1;
+    while i < to {
+        let b = byte(body, i);
+        if colon < 0 {
+            if b == 58 {
+                colon = i;
+            } else if !tchar(b) {
+                return false;
+            }
+        } else if (b < 32 && b != 9) || b == 127 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return colon > from;
+}
+
+/// The index of the part named `name`, -1 for none.
+fn part_named(form: Form, name: String) -> Int {
+    let mut i = 0;
+    for p in form.parts {
+        if p.name == name { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Where the first delimiter line stands: `dash` (`--<boundary>`) at the
+/// body's start or right after a CRLF, and followed by a line end (CRLF; or
+/// LF, which `parse` then refuses as such) or the closing `--`. A mention
+/// of the marker inside a preamble line is passed over. -1 when there is
+/// none.
+fn first_delimiter(body: Bytes, dash: Bytes) -> Int {
+    let n = len(body);
+    let mut from = 0;
+    while from <= n {
+        let at = find(body, dash, from);
+        if at < 0 { return -1; }
+        let p = at + len(dash);
+        let opens = at == 0 || (byte(body, at - 2) == 13 && byte(body, at - 1) == 10);
+        let next = byte(body, p);
+        let ends = next == 13 || next == 10 || (next == 45 && byte(body, p + 1) == 45);
+        if opens && ends { return at; }
+        from = at + 1;
+    }
+    return -1;
+}
+
+/// The form in `body`, its parts delimited by `boundary` (`boundary_of`), or
+/// refused with what is wrong, as the header says.
+@bounded_by(body)
+fn parse(body: Bytes, boundary: String) -> Form fallible(MultipartError) {
+    if len(boundary) < 1 || len(boundary) > BOUNDARY_MAX || !boundary_chars(boundary) {
+        fail MultipartError {
+            message: "the boundary is 1 to " + to_string(BOUNDARY_MAX)
+                + " characters of digits, letters and '()+_,-./:=?",
+        };
+    }
+    let dash = std::bytes::from_string("--" + boundary);
+    let delim = std::bytes::from_string("\r\n--" + boundary);
+    let crlf = b"\r\n";
+    let n = len(body);
+    let mut form = Form { };
+    let mut pos = first_delimiter(body, dash);
+    if pos < 0 {
+        fail MultipartError { message: "the body opens with no `--" + boundary + "` line" };
+    }
+    let mut parts = 0;
+    while parts <= PARTS_MAX {
+        let p = pos + len(dash);
+        if byte(body, p) == 45 && byte(body, p + 1) == 45 {
+            // the closing line: `--<boundary>--`, then CRLF (the epilogue is
+            // not read) or the body's end
+            let q = p + 2;
+            if q == n || (byte(body, q) == 13 && byte(body, q + 1) == 10) { return form; }
+            fail MultipartError {
+                message: "the closing line is `--" + boundary + "--` and CRLF or the body's end",
+            };
+        }
+        if !(byte(body, p) == 13 && byte(body, p + 1) == 10) {
+            if byte(body, p) == 10 {
+                fail MultipartError {
+                    message: "a line ends in CRLF (RFC 7578), not LF alone",
+                };
+            }
+            fail MultipartError {
+                message: "a boundary line is `--" + boundary + "` and CRLF, or `--" + boundary
+                    + "--` closing the body",
+            };
+        }
+        let head = p + 2;
+        let mut h = head;
+        let mut part = no_part();
+        let mut seen_disposition = false;
+        let mut seen_type = false;
+        let mut lines = 0;
+        // the header block: lines to the empty one, within PART_HEAD_MAX
+        while lines <= PART_HEAD_MAX {
+            let window = if head + PART_HEAD_MAX < n { head + PART_HEAD_MAX } else { n };
+            let e = find_within(body, crlf, h, window);
+            if e < 0 && window == n && head + PART_HEAD_MAX >= n {
+                fail MultipartError { message: "the body ends inside a part's headers" };
+            }
+            if e < 0 || e + 2 - head > PART_HEAD_MAX {
+                fail MultipartError {
+                    message: "a part's headers are longer than " + to_string(PART_HEAD_MAX)
+                        + " bytes",
+                };
+            }
+            if e == h { break; }
+            if !header_line(body, h, e) {
+                fail MultipartError {
+                    message: "a part's headers hold a line that is not `Name: value`",
+                };
+            }
+            let line = std::str::from_bytes(std::bytes::slice(body, h, e));
+            let colon = std::str::index_of(line, ":");
+            let name = std::str::lower(line[0..colon]);
+            let value = std::str::trim(line[(colon + 1)..len(line)]);
+            if name == "content-disposition" {
+                if seen_disposition {
+                    fail MultipartError {
+                        message: "a part has two `Content-Disposition` headers",
+                    };
+                }
+                seen_disposition = true;
+                let d = disposition_of(value) or raise;
+                part.name = d.name;
+                part.filename = d.filename;
+                part.is_file = d.has_filename;
+                if !d.has_name || len(d.name) == 0 {
+                    fail MultipartError {
+                        message: "a part's `Content-Disposition` names no `name`",
+                    };
+                }
+            } else if name == "content-type" {
+                if seen_type {
+                    fail MultipartError { message: "a part has two `Content-Type` headers" };
+                }
+                seen_type = true;
+                if std::str::starts_with(std::str::lower(value), "multipart/") {
+                    fail MultipartError {
+                        message: "a part of `Content-Type: multipart/...` (a nested body) is not"
+                            + " accepted",
+                    };
+                }
+                part.content_type = value;
+            }
+            h = e + 2;
+            lines = lines + 1;
+        }
+        if !seen_disposition {
+            fail MultipartError { message: "a part's `Content-Disposition` names no `name`" };
+        }
+        if part_named(form, part.name) >= 0 {
+            fail MultipartError { message: "the part `" + part.name + "` is given twice" };
+        }
+        part.start = h + 2;
+        part.end = find(body, delim, part.start);
+        if part.end < 0 {
+            fail MultipartError { message: "the body ends before its closing boundary" };
+        }
+        if part.is_file {
+            if form.file >= 0 {
+                fail MultipartError {
+                    message: "more than one part has a filename; one file is accepted",
+                };
+            }
+            form.file = form.parts.count();
+        }
+        form.parts.push(part) or fail MultipartError {
+            message: "a form holds at most " + to_string(PARTS_MAX) + " parts",
+        };
+        parts = parts + 1;
+        pos = part.end + 2;
+    }
+    fail MultipartError { message: "a form holds at most " + to_string(PARTS_MAX) + " parts" };
+}
+
+// ---- reading a form --------------------------------------------------------
+
+/// True when the form has a part named `name`.
+fn has(form: Form, name: String) -> Bool {
+    return part_named(form, name) >= 0;
+}
+
+/// The bytes of the part named `name` as a String; "" when there is none,
+/// when it is the file, or when it is longer than `TEXT_MAX`. A text part
+/// holding a NUL reads to the NUL, as a String does.
+fn text(form: Form, body: Bytes, name: String) -> String {
+    let i = part_named(form, name);
+    if i < 0 { return ""; }
+    let p = form.parts.at(i) or no_part();
+    if p.is_file || p.end - p.start > TEXT_MAX { return ""; }
+    return std::str::from_bytes(std::bytes::slice(body, p.start, p.end));
+}
+
+/// The file part's bytes, a copy of its slice of the body; empty when the
+/// form has no file.
+fn file(form: Form, body: Bytes) -> Bytes {
+    if form.file < 0 { return b""; }
+    let p = form.parts.at(form.file) or no_part();
+    return std::bytes::slice(body, p.start, p.end);
+}
+
+/// The file part, its `name`, `filename` and `content_type`; a Part with
+/// `is_file` false when the form has no file.
+fn file_part(form: Form) -> Part {
+    if form.file < 0 { return no_part(); }
+    return form.parts.at(form.file) or no_part();
+}
+
+/// No part: nameless, no file, empty.
+fn no_part() -> Part {
+    return Part { name: "", start: 0, end: 0 };
+}

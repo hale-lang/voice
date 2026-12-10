@@ -1,0 +1,364 @@
+// The multipart/form-data reader (lib/multipart): the boundary read out of
+// a `Content-Type`, a transcription request's form read back field by field
+// with its file's bytes whole (NUL, CRLF, dashes and the boundary's text
+// inside it), the text limit, and each refusal saying what is wrong.
+import "../../lib/multipart" as mp;
+
+const BOUNDARY: String = "----voiceBoundary7x";
+
+/// A text part.
+fn text_part(out: std::bytes::BytesBuilder, name: String, value: String) {
+    out.append_str("--" + BOUNDARY + "\r\n");
+    out.append_str("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n");
+    out.append_str(value);
+    out.append_str("\r\n");
+}
+
+/// A file part with `Content-Type`.
+fn file_part(out: std::bytes::BytesBuilder, name: String, filename: String, data: Bytes) {
+    out.append_str("--" + BOUNDARY + "\r\n");
+    out.append_str(
+        "Content-Disposition: form-data; name=\"" + name + "\"; filename=\"" + filename
+            + "\"\r\n",
+    );
+    out.append_str("Content-Type: audio/mpeg\r\n\r\n");
+    out.append(data);
+    out.append_str("\r\n");
+}
+
+fn closing(out: std::bytes::BytesBuilder) {
+    out.append_str("--" + BOUNDARY + "--\r\n");
+}
+
+/// The boundary read, or "" and the error's message in `says`.
+fn refused_boundary(content_type: String, says: String, what: String) {
+    let mut message = "";
+    mp::boundary_of(content_type) or {
+        message = err.message;
+        ""
+    };
+    std::test::assert(
+        std::str::contains(message, says),
+        what + ": refused saying `" + says + "`, got `" + message + "`",
+    );
+}
+
+fn boundaries() {
+    std::test::assert_eq_str(
+        mp::boundary_of("multipart/form-data; boundary=abc123") or "",
+        "abc123",
+        "a bare boundary",
+    );
+    std::test::assert_eq_str(
+        mp::boundary_of("multipart/form-data; boundary=\"----WebKitFormBoundaryX7\"") or "",
+        "----WebKitFormBoundaryX7",
+        "a quoted boundary",
+    );
+    std::test::assert_eq_str(
+        mp::boundary_of("multipart/form-data; charset=utf-8; boundary=b_1") or "",
+        "b_1",
+        "another parameter before it",
+    );
+    std::test::assert_eq_str(
+        mp::boundary_of("Multipart/Form-Data; BOUNDARY=x") or "",
+        "x",
+        "the type and the parameter's name in any case",
+    );
+    refused_boundary("multipart/form-data", "names no boundary", "no boundary");
+    refused_boundary("multipart/form-data; charset=utf-8", "names no boundary", "no boundary");
+    refused_boundary(
+        "multipart/form-data; boundary=" + std::str::repeat("a", 71),
+        "1 to 70 characters",
+        "71 characters",
+    );
+    refused_boundary("multipart/form-data; boundary=", "1 to 70 characters", "an empty one");
+    refused_boundary("multipart/form-data; boundary=a b", "1 to 70 characters", "a space in it");
+    refused_boundary(
+        "application/json; boundary=abc",
+        "is `multipart/form-data`, not `application/json`",
+        "another type",
+    );
+    refused_boundary("multipart/mixed; boundary=abc", "not `multipart/mixed`", "another subtype");
+}
+
+/// The form in `body`, or an empty one and the error's message in `says`.
+fn refused(body: Bytes, says: String, what: String) {
+    let mut message = "";
+    mp::parse(body, BOUNDARY) or {
+        message = err.message;
+        mp::Form { }
+    };
+    std::test::assert(
+        std::str::contains(message, says),
+        what + ": refused saying `" + says + "`, got `" + message + "`",
+    );
+}
+
+fn bytes_of(parts: Int, with_file: Bool) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: 4096 };
+    let mut i = 0;
+    while i < parts {
+        text_part(out, "field" + to_string(i), "value " + to_string(i));
+        i = i + 1;
+    }
+    if with_file { file_part(out, "file", "a.mp3", b"\xff\xfb\x90\0data"); }
+    closing(out);
+    return out.finish() or b"";
+}
+
+fn transcription() {
+    // the file holds a NUL, CRLFs, dashes, and the boundary's text without
+    // its leading dashes
+    let audio = b"\xffID3\0\x01\r\n--\r\nvoiceBoundary7x--\0tail\r\n\xfe";
+    let out = std::bytes::BytesBuilder { initial_cap: 4096 };
+    out.append_str("preamble\r\n");
+    text_part(out, "model", "whisper-1");
+    text_part(out, "response_format", "verbose_json");
+    text_part(out, "voice", "{\"project\": \"p1\", \"data_class\": \"internal\"}");
+    file_part(out, "file", "talk.mp3", audio);
+    text_part(out, "temperature", "0.2");
+    closing(out);
+    out.append_str("epilogue, not read");
+    let body = out.finish() or b"";
+
+    let form = mp::parse(body, BOUNDARY) or {
+        std::test::assert(false, "a transcription form parses: " + err.message);
+        mp::Form { }
+    };
+    std::test::assert_eq_int(form.parts.count(), 5, "five parts");
+    std::test::assert_eq_str(mp::text(form, body, "model"), "whisper-1", "model");
+    std::test::assert_eq_str(
+        mp::text(form, body, "response_format"),
+        "verbose_json",
+        "response_format",
+    );
+    std::test::assert_eq_str(
+        mp::text(form, body, "voice"),
+        "{\"project\": \"p1\", \"data_class\": \"internal\"}",
+        "the voice JSON",
+    );
+    std::test::assert_eq_str(mp::text(form, body, "temperature"), "0.2", "a part after the file");
+    std::test::assert(mp::has(form, "model") && mp::has(form, "file"), "has");
+    std::test::assert(!mp::has(form, "language"), "an absent name is not there");
+    std::test::assert_eq_str(mp::text(form, body, "language"), "", "and reads \"\"");
+    std::test::assert_eq_str(mp::text(form, body, "file"), "", "the file is no text");
+
+    let fp = mp::file_part(form);
+    std::test::assert(fp.is_file, "the file part is the file");
+    std::test::assert_eq_str(fp.name, "file", "its name");
+    std::test::assert_eq_str(fp.filename, "talk.mp3", "its filename");
+    std::test::assert_eq_str(fp.content_type, "audio/mpeg", "its content type");
+    std::test::assert_eq_int(form.file, 3, "the fourth part");
+
+    let got = mp::file(form, body);
+    std::test::assert_eq_int(len(got), len(audio), "the file's length");
+    let mut i = 0;
+    let mut same = true;
+    while i < len(audio) {
+        if (std::bytes::at(got, i) or 256) != (std::bytes::at(audio, i) or 257) { same = false; }
+        i = i + 1;
+    }
+    std::test::assert(same, "every byte of the file");
+    std::test::assert_eq_int(std::bytes::at(got, 0) or 256, 255, "its first byte");
+    std::test::assert_eq_int(std::bytes::at(got, 4) or 256, 0, "the NUL inside it");
+    std::test::assert_eq_int(std::bytes::at(got, 6) or 256, 13, "the CR inside it");
+    std::test::assert_eq_int(std::bytes::at(got, len(got) - 1) or 256, 254, "its last byte");
+
+    // a form without a file, read by the file functions
+    let plain = bytes_of(2, false);
+    let f2 = mp::parse(plain, BOUNDARY) or mp::Form { };
+    std::test::assert_eq_int(f2.file, -1, "no file");
+    std::test::assert_eq_int(len(mp::file(f2, plain)), 0, "its file is empty");
+    std::test::assert(!mp::file_part(f2).is_file, "and its file part no file");
+    std::test::assert_eq_str(mp::text(f2, plain, "field1"), "value 1", "a field");
+
+    // the first boundary at the body's very start, no preamble
+    let f3 = mp::parse(bytes_of(1, true), BOUNDARY) or {
+        std::test::assert(false, "no preamble: " + err.message);
+        mp::Form { }
+    };
+    std::test::assert_eq_int(f3.parts.count(), 2, "two parts");
+    std::test::assert_eq_int(len(mp::file(f3, bytes_of(1, true))), 8, "the small file");
+
+    // a filename in UTF-8 as a browser writes it (RFC 7578 § 4.2)
+    let utf8 = std::bytes::BytesBuilder { initial_cap: 1024 };
+    file_part(utf8, "file", "café.mp3", b"a");
+    closing(utf8);
+    let f4 = mp::parse(utf8.finish() or b"", BOUNDARY) or {
+        std::test::assert(false, "a UTF-8 filename: " + err.message);
+        mp::Form { }
+    };
+    std::test::assert_eq_str(mp::file_part(f4).filename, "café.mp3", "read as written");
+}
+
+fn text_limit() {
+    let out = std::bytes::BytesBuilder { initial_cap: 20000 };
+    text_part(out, "prompt", std::str::repeat("p", 8192));
+    text_part(out, "long", std::str::repeat("q", 8193));
+    closing(out);
+    let body = out.finish() or b"";
+    let form = mp::parse(body, BOUNDARY) or {
+        std::test::assert(false, "parses: " + err.message);
+        mp::Form { }
+    };
+    std::test::assert_eq_int(len(mp::text(form, body, "prompt")), 8192, "8192 bytes read");
+    std::test::assert(mp::has(form, "long"), "the longer part is there");
+    std::test::assert_eq_str(mp::text(form, body, "long"), "", "but reads \"\"");
+}
+
+fn refusals() {
+    refused(bytes_of(9, false), "at most 8 parts", "nine parts");
+    let eight = mp::parse(bytes_of(8, false), BOUNDARY) or mp::Form { };
+    std::test::assert_eq_int(eight.parts.count(), 8, "eight parts are read");
+
+    let two = std::bytes::BytesBuilder { initial_cap: 1024 };
+    file_part(two, "file", "a.mp3", b"a");
+    file_part(two, "other", "b.mp3", b"b");
+    closing(two);
+    refused(two.finish() or b"", "more than one part has a filename", "two files");
+
+    let nested = std::bytes::BytesBuilder { initial_cap: 1024 };
+    nested.append_str("--" + BOUNDARY + "\r\n");
+    nested.append_str("Content-Disposition: form-data; name=\"files\"\r\n");
+    nested.append_str("Content-Type: multipart/mixed; boundary=inner\r\n\r\n");
+    nested.append_str("--inner--\r\n");
+    closing(nested);
+    refused(nested.finish() or b"", "nested body", "a nested multipart");
+
+    let twice = std::bytes::BytesBuilder { initial_cap: 1024 };
+    text_part(twice, "model", "a");
+    text_part(twice, "model", "b");
+    closing(twice);
+    refused(twice.finish() or b"", "the part `model` is given twice", "a duplicate name");
+
+    let open = std::bytes::BytesBuilder { initial_cap: 1024 };
+    text_part(open, "model", "a");
+    refused(open.finish() or b"", "ends before its closing boundary", "no closing boundary");
+    let cut = std::bytes::BytesBuilder { initial_cap: 1024 };
+    text_part(cut, "model", "a");
+    cut.append_str("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nbb");
+    refused(cut.finish() or b"", "ends before its closing boundary", "cut inside a part");
+
+    let nameless = std::bytes::BytesBuilder { initial_cap: 1024 };
+    nameless.append_str("--" + BOUNDARY + "\r\n");
+    nameless.append_str("Content-Disposition: form-data; filename=\"a.mp3\"\r\n\r\nx\r\n");
+    closing(nameless);
+    refused(nameless.finish() or b"", "names no `name`", "a disposition without name");
+    let headerless = std::bytes::BytesBuilder { initial_cap: 1024 };
+    headerless.append_str("--" + BOUNDARY + "\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+    closing(headerless);
+    refused(headerless.finish() or b"", "names no `name`", "no Content-Disposition");
+
+    let long = std::bytes::BytesBuilder { initial_cap: 4096 };
+    long.append_str("--" + BOUNDARY + "\r\n");
+    long.append_str("Content-Disposition: form-data; name=\"a\"\r\n");
+    long.append_str("X-Long: " + std::str::repeat("v", 1100) + "\r\n\r\nx\r\n");
+    closing(long);
+    refused(long.finish() or b"", "longer than 1024 bytes", "a header line past 1024");
+
+    let lf = std::bytes::BytesBuilder { initial_cap: 1024 };
+    lf.append_str("--" + BOUNDARY + "\nContent-Disposition: form-data; name=\"a\"\n\nx\n");
+    lf.append_str("--" + BOUNDARY + "--\n");
+    refused(lf.finish() or b"", "not LF alone", "LF-only line endings");
+
+    let junk = std::bytes::BytesBuilder { initial_cap: 1024 };
+    junk.append_str("--" + BOUNDARY + "\r\n");
+    junk.append_str("Content-Disposition: form-data; name=\"a\"\r\n");
+    junk.append_str("this is no header\r\n\r\nx\r\n");
+    closing(junk);
+    refused(junk.finish() or b"", "not `Name: value`", "a line that is no header");
+
+    refused(b"nothing here", "opens with no `--" + BOUNDARY + "`", "no boundary at all");
+}
+
+/// The form in `body`, which parses.
+fn parsed(body: Bytes, what: String) -> mp::Form {
+    return mp::parse(body, BOUNDARY) or {
+        std::test::assert(false, what + ": " + err.message);
+        mp::Form { }
+    };
+}
+
+/// One text part, `model`, and then `tail` as the body's end.
+fn ending(tail: String) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    text_part(out, "model", "a");
+    out.append_str(tail);
+    return out.finish() or b"";
+}
+
+fn closings() {
+    let at_end = parsed(ending("--" + BOUNDARY + "--"), "closing at the body's end");
+    std::test::assert_eq_int(at_end.parts.count(), 1, "read to the closing line at the end");
+    let epilogue = parsed(ending("--" + BOUNDARY + "--\r\nepilogue"), "closing then epilogue");
+    std::test::assert_eq_int(epilogue.parts.count(), 1, "the epilogue is not read");
+    refused(ending("--" + BOUNDARY + "--\n"), "the closing line is `--", "closing then LF");
+    refused(ending("--" + BOUNDARY + "--junk"), "and CRLF or the body's end", "closing then text");
+}
+
+/// A file part whose `filename` parameter is `quoted`, as written.
+fn with_filename(quoted: String) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    out.append_str("--" + BOUNDARY + "\r\n");
+    out.append_str("Content-Disposition: form-data; name=\"file\"; filename=" + quoted + "\r\n");
+    out.append_str("Content-Type: audio/wav\r\n\r\nRIFF\r\n");
+    closing(out);
+    return out.finish() or b"";
+}
+
+fn quoted_pairs() {
+    let plain = parsed(with_filename("\"take.wav\""), "a plain filename");
+    std::test::assert_eq_str(mp::file_part(plain).filename, "take.wav", "as written");
+    let quotes = parsed(with_filename("\"take \\\"two\\\".wav\""), "quotes escaped, as Go writes");
+    std::test::assert_eq_str(mp::file_part(quotes).filename, "take \"two\".wav", "the quotes");
+    let slashes = parsed(with_filename("\"a\\\\b\""), "a backslash escaped");
+    std::test::assert_eq_str(mp::file_part(slashes).filename, "a\\b", "one backslash");
+    // a browser writes a backslash as it is
+    let browser = parsed(with_filename("\"take\\one.wav\""), "a backslash, as a browser writes");
+    std::test::assert_eq_str(mp::file_part(browser).filename, "take\\one.wav", "kept");
+    let trailing = parsed(with_filename("\"trailing\\\""), "a backslash before the closing quote");
+    std::test::assert_eq_str(mp::file_part(trailing).filename, "trailing\\", "kept, and closed");
+    let then_name = parsed(
+        with_filename("\"trailing\\\"; name2=\"x\""),
+        "a backslash before the quote that closes, another parameter after",
+    );
+    std::test::assert_eq_str(mp::file_part(then_name).filename, "trailing\\", "closed there");
+    // Go's writer: a quote escaped before a `;` inside the name, read first
+    // as the pair it is, not as the value's close
+    let inner = parsed(
+        with_filename("\"take\\\";two.wav\"; name2=\"x\""),
+        "an escaped quote before a `;` inside the filename",
+    );
+    std::test::assert_eq_str(mp::file_part(inner).filename, "take\";two.wav", "the pair read");
+    let mut message = "";
+    mp::parse(with_filename("\"open\\"), BOUNDARY) or {
+        message = err.message;
+        mp::Form { }
+    };
+    std::test::assert(
+        std::str::contains(message, "is not closed"),
+        "no closing quote at all: refused, got `" + message + "`",
+    );
+}
+
+fn preamble() {
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    out.append_str("this body uses --" + BOUNDARY + " as its marker\r\n");
+    out.append_str("and so does this line: --" + BOUNDARY + "\r\n");
+    text_part(out, "model", "whisper-1");
+    closing(out);
+    let body = out.finish() or b"";
+    let form = parsed(body, "a preamble mentioning the marker");
+    std::test::assert_eq_int(form.parts.count(), 1, "one part");
+    std::test::assert_eq_str(mp::text(form, body, "model"), "whisper-1", "read past the preamble");
+}
+
+fn main() {
+    boundaries();
+    transcription();
+    text_limit();
+    refusals();
+    closings();
+    quoted_pairs();
+    preamble();
+}

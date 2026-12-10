@@ -727,20 +727,29 @@ llama-server its slots, TensorFold 80, vLLM 32, a hosted seat none).
 
 A ticket says what its request's body is (`Ticket.endpoint`: `responses`,
 `decision`, `transcription` or `image`), and a node acks and drops one
-whose endpoint it does not know, as it does anything that is not a ticket
+whose endpoint it cannot read, as it does anything that is not a ticket
 (the log names the endpoint). So that a node left behind never silently
 loses requests from a queue it shares, each node registers the endpoints
-it knows (`Registration.endpoints`, every one of lib/work `ENDPOINTS`),
-the api keeps them with the node (`node_state.endpoints`; a node from
-before sends none and is taken to know `responses` and `decision`), and
+it serves (`Registration.endpoints`: lib/work `ENDPOINTS_SERVED`, today
+`responses` and `decision`; the media endpoints join as their dispatch
+lands, and a ticket of one this release reads but does not serve is
+claimed and failed "this node does not serve image requests: upgrade it",
+so the api moves on, as a seat of the wrong kind fails a decision), the
+api keeps them with the node (`node_state.endpoints`; a node from before
+sends none; a list without `responses` and `decision` is refused `400`,
+and `knows_endpoint` takes the two as known whatever a list says), and
 admission queues a `transcription` or `image` request only while every
-seat that consumes the model's queues (serving it, enabled, on a node not
-revoked, a pair's leader, protocol 3, whether or not this request may go
-to it) is on a node that registered that endpoint (`queue_plan_of`,
-lib/work `knows_endpoint`). Otherwise the request is refused `503
-no_eligible_seat`, naming the seat whose node predates the endpoint and
-that its node needs upgrading; `responses` and `decision` requests are
-never held this way.
+seat that could pull its ticket (serving the model, enabled, on a node
+not revoked, a pair's leader, protocol 3, consuming a subject the ticket
+enters: the request's data class, and tools when it needs them; whether
+or not this request may go to it, since an ineligible seat sharing the
+subject pulls the ticket all the same) is on a node that registered that
+endpoint (`queue_plan_of`, lib/work `knows_endpoint`). A seat on another
+data class alone, or without tools when the request needs them, consumes
+no subject the ticket goes to and never holds it. Otherwise the request
+is refused `503 no_eligible_seat`, naming the seat whose node predates
+the endpoint and that its node needs upgrading; `responses` and
+`decision` requests are never held this way.
 
 The node's calls to the api's node plane run on a thread of their own
 (`Plane`), apart from the NATS session (`Session`): the api serves one

@@ -12,7 +12,7 @@ import "../../lib/pond/realtime/nats" as nats;
 /// may go to or not.
 fn fact(ref: String, account: String, protocol: Int, tools: Bool, allowed: Bool) -> api::SeatFact {
     let slash = std::str::index_of(ref, "/");
-    return api::SeatFact {
+    let mut f = api::SeatFact {
         seat: st::SeatRow {
             ref: ref,
             node: ref[0..slash],
@@ -27,6 +27,18 @@ fn fact(ref: String, account: String, protocol: Int, tools: Bool, allowed: Bool)
         tools: tools,
         allowed: allowed,
     };
+    // the data class the tests' requests are of
+    f.seat.data_classes.items.push("internal") or discard;
+    return f;
+}
+
+/// `f`, carrying `class` alone.
+fn on_class(f: api::SeatFact, class: String) -> api::SeatFact {
+    let mut g = f;
+    let mut n = st::Names { };
+    n.items.push(class) or discard;
+    g.seat.data_classes = n;
+    return g;
 }
 
 fn facts(items: bounded[api::SeatFact; 8]) -> api::SeatFacts {
@@ -51,11 +63,16 @@ fn plan(fs: api::SeatFacts, need: String) -> api::QueuePlan {
 
 /// `plan`, for a request of `endpoint` (`Ticket.endpoint`).
 fn planned_for(fs: api::SeatFacts, endpoint: String) -> api::QueuePlan {
+    return planned_needing(fs, "any", endpoint);
+}
+
+/// `planned_for`, for a request of `need`.
+fn planned_needing(fs: api::SeatFacts, need: String, endpoint: String) -> api::QueuePlan {
     return api::queue_plan_of(
         "voice",
         "glm-4.7-flash",
         "internal",
-        "any",
+        need,
         endpoint,
         fs,
         api::BoardShape { },
@@ -88,7 +105,11 @@ fn media_endpoints() {
     let before = fact("mini/coder", "local", 3, true, true);
     let held = planned_for(facts([knowing, before]), "image");
     std::test::assert(
-        !held.on && std::str::contains(held.why, "seat mini/coder is on a node that predates image requests")
+        !held.on
+            && std::str::contains(
+                held.why,
+                "seat mini/coder is on a node that predates image requests",
+            )
             && std::str::contains(held.why, "upgrade its node"),
         "a node that registered no endpoints holds an image request back, by its seat: "
             + held.why,
@@ -125,22 +146,64 @@ fn media_endpoints() {
     // one that consumes nothing does not hold it back
     let mut revoked = before;
     revoked.revoked = true;
-    std::test::assert(planned_for(facts([knowing, revoked]), "image").on, "a revoked node pulls nothing");
+    std::test::assert(
+        planned_for(facts([knowing, revoked]), "image").on,
+        "a revoked node pulls nothing",
+    );
     let mut off = before;
     off.seat.enabled = false;
-    std::test::assert(planned_for(facts([knowing, off]), "image").on, "a disabled seat pulls nothing");
+    std::test::assert(
+        planned_for(facts([knowing, off]), "image").on,
+        "a disabled seat pulls nothing",
+    );
     let mut two = before;
     two.protocol = 2;
     std::test::assert(
         planned_for(facts([knowing, two]), "transcription").on,
         "a node of protocol 2 pulls nothing",
     );
-    // the endpoints from before: every node of protocol 3 reads them
+    // the endpoints from before: every node of protocol 3 reads them,
+    // whatever list it registered
     std::test::assert(
         planned_for(facts([knowing, before]), "responses").on
             && planned_for(facts([knowing, before]), "decision").on
             && planned_for(facts([before]), "decision").seats.count() == 1,
-        "a responses or decision request is never held by what a node registered",
+        "a responses or decision request is never held by a node that registered none",
+    );
+    let mut bare = fact("mini/coder", "local", 3, true, true);
+    bare.endpoints = "[]";
+    let mut pictures = fact("mini/coder", "local", 3, true, true);
+    pictures.endpoints = "[\"image\"]";
+    std::test::assert(
+        planned_for(facts([knowing, bare]), "responses").on
+            && planned_for(facts([knowing, bare]), "decision").on
+            && planned_for(facts([knowing, pictures]), "responses").on
+            && planned_for(facts([knowing, pictures]), "decision").on,
+        "nor by one that registered a list without them",
+    );
+    std::test::assert(
+        planned_for(facts([knowing, pictures]), "image").on
+            && !planned_for(facts([knowing, pictures]), "transcription").on
+            && !planned_for(facts([knowing, bare]), "image").on,
+        "while the rest hold only what the list names",
+    );
+    // a seat that consumes no subject this request enters never pulls its
+    // ticket: another data class, or no tools when the request needs them
+    std::test::assert(
+        planned_for(facts([knowing, on_class(before, "secret")]), "image").on,
+        "a node from before on another data class alone does not hold it",
+    );
+    let mut toolless = before;
+    toolless.tools = false;
+    std::test::assert(
+        planned_needing(facts([knowing, toolless]), "tools", "image").on,
+        "nor one without tools when the request needs them",
+    );
+    std::test::assert(
+        !planned_needing(facts([knowing, toolless]), "any", "image").on
+            && !planned_needing(facts([knowing, before]), "tools", "image").on
+            && !planned_for(facts([knowing, on_class(before, "internal")]), "image").on,
+        "one sharing the subject holds it: the same class, and tools when needed",
     );
     // the refusals from before come first
     let none = planned_for(facts([fact("mini/coder", "local", 2, true, true)]), "image");

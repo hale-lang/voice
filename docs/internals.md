@@ -725,6 +725,37 @@ with the conversations its engine holds (`SeatState.conversations`): the
 many as its runtime holds (`lib/concurrency` `conversations_held`:
 llama-server its slots, TensorFold 80, vLLM 32, a hosted seat none).
 
+A ticket says what its request's body is (`Ticket.endpoint`: `responses`,
+`decision`, `transcription` or `image`), and a node acks and drops one
+whose endpoint it cannot read, as it does anything that is not a ticket
+(the log names the endpoint). So that a node left behind never silently
+loses requests from a queue it shares, each node registers the endpoints
+it serves (`Registration.endpoints`: lib/work `ENDPOINTS_SERVED`, today
+`responses` and `decision`; the media endpoints join as their dispatch
+lands, and a ticket of one this release reads but does not serve is
+claimed and failed "this node does not serve image requests: upgrade it",
+so the api moves on, as a seat of the wrong kind fails a decision), the
+api keeps them with the node (`node_state.endpoints`; a node from before
+sends none; a list without `responses` and `decision` is refused `400`,
+and `knows_endpoint` takes the two as known whatever a list says), and
+admission queues a `transcription` or `image` request only while every
+seat that could pull its ticket is on a node that registered that
+endpoint (`queue_plan_of`, lib/work `knows_endpoint`): the request's
+partitions are chosen first (the shape, the accounts it may spend, its
+class and need), and the seats judged are those that consume exactly
+those subjects (serving the model, enabled, on a node not revoked, a
+pair's leader, protocol 3, carrying the request's data class and tools
+when it needs them, and under a `p` partition's account, while an `m`
+subject counts every account's seat, since a node with no plan naming the
+seat yet pulls it on its own eligibility; whether or not this request may
+go to them, since an ineligible seat sharing the subject pulls the ticket
+all the same). A seat on another data class alone, without tools when the
+request needs them, or under another account in the `p` shape consumes no
+subject the ticket goes to and never holds it. Otherwise the request
+is refused `503 no_eligible_seat`, naming the seat whose node predates
+the endpoint and that its node needs upgrading; `responses` and
+`decision` requests are never held this way.
+
 The node's calls to the api's node plane run on a thread of their own
 (`Plane`), apart from the NATS session (`Session`): the api serves one
 caller at a time, so a heartbeat can wait for as long as a request holds

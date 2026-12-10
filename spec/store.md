@@ -1752,3 +1752,22 @@ begin
   return null;
 end';
 ```
+
+### Migration 53: the endpoints a node knows
+
+Two request kinds join `responses` and `decision` on the node protocol:
+`transcription` and `image` (protocol.yaml `Serve.endpoint`). A node from
+before them reads neither: it acks and drops a ticket whose `endpoint` it
+does not know, as one that is not a ticket, so on a shared work queue one
+such node would silently lose requests. A node now registers the endpoints
+it serves (`Registration.endpoints`), and the api keeps them with the node;
+it queues a `transcription` or `image` request only while every seat that
+could pull its ticket is on a node that registered the endpoint, and
+refuses it otherwise (`503 no_eligible_seat`), naming the seat whose node
+needs upgrading. A node registered before this migration, or one that
+sends no list, has none on record (null), which is read as `responses` and
+`decision`, the two every node of protocol 3 serves and every list names.
+
+```sql
+alter table node_state add column endpoints jsonb;  -- the Serve.endpoints the node last registered as known (protocol.yaml Registration.endpoints); null for one registered before migration 53, which knows responses and decision
+```

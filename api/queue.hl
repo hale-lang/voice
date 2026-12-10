@@ -291,8 +291,10 @@ locus QueueKeeper {
 /// What admission knows of one seat for queueing a request (`queue_plan_of`):
 /// the seat, the model's name there, whether it serves the request's model
 /// and is enabled, whether its node is revoked, its rank in a pair
-/// (lib/work `rank_of`), the protocol its node registered with, whether it
-/// carries tools (lib/work `carries_tools`), whether the request may go to it
+/// (lib/work `rank_of`), the protocol its node registered with and the
+/// endpoints it registered as known (the fleet row's JSON list, "" for a
+/// node from before: lib/work `knows_endpoint`), whether it carries tools
+/// (lib/work `carries_tools`), whether the request may go to it
 /// (`allowed`), and its provider account's fullest window, whether one is
 /// at 100%, and when none will be (`spent_until_ns`).
 type SeatFact {
@@ -302,6 +304,7 @@ type SeatFact {
     revoked: Bool = false;
     rank: Int = -1;
     protocol: Int = 0;
+    endpoints: String = "";
     tools: Bool = false;
     allowed: Bool = false;
     used: Float = 0.0;
@@ -400,12 +403,33 @@ fn claim_candidate(f: SeatFact) -> Candidate {
 /// published in the `p` shape it is changing to. `on` false, with `why`,
 /// when it cannot be queued; `seats` empty when it lists tools and no seat
 /// carries them, for admission to refuse.
+///
+/// `endpoint` is the request's (`Ticket.endpoint`). A `transcription` or
+/// `image` request is queued only while every seat that could pull its
+/// ticket is on a node that registered the endpoint (lib/work
+/// `knows_endpoint`): a node from before acks and drops a ticket it cannot
+/// read, and on a shared queue one such node would lose requests. The
+/// ticket enters the request's partitions alone (`partitions`, chosen
+/// first: the shape, the accounts the request may spend, its class and
+/// need), so the seats judged are those that consume exactly those
+/// subjects: serving the model, enabled, on a node not revoked, making
+/// queues, protocol 3, carrying the request's data class and tools when it
+/// needs them, and, for a `p` subject, under its account (an `m` subject
+/// every account's seat could pull: a node with no plan naming the seat
+/// yet pulls on its own eligibility, which takes it), whether or not the
+/// request may go to them, since an ineligible seat sharing the subject
+/// pulls the ticket all the same. A seat on another data class alone, one
+/// without tools when the request needs them, or one under another
+/// account in the `p` shape consumes no subject the ticket goes to and
+/// never holds it. `responses` and `decision` every node of protocol 3
+/// reads, whatever it registered.
 @bounded_by(facts)
 fn queue_plan_of(
     root: String,
     model: String,
     class: String,
     need: String,
+    endpoint: String,
     facts: SeatFacts,
     shape: BoardShape
 ) -> QueuePlan {
@@ -486,6 +510,37 @@ fn queue_plan_of(
                     exhausted: f.exhausted,
                     until_ns: f.until_ns,
                 }) or discard;
+            }
+        }
+    }
+    // an endpoint a node from before does not know: no consumer of the
+    // partitions the ticket enters may predate it, or that node would drop
+    // the ticket. A consumer is any seat that could pull one of those
+    // subjects, whether or not this request may be granted to it: a `p`
+    // subject, the seats under its account; an `m` subject, every seat
+    // serving the model and class under any account, because a node with
+    // no plan naming the seat yet (joining, restarting) pulls on its own
+    // eligibility (node pull.hl `eligible_queues`), which takes the `m`
+    // subject whatever the board says of the account. The fact knows
+    // nothing of the plan a seat applied (`seat_facts` reads no
+    // `SeatState.pull`), so there is no evidence to exclude one on, and
+    // the gate is conservative
+    for f in facts.items {
+        if f.serves && f.seat.enabled && !f.revoked && work::makes_queues(f.rank)
+            && f.protocol == work::PROTOCOL_PULL
+            && has_name(f.seat.data_classes.items, class) && (need != "tools" || f.tools)
+            && !work::knows_endpoint(f.endpoints, endpoint)
+        {
+            let theirs = work::partition(root, model, several, f.seat.account, class, need);
+            for p in out.partitions {
+                if p.subject == theirs {
+                    return QueuePlan {
+                        need: need,
+                        old: old,
+                        why: "seat " + f.seat.ref + " is on a node that predates " + endpoint
+                            + " requests: upgrade its node",
+                    };
+                }
             }
         }
     }

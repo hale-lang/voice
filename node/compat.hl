@@ -1579,7 +1579,7 @@ fn sd_server_seat(kind: String, config: String) -> Bool {
 /// A seat's refusal when the request is an image request (`endpoint: image`)
 /// or the seat is an image server's, and the two do not meet: an
 /// openai-compatible seat, whose upstream draws images, and a managed
-/// sd-server seat serve an image request (serve.hl plays an `ImageRun`);
+/// sd-server seat serve an image request (serve.hl plays an `EngineRun`);
 /// any other seat refuses one, so the coordinator moves on, and an image
 /// seat refuses everything else. An outcome of "" is no refusal: the
 /// request is an image request this seat serves, or not an image request
@@ -1603,24 +1603,6 @@ fn image_dispatch(kind: String, config: String, msg: String, model: String) -> S
         };
     }
     return StaticRun { outcome: "" };
-}
-
-/// The seat an image request is served on: its upstream, whether it is a
-/// managed sd-server (the seed goes in the prompt, and the run reports the
-/// catalog model) and that catalog model.
-type ImageSeat {
-    c: CompatConfig = CompatConfig { };
-    sd_server: Bool = false;
-    catalog: String = "";
-}
-
-fn image_seat(kind: String, config: String, cc: CompatConfig) -> ImageSeat {
-    let drawer = sd_server_seat(kind, config);
-    return ImageSeat {
-        c: cc,
-        sd_server: drawer,
-        catalog: if drawer { std::json::find_string_field(config, "model") } else { "" },
-    };
 }
 
 /// An image request's body (protocol.yaml `ImageBody`) read: what each
@@ -1739,32 +1721,296 @@ fn image_of(text: String) -> ImageAnswer {
     return ImageAnswer { b64: b64.text, created: if created > 0 { created } else { 0 } };
 }
 
-/// An image request's run (`serve` with `endpoint: image`; protocol.yaml
-/// `ImageBody`), stepped by the slot as the chat relay steps an `Upstream`:
-/// one call to `<base_url>/images/generations` per image, each for one
-/// image (`image_request`), each image handed out as its own
-/// `image.answer` event as soon as its call answers, so the first image
-/// leaves while the second is drawn and no event nears the broker's
-/// payload cap. A call is a deferred `BodyReader` driven a window at a
-/// time (`COMPAT_READ_MS`), so the slot keeps servicing a cancel and
-/// telling the api the engine is at work (`heard`) while the server draws,
-/// which it does for the whole of the call: the engine answers only once
-/// the image is done. The exchange is bounded whole at `IMAGE_CALL_MS`. A
-/// hosted seat's key is a `std::secret::Credential` the reader presents as
-/// the bearer itself; a managed seat's is its own server's `key`. Each
-/// image goes out as one broker message, so an image whose event, framed
-/// as the slot publishes it (`event_message`, with the request's id), is
-/// over the broker's limit (`payload_max`) fails the run before it is
-/// handed out; and an image counts (`images`) only once the caller says
-/// its event went (`published`), a caller that could not publish it ending
-/// the run (`unpublished`). An upstream that refuses or cannot be reached
-/// before the first image fails the run, with the upstream's own error, so
-/// the coordinator moves on; after it, the run is incomplete, with the
+// ---- transcription models ---------------------------------------------
+
+/// How long a transcription's engine call may take, the whole exchange: the
+/// engine answers only once the audio is transcribed, minutes for a long
+/// recording on a small GPU, and a hung one is not waited for for ever.
+const TRANSCRIPTION_CALL_MS: Int = 600000;
+
+/// True when the grant is a transcription's (`endpoint: transcription`).
+fn transcription_grant(msg: String) -> Bool {
+    let ep = std::json::string_field(msg, "endpoint");
+    return ep.kind == "string" && ep.text == "transcription";
+}
+
+/// True when the seat is a managed vLLM server's placed for a transcription
+/// model. vLLM serves text too, so its server alone does not say what the
+/// seat serves: its config's `contract` does (protocol.yaml
+/// `ManagedConfig.contract`, written by the placement; a config from before
+/// the field says none and serves text). The contract's reading with its
+/// defaults (lib/work `seat_contract`) is a parallel PR's; here the string
+/// is compared.
+fn vllm_transcription_seat(kind: String, config: String) -> Bool {
+    return kind == "managed"
+        && std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server")
+        == "vllm"
+        && std::json::find_string_field(config, "contract") == "transcription";
+}
+
+/// A seat's refusal when the request is a transcription (`endpoint:
+/// transcription`) and the seat serves none: an openai-compatible seat,
+/// whose upstream transcribes, and a managed vLLM seat placed for a
+/// transcription model (`vllm_transcription_seat`) serve one (serve.hl
+/// plays an `EngineRun`); any other seat, a vLLM seat serving text among
+/// them, refuses it, so the coordinator moves on. A transcription seat's
+/// other grants are left to their usual run: the api queues a seat only
+/// its model's requests. An outcome of "" is no refusal: a transcription
+/// this seat serves, or not a transcription at all (`transcription_grant`
+/// tells).
+fn transcription_dispatch(kind: String, config: String, msg: String, model: String) -> StaticRun {
+    if !transcription_grant(msg) { return StaticRun { outcome: "" }; }
+    if kind != "openai-compatible" && !vllm_transcription_seat(kind, config) {
+        return StaticRun {
+            outcome: "failed",
+            failure: "this seat serves no transcription model",
+            model: model,
+        };
+    }
+    return StaticRun { outcome: "" };
+}
+
+/// A transcription's request body (protocol.yaml `TranscriptionBody`) read:
+/// the audio decoded, and what the engine is told of it. `problem` is why
+/// it is not one, "" when it is.
+type TranscriptionAsk {
+    audio: Bytes = b"";
+    // the part's file name, the caller's or `audio.<format>`
+    name: String = "";
+    // the audio's media type, from its container's `format` (`audio_media`)
+    media: String = "";
+    // "" for none given
+    language: String = "";
+    prompt: String = "";
+    // the number as the request wrote it; "" for none
+    temperature: String = "";
+    problem: String = "";
+}
+
+/// The media type an audio file of `format` (`TranscriptionBody.file.format`,
+/// its container) is sent to the engine under; "" for a format the node
+/// does not know.
+fn audio_media(format: String) -> String {
+    if format == "mp3" || format == "mpga" || format == "mpeg" { return "audio/mpeg"; }
+    if format == "m4a" || format == "mp4" { return "audio/mp4"; }
+    if format == "wav" || format == "flac" || format == "ogg" || format == "webm" {
+        return "audio/" + format;
+    }
+    return "";
+}
+
+fn transcription_ask(body: String) -> TranscriptionAsk {
+    if !std::json::valid_object(body) {
+        return TranscriptionAsk { problem: "the request is not an object" };
+    }
+    let file = std::str::trim(std::json::find_field_raw(body, "file"));
+    if !std::json::valid_object(file) {
+        return TranscriptionAsk { problem: "the request has no file" };
+    }
+    // base64 or nothing: the decoder gives no bytes for text that is not
+    let data = std::json::string_field(file, "data");
+    let audio = if data.kind == "string" { std::text::base64::decode(data.text) } else { b"" };
+    if len(audio) == 0 {
+        return TranscriptionAsk { problem: "the request's audio is not base64" };
+    }
+    let format = std::json::string_field(file, "format");
+    if format.kind != "string" || len(format.text) == 0 {
+        return TranscriptionAsk { problem: "the request names no audio format" };
+    }
+    let media = audio_media(format.text);
+    if len(media) == 0 {
+        return TranscriptionAsk {
+            problem: "the request's audio format is not one the node knows: " + format.text,
+        };
+    }
+    let name = std::json::string_field(file, "name");
+    let mut ask = TranscriptionAsk {
+        audio: audio,
+        name: if name.kind == "string" && len(name.text) > 0 {
+            name.text
+        } else {
+            "audio." + format.text
+        },
+        media: media,
+    };
+    let language = std::json::string_field(body, "language");
+    if language.kind == "string" { ask.language = language.text; }
+    let prompt = std::json::string_field(body, "prompt");
+    if prompt.kind == "string" { ask.prompt = prompt.text; }
+    if std::json::string_field(body, "temperature").kind == "number" {
+        ask.temperature = std::str::trim(std::json::find_field_raw(body, "temperature"));
+    }
+    return ask;
+}
+
+/// A form's boundary, one no audio holds: `voice-` and 96 random bits as
+/// hex; "" when the kernel gives no random bytes.
+@unbounded
+fn form_boundary() -> String {
+    let b = std::os::getrandom(12) or { return ""; };
+    return "voice-" + std::hex::encode(b);
+}
+
+/// `name` as a quoted parameter's value (`filename="…"`): a quote or a
+/// backslash in it escaped, a line end dropped, so the part's header stays
+/// one line and the name reads back as the caller gave it.
+fn form_quoted(name: String) -> String {
+    let escaped = std::str::replace(std::str::replace(name, "\\", "\\\\"), "\"", "\\\"");
+    return std::str::replace(std::str::replace(escaped, "\r", ""), "\n", "");
+}
+
+/// One text field of a form, laid down after the fields before it.
+fn form_field(b: std::bytes::BytesBuilder, boundary: String, name: String, value: String) {
+    b.append_str(
+        "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n"
+            + value + "\r\n",
+    );
+}
+
+/// A transcription's request as the engine takes it, `multipart/form-data`
+/// (RFC 7578) under `boundary`: the model it is for (`model`), then the
+/// language, prompt and temperature when the request gave them,
+/// `response_format` `verbose_json` always (the coordinator reads the
+/// duration and shapes the caller's own format from it), and last the
+/// audio under `file`, named and typed. Laid down in a buffer: the audio is
+/// megabytes, and holds bytes no string does.
+fn transcription_form(ask: TranscriptionAsk, model: String, boundary: String) -> Bytes {
+    let b = std::bytes::BytesBuilder { initial_cap: len(ask.audio) + 1024 };
+    form_field(b, boundary, "model", model);
+    if len(ask.language) > 0 { form_field(b, boundary, "language", ask.language); }
+    if len(ask.prompt) > 0 { form_field(b, boundary, "prompt", ask.prompt); }
+    if len(ask.temperature) > 0 { form_field(b, boundary, "temperature", ask.temperature); }
+    form_field(b, boundary, "response_format", "verbose_json");
+    b.append_str(
+        "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
+            + form_quoted(ask.name) + "\"\r\nContent-Type: " + ask.media + "\r\n\r\n",
+    );
+    b.append(ask.audio);
+    b.append_str("\r\n--" + boundary + "--\r\n");
+    return b.snapshot() or b"";
+}
+
+/// A transcription as its event (protocol.yaml `TranscriptionAnswer`): the
+/// engine's `verbose_json` answer, whole, on one line, since a run's events
+/// are published one a message and read back one a line, and an upstream
+/// may lay its answer out over several (a line end between tokens is
+/// dropped; one inside a string is escaped already, and stays). Laid down
+/// in a buffer, as the image's is.
+fn transcription_event(answer: String) -> String {
+    let b = std::bytes::BytesBuilder { initial_cap: len(answer) + 64 };
+    b.append_str("{\"type\":\"transcription.answer\",\"answer\":");
+    let v = std::str::bytes_view(answer);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < v.n {
+        let c = std::str::byte_at(v, i);
+        if in_string {
+            b.append_u8(c);
+            if escaped {
+                escaped = false;
+            } else if c == 92 {
+                escaped = true;
+            } else if c == 34 {
+                in_string = false;
+            }
+        } else if c == 34 {
+            in_string = true;
+            b.append_u8(c);
+        } else if c != 10 && c != 13 {
+            b.append_u8(c);
+        }
+        i = i + 1;
+    }
+    b.append_str("}");
+    return std::str::from_bytes(b.snapshot() or b"");
+}
+
+/// The audio's length in milliseconds from a transcription answer's
+/// `duration` (seconds, as the engine measured them), rounded up; 0 when
+/// the answer gives none, and the coordinator estimates it.
+fn audio_ms_of(answer: String) -> Int {
+    if std::json::string_field(answer, "duration").kind != "number" { return 0; }
+    let seconds = std::str::parse_float(
+        std::str::trim(std::json::find_field_raw(answer, "duration")),
+    )
+    or 0.0;
+    if seconds <= 0.0 { return 0; }
+    return std::math::float_to_int(std::math::ceil(seconds * 1000.0));
+}
+
+/// What the engine's answer to a transcription held: its event and the
+/// audio's length, or why it is no transcription.
+type Transcribed { event: String = ""; audio_ms: Int = 0; failure: String = ""; }
+
+/// The engine's answer `text` (`verbose_json`: an object with the
+/// transcript under `text`, as `/audio/transcriptions` answers once the
+/// audio is transcribed) read.
+fn transcription_of(text: String) -> Transcribed {
+    if !std::json::valid_object(text) || std::json::string_field(text, "text").kind != "string" {
+        return Transcribed { failure: "the upstream's answer is not a transcription" };
+    }
+    return Transcribed { event: transcription_event(text), audio_ms: audio_ms_of(text) };
+}
+
+// ---- a media request's run --------------------------------------------
+
+/// The seat a media request (an image request, a transcription) is served
+/// on: its upstream, a managed seat's server (`sd-server`, `vllm`; "" for a
+/// hosted seat) and the catalog model its placement names, which a managed
+/// seat reports.
+type EngineSeat {
+    c: CompatConfig = CompatConfig { };
+    server: String = "";
+    catalog: String = "";
+}
+
+fn engine_seat(kind: String, config: String, cc: CompatConfig) -> EngineSeat {
+    let managed = kind == "managed";
+    return EngineSeat {
+        c: cc,
+        server: if managed {
+            std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server")
+        } else {
+            ""
+        },
+        catalog: if managed { std::json::find_string_field(config, "model") } else { "" },
+    };
+}
+
+/// A media request's run (an image request's, `serve` with `endpoint:
+/// image`, protocol.yaml `ImageBody`; a transcription's, `endpoint:
+/// transcription`, `TranscriptionBody`), stepped by the slot as the chat
+/// relay steps an `Upstream`: one call to `<base_url>/images/generations`
+/// per image, each for one image (`image_request`), or the one call to
+/// `<base_url>/audio/transcriptions` a transcription is
+/// (`transcription_form`), each call's answer handed out as its own event
+/// (`image.answer`, `transcription.answer`) as soon as it arrives, so the
+/// first image leaves while the second is drawn and no event nears the
+/// broker's payload cap. A call is a deferred `BodyReader` driven a window
+/// at a time (`COMPAT_READ_MS`), so the slot keeps servicing a cancel and
+/// telling the api the engine is at work (`heard`) while the server draws
+/// or transcribes, which it does for the whole of the call: the engine
+/// answers only once it is done. The exchange is bounded whole at the
+/// kind's bound (`IMAGE_CALL_MS`, `TRANSCRIPTION_CALL_MS`). A hosted seat's
+/// key is a `std::secret::Credential` the reader presents as the bearer
+/// itself; a managed seat's is its own server's `key`. Each answer goes
+/// out as one broker message, so an answer whose event, framed as the slot
+/// publishes it (`event_message`, with the request's id), is over the
+/// broker's limit (`payload_max`) fails the run before it is handed out
+/// (a long recording's `verbose_json` is large too); and an answer counts
+/// (`went`: the images, the audio's length) only once the caller says its
+/// event went (`published`), a caller that could not publish it ending the
+/// run (`unpublished`). An upstream that refuses or cannot be reached
+/// before the first answer fails the run, with the upstream's own error,
+/// so the coordinator moves on; after it, the run is incomplete, with the
 /// images published so far and `images` their count. No engine prices an
-/// image: the result carries no cost.
-locus ImageRun {
+/// image or audio: the result carries no cost.
+locus EngineRun {
     params {
-        seat: ImageSeat = ImageSeat { };
+        // what the calls ask and the answers are: `image` or `transcription`
+        kind: String = "";
+        seat: EngineSeat = EngineSeat { };
         // the request served, whose id frames each event
         request_id: String = "";
         // the most one broker message holds: the server's `max_payload`
@@ -1772,19 +2018,28 @@ locus ImageRun {
         // the model asked of the engine, and the one the run reports
         served: String = "";
         reported: String = "";
-        ask: ImageAsk = ImageAsk { };
+        image: ImageAsk = ImageAsk { };
+        audio: TranscriptionAsk = TranscriptionAsk { };
+        // a transcription's form boundary
+        boundary: String = "";
         url: std::http::Url = std::http::Url { };
-        // the next image's index, and how many are published
+        // how many calls the run makes (one an image; one in all for a
+        // transcription), the next one's index, and how many answers went
+        calls: Int = 0;
         i: Int = 0;
-        images: Int = 0;
-        // an image handed out and not yet said published or not
+        went: Int = 0;
+        // an answer handed out and not yet said published or not
         pending: Bool = false;
-        // the run is over: every image drawn, or `failure`
+        // a transcription's: the audio's length its answer gave, counted
+        // once the answer went
+        pending_ms: Int = 0;
+        audio_ms: Int = 0;
+        // the run is over: every call answered, or `failure`
         done: Bool = false;
         failure: String = "";
-        // the call in flight (`drawing`): its reader, whether its head has
-        // arrived, and its body so far
-        drawing: Bool = false;
+        // the call in flight: its reader, whether its head has arrived, and
+        // its body so far
+        in_flight: Bool = false;
         opened: Bool = false;
         rd: std::http::BodyReader = std::http::BodyReader {
             req: std::http::ClientRequest {
@@ -1800,18 +2055,17 @@ locus ImageRun {
         heard: Bool = false;
     }
 
-    /// One step of the run: the next image's event, or "" when there is
+    /// One step of the run: the next answer's event, or "" when there is
     /// none yet (a call in flight, waited on for `COMPAT_READ_MS`: the
     /// caller services what has arrived for it, and asks again) or none
-    /// more (`done`). The call for the next image begins on the step after
-    /// the last image's event, so a caller that stops asking (a cancel)
-    /// begins none.
+    /// more (`done`). The next call begins on the step after the last
+    /// answer's event, so a caller that stops asking (a cancel) begins none.
     @unbounded
     fn next_event() -> String {
         self.heard = false;
         if self.done { return ""; }
-        if !self.drawing {
-            if self.i >= self.ask.n {
+        if !self.in_flight {
+            if self.i >= self.calls {
                 self.done = true;
                 return "";
             }
@@ -1835,7 +2089,7 @@ locus ImageRun {
                 self.heard = true;
                 return "";
             }
-            if err.kind == "end" { return self.drawn(); }
+            if err.kind == "end" { return self.answered_call(); }
             return self.failed(
                 "the upstream at " + self.seat.c.base_url + " ended its answer early (" + err.kind
                     + ")",
@@ -1851,92 +2105,129 @@ locus ImageRun {
         return "";
     }
 
-    /// The call for image `i`, begun: the exchange opens on the steps that
+    /// Call `i`, begun: the image's JSON request, or the transcription's
+    /// form under its boundary; the exchange opens on the steps that
     /// follow, a window at a time. Begun at most `IMAGES_MAX` times a run.
     @unbounded
     fn begin() {
         let keyed = len(self.seat.c.key_vault) == 0 && len(self.seat.c.engine_key) > 0;
+        let form = self.kind == "transcription";
+        let content_type = if form {
+            "multipart/form-data; boundary=" + self.boundary
+        } else {
+            "application/json"
+        };
+        let body = if form {
+            transcription_form(self.audio, self.served, self.boundary)
+        } else {
+            std::bytes::from_string(
+                image_request(self.image, self.i, self.served, self.seat.server == "sd-server"),
+            )
+        };
         self.rd = std::http::BodyReader {
             req: std::http::ClientRequest {
                 method: "POST",
                 url: self.url,
-                headers: "Content-Type: application/json\r\nAccept: application/json"
+                headers: "Content-Type: " + content_type + "\r\nAccept: application/json"
                     + (if keyed { "\r\n" + engine_auth(self.seat.c.engine_key) } else { "" }),
-                body: std::bytes::from_string(
-                    image_request(self.ask, self.i, self.served, self.seat.sd_server),
-                ),
+                body: body,
             },
             bearer: std::secret::Credential { vault: self.seat.c.key_vault },
-            timeout_ms: IMAGE_CALL_MS,
+            timeout_ms: if form { TRANSCRIPTION_CALL_MS } else { IMAGE_CALL_MS },
             deferred: true,
         };
         self.rx.clear();
-        self.drawing = true;
+        self.in_flight = true;
         self.opened = false;
     }
 
-    /// The call in flight has answered whole: the image's event, handed out
-    /// to be published (`pending`), or the run failed on it.
-    fn drawn() -> String {
-        self.drawing = false;
+    /// The call in flight has answered whole: the answer's event, handed
+    /// out to be published (`pending`), or the run failed on it.
+    fn answered_call() -> String {
+        self.in_flight = false;
         let text = std::str::trim(std::str::from_bytes(self.rx.snapshot() or b""));
         if self.rd.status < 200 || self.rd.status >= 300 {
             return self.failed(error_datum(self.rd.status, text).failure);
         }
-        let a = image_of(text);
-        if len(a.failure) > 0 { return self.failed(a.failure); }
-        let event = image_event(self.i, a.created, a.b64);
+        let mut event = "";
+        let mut size = "";
+        if self.kind == "transcription" {
+            let t = transcription_of(text);
+            if len(t.failure) > 0 { return self.failed(t.failure); }
+            event = t.event;
+            self.pending_ms = t.audio_ms;
+            size = "the transcription is";
+        } else {
+            let a = image_of(text);
+            if len(a.failure) > 0 { return self.failed(a.failure); }
+            event = image_event(self.i, a.created, a.b64);
+            size = "image " + to_string(self.i) + " is " + to_string(len(a.b64))
+                + " bytes of base64,";
+        }
         // the event goes out as one broker message, framed as the slot
         // publishes it: one the broker would refuse is not handed out
         let framed = event_framing(self.request_id) + len(event);
         if framed > self.payload_max {
             return self.failed(
-                "image " + to_string(self.i) + " is " + to_string(len(a.b64)) + " bytes of base64, "
-                    + to_string(framed) + " as its event: over the broker's message limit of "
+                size + " " + to_string(framed)
+                    + " as its event: over the broker's message limit of "
                     + to_string(self.payload_max),
             );
         }
         self.i = self.i + 1;
         self.pending = true;
-        if self.i >= self.ask.n { self.done = true; }
+        if self.i >= self.calls { self.done = true; }
         return event;
     }
 
-    /// The event last handed out went: its image counts.
+    /// The event last handed out went: its answer counts.
     fn published() {
         if !self.pending { return; }
         self.pending = false;
-        self.images = self.images + 1;
+        self.went = self.went + 1;
+        self.audio_ms = self.pending_ms;
     }
 
     /// The event last handed out could not be published (`why`: the
     /// broker's, "payload of … bytes over the server's max_payload …" for
-    /// one too large): its image does not count, and the run is over. Said
-    /// at most once a run.
+    /// one too large): its answer does not count, and the run is over.
+    /// Said at most once a run.
     @unbounded
     fn unpublished(why: String) {
         self.pending = false;
-        self.failure = "image " + to_string(self.i - 1) + " could not be published: " + why;
+        self.failure = (
+            if self.kind == "transcription" {
+                "the transcription"
+            } else {
+                "image " + to_string(self.i - 1)
+            }
+        ) + " could not be published: " + why;
         self.done = true;
     }
 
     fn failed(why: String) -> String {
         self.failure = why;
         self.done = true;
-        self.drawing = false;
+        self.in_flight = false;
         return "";
     }
 
     /// What the run's result reports, once the caller stops stepping it:
-    /// `served` with every image published; `failed` with the upstream's
-    /// error, or the broker's, before the first; else `incomplete`, with
-    /// the images published so far, whether a later one failed or the
-    /// caller stopped (a cancel) before the last.
+    /// `served` with every answer published (the images, the audio's
+    /// length); `failed` with the upstream's error, or the broker's, before
+    /// the first went; else `incomplete`, with the images published so far,
+    /// whether a later one failed or the caller stopped (a cancel) before
+    /// the last went.
     fn finish() -> StaticRun {
-        if len(self.failure) > 0 && self.images == 0 {
+        if len(self.failure) > 0 && self.went == 0 {
             return compat_failed(self.seat.c, self.reported, self.failure);
         }
         let whole = self.done && len(self.failure) == 0 && !self.pending;
+        let stopped = if self.kind == "transcription" {
+            "stopped before the transcription went out"
+        } else {
+            "stopped after " + to_string(self.went) + " of " + to_string(self.calls) + " images"
+        };
         return StaticRun {
             outcome: if whole { "served" } else { "incomplete" },
             failure: if whole {
@@ -1944,49 +2235,66 @@ locus ImageRun {
             } else if len(self.failure) > 0 {
                 self.failure
             } else {
-                "stopped after " + to_string(self.images) + " of " + to_string(self.ask.n)
-                    + " images"
+                stopped
             },
             model: self.reported,
-            images: self.images,
+            images: if self.kind == "image" { self.went } else { 0 },
+            audio_ms: self.audio_ms,
             cost_micros: -1,
         };
     }
 }
 
-/// An image request's run on `seat`, ready to step (`ImageRun`): the body
-/// read, the engine's route parsed; `id` the request's, which frames each
-/// event, and `payload_max` the most the broker's message holds. A body or
-/// seat that cannot be served is a run already failed, saying why.
-fn image_run(
-    model: String,
+/// A run of `kind` on `seat`, its models settled: `served` the model asked
+/// of the engine (the seat's own name for it, `engine_model`, else its
+/// config's), `reported` the one the result names, a managed seat's
+/// catalog model (voice's own server is started to serve the model its
+/// placement names, and may name its weights its own way, as sd-server's
+/// `sd-cpp-local`), as every other managed seat reports it; `id` the
+/// request's, which frames each event, and `payload_max` the most the
+/// broker's message holds. A seat that cannot be served is a run already
+/// failed, saying why.
+fn engine_run(
+    kind: String,
     engine_model: String,
-    body: String,
-    seat: ImageSeat,
+    seat: EngineSeat,
     id: String,
     payload_max: Int
-) -> ImageRun {
+) -> EngineRun {
     let served = if len(engine_model) > 0 { engine_model } else { seat.c.model };
-    // a managed image server is voice's own, started to serve the catalog
-    // model its placement names, but it names its weights its own way
-    // (`sd-cpp-local`): the model served is the catalog's, as every other
-    // managed seat reports it
-    let reported = if seat.sd_server && len(seat.catalog) > 0 { seat.catalog } else { served };
-    let mut run = ImageRun {
+    let reported = if seat.c.managed && len(seat.catalog) > 0 { seat.catalog } else { served };
+    let mut run = EngineRun {
+        kind: kind,
         seat: seat,
         request_id: id,
         payload_max: payload_max,
         served: served,
         reported: reported,
-        ask: image_ask(body),
     };
     if len(seat.c.problem) > 0 {
         run.failure = seat.c.problem;
         run.done = true;
-        return run;
     }
-    if len(run.ask.problem) > 0 {
-        run.failure = run.ask.problem;
+    return run;
+}
+
+/// An image request's run on `seat`, ready to step: the body read, one
+/// call an image, the engine's route parsed. A body that is no image
+/// request is a run already failed, saying why.
+fn image_run(
+    model: String,
+    engine_model: String,
+    body: String,
+    seat: EngineSeat,
+    id: String,
+    payload_max: Int
+) -> EngineRun {
+    let mut run = engine_run("image", engine_model, seat, id, payload_max);
+    if run.done { return run; }
+    run.image = image_ask(body);
+    run.calls = run.image.n;
+    if len(run.image.problem) > 0 {
+        run.failure = run.image.problem;
         run.done = true;
         return run;
     }
@@ -1998,20 +2306,64 @@ fn image_run(
     return run;
 }
 
-/// An image request's run stepped to its end, its events collected as a
-/// script, an event a line, each counted as published: for a caller that
-/// plays nothing as it goes (tests). serve.hl steps the run itself,
-/// publishing each image as it is drawn.
+/// A transcription's run on `seat`, ready to step: the body read and its
+/// audio decoded, the one call's form boundary drawn, the engine's route
+/// parsed. A body that is no transcription (its audio not base64 among
+/// them) is a run already failed, saying why, before any call.
 @unbounded
-fn run_images(
+fn transcription_run(
     model: String,
     engine_model: String,
     body: String,
-    seat: ImageSeat,
+    seat: EngineSeat,
     id: String,
     payload_max: Int
-) -> StaticRun {
-    let run = image_run(model, engine_model, body, seat, id, payload_max);
+) -> EngineRun {
+    let mut run = engine_run("transcription", engine_model, seat, id, payload_max);
+    if run.done { return run; }
+    run.audio = transcription_ask(body);
+    run.calls = 1;
+    if len(run.audio.problem) > 0 {
+        run.failure = run.audio.problem;
+        run.done = true;
+        return run;
+    }
+    run.boundary = form_boundary();
+    if len(run.boundary) == 0 {
+        run.failure = "the kernel gave no random bytes for the form's boundary";
+        run.done = true;
+        return run;
+    }
+    run.url = std::http::parse_url(seat.c.base_url + "/audio/transcriptions") or {
+        run.failure = "the upstream at " + seat.c.base_url + " is no URL";
+        run.done = true;
+        return run;
+    };
+    return run;
+}
+
+/// The run a media grant `msg` asks for, on `seat`: an image request's
+/// (`image_grant`), else a transcription's.
+@unbounded
+fn media_run(
+    msg: String,
+    model: String,
+    engine_model: String,
+    body: String,
+    seat: EngineSeat,
+    id: String,
+    payload_max: Int
+) -> EngineRun {
+    if image_grant(msg) { return image_run(model, engine_model, body, seat, id, payload_max); }
+    return transcription_run(model, engine_model, body, seat, id, payload_max);
+}
+
+/// `run` stepped to its end, its events collected as a script, an event a
+/// line, each counted as published: for a caller that plays nothing as it
+/// goes (tests). serve.hl steps the run itself, publishing each event as
+/// it comes.
+@unbounded
+fn run_to_end(run: EngineRun) -> StaticRun {
     let script = std::bytes::BytesBuilder { initial_cap: 4096 };
     while !run.done {
         let event = run.next_event();
@@ -2024,4 +2376,30 @@ fn run_images(
     let mut out = run.finish();
     out.script = std::str::from_bytes(script.snapshot() or b"");
     return out;
+}
+
+/// An image request's run stepped to its end (`run_to_end`).
+@unbounded
+fn run_images(
+    model: String,
+    engine_model: String,
+    body: String,
+    seat: EngineSeat,
+    id: String,
+    payload_max: Int
+) -> StaticRun {
+    return run_to_end(image_run(model, engine_model, body, seat, id, payload_max));
+}
+
+/// A transcription's run stepped to its end (`run_to_end`).
+@unbounded
+fn run_transcription(
+    model: String,
+    engine_model: String,
+    body: String,
+    seat: EngineSeat,
+    id: String,
+    payload_max: Int
+) -> StaticRun {
+    return run_to_end(transcription_run(model, engine_model, body, seat, id, payload_max));
 }

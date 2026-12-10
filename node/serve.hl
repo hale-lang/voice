@@ -390,21 +390,22 @@ locus Server {
         return first;
     }
 
-    /// Play `draw`'s images to `reply_to` as each is drawn, until all are or
-    /// the request is cancelled (a cancel seen mid-draw drops the call, and
-    /// one seen between images begins no more); the api told the engine is
-    /// at work, at most once a second, while a call is in flight. An image
-    /// counts once its event went (`published`); one that could not be
-    /// published ends the run, the run told why (`unpublished`). The ms
-    /// from `t0` to the first image, -1 when none came.
+    /// Play a media `run`'s events (an image as each is drawn, the
+    /// transcription when it is answered) to `reply_to`, until the run is
+    /// over or the request is cancelled (a cancel seen mid-call drops the
+    /// call, and one seen between images begins no more); the api told the
+    /// engine is at work, at most once a second, while a call is in flight.
+    /// An answer counts once its event went (`published`); one that could
+    /// not be published ends the run, the run told why (`unpublished`). The
+    /// ms from `t0` to the first event, -1 when none came.
     @unbounded
-    fn relay_images(draw: ImageRun, id: String, reply_to: String, t0: Int) -> Int {
+    fn relay_run(run: EngineRun, id: String, reply_to: String, t0: Int) -> Int {
         let mut first = -1;
         // monotonic ns of the last `alive` sent (0: none)
         let mut told_alive = 0;
-        while !draw.done && !self.cancelled {
-            let ev = draw.next_event();
-            if draw.heard && std::time::monotonic_ns() - told_alive >= 1000000000 {
+        while !run.done && !self.cancelled {
+            let ev = run.next_event();
+            if run.heard && std::time::monotonic_ns() - told_alive >= 1000000000 {
                 told_alive = std::time::monotonic_ns();
                 self.send(reply_to + ".alive", "", std::bytes::from_string(alive_message(id)));
             }
@@ -414,11 +415,12 @@ locus Server {
                     "",
                     std::bytes::from_string(event_message(id, ev)),
                 ) {
-                    draw.unpublished(self.client.last_error);
+                    run.unpublished(self.client.last_error);
                     break;
                 }
-                draw.published();
-                // every image is output: the first is the run's first
+                run.published();
+                // every event is output (an image, the transcription): the
+                // first is the run's first
                 if first < 0 { first = (std::time::monotonic_ns() - t0) / 1000000; }
             }
             if std::time::monotonic_ns() - self.looked > 50000000 { self.look(); }
@@ -469,28 +471,33 @@ locus Server {
         // (`unserved_endpoint`): failed, so the coordinator moves on; else
         // a decision model's request, or any request to a decision seat
         // (`decision_dispatch`), else an image request to a seat that serves
-        // none, or any other request to an image seat (`image_dispatch`):
-        // its run or refusal, or none to decide here
+        // none, or any other request to an image seat (`image_dispatch`),
+        // else a transcription to a seat that serves none
+        // (`transcription_dispatch`): its run or refusal, or none to decide
+        // here
         let mut run = unserved_endpoint(w.msg, model);
         if len(run.outcome) == 0 {
             run = decision_dispatch(kind, w.config, w.msg, model, request, cc);
         }
         if len(run.outcome) == 0 { run = image_dispatch(kind, w.config, w.msg, model); }
+        if len(run.outcome) == 0 { run = transcription_dispatch(kind, w.config, w.msg, model); }
         let decided = len(run.outcome) > 0;
         if len(run.outcome) == 0 { run = StaticRun { }; }
         if decided == true {
             // a decision model's answer, or a refusal
-        } else if image_grant(w.msg) {
-            // an image request this seat serves: each image published as it
-            // is drawn, the api told the engine is at work meanwhile
+        } else if image_grant(w.msg) || transcription_grant(w.msg) {
+            // a media request this seat serves: each answer published as it
+            // comes (an image as it is drawn, the transcription once it is
+            // made), the api told the engine is at work meanwhile
             let engine_model = std::json::string_field(w.msg, "engine_model");
-            // an image's event must fit the broker's message, as its server
+            // an answer's event must fit the broker's message, as its server
             // said it (the client learned `max_payload` at the connection)
-            let draw = image_run(
+            let media = media_run(
+                w.msg,
                 model,
                 if engine_model.kind == "string" { engine_model.text } else { "" },
                 request,
-                image_seat(kind, w.config, cc),
+                engine_seat(kind, w.config, cc),
                 id,
                 if self.client.max_payload > 0 {
                     self.client.max_payload
@@ -498,8 +505,8 @@ locus Server {
                     COMPAT_EVENT_MAX
                 },
             );
-            first = self.relay_images(draw, id, reply_to, t0);
-            run = draw.finish();
+            first = self.relay_run(media, id, reply_to, t0);
+            run = media.finish();
         } else if compat {
             // the upstream, http or https, is relayed as it arrives: each
             // event leaves as soon as it is read

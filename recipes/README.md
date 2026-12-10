@@ -20,7 +20,12 @@ end-to-end check. A recipe's `context_length` is the longest context the
 model is made for, from its config (`max_position_embeddings`). Its
 `memory_bytes` provides for 32768 tokens of context, which is the most a
 llama.cpp seat serves (`node/run.hl`, `SERVED_CONTEXT`); each seat reports
-the context its server took. A recipe gives its model's `parameters` and,
+the context its server took. A recipe whose model answers no text (its
+`contract` is `transcription` or `image`) has no context and no KV cache: its
+`memory_bytes` is the seat's peak working set, the weights, 5 % over them and
+the activations of the largest request it serves, and an image recipe's
+variant says which of its files is the diffusion model, the text encoder and
+the VAE (`components`), which sd-server is started with. A recipe gives its model's `parameters` and,
 for a mixture of experts, the `active_parameters` one token is computed with,
 as the publisher's card says them (`PARAMETERS` in the script): the Recipes
 page estimates a variant's generation speed from them (`api/speed.hl`), and

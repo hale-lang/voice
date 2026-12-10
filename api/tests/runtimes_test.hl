@@ -38,7 +38,8 @@ fn main() {
     std::test::assert(
         std::str::contains(ok, "\"id\": \"fixture-runtime\"")
             && std::str::contains(ok, "\"id\": \"fixture-archive\"")
-            && std::str::contains(ok, "\"id\": \"fixture-tensorfold\""),
+            && std::str::contains(ok, "\"id\": \"fixture-tensorfold\"")
+            && std::str::contains(ok, "\"id\": \"fixture-sd-server\""),
         "the shipped fixtures are read",
     );
     std::test::assert_eq_str(
@@ -73,7 +74,7 @@ fn main() {
         "a shipped archive reads back",
     );
     let listed = runtimes.list() or api::RuntimeList { };
-    std::test::assert_eq_int(listed.data.count(), 4, "voice's three and the operator's one");
+    std::test::assert_eq_int(listed.data.count(), 5, "voice's four and the operator's one");
 
     let mut failed = "";
     runtimes.create(container("mine-2", "latest")) or {
@@ -120,6 +121,7 @@ fn main() {
         failed = api::ctl_class(err);
     };
     std::test::assert_eq_str(failed, "invalid", "a load_format is vllm's only");
+    sd_server(digest);
     failed = "";
     runtimes.create(container("fixture-runtime", digest)) or {
         failed = api::ctl_class(err);
@@ -149,4 +151,82 @@ fn main() {
         theirs.origin == api::Origin::operator && theirs.artifact.digest == digest,
         "a shipped id the operator holds is the operator's",
     );
+}
+
+/// An sd-server runtime is voice's own image, run on one node, reading an
+/// image model's components as safetensors or gguf: an archive, a span of
+/// two nodes or another format is refused, each saying so.
+fn sd_server(digest: String) {
+    let kept = api::runtime_body(sd_container(digest));
+    std::test::assert(
+        !std::str::starts_with(kept, "!")
+            && std::str::contains(kept, "\"server\": \"sd-server\"")
+            && std::str::contains(kept, "\"formats\": [\"safetensors\", \"gguf\"]"),
+        "an sd-server container reading safetensors and gguf is a runtime: " + kept,
+    );
+    let mut archive = sd_container(digest);
+    archive.artifact = api::RuntimeArtifact {
+        kind: api::ArtifactKind::archive,
+        has_url: true,
+        url: "https://example.org/sd-server.tar.gz",
+        has_sha256: true,
+        sha256: std::str::repeat("c", 64),
+        has_bytes: true,
+        bytes: 100,
+    };
+    std::test::assert_eq_str(
+        api::runtime_body(archive),
+        "!artifact\tan sd-server runtime is a container, voice's own image",
+        "an sd-server archive is refused",
+    );
+    let mut engine = sd_container(digest);
+    engine.artifact.has_archive = true;
+    engine.artifact.archive = api::EngineArchive {
+        url: "https://example.org/sd.tar.gz",
+        sha256: std::str::repeat("c", 64),
+        bytes: 100,
+    };
+    std::test::assert_eq_str(
+        api::runtime_body(engine),
+        "!artifact\tan sd-server runtime is a container, voice's own image",
+        "and so is an engine archive in its image",
+    );
+    let mut spanned = sd_container(digest);
+    spanned.has_multi_node = true;
+    std::test::assert_eq_str(
+        api::runtime_body(spanned),
+        "!multi_node\tan sd-server runtime runs on one node",
+        "an sd-server runtime spans no two nodes",
+    );
+    let mut mlx = sd_container(digest);
+    mlx.formats.push(api::ModelFormat::mlx) or discard;
+    std::test::assert_eq_str(
+        api::runtime_body(mlx),
+        "!formats\tan sd-server runtime reads safetensors or gguf",
+        "an sd-server runtime reads no mlx",
+    );
+}
+
+/// An sd-server container on CUDA for linux/arm64, reading safetensors and
+/// GGUF.
+fn sd_container(digest: String) -> api::RuntimeCreate {
+    let mut c = api::RuntimeCreate {
+        id: "sd-server-0.1.0-cuda",
+        license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+        server: "sd-server",
+        accelerator: api::RuntimeAccelerator::cuda,
+        artifact: api::RuntimeArtifact {
+            kind: api::ArtifactKind::container,
+            has_image: true,
+            image: "ghcr.io/hale-lang/voice-sd-server",
+            has_digest: true,
+            digest: digest,
+        },
+    };
+    c.formats.push(api::ModelFormat::safetensors) or discard;
+    c.formats.push(api::ModelFormat::gguf) or discard;
+    c.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    return c;
 }

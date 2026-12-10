@@ -218,13 +218,13 @@ function Speed({ cell, dash }: { cell: TargetFit | undefined; dash?: boolean }) 
   return <span className={cell?.speed?.kind === 'measured' ? s.speedMeasured : s.speedEstimated} title={speedWhy(cell)}>{said}</span>;
 }
 
-/** What a variant's seat carries, under the runtime it fits best with (or any it has). */
+/** What a variant's seat carries, under the runtime it fits best with (or any it has), and what its recipe answers when not text. */
 function Caps({ row }: { row: FitRow }) {
   const cell = row.best?.cell ?? [...row.cells.values()].find((c) => c.runtime);
   const caps = [
     ...(cell?.tools ? ['tools'] : []),
     ...(cell?.reasoning ? ['reasoning'] : []),
-    ...(row.recipe.contract === 'decision' ? ['decision'] : []),
+    ...(row.recipe.contract && row.recipe.contract !== 'generative' ? [row.recipe.contract] : []),
   ];
   return caps.length ? <span className={s.caps}>{caps.join(' · ')}</span> : <span className="faint">–</span>;
 }

@@ -1,0 +1,182 @@
+// An image model's variant names its components, whatever recipe it came
+// from. A catalog model may say `image` over a recipe that does not, and
+// placement then picks sd-server by that effective contract (placements.hl
+// `judge_variant`): a variant that names no components is unfit there and
+// says so, whether the model was created with the override or patched to
+// it; a model made from an image recipe, whose variant names them, is
+// placed on sd-server.
+import ".." as api;
+import "../../store" as st;
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+fn blank() -> api::CatalogModel {
+    return api::CatalogModel { kind: api::ModelKind::hosted, id: "refused" };
+}
+
+/// A DGX Spark, as its node declares it: one GB10 sharing the machine's
+/// memory.
+const SPARK: String = "{\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}], \"disk_free_bytes\": 3500000000000}";
+
+/// A text model's safetensors, naming no components, as the operator
+/// allows them.
+const PLAIN: String = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/m\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 3000000000, \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}], \"memory_bytes\": 4000000000}]";
+
+const NO_COMPONENTS: String = "its variant names no components: an image model's recipe names its diffusion model, text encoder and VAE";
+
+/// The same, as a placement's refusal joins the variants' reasons
+/// (placements.hl `reasons`, a comma between them, so none within).
+const JOINED: String = "its variant names no components: an image model's recipe names its diffusion model; text encoder and VAE";
+
+/// A node that registered, declaring `hardware`.
+fn node(store: st::Store, id: String, hardware: String) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": "
+                + hardware + "}",
+            present: true,
+        },
+    ) or discard;
+}
+
+/// A runtime of `server` on CUDA, linux/arm64, reading safetensors.
+fn runtime(id: String, server: String) -> api::Runtime {
+    let mut r = api::Runtime {
+        id: id,
+        server: server,
+        accelerator: api::RuntimeAccelerator::cuda,
+    };
+    r.formats.push(api::ModelFormat::safetensors) or discard;
+    r.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    return r;
+}
+
+/// `model` placed on node-a; "" when it is, else the refusal's class and
+/// problem.
+fn place(placements: api::Placements, id: String, model: String) -> String {
+    let mut c = api::PlacementCreate { id: id, model: model, account: "local" };
+    c.nodes.push("node-a") or discard;
+    let mut why = "";
+    placements.create(c) or {
+        why = api::ctl_class(err) + ": " + api::ctl_problem(err).message;
+    };
+    return why;
+}
+
+fn main() {
+    // ---- the judgment itself: by the effective contract -------------------
+    let mut all = api::RuntimeList { };
+    all.data.push(runtime("vllm-cuda", "vllm")) or discard;
+    all.data.push(runtime("sd-cuda", "sd-server")) or discard;
+    let room = 100000000000;
+    let as_image = api::judge_recipe(PLAIN, SPARK, all, room, 0, "image");
+    let i0 = as_image.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        as_image.best < 0 && !i0.fits && i0.reason == NO_COMPONENTS,
+        "a variant naming no components is unfit as an image model, and says so: " + i0.reason,
+    );
+    let as_text = api::judge_recipe(PLAIN, SPARK, all, room, 0, "generative");
+    let t0 = as_text.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        as_text.best == 0 && t0.runtime == "vllm-cuda",
+        "the same variant is served as text by vLLM: " + t0.reason,
+    );
+
+    // ---- through the catalog and a placement -------------------------------
+    let store = st::MemoryStore { };
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seats = api::Seats { store: store, link: api::NatsLink { } };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+    };
+    api::Accounts { store: store }.create(
+        api::AccountCreate { id: "local", name: "Local" },
+    ) or discard;
+    node(store, "node-a", SPARK);
+    let plain = recipes.create(
+        api::RecipeCreate {
+            id: "plain-st",
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(PLAIN) or std::json::Value::null(),
+        },
+    ) or api::Recipe { id: "refused" };
+    std::test::assert_eq_str(plain.id, "plain-st", "a text model's safetensors are allowed");
+
+    // a model created with the override
+    let painted = catalog.create(
+        api::CatalogModelCreate {
+            id: "painted",
+            has_recipe: true,
+            recipe: "plain-st",
+            has_contract: true,
+            contract: api::ModelContract::image,
+        },
+    ) or blank();
+    std::test::assert(
+        painted.id == "painted" && painted.contract == api::ModelContract::image,
+        "a model may say image over a recipe that does not",
+    );
+    let refused = place(placements, "painted-on-a", "painted");
+    std::test::assert(
+        std::str::starts_with(refused, "invalid: no variant of recipe plain-st fits")
+            && std::str::contains(refused, JOINED),
+        "but is not placed, its variant naming no components: " + refused,
+    );
+
+    // a model patched to it
+    let spoken = catalog.create(
+        api::CatalogModelCreate { id: "spoken", has_recipe: true, recipe: "plain-st" },
+    ) or blank();
+    std::test::assert(spoken.contract == api::ModelContract::generative, "a text model as made");
+    let patched = catalog.update(
+        api::CatalogModelUpdate {
+            model: "spoken",
+            has_contract: true,
+            contract: api::ModelContract::image,
+        },
+    ) or blank();
+    std::test::assert(patched.contract == api::ModelContract::image, "patched to image");
+    let refused_too = place(placements, "spoken-on-a", "spoken");
+    std::test::assert(
+        std::str::starts_with(refused_too, "invalid: no variant of recipe plain-st fits")
+            && std::str::contains(refused_too, JOINED),
+        "and is not placed either: " + refused_too,
+    );
+
+    // a model made from an image recipe, whose variant names its components
+    catalog.create(
+        api::CatalogModelCreate { id: "drawn", has_recipe: true, recipe: "fixture-image" },
+    ) or discard;
+    std::test::assert_eq_str(
+        place(placements, "drawn-on-a", "drawn"),
+        "",
+        "an image recipe's variant is placed",
+    );
+    let p = placements.get(api::PlacementRef { placement: "drawn-on-a" })
+    or api::Placement { id: "refused" };
+    std::test::assert(
+        p.variant == "safetensors-bf16" && p.runtime == "fixture-sd-server",
+        "on sd-server, which reads it: " + p.runtime,
+    );
+}

@@ -175,7 +175,7 @@ function AllowRuntime() {
           <TextInput type="url" value={licenseUrl} onChange={setLicenseUrl} required placeholder="https://…" />
         </Field>
         <Field label="server" required help="the program, which the node knows how to start and stop">
-          <Select value={server} onChange={(v) => setServer(v as Create['server'])} options={[{ value: 'vllm' }, { value: 'llama-server' }]} required />
+          <Select value={server} onChange={(v) => setServer(v as Create['server'])} options={[{ value: 'vllm' }, { value: 'llama-server' }, { value: 'sd-server' }]} required />
         </Field>
         <Field label="reads" required help="the weight formats it serves">
           {FORMATS.map((f) => (

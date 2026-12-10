@@ -23,6 +23,30 @@ fn runtime(id: String, server: String, f: api::ModelFormat, also_gguf: Bool) -> 
     return r;
 }
 
+/// An sd-server container on CUDA, linux/arm64, reading safetensors and
+/// GGUF, as the operator would allow it.
+fn sd_server(id: String) -> api::RuntimeCreate {
+    let mut c = api::RuntimeCreate {
+        id: id,
+        license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+        server: "sd-server",
+        accelerator: api::RuntimeAccelerator::cuda,
+        artifact: api::RuntimeArtifact {
+            kind: api::ArtifactKind::container,
+            has_image: true,
+            image: "ghcr.io/hale-lang/voice-sd-server",
+            has_digest: true,
+            digest: "sha256:" + std::str::repeat("d", 64),
+        },
+    };
+    c.formats.push(api::ModelFormat::safetensors) or discard;
+    c.formats.push(api::ModelFormat::gguf) or discard;
+    c.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    return c;
+}
+
 /// A DGX Spark, as its node declares it: one GB10 sharing the machine's
 /// memory.
 const SPARK: String = "{\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 129922211840, \"model_memory_bytes\": 110000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 129922211840, \"unified\": true}], \"disk_free_bytes\": 3500000000000}";
@@ -32,8 +56,9 @@ const IMAGE_BYTES: Int = 7000000000;
 /// A speech model's weights, as vLLM reads them.
 const WHISPER: String = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"memory_bytes\": 4000000000, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 3000000000}]}]";
 
-/// An image model's weights, as sd-server reads them.
-const PAINTER: String = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"memory_bytes\": 7000000000, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 6000000000}]}]";
+/// An image model's weights, as sd-server reads them: its components named
+/// (an image model's variant without them is unfit, image_components_test).
+const PAINTER: String = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"memory_bytes\": 7000000000, \"files\": [{\"path\": \"unet.safetensors\", \"bytes\": 5000000000}, {\"path\": \"clip.safetensors\", \"bytes\": 900000000}, {\"path\": \"vae.safetensors\", \"bytes\": 100000000}], \"components\": {\"diffusion\": \"unet.safetensors\", \"text_encoder\": \"clip.safetensors\", \"vae\": \"vae.safetensors\"}}]";
 
 /// A text model's weights, as llama-server reads them.
 const GGUF: String = "[{\"id\": \"q8_0\", \"format\": \"gguf\", \"memory_bytes\": 3000000000, \"files\": [{\"path\": \"m.gguf\", \"bytes\": 2000000000}]}]";
@@ -60,9 +85,21 @@ fn main() {
     all.data.push(runtime("vllm-cuda", "vllm", api::ModelFormat::safetensors, false)) or discard;
     all.data.push(runtime("llama-cuda", "llama-server", api::ModelFormat::gguf, false)) or discard;
     all.data.push(runtime("decision-cuda", "decision", api::ModelFormat::gguf, false)) or discard;
-    // sd-server reads both forms here, so what keeps a text model off it is
-    // its contract, not its formats
-    all.data.push(runtime("sd-cuda", "sd-server", api::ModelFormat::safetensors, true)) or discard;
+    // sd-server reads both forms, so what keeps a text model off it is its
+    // contract, not its formats; its runtime is held to the rules as every
+    // runtime is (runtime_body), and read back as a placement reads it
+    let kept = api::runtime_body(sd_server("sd-cuda"));
+    std::test::assert(
+        !std::str::starts_with(kept, "!"),
+        "an sd-server container reading safetensors and gguf is a runtime: " + kept,
+    );
+    let sd = api::runtime_view(kept, api::Origin::shipped, false, `1970-01-01T00:00:00Z`)
+    or api::Runtime { id: "refused" };
+    std::test::assert(
+        sd.id == "sd-cuda" && sd.server == "sd-server" && sd.formats.count() == 2,
+        "and reads back as kept",
+    );
+    all.data.push(sd) or discard;
     let room = 100000000000;
 
     // ---- a transcription model: vLLM, never sd-server --------------------

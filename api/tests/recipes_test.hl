@@ -29,7 +29,13 @@ fn main() {
         std::str::contains(every, "\"id\": \"frontier-300\""),
         "a frontier model's variant of 300 files is taken",
     );
+    std::test::assert(
+        std::str::contains(every, "\"id\": \"fixture-image\"")
+            && std::str::contains(every, "\"id\": \"fixture-transcription\""),
+        "an image recipe and a transcription recipe are taken",
+    );
     variant_bounds();
+    media_contracts();
     context_length();
     parameters();
     kv_cache();
@@ -340,16 +346,28 @@ fn context_length() {
         !std::str::contains(api::recipe_body("ctx", license(), 0, 0, "generative", v), "contract"),
         "a generative recipe's body is unchanged",
     );
+    // a model that answers no text: safetensors for vLLM, and an image
+    // model's components for sd-server (`media_contracts`)
+    let st = std::str::replace(
+        std::str::replace(v, "\"gguf\"", "\"safetensors\""),
+        "m.gguf",
+        "m.safetensors",
+    );
     std::test::assert(
         std::str::contains(
-            api::recipe_body("ctx", license(), 0, 0, "transcription", v),
+            api::recipe_body("ctx", license(), 0, 0, "transcription", st),
             "\"contract\": \"transcription\"",
         ),
         "a transcription recipe keeps its contract",
     );
+    let drawn = std::str::replace(
+        st,
+        "\"memory_bytes\": 2}",
+        "\"memory_bytes\": 2, \"components\": {\"diffusion\": \"m.safetensors\", \"text_encoder\": \"m.safetensors\", \"vae\": \"m.safetensors\"}}",
+    );
     std::test::assert(
         std::str::contains(
-            api::recipe_body("ctx", license(), 0, 0, "image", v),
+            api::recipe_body("ctx", license(), 0, 0, "image", drawn),
             "\"contract\": \"image\"",
         ),
         "so does an image recipe",
@@ -806,5 +824,161 @@ fn tokenizer_class() {
             && std::str::contains(glm, "\"tool_call_parser\": \"glm47\""),
         "the shipped GLM-4.7-Flash is taken with its reasoning parser and its tool-call parser: "
             + glm,
+    );
+}
+
+/// A recipe that answers no text, transcription or image, has no context:
+/// its recipe-level context and KV fields are refused, as are a generative
+/// variant's serving fields on its variants. An image recipe's variant names
+/// which of its files is which (components), each a file it lists, and no
+/// other recipe's variant names any; a transcription variant is safetensors,
+/// which vLLM serves, and an image variant safetensors or gguf.
+fn media_contracts() {
+    let head = "[{\"id\": \"bf16\", \"format\": \"FORMAT\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/m\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"unet/model.safetensors\", \"bytes\": 3, \"sha256\": \""
+        + std::str::repeat("a", 64)
+        + "\"}, {\"path\": \"text_encoder/model.safetensors\", \"bytes\": 2, \"sha256\": \""
+        + std::str::repeat("b", 64)
+        + "\"}, {\"path\": \"vae/model.safetensors\", \"bytes\": 1, \"sha256\": \""
+        + std::str::repeat("c", 64)
+        + "\"}, {\"path\": \"vae/config.json\", \"bytes\": 1, \"sha256\": \""
+        + std::str::repeat("d", 64) + "\"}], \"memory_bytes\": 7";
+    let st = std::str::replace(head, "FORMAT", "safetensors");
+    let components = ", \"components\": {\"diffusion\": \"unet/model.safetensors\", \"text_encoder\": \"text_encoder/model.safetensors\", \"vae\": \"vae/model.safetensors\"}";
+    let drawn = api::recipe_body("painter", license(), 0, 0, "image", st + components + "}]");
+    std::test::assert(
+        std::str::contains(
+            drawn,
+            "\"memory_bytes\": 7, \"components\": {\"diffusion\": \"unet/model.safetensors\", \"text_encoder\": \"text_encoder/model.safetensors\", \"vae\": \"vae/model.safetensors\"}}]",
+        ) && std::str::contains(drawn, "\"contract\": \"image\""),
+        "an image variant keeps its components, each as written: " + drawn,
+    );
+    let gguf = std::str::replace(head, "FORMAT", "gguf");
+    std::test::assert(
+        !std::str::starts_with(
+            api::recipe_body("painter", license(), 0, 0, "image", gguf + components + "}]"),
+            "!",
+        ),
+        "an image variant may be gguf, which sd-server reads too",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body("painter", license(), 0, 0, "image", st + "}]"),
+        "!variants\tvariants[0] names no components; an image recipe's variant names its components (diffusion, text_encoder, vae)",
+        "an image variant without its components is refused",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body("painter", license(), 0, 0, "", st + components + "}]"),
+        "!variants\tvariants[0].components is an image recipe's",
+        "a generative variant names no components",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body("painter", license(), 0, 0, "decision", st + components + "}]"),
+        "!variants\tvariants[0].components is an image recipe's",
+        "nor does a decision variant",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body(
+            "painter",
+            license(),
+            0,
+            0,
+            "image",
+            st + std::str::replace(components, "vae/model.safetensors", "vae/other.safetensors")
+                + "}]",
+        ),
+        "!variants\tvariants[0].components.vae names no file of the variant",
+        "a component names a file the variant lists",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body(
+            "painter",
+            license(),
+            0,
+            0,
+            "image",
+            st + std::str::replace(components, "vae/model.safetensors", "vae/config.json")
+                + "}]",
+        ),
+        "!variants\tvariants[0].components.vae is a safetensors or gguf file of the variant",
+        "a component is tensors, never a settings file the variant lists",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body(
+            "painter",
+            license(),
+            0,
+            0,
+            "image",
+            st + std::str::replace(components, "\"vae\"", "\"clip\"") + "}]",
+        ),
+        "!variants\tvariants[0].components has no field clip",
+        "a component voice does not know is refused",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body(
+            "painter",
+            license(),
+            0,
+            0,
+            "image",
+            std::str::replace(head, "FORMAT", "mlx") + components + "}]",
+        ),
+        "!variants\tvariants[0]: an image variant is safetensors or gguf, which sd-server reads",
+        "an image variant is never mlx",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body("painter", license(), 4096, 0, "image", st + components + "}]"),
+        "!context_length\tan image recipe has no context",
+        "an image recipe has no context_length",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body("painter", license(), 0, 1024, "image", st + components + "}]"),
+        "!kv_bytes_per_token\tan image recipe has no context",
+        "nor a kv_bytes_per_token",
+    );
+    std::test::assert_eq_str(
+        api::recipe_body(
+            "painter",
+            license(),
+            0,
+            0,
+            "image",
+            st + components + ", \"kv_cache_dtype\": \"fp8\"}]",
+        ),
+        "!variants\tvariants[0].kv_cache_dtype is a generative variant's",
+        "an image variant keeps no KV cache",
+    );
+
+    // a transcription recipe: safetensors for vLLM, with none of a text
+    // model's serving fields
+    let heard = api::recipe_body("whisper", license(), 0, 0, "transcription", st + "}]");
+    std::test::assert(
+        !std::str::starts_with(heard, "!")
+            && std::str::contains(heard, "\"contract\": \"transcription\"")
+            && !std::str::contains(heard, "components"),
+        "a transcription recipe's safetensors variant is taken, naming no components: " + heard,
+    );
+    std::test::assert_eq_str(
+        api::recipe_body("whisper", license(), 0, 0, "transcription", gguf + "}]"),
+        "!variants\tvariants[0]: a transcription variant is safetensors, which vLLM serves",
+        "a transcription variant is never gguf",
+    );
+    for field in [
+        "\"kv_cache_dtype\": \"fp8\"",
+        "\"kv_bytes_per_token\": 1024",
+        "\"reasoning_parser\": \"deepseek_v4\"",
+        "\"tool_call_parser\": \"hermes\"",
+        "\"tokenizer_class\": \"PreTrainedTokenizerFast\"",
+    ] {
+        let name = field[1..std::str::index_of(field, "\":")];
+        std::test::assert_eq_str(
+            api::recipe_body("whisper", license(), 0, 0, "transcription", st + ", " + field + "}]"),
+            "!variants\tvariants[0]." + name + " is a generative variant's",
+            "a transcription variant names no " + name,
+        );
+    }
+    std::test::assert_eq_str(
+        api::recipe_body("whisper", license(), 448, 0, "transcription", st + "}]"),
+        "!context_length\ta transcription recipe has no context",
+        "a transcription recipe has no context_length",
     );
 }

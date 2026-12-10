@@ -43,6 +43,11 @@ locus Nodes {
         busy: String = "";
         busy_for: Int = 0;
         busy_looks: Int = 0;
+        // an image seat sends this many of the images asked (-1: all),
+        // its result claiming them all; a node named `drawing` says it is
+        // at work on an image every wait, and never sends one
+        image_sent: Int = -1;
+        drawing: String = "";
         // when set, every seat answers as an openai-compatible one whose
         // upstream streamed this SSE (a tool call in fragments)
         compat_sse: String = "";
@@ -124,9 +129,13 @@ locus Nodes {
         // an image request (image.hl): one `image.answer` per image, the
         // later index first, then the result counting them
         if std::json::find_string_field(body, "endpoint") == "image" {
+            if to == self.drawing {
+                return Scripted { tally: self.tally, alive_forever: true, ended: false };
+            }
             let asked = std::str::trim(std::json::find_field_raw(body, "body"));
             let n = std::json::find_int_field(asked, "n");
-            let mut i = n - 1;
+            let sent = if self.image_sent >= 0 { self.image_sent } else { n };
+            let mut i = sent - 1;
             while i >= 0 {
                 script = script + "{\"type\":\"image.answer\",\"index\":" + to_string(i)
                     + ",\"created\":" + to_string(1760000000 + i)
@@ -226,10 +235,16 @@ locus Scripted {
         lull: Int = 0;
         lull_alive: Bool = false;
         said: Bool = false;
+        // a seat at work on what never comes: `alive` every wait, no end
+        alive_forever: Bool = false;
     }
     /// The script's next event, then its result.
     @unbounded
     fn next(wait: Duration) -> api::LinkMsg {
+        if self.alive_forever {
+            std::time::sleep(wait);
+            return api::LinkMsg { kind: "alive" };
+        }
         while self.at < len(self.script) {
             let rest = self.script[self.at..len(self.script)];
             let nl = std::str::index_of(rest, "\n");
@@ -1608,6 +1623,78 @@ fn images(e: api::DataPlane, key: String, nodes: Nodes) {
             && std::json::find_string_field(ie, "message")
             == "model painter-1 makes images: send it to /v1/images/generations",
         "refused on `model`, naming its endpoint: " + ie,
+    );
+
+    // a seat that claims more images than it sent: what came is answered
+    // and priced, and the request is incomplete
+    nodes.image_sent = 1;
+    let short = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 2}",
+    );
+    nodes.image_sent = -1;
+    expect(short, 200, "one image of two asked, the result claiming two");
+    let short_data = std::json::find_field_raw(short.body, "data");
+    std::test::assert(
+        std::json::array_next(std::json::array_first(short_data)).done
+            && std::str::contains(short_data, IMAGE_B64 + "0"),
+        "the one image received is answered: " + short_data,
+    );
+    let short_voice = std::json::find_field_raw(short.body, "voice");
+    std::test::assert_eq_int(
+        std::json::find_int_field(short_voice, "price_micros"),
+        40000,
+        "priced for the one received, never the two claimed",
+    );
+    let short_row = usage.get(
+        api::UsageRef { request_id: std::json::find_string_field(short_voice, "request_id") },
+    ) or api::UsageRecord { };
+    std::test::assert(
+        short_row.status == "incomplete" && short_row.images == 1
+            && short_row.price_micros == 40000,
+        "recorded incomplete, one image, its price: " + short_row.status,
+    );
+
+    // a seat at work past the request's deadline, saying so every second:
+    // its keep-alives stretch nothing, and the deadline failure comes at
+    // the deadline
+    nodes.drawing = "studio";
+    let soon = std::time::iso8601(
+        std::time::from_nanos(std::time::nanos(std::time::current()) + 2000000000),
+    );
+    let t0 = std::time::monotonic_ns();
+    let late = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"voice\": {\"deadline\": \""
+            + soon + "\"}}",
+    );
+    let late_ms = (std::time::monotonic_ns() - t0) / 1000000;
+    nodes.drawing = "";
+    expect(late, 504, "a seat at work past the deadline");
+    let late_error = std::json::find_field_raw(late.body, "error");
+    std::test::assert_eq_str(
+        std::json::find_string_field(late_error, "code"),
+        "deadline_exceeded",
+        "deadline_exceeded",
+    );
+    std::test::assert(
+        late_ms >= 1500 && late_ms < 6000,
+        "at the deadline, not stretched by the keep-alives: " + to_string(late_ms) + " ms",
+    );
+    let late_id = std::json::find_string_field(
+        std::json::find_field_raw(late_error, "voice"),
+        "request_id",
+    );
+    let late_row = usage.get(api::UsageRef { request_id: late_id }) or api::UsageRecord { };
+    std::test::assert(
+        late_row.status == "deadline_exceeded"
+            && late_row.images == 0
+            && late_row.price_micros == 0,
+        "recorded as such, nothing charged: " + late_row.status,
     );
 
     // the in-flight cap: a ninth media request at once is refused before

@@ -20,8 +20,17 @@ const IMAGE_SIDE_STEP: Int = 64;
 /// The size a request that names none gets.
 const IMAGE_SIZE_DEFAULT: String = "1024x1024";
 
-/// The most characters a prompt has.
+/// The most characters a prompt has, counted as code points.
 const IMAGE_PROMPT_MOST: Int = 4000;
+
+/// An image request's images as its seat sent them (protocol.yaml
+/// `ImageAnswer`): each the base64 its event carried, with the index it
+/// said, in the order they came; the indices are distinct and under the
+/// `n` asked (link.hl `take_event`), so the count is the images received.
+type Pictures {
+    b64: bounded[String; 4];
+    index: bounded[Int; 4];
+}
 
 /// `createImage`'s request as an `InferenceRequest`: `model` and `prompt`
 /// required, `n` 1 to `IMAGE_N_MAX` (1 when absent), `size` `WxH` within
@@ -37,7 +46,7 @@ fn read_image(raw: String) -> InferenceRequest fallible(ApiError) {
     let model = required_string(body, "model") or raise;
     let prompt = required_string(body, "prompt") or raise;
     if len(prompt) == 0 { fail invalid("`prompt` is not empty", "prompt"); }
-    if len(prompt) > IMAGE_PROMPT_MOST {
+    if code_points(prompt) > IMAGE_PROMPT_MOST {
         fail invalid(
             "`prompt` is at most " + to_string(IMAGE_PROMPT_MOST) + " characters",
             "prompt"
@@ -82,6 +91,20 @@ fn read_image(raw: String) -> InferenceRequest fallible(ApiError) {
         body: body,
         served_body: image_body(prompt, n, size, seed),
     };
+}
+
+/// The characters of `s`: its UTF-8 code points, a byte that begins none
+/// counted as one (web_fetch.hl `clip_text` walks text the same way).
+fn code_points(s: String) -> Int {
+    let v = std::str::bytes_view(s);
+    let mut i = 0;
+    let mut n = 0;
+    while i < v.n {
+        let size = std::str::view_cp_size(v, i);
+        i = i + (if size < 1 { 1 } else { size });
+        n = n + 1;
+    }
+    return n;
 }
 
 /// The request's `n`: 1 when absent, else an integer 1 to `IMAGE_N_MAX`.
@@ -153,21 +176,25 @@ fn estimated_images(body: String) -> Int {
 
 /// A served image request as `ImageGenerationResponse`: when the engine
 /// finished the first image, each image as `b64_json` with its format, in
-/// the order of its index, and voice's `voice` object. Written through a
-/// builder: the images are megabytes each, and are copied once, escaped.
+/// the order of its index (`picture_at`), and voice's `voice` object.
+/// Written through a builder: the images are megabytes each, and are
+/// copied once, escaped, where they are written.
 fn image_response(s: Served) -> String {
     let voice = voice_json(s.voice);
     let mut cap = 64 + len(voice);
-    for b in s.image_data {
+    for b in s.pictures.b64 {
         cap = cap + len(b) + 40;
     }
     let out = std::bytes::BytesBuilder { initial_cap: cap };
     out.append_str("{\"created\": " + to_string(s.created) + ", \"data\": [");
+    let n = s.pictures.b64.count();
     let mut i = 0;
-    for b in s.image_data {
+    while i < n {
         if i > 0 { out.append_str(", "); }
         out.append_str("{\"b64_json\": \"");
-        out.append_str(std::json::escape_string(b));
+        out.append_str(
+            std::json::escape_string(s.pictures.b64.at(picture_at(s.pictures, i)) or ""),
+        );
         out.append_str("\", \"format\": \"png\"}");
         i = i + 1;
     }
@@ -176,30 +203,21 @@ fn image_response(s: Served) -> String {
     return std::str::from_bytes(b);
 }
 
+/// Where the i-th image of `p` in the order of its index is: the one that
+/// said index `i`, or, none saying so, the i-th to come.
+fn picture_at(p: Pictures, i: Int) -> Int {
+    let n = p.index.count();
+    let mut j = 0;
+    while j < n {
+        if (p.index.at(j) or - 1) == i { return j; }
+        j = j + 1;
+    }
+    return i;
+}
+
 /// What a served image request's response says of itself, where its
 /// record keeps the response (`Served.response`, the peek's output): when
 /// the first image was done and how many there are, never the images.
 fn image_summary(created: Int, images: Int) -> String {
     return "{\"created\": " + to_string(created) + ", \"images\": " + to_string(images) + "}";
-}
-
-/// `s` with the images of outcome `o` in the order of their index
-/// (protocol.yaml `ImageAnswer.index`), for the caller's `data`: the i-th
-/// is the one that said index i, or, with none saying so, the i-th to come.
-fn with_images(s: Served, o: ServeOutcome) -> Served {
-    let mut t = s;
-    let n = o.images_b64.count();
-    let mut i = 0;
-    while i < n {
-        let mut pick = -1;
-        let mut j = 0;
-        while j < n && pick < 0 {
-            if (o.image_index.at(j) or - 1) == i { pick = j; }
-            j = j + 1;
-        }
-        if pick < 0 { pick = i; }
-        t.image_data.push(o.images_b64.at(pick) or "") or discard;
-        i = i + 1;
-    }
-    return t;
 }

@@ -112,6 +112,25 @@ fn main() {
         "invalid_request prompt `prompt` is not empty",
         "an empty prompt",
     );
+    // the prompt's length is its characters, not its bytes
+    let cjk = api::read_image(
+        "{\"model\": \"painter-1\", \"prompt\": \"" + std::str::repeat("漢", 2000) + "\"}",
+    ) or api::InferenceRequest { };
+    std::test::assert(
+        cjk.has_model && len(std::json::find_string_field(cjk.served_body, "prompt")) == 6000,
+        "two thousand CJK characters, six thousand bytes, are accepted",
+    );
+    std::test::assert_eq_str(
+        refused(
+            "{\"model\": \"painter-1\", \"prompt\": \"" + std::str::repeat("漢", 4001) + "\"}",
+        ),
+        "invalid_request prompt `prompt` is at most 4000 characters",
+        "4001 characters are refused",
+    );
+    let at_most = api::read_image(
+        "{\"model\": \"painter-1\", \"prompt\": \"" + std::str::repeat("漢", 4000) + "\"}",
+    ) or api::InferenceRequest { };
+    std::test::assert(at_most.has_model, "4000 characters, 12000 bytes, are accepted");
     std::test::assert_eq_str(
         refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"voice\": {\"account\": 7}}"),
         "invalid_request account `account` is a string or null",
@@ -120,7 +139,7 @@ fn main() {
 
     // a served request, as the caller is answered it: two images in the
     // order of their index, when the first was done, and voice's object
-    let mut o = api::ServeOutcome { ack: "accepted" };
+    let mut o = api::ServeOutcome { ack: "accepted", images_asked: 2 };
     o = api::take_event(
         o,
         "{\"type\": \"image.answer\", \"index\": 1, \"created\": 1760000001, \"format\": \"png\", \"b64_json\": \"c2Vjb25k\"}",
@@ -133,20 +152,45 @@ fn main() {
         o.output && o.images == 2 && o.created == 1760000000 && len(o.response) > 0,
         "two events: output, two images, the first's time, a response the checks read",
     );
+    // the same index again, or one past those asked, is dropped
+    o = api::take_event(
+        o,
+        "{\"type\": \"image.answer\", \"index\": 1, \"created\": 1760000002, \"format\": \"png\", \"b64_json\": \"YWdhaW4=\"}",
+    );
+    o = api::take_event(
+        o,
+        "{\"type\": \"image.answer\", \"index\": 2, \"created\": 1760000002, \"format\": \"png\", \"b64_json\": \"c3RyYXk=\"}",
+    );
+    std::test::assert_eq_int(o.images, 2, "a repeated index and a stray one count nothing");
     o = api::take_result(
         o,
         "{\"type\": \"result\", \"request_id\": \"resp_1\", \"outcome\": \"served\", \"served\": {\"model\": \"painter\"}, \"usage\": {\"images\": 2}, \"timing\": {\"first_output_ms\": 40, \"engine_ms\": 90}}",
     );
-    std::test::assert(o.outcome == "served" && o.images == 2, "the result's count");
-    let s = api::with_images(
-        api::Served {
-            request_id: "resp_1",
-            created: o.created,
-            images: o.images,
-            voice: api::VoiceExtension { request_id: "resp_1", price_micros: 80000 },
-        },
-        o,
+    std::test::assert(
+        o.outcome == "served" && o.images == 2 && o.images_claimed == 2,
+        "the result agrees: served",
     );
+    // a result claiming more than came: the count is what came, incomplete
+    let mut one = api::ServeOutcome { ack: "accepted", images_asked: 2 };
+    one = api::take_event(
+        one,
+        "{\"type\": \"image.answer\", \"index\": 0, \"created\": 1760000000, \"format\": \"png\", \"b64_json\": \"Zmlyc3Q=\"}",
+    );
+    one = api::take_result(
+        one,
+        "{\"type\": \"result\", \"request_id\": \"resp_2\", \"outcome\": \"served\", \"served\": {\"model\": \"painter\"}, \"usage\": {\"images\": 2}}",
+    );
+    std::test::assert(
+        one.outcome == "incomplete" && one.images == 1 && one.images_claimed == 2,
+        "one received, two claimed: one, incomplete",
+    );
+    let s = api::Served {
+        request_id: "resp_1",
+        created: o.created,
+        images: o.images,
+        pictures: o.pictures,
+        voice: api::VoiceExtension { request_id: "resp_1", price_micros: 80000 },
+    };
     let answer = api::image_response(s);
     std::test::assert(
         std::str::starts_with(

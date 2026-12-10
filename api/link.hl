@@ -33,13 +33,16 @@ type ServeOutcome {
     decision: String = "";
     // whether output reached the api before the seat failed
     output: Bool = false;
-    // an image request's images (protocol.yaml `ImageAnswer`), each the
-    // base64 its event carried and the index it said, as they came; how
-    // many the run made (the result's `usage.images`, else the events
-    // counted); and when the engine finished the first, Unix seconds
-    images_b64: bounded[String; 4];
-    image_index: bounded[Int; 4];
+    // an image request's: how many images were asked (image.hl, set before
+    // the seat is read; 0 takes `IMAGE_N_MAX`), the images received, each
+    // with its index (distinct, under the count asked; a repeat or a stray
+    // index is dropped), how many that is (what is priced and recorded),
+    // how many the result claimed (`usage.images`; 0 when it said none),
+    // and when the engine finished the first, Unix seconds
+    images_asked: Int = 0;
+    pictures: Pictures = Pictures { };
     images: Int = 0;
+    images_claimed: Int = 0;
     created: Int = 0;
     // the result's `tool_arguments_repaired`: the calls whose arguments the
     // node repaired, each its call id, name and arguments as the engine
@@ -111,17 +114,21 @@ type LinkMsg { kind: String = "none"; json: String = ""; }
 /// that is not streamed. The seat has `first` from each message to the
 /// next until its first output, and `idle` once output has come; `alive`
 /// is a message, so a seat at work on what it sends at the end is waited
-/// for while it says so.
+/// for while it says so. `cutoff`, when not 0, is an instant (monotonic
+/// ns) no wait runs past, however many messages renew it: a media
+/// request's deadline (inference.hl `media_wait`), which a seat that keeps
+/// saying it is alive must not stretch.
 fn read_over(
     offer: Offer,
     accepted: ServeOutcome,
     first: Duration,
-    idle: Duration
+    idle: Duration,
+    cutoff: Int
 ) -> ServeOutcome {
     let mut out = accepted;
-    let mut deadline = std::time::monotonic() + first;
+    let mut deadline = cut_at(std::time::monotonic_ns() + first / 1ns, cutoff);
     let mut done = false;
-    while !done && std::time::monotonic() < deadline {
+    while !done && std::time::monotonic_ns() < deadline {
         let m = offer.next(1s);
         if m.kind == "event" {
             out = take_event(out, m.json);
@@ -132,11 +139,19 @@ fn read_over(
             done = true;
         }
         if m.kind == "event" || m.kind == "result" || m.kind == "alive" {
-            deadline = std::time::monotonic() + (if out.output { idle } else { first });
+            deadline = cut_at(
+                std::time::monotonic_ns() + (if out.output { idle } else { first }) / 1ns,
+                cutoff,
+            );
         }
     }
     offer.finish();
     return out;
+}
+
+/// `at`, or `cutoff` when that is set and sooner.
+fn cut_at(at: Int, cutoff: Int) -> Int {
+    return if cutoff > 0 && cutoff < at { cutoff } else { at };
 }
 
 /// The link over core NATS. Each use opens a connection of its own and
@@ -522,23 +537,36 @@ fn take_event(o: ServeOutcome, event: String) -> ServeOutcome {
         out.response = decision_response(answer, "");
         out.decision = std::str::trim(std::json::find_field_raw(answer, "answers"));
     }
-    // one image of an image request (protocol.yaml): kept with its index,
-    // its count the response the success checks read, never the image
+    // one image of an image request (protocol.yaml): kept with its index
+    // when that is one of those asked and not seen yet, the count of them
+    // the response the success checks read, never the image
     if kind == "image.answer" {
         out.output = true;
-        let mut kept = true;
-        out.images_b64.push(std::json::find_string_field(event, "b64_json")) or {
-            kept = false;
-        };
-        if kept {
-            out.image_index.push(std::json::find_int_field(event, "index")) or discard;
-            out.images = out.images + 1;
-            let at = std::json::find_int_field(event, "created");
-            if at > 0 && (out.created == 0 || at < out.created) { out.created = at; }
-            out.response = image_summary(out.created, out.images);
+        let index = std::json::find_int_field(event, "index");
+        let asked = if out.images_asked > 0 { out.images_asked } else { IMAGE_N_MAX };
+        if index >= 0 && index < asked && !has_index(out.pictures, index) {
+            let mut kept = true;
+            out.pictures.b64.push(std::json::find_string_field(event, "b64_json")) or {
+                kept = false;
+            };
+            if kept {
+                out.pictures.index.push(index) or discard;
+                out.images = out.pictures.b64.count();
+                let at = std::json::find_int_field(event, "created");
+                if at > 0 && (out.created == 0 || at < out.created) { out.created = at; }
+                out.response = image_summary(out.created, out.images);
+            }
         }
     }
     return out;
+}
+
+/// True when an image of index `index` has come.
+fn has_index(p: Pictures, index: Int) -> Bool {
+    for i in p.index {
+        if i == index { return true; }
+    }
+    return false;
 }
 
 fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
@@ -552,10 +580,16 @@ fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
     out.error_code = std::json::find_string_field(e, "code");
     out.error_message = std::json::find_string_field(e, "message");
     out.retryable = std::json::find_bool_field(e, "retryable");
-    // an image request's count, as the run says it; the events counted
-    // where it does not
-    let images = std::json::find_int_field(std::json::find_field_raw(result, "usage"), "images");
-    if images > 0 { out.images = images; }
+    // an image request's count is the images received, never the run's
+    // claim: a run that says it made more than reached the api did not
+    // finish, as far as the caller is concerned, and is `incomplete`
+    out.images_claimed = std::json::find_int_field(
+        std::json::find_field_raw(result, "usage"),
+        "images",
+    );
+    if out.outcome == "served" && out.images_claimed > 0 && out.images_claimed != out.images {
+        out.outcome = "incomplete";
+    }
     let repaired = std::str::trim(std::json::find_field_raw(result, "tool_arguments_repaired"));
     out.repairs = if std::str::starts_with(repaired, "[") && repaired != "[]" {
         repaired

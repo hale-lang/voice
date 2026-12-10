@@ -478,13 +478,16 @@ returns no URL: `response_format` is `b64_json`, and `url` is
 refused `400 unsupported`. The answer comes whole once every image
 is drawn (`stream` is refused `400 unsupported`); each image is the
 seat's own engine call, and the seat is waited for up to the
-request's `voice.deadline`, at most ten minutes, to each image. An
-image model is priced per image (`ModelPrice.per_image_micros`):
-`voice.price_micros` is the images made at that price, and the
-usage record counts them (`images`) on the endpoint
-`images.generations`. One api instance serves at most 8 image
-requests at once; a ninth is refused `503 no_capacity` with
-`Retry-After: 1`.
+request's `voice.deadline`, at most ten minutes, to each image: a
+deadline that passes while the seat works is `504
+deadline_exceeded`, whatever the seat sends meanwhile. An image
+model is priced per image (`ModelPrice.per_image_micros`):
+`voice.price_micros` is the images received at that price, never
+more than `data` holds, and the usage record counts them
+(`images`) on the endpoint `images.generations`; a seat that
+claims more images than reached voice leaves the request
+`incomplete`. One api instance serves at most 8 image requests at
+once; a ninth is refused `503 no_capacity` with `Retry-After: 1`.
 
 Parameters:
 
@@ -502,7 +505,7 @@ Schema: [ImageGenerationRequest](#schema-imagegenerationrequest)
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `model` | string | yes | An image model (`Model.voice.contract` of `image`). |  |
-| `prompt` | string | yes |  | length ≥ 1; length ≤ 4000 |
+| `prompt` | string | yes | At most 4000 characters (code points, not bytes). | length ≥ 1; length ≤ 4000 |
 | `n` | integer |  | How many images; each is its own engine call on the seat. | default `1`; ≥ 1; ≤ 4 |
 | `size` | string |  | Width by height in pixels, `WxH`: each side 256 to 1536 and a multiple of 64. | default `"1024x1024"`; pattern `^[1-9][0-9]*x[1-9][0-9]*$` |
 | `response_format` | string, one of `b64_json` |  | Only `b64_json`: voice stores nothing, so it returns no URL, and `url` is refused `400 unsupported`. | default `"b64_json"` |
@@ -3845,7 +3848,7 @@ Type: object
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `model` | string | yes | An image model (`Model.voice.contract` of `image`). |  |
-| `prompt` | string | yes |  | length ≥ 1; length ≤ 4000 |
+| `prompt` | string | yes | At most 4000 characters (code points, not bytes). | length ≥ 1; length ≤ 4000 |
 | `n` | integer |  | How many images; each is its own engine call on the seat. | default `1`; ≥ 1; ≤ 4 |
 | `size` | string |  | Width by height in pixels, `WxH`: each side 256 to 1536 and a multiple of 64. | default `"1024x1024"`; pattern `^[1-9][0-9]*x[1-9][0-9]*$` |
 | `response_format` | string, one of `b64_json` |  | Only `b64_json`: voice stores nothing, so it returns no URL, and `url` is refused `400 unsupported`. | default `"b64_json"` |

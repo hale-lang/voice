@@ -1177,13 +1177,20 @@ when it cannot reach the coordinator.
    `image.answer` event; the api collects them, orders them by index and
    answers whole, each image as base64 (`response_format` is `b64_json`
    alone: voice stores nothing, so it returns no URL; `stream` is refused).
-   Its price is the images made at the model's `per_image_micros`; its usage
-   record counts `images` on the endpoint `images.generations`, and a peek
-   of it keeps `{"created", "images"}` as the response, never the images.
-   An image engine answers only when an image is done and sends no `alive`
-   meanwhile, so the seat is waited for up to the request's `voice.deadline`,
-   at most ten minutes (`MEDIA_FIRST`), to each image, in place of the text
-   seats' first-output and idle spans. One api instance serves at most 8
+   What is answered, priced and recorded is the images received (distinct
+   indices under `n`; a repeat or a stray index is dropped), at the model's
+   `per_image_micros`: a result claiming more than reached the api leaves
+   the request `incomplete`, logged with both counts, and never prices
+   what the caller did not get. Its usage record counts `images` on the
+   endpoint `images.generations`, and a peek of it keeps `{"created",
+   "images"}` as the response, never the images. An image engine answers
+   only when an image is done and sends no `alive` meanwhile, so the seat
+   is waited for up to the request's `voice.deadline`, at most ten minutes
+   (`MEDIA_FIRST`), to each image, in place of the text seats' first-output
+   and idle spans; the deadline is an instant the wait never runs past,
+   however often the seat says it is alive (`read_over`'s cutoff), and a
+   deadline that passes while the seat works is `504 deadline_exceeded`,
+   the row `deadline_exceeded`. One api instance serves at most 8
    image requests at once (`MEDIA_IN_FLIGHT`), each holding its images while
    it is answered; a ninth is refused `503 no_capacity` with `Retry-After:
    1` before anything is held for it.

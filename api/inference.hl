@@ -141,11 +141,11 @@ type Served {
     // images, as its usage says; 0 for a request of text
     audio_ms: Int = 0;
     images: Int = 0;
-    // an image request's images, base64, in the order of their index, and
-    // when the engine finished the first (image.hl `image_response`); its
-    // `response` is then the summary its record keeps (`image_summary`),
-    // never the images
-    image_data: bounded[String; 4];
+    // an image request's images as they came, with their indices (image.hl
+    // `image_response` writes them in index order), and when the engine
+    // finished the first; its `response` is then the summary its record
+    // keeps (`image_summary`), never the images
+    pictures: Pictures = Pictures { };
     created: Int = 0;
     response: String = "{}";
     voice: VoiceExtension = VoiceExtension { };
@@ -321,19 +321,24 @@ locus Inference {
     /// output, and an image seat between images: the engine answers only
     /// when the image or the transcript is done and sends no `alive`
     /// meanwhile, so the wait is the request's own deadline where it
-    /// names one, else `MEDIA_FIRST`, never more than that and at least a
-    /// second.
-    fn media_wait(r: InferenceRequest) -> Duration {
-        let mut wait = MEDIA_FIRST / 1ns;
+    /// names one (`by_deadline`), else `MEDIA_FIRST`, never more than that
+    /// and at least a second. `cutoff` is the instant the wait ends,
+    /// whatever the seat sends meanwhile (link.hl `read_over`).
+    fn media_wait(r: InferenceRequest) -> MediaWait {
+        let mut out = MediaWait { wait_ns: MEDIA_FIRST / 1ns };
         if len(r.deadline) > 0 {
             let at = rfc3339(r.deadline) or std::time::from_nanos(0);
             if std::time::nanos(at) > 0 {
                 let left = std::time::nanos(at) - std::time::nanos(std::time::current());
-                if left < wait { wait = left; }
+                if left < out.wait_ns {
+                    out.wait_ns = left;
+                    out.by_deadline = true;
+                }
             }
         }
-        if wait < 1s / 1ns { wait = 1s / 1ns; }
-        return wait * 1ns;
+        if out.wait_ns < 1s / 1ns { out.wait_ns = 1s / 1ns; }
+        out.cutoff = std::time::monotonic_ns() + out.wait_ns;
+        return out;
     }
 
     /// Hold the request to its rate limits, admit it, then queue it for a
@@ -641,13 +646,75 @@ locus Inference {
             w.queue_ms = (g.at_ns - w.since_ns) / 1000000;
             self.flying(request_id, k, r, c);
             // a media seat answers only when an image or the transcript is
-            // done, and an image seat is as quiet again between images
-            let media = r.seat_endpoint == "image" || r.seat_endpoint == "transcription";
-            let first = if media { self.media_wait(r) } else { self.first };
-            let idle = if r.seat_endpoint == "image" { first } else { self.idle };
-            let o = read_over(offer, ServeOutcome { ack: "accepted" }, first, idle);
+            // done, and an image seat is as quiet again between images; its
+            // wait ends at the cutoff whatever it sends meanwhile
+            let image = r.seat_endpoint == "image";
+            let media = image || r.seat_endpoint == "transcription";
+            let mw = if media { self.media_wait(r) } else { MediaWait { } };
+            let first = if media { mw.wait_ns * 1ns } else { self.first };
+            let idle = if image { first } else { self.idle };
+            let o = read_over(
+                offer,
+                ServeOutcome {
+                    ack: "accepted",
+                    images_asked: if image { estimated_images(r.served_body) } else { 0 },
+                },
+                first,
+                idle,
+                mw.cutoff,
+            );
             self.landed(request_id);
             let ms = (std::time::monotonic_ns() - t0) / 1000000;
+            // a seat that said it made more images than reached the api:
+            // what came is what is answered, priced and recorded, incomplete
+            if image && o.images_claimed > 0 && o.images_claimed != o.images {
+                log_warn(
+                    "an image seat claimed more images than it sent",
+                    fields2(
+                        std::log::kv("request", request_id),
+                        fields2(
+                            std::log::kv("received", to_string(o.images)),
+                            std::log::kv("claimed", to_string(o.images_claimed)),
+                        ),
+                    ),
+                );
+            }
+            // a media request's deadline passed while its seat worked: the
+            // deadline failure, as when no seat claimed it in time
+            if media && mw.by_deadline && o.outcome == "unfinished"
+                && std::time::monotonic_ns() >= mw.cutoff
+            {
+                attempts.items.push(Attempt {
+                    seat: c.seat.ref,
+                    account: c.seat.account,
+                    outcome: AttemptOutcome::failed,
+                    error: "the request's voice.deadline passed while the seat worked on it",
+                    wall_ms: ms,
+                }) or discard;
+                self.unfinished(
+                    r,
+                    request_id,
+                    k,
+                    m,
+                    c,
+                    "deadline_exceeded",
+                    started,
+                    attempts.items,
+                    candidates.peek,
+                    "the request's voice.deadline passed while the seat worked on it",
+                    "",
+                    SeatOutput { },
+                );
+                fail ApiError {
+                    status: 504,
+                    kind: "server_error",
+                    code: ErrorCode::deadline_exceeded,
+                    message: "the request's voice.deadline passed while seat " + c.seat.ref
+                        + " worked on it",
+                    has_voice: true,
+                    voice: attempts_voice(request_id, attempts.items),
+                };
+            }
             if (o.outcome == "served" || o.outcome == "incomplete") && len(o.response) > 0 {
                 attempts.items.push(Attempt {
                     seat: c.seat.ref,
@@ -2232,6 +2299,15 @@ const MEDIA_FIRST: Duration = 600s;
 /// answered.
 const MEDIA_IN_FLIGHT: Int = 8;
 
+/// A media seat's wait (`Inference.media_wait`): how long, whether the
+/// request's deadline set it, and the instant it ends (monotonic ns; 0 for
+/// no cutoff, a text seat's).
+type MediaWait {
+    wait_ns: Int = 0;
+    by_deadline: Bool = false;
+    cutoff: Int = 0;
+}
+
 /// The `Retry-After` of a request that waited `SLOT_WAIT` for a seat.
 const SLOT_RETRY_AFTER: Int = 5;
 
@@ -2396,11 +2472,12 @@ fn served(
         ),
         images: o.images,
         created: o.created,
+        pictures: o.pictures,
         response: if image { image_summary(o.created, o.images) } else { o.response },
         voice: voice,
         repairs: o.repairs
     };
-    return if image { with_images(s, o) } else { s };
+    return s;
 }
 
 /// The `voice` object of a request that failed on seat `c` once its stream

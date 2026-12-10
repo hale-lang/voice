@@ -765,20 +765,31 @@ with the seat's key); any other seat fails it "this seat serves no image
 model", and an `sd-server` seat fails every other request "this seat
 serves only an image model's requests", so the coordinator moves on
 ([`node/compat.hl`](../node/compat.hl) `image_dispatch`, after
-`decision_dispatch` in the chain). The node calls the engine once per
-image, `POST <base_url>/images/generations` with `n: 1` and the seed
-`seed + i` for the i-th when the request gave one, each call bounded on
-its own (`IMAGE_CALL_MS`, ten minutes: the server answers only once the
-image is drawn); the engine's `data[0].b64_json` becomes one
-`image.answer` event (`index`, `created`, `format`, the image), laid down
-in a byte buffer rather than concatenated, since an image is megabytes of
-base64, and refused if not base64 or over the event cap. An upstream that
-fails before the first image fails the run with its own error; one that
-fails after it leaves the run `incomplete`, the images drawn so far played
-and the result's `usage.images` their count (`served` carries `n`). No
-engine prices an image, so the result carries no cost. A managed seat
-reports the catalog model its placement names, not the server's own name
-for its weights (`sd-cpp-local`).
+`decision_dispatch` in the chain). The slot steps the run (`ImageRun`) as
+it relays a chat upstream: one call per image, `POST
+<base_url>/images/generations` with `model` (a hosted upstream serving
+many models draws with the one voice attributes the image to), `n: 1` and
+the seed `seed + i` for the i-th when the request gave one; sd-server's
+OpenAI route reads no `seed` of its own, so a managed sd-server seat is
+given it in the prompt as `<sd_cpp_extra_args>{"seed":…}</sd_cpp_extra_args>`,
+which the server reads and strips before drawing, and any other upstream
+as the field. The server answers only once the image is drawn, so each
+call is a deferred `BodyReader` driven a window at a time (as the chat
+relay's is), bounded whole at `IMAGE_CALL_MS` (ten minutes): between
+windows the slot services a cancel (one seen mid-draw drops the call, one
+seen between images begins no more) and tells the api the engine is at
+work (`alive`, at most once a second). As each call answers, its
+`data[0].b64_json` becomes one `image.answer` event (`index`, `created`,
+`format`, the image), published at once, so the first image leaves while
+the second is drawn; the event is laid down in a byte buffer rather than
+concatenated, since an image is megabytes of base64, and refused if not
+base64 or over the event cap. An upstream that fails before the first
+image fails the run with its own error; one that fails after it leaves
+the run `incomplete`, the images drawn so far already published and the
+result's `usage.images` their count (`served` carries `n`). No engine
+prices an image, so the result carries no cost. A managed seat reports
+the catalog model its placement names, not the server's own name for its
+weights (`sd-cpp-local`).
 
 The node's calls to the api's node plane run on a thread of their own
 (`Plane`), apart from the NATS session (`Session`): the api serves one

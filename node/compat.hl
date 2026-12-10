@@ -1562,75 +1562,31 @@ const IMAGE_CALL_MS: Int = 600000;
 /// The most images one request draws (protocol.yaml `ImageBody.n`).
 const IMAGES_MAX: Int = 4;
 
-/// A JSON request posted whole to an engine's route, the exchange bounded
-/// at `timeout_ms`, keyed with the seat's API key when it has one (a
-/// revealed key is written in the statement that reveals it, as
-/// `HttpSse.whole` does), or a managed seat's with its own server's `key`.
-/// `SystemOnePost` is its sibling for a decision model's answer, at the
-/// stdlib's one-shot bound (30 s). An answer with `status` 0 could not be
-/// had: its `body` says why.
-locus EnginePost {
-    params {
-        vault: String = "";
-        key: String = "";
-        timeout_ms: Int = 0;
-    }
-
-    @unbounded
-    fn post(url: std::http::Url, body: String) -> std::http::ClientResponse {
-        let client = std::http::Client { timeout_ms: self.timeout_ms, max_retries: 0 };
-        if len(self.vault) == 0 {
-            return client.request(
-                std::http::ClientRequest {
-                    method: "POST",
-                    url: url,
-                    headers: "Content-Type: application/json\r\nAccept: application/json"
-                        + (if len(self.key) > 0 { "\r\n" + engine_auth(self.key) } else { "" }),
-                    body: std::bytes::from_string(body),
-                },
-            ) or unanswered(err);
-        }
-        let credential = std::secret::Credential { vault: self.vault };
-        return client.request(
-            std::http::ClientRequest {
-                method: "POST",
-                url: url,
-                headers: "Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer "
-                    + credential.reveal_text(),
-                body: std::bytes::from_string(body),
-            },
-        ) or unanswered(err);
-    }
-}
-
-/// What a client that retries nothing fails with, as the answer: the
-/// upstream's own error answer when it gave one (the client fails a 5xx as
-/// `retries_exhausted`, the answer kept on the error), else `status` 0 and
-/// the failure's kind for a body.
-fn unanswered(e: std::http::HttpError) -> std::http::ClientResponse {
-    if e.status > 0 { return std::http::ClientResponse { status: e.status, body: e.body }; }
-    return std::http::ClientResponse { status: 0, body: std::bytes::from_string(e.kind) };
-}
-
-/// A seat's run when the request is an image request (`endpoint: image`)
-/// or the seat is an image server's: an openai-compatible seat, whose
-/// upstream answers it, and a managed seat whose server is `sd-server`
-/// (stable-diffusion.cpp's) serve an image request; any other seat refuses
-/// one, so the coordinator moves on, and an image seat refuses everything
-/// else. An outcome of "" is no image here: the seat's usual run.
-fn image_dispatch(
-    kind: String,
-    config: String,
-    msg: String,
-    model: String,
-    request: String,
-    cc: CompatConfig
-) -> StaticRun {
+/// True when the grant is an image request's (`endpoint: image`).
+fn image_grant(msg: String) -> Bool {
     let ep = std::json::string_field(msg, "endpoint");
-    let image = ep.kind == "string" && ep.text == "image";
-    let drawer = kind == "managed"
+    return ep.kind == "string" && ep.text == "image";
+}
+
+/// True when the seat is a managed image server's: `sd-server`
+/// (stable-diffusion.cpp's), on loopback.
+fn sd_server_seat(kind: String, config: String) -> Bool {
+    return kind == "managed"
         && std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server")
         == "sd-server";
+}
+
+/// A seat's refusal when the request is an image request (`endpoint: image`)
+/// or the seat is an image server's, and the two do not meet: an
+/// openai-compatible seat, whose upstream draws images, and a managed
+/// sd-server seat serve an image request (serve.hl plays an `ImageRun`);
+/// any other seat refuses one, so the coordinator moves on, and an image
+/// seat refuses everything else. An outcome of "" is no refusal: the
+/// request is an image request this seat serves, or not an image request
+/// at all (`image_grant` tells).
+fn image_dispatch(kind: String, config: String, msg: String, model: String) -> StaticRun {
+    let image = image_grant(msg);
+    let drawer = sd_server_seat(kind, config);
     if !image && !drawer { return StaticRun { outcome: "" }; }
     if !image {
         return StaticRun {
@@ -1646,17 +1602,25 @@ fn image_dispatch(
             model: model,
         };
     }
-    let em = std::json::string_field(msg, "engine_model");
-    let mut run = run_images(model, if em.kind == "string" { em.text } else { "" }, request, cc);
-    // a managed image server is voice's own, started to serve the catalog
-    // model its placement names, but it names its weights its own way
-    // (`sd-cpp-local`): the model served is the catalog's, as every other
-    // managed seat reports it
-    if drawer {
-        let catalog = std::json::find_string_field(config, "model");
-        if len(catalog) > 0 { run.model = catalog; }
-    }
-    return run;
+    return StaticRun { outcome: "" };
+}
+
+/// The seat an image request is served on: its upstream, whether it is a
+/// managed sd-server (the seed goes in the prompt, and the run reports the
+/// catalog model) and that catalog model.
+type ImageSeat {
+    c: CompatConfig = CompatConfig { };
+    sd_server: Bool = false;
+    catalog: String = "";
+}
+
+fn image_seat(kind: String, config: String, cc: CompatConfig) -> ImageSeat {
+    let drawer = sd_server_seat(kind, config);
+    return ImageSeat {
+        c: cc,
+        sd_server: drawer,
+        catalog: if drawer { std::json::find_string_field(config, "model") } else { "" },
+    };
 }
 
 /// An image request's body (protocol.yaml `ImageBody`) read: what each
@@ -1699,12 +1663,27 @@ fn image_ask(body: String) -> ImageAsk {
     return ask;
 }
 
-/// The engine's request for the `i`-th image of `ask`: one image, the seed
-/// `seed + i` when the request gave one, else the engine's own.
-fn image_request(ask: ImageAsk, i: Int) -> String {
-    return "{\"prompt\":" + q(ask.prompt) + ",\"n\":1,\"size\":" + q(ask.size)
+/// The engine's request for the `i`-th image of `ask`: one image of
+/// `model` (a hosted upstream serving many models draws with the one voice
+/// attributes the image to; sd-server reads no `model`), the seed
+/// `seed + i` when the request gave one, else the engine's own. sd-server's
+/// OpenAI route reads no `seed` of its own: its native parameters ride in
+/// the prompt as `<sd_cpp_extra_args>{…}</sd_cpp_extra_args>`, which it
+/// reads and strips before drawing (stable-diffusion.cpp
+/// examples/server/routes_openai.cpp), so a managed sd-server seat is given
+/// the seed there; any other upstream as the field.
+fn image_request(ask: ImageAsk, i: Int, model: String, sd_server: Bool) -> String {
+    let seeded = ask.has_seed;
+    let prompt = if seeded && sd_server {
+        ask.prompt + " <sd_cpp_extra_args>{\"seed\":" + to_string(ask.seed + i)
+            + "}</sd_cpp_extra_args>"
+    } else {
+        ask.prompt
+    };
+    return "{\"model\":" + q(model) + ",\"prompt\":" + q(prompt) + ",\"n\":1,\"size\":"
+        + q(ask.size)
         + ",\"output_format\":\"png\""
-        + (if ask.has_seed { ",\"seed\":" + to_string(ask.seed + i) } else { "" }) + "}";
+        + (if seeded && !sd_server { ",\"seed\":" + to_string(ask.seed + i) } else { "" }) + "}";
 }
 
 /// True when `s` is base64 text and nothing else: the alphabet, and `=` to
@@ -1736,95 +1715,257 @@ fn image_event(index: Int, created: Int, b64: String) -> String {
     return std::str::from_bytes(b.snapshot() or b"");
 }
 
-/// What one engine call for an image gave: its event, or why it failed.
-type Drawn { event: String = ""; failure: String = ""; }
+/// What the engine's answer to one image held: the image and when it was
+/// finished, or why it is no image.
+type ImageAnswer { b64: String = ""; created: Int = 0; failure: String = ""; }
 
-/// One image asked of the engine and read back: `<base_url>/images/generations`
-/// answers `{"created", "data": [{"b64_json"}]}` once the image is drawn.
+/// The engine's answer `text` (`{"created", "data": [{"b64_json"}]}`, as
+/// `/images/generations` answers once the image is drawn) read.
 @unbounded
-fn draw_one(
-    post: EnginePost,
-    url: std::http::Url,
-    c: CompatConfig,
-    ask: ImageAsk,
-    i: Int
-) -> Drawn {
-    let r = post.post(url, image_request(ask, i));
-    if r.status == 0 {
-        let why = std::str::from_bytes(r.body);
-        return Drawn {
-            failure: "the upstream at " + c.base_url + " could not be reached"
-                + (if len(why) > 0 { " (" + why + ")" } else { "" }),
-        };
-    }
-    let text = std::str::trim(std::str::from_bytes(r.body));
-    if r.status < 200 || r.status >= 300 {
-        return Drawn { failure: error_datum(r.status, text).failure };
-    }
+fn image_of(text: String) -> ImageAnswer {
     if !std::json::valid_object(text) || std::json::string_field(text, "data").kind != "array" {
-        return Drawn { failure: "the upstream's answer is not an image answer" };
+        return ImageAnswer { failure: "the upstream's answer is not an image answer" };
     }
     let first = std::json::array_first(std::str::trim(std::json::find_field_raw(text, "data")));
-    if first.done { return Drawn { failure: "the upstream's answer holds no image" }; }
+    if first.done { return ImageAnswer { failure: "the upstream's answer holds no image" }; }
     let b64 = std::json::string_field(first.element, "b64_json");
     if b64.kind != "string" || len(b64.text) == 0 {
-        return Drawn { failure: "the upstream's answer holds no image" };
+        return ImageAnswer { failure: "the upstream's answer holds no image" };
     }
-    if !is_base64(b64.text) { return Drawn { failure: "the upstream's image is not base64" }; }
+    if !is_base64(b64.text) {
+        return ImageAnswer { failure: "the upstream's image is not base64" };
+    }
     // the event goes out as one broker message, under the cap an event has
     if len(b64.text) + 128 > COMPAT_EVENT_MAX {
-        return Drawn {
+        return ImageAnswer {
             failure: "the upstream's image is over " + to_string(COMPAT_EVENT_MAX) + " bytes",
         };
     }
     let created = std::json::find_int_field(text, "created");
-    return Drawn { event: image_event(i, if created > 0 { created } else { 0 }, b64.text) };
+    return ImageAnswer { b64: b64.text, created: if created > 0 { created } else { 0 } };
 }
 
-/// An image request (`serve` with `endpoint: image`; protocol.yaml
-/// `ImageBody`): one call to `<base_url>/images/generations` per image, each
-/// for one image (`n: 1`, the seed `seed + i` when the request gave one),
-/// each image played as its own `image.answer` event, so no event nears the
-/// broker's payload cap. The run's script is laid down in a buffer, an
-/// event a line. An upstream that refuses or cannot be reached before the
-/// first image fails the run, with the upstream's own error, so the
-/// coordinator moves on; after it, the run is incomplete, with the images
-/// drawn so far and `images` their count. No engine prices an image: the
-/// result carries no cost.
-@unbounded
-fn run_images(model: String, engine_model: String, body: String, c: CompatConfig) -> StaticRun {
-    let served = if len(engine_model) > 0 { engine_model } else { c.model };
-    if len(c.problem) > 0 { return compat_failed(c, served, c.problem); }
-    let url = std::http::parse_url(c.base_url + "/images/generations") or {
-        return compat_failed(c, served, "the upstream at " + c.base_url + " is no URL");
-    };
-    let ask = image_ask(body);
-    if len(ask.problem) > 0 { return compat_failed(c, served, ask.problem); }
-    let post = EnginePost { vault: c.key_vault, key: c.engine_key, timeout_ms: IMAGE_CALL_MS };
-    let script = std::bytes::BytesBuilder { initial_cap: 4096 };
-    let mut i = 0;
-    while i < ask.n {
-        let drawn = draw_one(post, url, c, ask, i);
-        if len(drawn.failure) > 0 {
-            if i == 0 { return compat_failed(c, served, drawn.failure); }
-            return StaticRun {
-                script: std::str::from_bytes(script.snapshot() or b""),
-                outcome: "incomplete",
-                failure: drawn.failure,
-                model: served,
-                images: i,
-                cost_micros: -1,
-            };
-        }
-        script.append_str(drawn.event);
-        script.append_str("\n");
-        i = i + 1;
+/// An image request's run (`serve` with `endpoint: image`; protocol.yaml
+/// `ImageBody`), stepped by the slot as the chat relay steps an `Upstream`:
+/// one call to `<base_url>/images/generations` per image, each for one
+/// image (`image_request`), each image handed out as its own
+/// `image.answer` event as soon as its call answers, so the first image
+/// leaves while the second is drawn and no event nears the broker's
+/// payload cap. A call is a deferred `BodyReader` driven a window at a
+/// time (`COMPAT_READ_MS`), so the slot keeps servicing a cancel and
+/// telling the api the engine is at work (`heard`) while the server draws,
+/// which it does for the whole of the call: the engine answers only once
+/// the image is done. The exchange is bounded whole at `IMAGE_CALL_MS`. A
+/// hosted seat's key is a `std::secret::Credential` the reader presents as
+/// the bearer itself; a managed seat's is its own server's `key`. An
+/// upstream that refuses or cannot be reached before the first image fails
+/// the run, with the upstream's own error, so the coordinator moves on;
+/// after it, the run is incomplete, with the images drawn so far and
+/// `images` their count. No engine prices an image: the result carries no
+/// cost.
+locus ImageRun {
+    params {
+        seat: ImageSeat = ImageSeat { };
+        // the model asked of the engine, and the one the run reports
+        served: String = "";
+        reported: String = "";
+        ask: ImageAsk = ImageAsk { };
+        url: std::http::Url = std::http::Url { };
+        // the next image's index, and how many are drawn
+        i: Int = 0;
+        images: Int = 0;
+        // the run is over: every image drawn, or `failure`
+        done: Bool = false;
+        failure: String = "";
+        // the call in flight (`drawing`): its reader, whether its head has
+        // arrived, and its body so far
+        drawing: Bool = false;
+        opened: Bool = false;
+        rd: std::http::BodyReader = std::http::BodyReader {
+            req: std::http::ClientRequest {
+                method: "GET",
+                url: std::http::parse_url("http://127.0.0.1:1/") or std::http::Url { },
+                body: b"",
+            },
+            deferred: true,
+        };
+        rx: std::bytes::BytesBuilder = std::bytes::BytesBuilder { initial_cap: 65536 };
+        // the last step waited on a call in flight: the engine is at work
+        // (`alive`, serve.hl)
+        heard: Bool = false;
     }
-    return StaticRun {
-        script: std::str::from_bytes(script.snapshot() or b""),
-        outcome: "served",
-        model: served,
-        images: ask.n,
-        cost_micros: -1,
+
+    /// One step of the run: the next image's event, or "" when there is
+    /// none yet (a call in flight, waited on for `COMPAT_READ_MS`: the
+    /// caller services what has arrived for it, and asks again) or none
+    /// more (`done`). The call for the next image begins on the step after
+    /// the last image's event, so a caller that stops asking (a cancel)
+    /// begins none.
+    @unbounded
+    fn next_event() -> String {
+        self.heard = false;
+        if self.done { return ""; }
+        if !self.drawing {
+            if self.i >= self.ask.n {
+                self.done = true;
+                return "";
+            }
+            self.begin();
+        }
+        if !self.opened {
+            let opened = self.rd.open_within(COMPAT_READ_MS) or {
+                return self.failed(
+                    "the upstream at " + self.seat.c.base_url + " could not be reached (" + err.kind
+                        + ")",
+                );
+            };
+            if !opened {
+                self.heard = true;
+                return "";
+            }
+            self.opened = true;
+        }
+        let piece = self.rd.chunk_within(COMPAT_READ_MS) or {
+            if err.kind == "idle" {
+                self.heard = true;
+                return "";
+            }
+            if err.kind == "end" { return self.drawn(); }
+            return self.failed(
+                "the upstream at " + self.seat.c.base_url + " ended its answer early (" + err.kind
+                    + ")",
+            );
+        };
+        self.rx.append(piece);
+        if self.rx.len() > COMPAT_EVENT_MAX {
+            return self.failed(
+                "the upstream's answer is over " + to_string(COMPAT_EVENT_MAX) + " bytes",
+            );
+        }
+        self.heard = true;
+        return "";
+    }
+
+    /// The call for image `i`, begun: the exchange opens on the steps that
+    /// follow, a window at a time. Begun at most `IMAGES_MAX` times a run.
+    @unbounded
+    fn begin() {
+        let keyed = len(self.seat.c.key_vault) == 0 && len(self.seat.c.engine_key) > 0;
+        self.rd = std::http::BodyReader {
+            req: std::http::ClientRequest {
+                method: "POST",
+                url: self.url,
+                headers: "Content-Type: application/json\r\nAccept: application/json"
+                    + (if keyed { "\r\n" + engine_auth(self.seat.c.engine_key) } else { "" }),
+                body: std::bytes::from_string(
+                    image_request(self.ask, self.i, self.served, self.seat.sd_server),
+                ),
+            },
+            bearer: std::secret::Credential { vault: self.seat.c.key_vault },
+            timeout_ms: IMAGE_CALL_MS,
+            deferred: true,
+        };
+        self.rx.clear();
+        self.drawing = true;
+        self.opened = false;
+    }
+
+    /// The call in flight has answered whole: the image's event, or the
+    /// run failed on it.
+    fn drawn() -> String {
+        self.drawing = false;
+        let text = std::str::trim(std::str::from_bytes(self.rx.snapshot() or b""));
+        if self.rd.status < 200 || self.rd.status >= 300 {
+            return self.failed(error_datum(self.rd.status, text).failure);
+        }
+        let a = image_of(text);
+        if len(a.failure) > 0 { return self.failed(a.failure); }
+        let event = image_event(self.i, a.created, a.b64);
+        self.i = self.i + 1;
+        self.images = self.images + 1;
+        if self.i >= self.ask.n { self.done = true; }
+        return event;
+    }
+
+    fn failed(why: String) -> String {
+        self.failure = why;
+        self.done = true;
+        self.drawing = false;
+        return "";
+    }
+
+    /// What the run's result reports, once the caller stops stepping it:
+    /// `served` with every image drawn; `failed` with the upstream's error
+    /// before the first; else `incomplete`, with the images drawn so far,
+    /// whether the upstream failed on a later one or the caller stopped
+    /// (a cancel) before the last.
+    fn finish() -> StaticRun {
+        if len(self.failure) > 0 && self.images == 0 {
+            return compat_failed(self.seat.c, self.reported, self.failure);
+        }
+        let whole = self.done && len(self.failure) == 0;
+        return StaticRun {
+            outcome: if whole { "served" } else { "incomplete" },
+            failure: if whole {
+                ""
+            } else if len(self.failure) > 0 {
+                self.failure
+            } else {
+                "stopped after " + to_string(self.images) + " of " + to_string(self.ask.n)
+                    + " images"
+            },
+            model: self.reported,
+            images: self.images,
+            cost_micros: -1,
+        };
+    }
+}
+
+/// An image request's run on `seat`, ready to step (`ImageRun`): the body
+/// read, the engine's route parsed. A body or seat that cannot be served
+/// is a run already failed, saying why.
+fn image_run(model: String, engine_model: String, body: String, seat: ImageSeat) -> ImageRun {
+    let served = if len(engine_model) > 0 { engine_model } else { seat.c.model };
+    // a managed image server is voice's own, started to serve the catalog
+    // model its placement names, but it names its weights its own way
+    // (`sd-cpp-local`): the model served is the catalog's, as every other
+    // managed seat reports it
+    let reported = if seat.sd_server && len(seat.catalog) > 0 { seat.catalog } else { served };
+    let mut run = ImageRun { seat: seat, served: served, reported: reported, ask: image_ask(body) };
+    if len(seat.c.problem) > 0 {
+        run.failure = seat.c.problem;
+        run.done = true;
+        return run;
+    }
+    if len(run.ask.problem) > 0 {
+        run.failure = run.ask.problem;
+        run.done = true;
+        return run;
+    }
+    run.url = std::http::parse_url(seat.c.base_url + "/images/generations") or {
+        run.failure = "the upstream at " + seat.c.base_url + " is no URL";
+        run.done = true;
+        return run;
     };
+    return run;
+}
+
+/// An image request's run stepped to its end, its events collected as a
+/// script, an event a line: for a caller that plays nothing as it goes
+/// (tests). serve.hl steps the run itself, publishing each image as it is
+/// drawn.
+@unbounded
+fn run_images(model: String, engine_model: String, body: String, seat: ImageSeat) -> StaticRun {
+    let run = image_run(model, engine_model, body, seat);
+    let script = std::bytes::BytesBuilder { initial_cap: 4096 };
+    while !run.done {
+        let event = run.next_event();
+        if len(event) > 0 {
+            script.append_str(event);
+            script.append_str("\n");
+        }
+    }
+    let mut out = run.finish();
+    out.script = std::str::from_bytes(script.snapshot() or b"");
+    return out;
 }

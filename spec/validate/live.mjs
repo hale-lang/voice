@@ -28,6 +28,8 @@ const setup = async (path, body) => {
   return JSON.parse(text);
 };
 await setup('/admin/v1/models', { id: 'echo-1', context_length: 8192, max_output_tokens: 1024, price: { input_per_mtok_micros: 3000000, output_per_mtok_micros: 15000000, currency: 'USD' } });
+// an image model, priced per image, which no seat here serves
+await setup('/admin/v1/models', { id: 'live-image', contract: 'image', price: { input_per_mtok_micros: 0, output_per_mtok_micros: 0, per_image_micros: 40000, currency: 'USD' } });
 // a recipe the operator allows, pinned (the one the delete withdraws)
 const recipe = id => ({ id, license: { name: 'apache-2.0', url: 'https://www.apache.org/licenses/LICENSE-2.0' }, variants: [{ id: 'gguf-q4_k_m', format: 'gguf', quantization: 'q4_k_m', source: { hub: 'huggingface', repo: 'example/live-GGUF', revision: '0123456789abcdef0123456789abcdef01234567' }, files: [{ path: 'live-Q4_K_M.gguf', bytes: 4920000000, sha256: 'a'.repeat(64) }], memory_bytes: 5600000000 }] });
 await setup('/admin/v1/recipes', recipe('live-sample'));
@@ -91,6 +93,7 @@ const bodies = {
   createSeat: { id: 'live', engine: 'static', account: 'claude-work', serves: [{ model: 'echo-1', as: null }], data_classes: ['public', 'internal'], concurrency: 2, config: { text: 'hi', chunk_chars: 4 } },
   updateSeat: { concurrency: 4 },
   createChatCompletion: { model: 'echo-1', messages: [{ role: 'user', content: 'hi' }] },
+  createImage: { model: 'live-image', prompt: 'a lighthouse at dusk' },
   setToolSettings: { web_fetch: { enabled: true, max_calls: 4, denylist: ['192.0.2.0/24', 'admin.example.com'] } },
 };
 
@@ -119,6 +122,8 @@ const nodeBodies = {
 const refusals = {
   createResponse: { json: [503, 'no_eligible_seat'], stream: [503, 'no_eligible_seat'] },
   createChatCompletion: { json: [503, 'no_eligible_seat'], stream: [503, 'no_eligible_seat'] },
+  // the image model is in the catalog, and no seat serves it
+  createImage: { json: [503, 'no_eligible_seat'] },
   // no brain works here, so no board reaches the api
   getQueues: { json: [503, 'board_unavailable'] },
   // nothing here can serve a request, so the ledger holds no record to read

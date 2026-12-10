@@ -201,7 +201,7 @@ client can pace itself instead of discovering the wall by failing.
 
 ## Contents
 
-- [inference](#tag-inference) (2)
+- [inference](#tag-inference) (3)
 - [catalog](#tag-catalog) (2)
 - [capabilities](#tag-capabilities) (1)
 - [projects](#tag-projects) (9)
@@ -451,6 +451,70 @@ Responses:
 | Status | Description | Body |
 |---|---|---|
 | 200 | The completion, or a stream of chunks when `stream` is true. | `application/json` [ChatCompletion](#schema-chatcompletion)<br>`text/event-stream` [ChatCompletionChunk](#schema-chatcompletionchunk) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 413 | The request body is over 12 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/v1/images/generations`
+
+**Create images (image models)** · `createImage`
+
+Authentication: projectKey, or operatorToken
+
+OpenAI Images, for a model whose contract is `image`
+(`Model.voice.contract`): a prompt in, images out, each as base64
+PNG. Admission, routing, retries, limits, the usage record and the
+`voice` extension behave as on `/v1/responses`. The request is
+paired with its model: an image request to a model that answers
+text or decides is refused `400 invalid_request` on `model`, as a
+text request to an image model is. Voice stores nothing, so it
+returns no URL: `response_format` is `b64_json`, and `url` is
+refused `400 unsupported`. The answer comes whole once every image
+is drawn (`stream` is refused `400 unsupported`); each image is the
+seat's own engine call, and the seat is waited for up to the
+request's `voice.deadline`, at most ten minutes, to each image. An
+image model is priced per image (`ModelPrice.per_image_micros`):
+`voice.price_micros` is the images made at that price, and the
+usage record counts them (`images`) on the endpoint
+`images.generations`. One api instance serves at most 8 image
+requests at once; a ninth is refused `503 no_capacity` with
+`Retry-After: 1`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `Idempotency-Key` | header | string |  | When a client retries with the same key within the retention window, voice returns the original result instead of serving and billing again. |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Request body
+
+`application/json`
+
+Schema: [ImageGenerationRequest](#schema-imagegenerationrequest)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | An image model (`Model.voice.contract` of `image`). |  |
+| `prompt` | string | yes |  | length ≥ 1; length ≤ 4000 |
+| `n` | integer |  | How many images; each is its own engine call on the seat. | default `1`; ≥ 1; ≤ 4 |
+| `size` | string |  | Width by height in pixels, `WxH`: each side 256 to 1536 and a multiple of 64. | default `"1024x1024"`; pattern `^[1-9][0-9]*x[1-9][0-9]*$` |
+| `response_format` | string, one of `b64_json` |  | Only `b64_json`: voice stores nothing, so it returns no URL, and `url` is refused `400 unsupported`. | default `"b64_json"` |
+| `seed` | integer \| null |  | The first image's seed; the i-th gets `seed + i`. Absent or null, the engine picks. | ≥ 0 |
+| `stream` | boolean |  | An image request is answered whole; `true` is refused `400 unsupported`. | default `false` |
+| `voice` | [VoiceRequestExtension](#schema-voicerequestextension) |  |  |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The images, base64, in the order of their index. | `application/json` [ImageGenerationResponse](#schema-imagegenerationresponse) |
 | 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
@@ -3769,6 +3833,40 @@ Type: object
 | `error.code` | string | yes |  |  |
 | `voice` | [VoiceResponseExtension](#schema-voiceresponseextension) |  | Final chunk only. |  |
 
+<a id="schema-imagegenerationrequest"></a>
+
+### ImageGenerationRequest
+
+An image request (`createImage`). Fields voice does not list are
+ignored; `response_format: url` and `stream: true` are refused.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | An image model (`Model.voice.contract` of `image`). |  |
+| `prompt` | string | yes |  | length ≥ 1; length ≤ 4000 |
+| `n` | integer |  | How many images; each is its own engine call on the seat. | default `1`; ≥ 1; ≤ 4 |
+| `size` | string |  | Width by height in pixels, `WxH`: each side 256 to 1536 and a multiple of 64. | default `"1024x1024"`; pattern `^[1-9][0-9]*x[1-9][0-9]*$` |
+| `response_format` | string, one of `b64_json` |  | Only `b64_json`: voice stores nothing, so it returns no URL, and `url` is refused `400 unsupported`. | default `"b64_json"` |
+| `seed` | integer \| null |  | The first image's seed; the i-th gets `seed + i`. Absent or null, the engine picks. | ≥ 0 |
+| `stream` | boolean |  | An image request is answered whole; `true` is refused `400 unsupported`. | default `false` |
+| `voice` | [VoiceRequestExtension](#schema-voicerequestextension) |  |  |  |
+
+<a id="schema-imagegenerationresponse"></a>
+
+### ImageGenerationResponse
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `created` | integer | yes | When the engine finished the first image, Unix seconds. |  |
+| `data` | array of object | yes | The images, in the order of their index. | items ≥ 1; items ≤ 4 |
+| `data[].b64_json` | string | yes | The image. |  |
+| `data[].format` | string, one of `png` | yes |  |  |
+| `voice` | [VoiceResponseExtension](#schema-voiceresponseextension) | yes |  |  |
+
 <a id="schema-modelprice"></a>
 
 ### ModelPrice
@@ -3811,7 +3909,7 @@ Type: object
 | `voice.data_classes` | array of [DataClass](#schema-dataclass) | yes | Data classes some eligible seat may carry for this model. |  |
 | `voice.price` | [ModelPrice](#schema-modelprice) \| null |  |  |  |
 | `voice.available` | boolean | yes | True when at least one enabled seat on a connected node serves it, spending an account this key may spend, and its account has headroom. |  |
-| `voice.contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers (`CatalogModel.contract`): a decision model answers only a structured request; a transcription model answers `POST /v1/audio/transcriptions` (audio in, text out) and an image model `POST /v1/images/generations` (a prompt in, images out), two endpoints that come with a later release. A request to the wrong surface is refused, never translated. |  |
+| `voice.contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers (`CatalogModel.contract`): a decision model answers only a structured request; an image model answers `POST /v1/images/generations` (a prompt in, images out, `createImage`) and nothing else; a transcription model answers `POST /v1/audio/transcriptions` (audio in, text out), which comes with a later release. A request to the wrong surface is refused `400` on `model`, never translated. |  |
 | `voice.capabilities` | object |  | What a seat that could serve this key carries through to the model. |  |
 | `voice.capabilities.tools` | boolean | yes | A request's `tools` reach the model and come back as tool calls: an openai-compatible seat, a managed seat under llama-server or TensorFold (which reads DeepSeek's DSML calls itself), one under vLLM whose variant names its tool-call parser (`RecipeVariant.tool_call_parser`), or the static engine's tool-call drill. False under vLLM for a variant that names none. |  |
 

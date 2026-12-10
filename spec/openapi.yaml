@@ -573,6 +573,77 @@ paths:
         '504':
           $ref: '#/components/responses/DeadlineExceeded'
 
+  /v1/images/generations:
+    post:
+      tags: [inference]
+      operationId: createImage
+      summary: Create images (image models)
+      description: |
+        OpenAI Images, for a model whose contract is `image`
+        (`Model.voice.contract`): a prompt in, images out, each as base64
+        PNG. Admission, routing, retries, limits, the usage record and the
+        `voice` extension behave as on `/v1/responses`. The request is
+        paired with its model: an image request to a model that answers
+        text or decides is refused `400 invalid_request` on `model`, as a
+        text request to an image model is. Voice stores nothing, so it
+        returns no URL: `response_format` is `b64_json`, and `url` is
+        refused `400 unsupported`. The answer comes whole once every image
+        is drawn (`stream` is refused `400 unsupported`); each image is the
+        seat's own engine call, and the seat is waited for up to the
+        request's `voice.deadline`, at most ten minutes, to each image. An
+        image model is priced per image (`ModelPrice.per_image_micros`):
+        `voice.price_micros` is the images made at that price, and the
+        usage record counts them (`images`) on the endpoint
+        `images.generations`. One api instance serves at most 8 image
+        requests at once; a ninth is refused `503 no_capacity` with
+        `Retry-After: 1`.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/VoiceProject'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageGenerationRequest'
+      responses:
+        '200':
+          description: The images, base64, in the order of their index.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            x-ratelimit-remaining-requests:
+              $ref: '#/components/headers/x-ratelimit-remaining-requests'
+            x-ratelimit-remaining-tokens:
+              $ref: '#/components/headers/x-ratelimit-remaining-tokens'
+            voice-budget-remaining-micros:
+              $ref: '#/components/headers/voice-budget-remaining-micros'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImageGenerationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ModelNotFound'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/Upstream'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '504':
+          $ref: '#/components/responses/DeadlineExceeded'
+
   /v1/models:
     get:
       tags: [catalog]
@@ -4551,6 +4622,80 @@ components:
           description: Final chunk only.
           $ref: '#/components/schemas/VoiceResponseExtension'
 
+    ImageGenerationRequest:
+      type: object
+      required: [model, prompt]
+      additionalProperties: true
+      description: |
+        An image request (`createImage`). Fields voice does not list are
+        ignored; `response_format: url` and `stream: true` are refused.
+      properties:
+        model:
+          type: string
+          description: An image model (`Model.voice.contract` of `image`).
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        n:
+          type: integer
+          minimum: 1
+          maximum: 4
+          default: 1
+          description: How many images; each is its own engine call on the seat.
+        size:
+          type: string
+          pattern: '^[1-9][0-9]*x[1-9][0-9]*$'
+          default: 1024x1024
+          description: |
+            Width by height in pixels, `WxH`: each side 256 to 1536 and a
+            multiple of 64.
+        response_format:
+          type: string
+          enum: [b64_json]
+          default: b64_json
+          description: |
+            Only `b64_json`: voice stores nothing, so it returns no URL, and
+            `url` is refused `400 unsupported`.
+        seed:
+          type: [integer, 'null']
+          minimum: 0
+          description: |
+            The first image's seed; the i-th gets `seed + i`. Absent or
+            null, the engine picks.
+        stream:
+          type: boolean
+          default: false
+          description: An image request is answered whole; `true` is refused `400 unsupported`.
+        voice:
+          $ref: '#/components/schemas/VoiceRequestExtension'
+
+    ImageGenerationResponse:
+      type: object
+      required: [created, data, voice]
+      properties:
+        created:
+          type: integer
+          description: When the engine finished the first image, Unix seconds.
+        data:
+          type: array
+          minItems: 1
+          maxItems: 4
+          description: The images, in the order of their index.
+          items:
+            type: object
+            required: [b64_json, format]
+            properties:
+              b64_json:
+                type: string
+                contentEncoding: base64
+                description: The image.
+              format:
+                type: string
+                enum: [png]
+        voice:
+          $ref: '#/components/schemas/VoiceResponseExtension'
+
     # ---- catalog and capabilities ---------------------------------------
 
     ModelPrice:
@@ -4626,12 +4771,12 @@ components:
               enum: [generative, decision, transcription, image]
               description: |
                 What it answers (`CatalogModel.contract`): a decision model
-                answers only a structured request; a transcription model
-                answers `POST /v1/audio/transcriptions` (audio in, text out)
-                and an image model `POST /v1/images/generations` (a prompt
-                in, images out), two endpoints that come with a later
-                release. A request to the wrong surface is refused, never
-                translated.
+                answers only a structured request; an image model answers
+                `POST /v1/images/generations` (a prompt in, images out,
+                `createImage`) and nothing else; a transcription model
+                answers `POST /v1/audio/transcriptions` (audio in, text
+                out), which comes with a later release. A request to the
+                wrong surface is refused `400` on `model`, never translated.
             capabilities:
               type: object
               description: What a seat that could serve this key carries through to the model.

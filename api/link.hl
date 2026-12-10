@@ -33,6 +33,14 @@ type ServeOutcome {
     decision: String = "";
     // whether output reached the api before the seat failed
     output: Bool = false;
+    // an image request's images (protocol.yaml `ImageAnswer`), each the
+    // base64 its event carried and the index it said, as they came; how
+    // many the run made (the result's `usage.images`, else the events
+    // counted); and when the engine finished the first, Unix seconds
+    images_b64: bounded[String; 4];
+    image_index: bounded[Int; 4];
+    images: Int = 0;
+    created: Int = 0;
     // the result's `tool_arguments_repaired`: the calls whose arguments the
     // node repaired, each its call id, name and arguments as the engine
     // wrote them, as a JSON list; "" for none
@@ -514,6 +522,22 @@ fn take_event(o: ServeOutcome, event: String) -> ServeOutcome {
         out.response = decision_response(answer, "");
         out.decision = std::str::trim(std::json::find_field_raw(answer, "answers"));
     }
+    // one image of an image request (protocol.yaml): kept with its index,
+    // its count the response the success checks read, never the image
+    if kind == "image.answer" {
+        out.output = true;
+        let mut kept = true;
+        out.images_b64.push(std::json::find_string_field(event, "b64_json")) or {
+            kept = false;
+        };
+        if kept {
+            out.image_index.push(std::json::find_int_field(event, "index")) or discard;
+            out.images = out.images + 1;
+            let at = std::json::find_int_field(event, "created");
+            if at > 0 && (out.created == 0 || at < out.created) { out.created = at; }
+            out.response = image_summary(out.created, out.images);
+        }
+    }
     return out;
 }
 
@@ -528,6 +552,10 @@ fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
     out.error_code = std::json::find_string_field(e, "code");
     out.error_message = std::json::find_string_field(e, "message");
     out.retryable = std::json::find_bool_field(e, "retryable");
+    // an image request's count, as the run says it; the events counted
+    // where it does not
+    let images = std::json::find_int_field(std::json::find_field_raw(result, "usage"), "images");
+    if images > 0 { out.images = images; }
     let repaired = std::str::trim(std::json::find_field_raw(result, "tool_arguments_repaired"));
     out.repairs = if std::str::starts_with(repaired, "[") && repaired != "[]" {
         repaired

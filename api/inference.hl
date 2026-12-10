@@ -1,4 +1,5 @@
-// Inference: POST /v1/responses and POST /v1/chat/completions.
+// Inference: POST /v1/responses, POST /v1/chat/completions and POST
+// /v1/images/generations (image.hl).
 //
 // A request is admitted as the contract says (its key, its model, the
 // account it names, its data class) and queued (queue.hl): published as a
@@ -27,7 +28,9 @@
 /// request a node is sent (a Chat Completions request converted).
 /// `account` "" names none; `data_class` defaults to `internal`.
 type InferenceRequest {
-    // responses | chat
+    // responses | chat | image (transcription, with a later release): the
+    // surface it came in on, which names its usage (events.hl
+    // `endpoint_name`)
     endpoint: String = "responses";
     // required: a request without one is refused
     has_model: Bool = false;
@@ -48,9 +51,12 @@ type InferenceRequest {
     // the alias the caller asked for, when `model` is the catalog model its
     // project names by it (aliases.hl); "" when it asked for the model itself
     alias: String = "";
-    // how a seat is asked (protocol.yaml `Serve.endpoint`): `responses`, or
+    // how a seat is asked (protocol.yaml `Serve.endpoint`): `responses`;
     // `decision` for a decision model (decision.hl), `served_body` then the
-    // systemone request made of `body`
+    // systemone request made of `body`; `image` for an image request
+    // (image.hl), `served_body` the `ImageBody` read from it; `transcription`
+    // with a later release. The ticket names it, so only a node that serves
+    // the endpoint pulls it (queue.hl `queue_plan_of`)
     seat_endpoint: String = "responses";
     served_body: String = "";
     // the conversation it is a turn of: its `prompt_cache_key` when that is
@@ -135,6 +141,12 @@ type Served {
     // images, as its usage says; 0 for a request of text
     audio_ms: Int = 0;
     images: Int = 0;
+    // an image request's images, base64, in the order of their index, and
+    // when the engine finished the first (image.hl `image_response`); its
+    // `response` is then the summary its record keeps (`image_summary`),
+    // never the images
+    image_data: bounded[String; 4];
+    created: Int = 0;
     response: String = "{}";
     voice: VoiceExtension = VoiceExtension { };
     // the rate-limit headers its answer carries (admission.hl), "" for none
@@ -222,6 +234,9 @@ locus Inference {
         // the keys a served response's reasoning is sealed with before it
         // is told served (thought.hl), the data plane's
         thought: ThoughtKeys = ThoughtKeys { };
+        // the image and transcription requests this instance is serving
+        // now, at most `MEDIA_IN_FLIGHT` (`image`)
+        media_in_flight: Int = 0;
     }
     bus { publish UsageToTell; }
 
@@ -273,6 +288,52 @@ locus Inference {
     /// `createChatCompletion`: the same request, converted.
     fn chat(r: InferenceRequest, ctx: std::api::Context) -> Served fallible(ApiError) {
         return self.serve(r, ctx) or raise;
+    }
+
+    /// `createImage`: an image request (image.hl), served as any request
+    /// is, one of at most `MEDIA_IN_FLIGHT` media requests this instance
+    /// holds at once: each holds megabytes of images while it is answered,
+    /// so a ninth is refused `503 no_capacity` with `Retry-After`, before
+    /// anything is held for it.
+    fn image(r: InferenceRequest, ctx: std::api::Context) -> Served fallible(ApiError) {
+        if self.media_in_flight >= MEDIA_IN_FLIGHT {
+            fail ApiError {
+                status: 503,
+                kind: "server_error",
+                code: ErrorCode::no_capacity,
+                message: "this api instance is serving its most image and transcription requests at once ("
+                    + to_string(MEDIA_IN_FLIGHT) + "): ask again shortly",
+                retry_after: 1,
+            };
+        }
+        self.media_in_flight = self.media_in_flight + 1;
+        let mut failure = ApiError { status: 0, code: ErrorCode::invalid_request };
+        let s = self.serve(r, ctx) or {
+            failure = err;
+            Served { }
+        };
+        self.media_in_flight = self.media_in_flight - 1;
+        if failure.status > 0 { fail failure; }
+        return s;
+    }
+
+    /// How long a seat granted a media request may take to its first
+    /// output, and an image seat between images: the engine answers only
+    /// when the image or the transcript is done and sends no `alive`
+    /// meanwhile, so the wait is the request's own deadline where it
+    /// names one, else `MEDIA_FIRST`, never more than that and at least a
+    /// second.
+    fn media_wait(r: InferenceRequest) -> Duration {
+        let mut wait = MEDIA_FIRST / 1ns;
+        if len(r.deadline) > 0 {
+            let at = rfc3339(r.deadline) or std::time::from_nanos(0);
+            if std::time::nanos(at) > 0 {
+                let left = std::time::nanos(at) - std::time::nanos(std::time::current());
+                if left < wait { wait = left; }
+            }
+        }
+        if wait < 1s / 1ns { wait = 1s / 1ns; }
+        return wait * 1ns;
     }
 
     /// Hold the request to its rate limits, admit it, then queue it for a
@@ -579,7 +640,12 @@ locus Inference {
             let t0 = g.at_ns;
             w.queue_ms = (g.at_ns - w.since_ns) / 1000000;
             self.flying(request_id, k, r, c);
-            let o = read_over(offer, ServeOutcome { ack: "accepted" }, self.first, self.idle);
+            // a media seat answers only when an image or the transcript is
+            // done, and an image seat is as quiet again between images
+            let media = r.seat_endpoint == "image" || r.seat_endpoint == "transcription";
+            let first = if media { self.media_wait(r) } else { self.first };
+            let idle = if r.seat_endpoint == "image" { first } else { self.idle };
+            let o = read_over(offer, ServeOutcome { ack: "accepted" }, first, idle);
             self.landed(request_id);
             let ms = (std::time::monotonic_ns() - t0) / 1000000;
             if (o.outcome == "served" || o.outcome == "incomplete") && len(o.response) > 0 {
@@ -592,6 +658,7 @@ locus Inference {
                 let mut s = served(
                     request_id,
                     r.model,
+                    r.seat_endpoint,
                     k,
                     m,
                     c,
@@ -606,11 +673,16 @@ locus Inference {
                 }
                 // its reasoning sealed for the caller before it is told as
                 // served (thought.hl): what cannot be sealed is refused, the
-                // request failed
+                // request failed. An image request's answer is its images,
+                // no response to seal (image.hl)
                 let mut sealing = ThoughtError { };
-                let told = self.sealed_served(s) or {
-                    sealing = err;
+                let told = if r.seat_endpoint == "image" {
                     s
+                } else {
+                    self.sealed_served(s) or {
+                        sealing = err;
+                        s
+                    }
                 };
                 if len(sealing.message) > 0 {
                     attempts.items.set(attempts.items.count() - 1, unsealed_failure(c, ms))
@@ -985,6 +1057,7 @@ locus Inference {
                 let mut s = served(
                     request_id,
                     r.model,
+                    r.seat_endpoint,
                     k,
                     m,
                     c,
@@ -1604,17 +1677,32 @@ locus Inference {
         // a decision model answers only what its contract allows, asked as
         // systemone asks it (decision.hl)
         let m = self.store.model(out.model) or fail metering_failed(err);
-        // a transcription or image model answers its own surface, which a
-        // later release serves; a request here is refused, never translated
+        // a model answers its own surface, and no other: a transcription
+        // model's (a later release) or an image model's (image.hl) request
+        // for text is refused, never translated, and an image request to a
+        // model that answers anything but images the same
         if m.present && !m.removed && m.contract == "transcription" {
             fail decision_refusal(
                 "model " + out.model + " transcribes audio: send it to /v1/audio/transcriptions",
                 "model"
             );
         }
-        if m.present && !m.removed && m.contract == "image" {
+        if m.present && !m.removed && m.contract == "image" && r.endpoint != "image" {
             fail decision_refusal(
                 "model " + out.model + " makes images: send it to /v1/images/generations",
+                "model"
+            );
+        }
+        if r.endpoint == "image" && m.present && !m.removed && m.contract != "image" {
+            fail decision_refusal(
+                "model " + out.model
+                    + (
+                        if m.contract == "decision" {
+                            " decides, not images"
+                        } else {
+                            " answers text, not images"
+                        }
+                    ) + ": send /v1/images/generations a model whose contract is image",
                 "model"
             );
         }
@@ -2131,6 +2219,19 @@ fn allowed(s: st::SeatRow, p: st::ProjectRow, k: st::KeyRow, r: InferenceRequest
 /// answered `429 no_capacity`, and a client retries after `Retry-After`.
 const SLOT_WAIT: Duration = 60s;
 
+/// How long a seat granted an image or transcription request may take to
+/// its first output, and an image seat between images, unless the request's
+/// deadline is nearer (`Inference.media_wait`): the engine answers only
+/// when the image or the transcript is done, and sends no `alive`
+/// meanwhile, so the text seats' first-output span (`--seat-first-s`) would
+/// fail a slow drawing.
+const MEDIA_FIRST: Duration = 600s;
+
+/// The most image and transcription requests one api instance serves at
+/// once (`Inference.image`): each holds its images, megabytes, while it is
+/// answered.
+const MEDIA_IN_FLIGHT: Int = 8;
+
 /// The `Retry-After` of a request that waited `SLOT_WAIT` for a seat.
 const SLOT_RETRY_AFTER: Int = 5;
 
@@ -2228,10 +2329,14 @@ fn failure_of(o: ServeOutcome) -> String {
 }
 
 /// The answer: the node's response, its text and usage, and the voice
-/// object that says what served it and what it cost.
+/// object that says what served it and what it cost. `endpoint` is how the
+/// seat was asked (`InferenceRequest.seat_endpoint`): an image request's
+/// answer is its images, priced per image, its response the summary its
+/// record keeps (image.hl).
 fn served(
     request_id: String,
     model: String,
+    endpoint: String,
     k: st::KeyRow,
     m: st::ModelRow,
     c: Candidate,
@@ -2240,15 +2345,18 @@ fn served(
     wall_ms: Int,
     queue_ms: Int
 ) -> Served {
+    let image = endpoint == "image";
     let usage = std::json::find_field_raw(o.response, "usage");
     let input = std::json::find_int_field(usage, "input_tokens");
     let output = std::json::find_int_field(usage, "output_tokens");
-    let price = if m.priced {
+    let price = if !m.priced {
+        0
+    } else if image {
+        o.images * m.price.per_image_micros
+    } else {
         (
             input * m.price.input_per_mtok_micros + output * m.price.output_per_mtok_micros + 999999
         ) / 1000000
-    } else {
-        0
     };
     let mut voice = VoiceExtension {
         request_id: request_id,
@@ -2265,13 +2373,13 @@ fn served(
         currency: if m.priced { m.price.currency } else { "USD" },
         wall_ms: wall_ms,
         queue_ms: queue_ms,
-        has_engine_timing: output > 0 && o.engine_ms >= o.first_output_ms,
+        has_engine_timing: (output > 0 || o.images > 0) && o.engine_ms >= o.first_output_ms,
         first_output_ms: o.first_output_ms,
         engine_ms: o.engine_ms,
         decision: o.decision
     };
     voice.attempts = attempts;
-    return Served {
+    let s = Served {
         request_id: request_id,
         model: model,
         status: if o.outcome == "incomplete" { "incomplete" } else { "completed" },
@@ -2286,10 +2394,13 @@ fn served(
             std::json::find_field_raw(usage, "output_tokens_details"),
             "reasoning_tokens",
         ),
-        response: o.response,
+        images: o.images,
+        created: o.created,
+        response: if image { image_summary(o.created, o.images) } else { o.response },
         voice: voice,
         repairs: o.repairs
     };
+    return if image { with_images(s, o) } else { s };
 }
 
 /// The `voice` object of a request that failed on seat `c` once its stream

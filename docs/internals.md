@@ -768,8 +768,10 @@ serves only an image model's requests", so the coordinator moves on
 `decision_dispatch` in the chain). The slot steps the run (`EngineRun`,
 the media runs' one locus, an image request's or a transcription's) as it
 relays a chat upstream (`relay_run`): one call per image, `POST
-<base_url>/images/generations` with `model` (a hosted upstream serving
-many models draws with the one voice attributes the image to), `n: 1` and
+<base_url>/images/generations` with `model` (the grant's `engine_model`
+when the seat has its own name for the model, else its `model`, never the
+seat's default: a hosted upstream serving many models draws with the one
+voice attributes the image to), `n: 1` and
 the seed `seed + i` for the i-th when the request gave one; sd-server's
 OpenAI route reads no `seed` of its own, so a managed sd-server seat is
 given it in the prompt as `<sd_cpp_extra_args>{"seed":…}</sd_cpp_extra_args>`,

@@ -809,8 +809,10 @@ coordinator moves on; [`node/compat.hl`](../node/compat.hl)
 decodes the audio (a request whose audio is not base64 fails before any
 call) and posts it to `<base_url>/audio/transcriptions` as
 `multipart/form-data` laid down in a byte buffer, since the audio is
-megabytes and holds bytes no string does: the `model` part (the seat's
-own name for the model), `language`, `prompt` and `temperature` when
+megabytes and holds bytes no string does: the `model` part (the model the
+grant selected: `engine_model` when the seat has its own name for it,
+else `model`, never the seat's default), `language`, `prompt` and
+`temperature` when
 given, `response_format` always `verbose_json` (the caller's own format is
 the api's business, which shapes `json`, `text`, `srt` and `vtt` from the
 one answer), and last the `file` part with the caller's file name and the

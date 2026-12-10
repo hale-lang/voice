@@ -297,15 +297,18 @@ fn seat_subject(root: String, node: String, seat: String) -> String {
 /// `tools` queues as well as their `any` ones, from its engine's `kind`
 /// (the node's declared capabilities) and its `config`: an
 /// openai-compatible seat does (its upstream speaks tool calls); a managed
-/// seat under llama-server or TensorFold, or under vLLM when its variant
-/// names a tool-call parser voice knows (`tool_call_parser_known`), which
-/// the node starts vLLM with; a static seat as its `tool_call` drill; any
-/// other never. The rule a node serves by (node/session.hl, node/run.hl),
-/// the brain makes queues by (brain/work.hl), and the api says a model
-/// carries tools by and judges a claim by (api/catalog.hl `seat_tools`).
+/// seat serving text (`seat_contract` generative; one answering audio or
+/// making images never) under llama-server or TensorFold, or under vLLM
+/// when its variant names a tool-call parser voice knows
+/// (`tool_call_parser_known`), which the node starts vLLM with; a static
+/// seat as its `tool_call` drill; any other never. The rule a node serves
+/// by (node/session.hl, node/run.hl), the brain makes queues by
+/// (brain/work.hl), and the api says a model carries tools by and judges a
+/// claim by (api/catalog.hl `seat_tools`).
 fn carries_tools(kind: String, config: String) -> Bool {
     if kind == "openai-compatible" { return true; }
     if kind == "managed" {
+        if seat_contract(config) != "generative" { return false; }
         let server = std::json::find_string_field(
             std::json::find_field_raw(config, "runtime"),
             "server",
@@ -363,6 +366,53 @@ fn message_id(request_id: String, attempt: Int, copy: String) -> String {
 fn consumer_name(subject: String) -> String {
     let digest = std::hex::encode(std::crypto::sha256(std::bytes::from_string(subject)));
     return CONSUMER_PREFIX + digest[0..16];
+}
+
+// ---- the contract a seat serves -------------------------------------------
+//
+// What a managed seat's requests are (openapi.yaml `ModelContract`:
+// generative, decision, transcription, image) is written into its config
+// by the placement (protocol.yaml `ManagedConfig.contract`) and read from
+// it by the node, the brain and the api, never inferred from the server
+// alone: vLLM serves text and transcription both. Placement picks a
+// runtime by it (api/placements.hl `runtime_for`).
+
+/// True when a runtime whose server is `server` serves models of
+/// `contract`: vLLM text (`generative`) and speech to text
+/// (`transcription`); llama-server and TensorFold text; the decision
+/// server (`decision`) decisions; sd-server images (`image`); any other
+/// server nothing.
+fn serves_contract(server: String, contract: String) -> Bool {
+    if server == "vllm" { return contract == "generative" || contract == "transcription"; }
+    if server == "llama-server" || server == "tensorfold" { return contract == "generative"; }
+    if server == "decision" { return contract == "decision"; }
+    if server == "sd-server" { return contract == "image"; }
+    return false;
+}
+
+/// True when `contract` is one a seat's config may say.
+fn contract_known(contract: String) -> Bool {
+    return contract == "generative" || contract == "decision" || contract == "transcription"
+        || contract == "image";
+}
+
+/// The contract a seat whose config says `declared` (`ManagedConfig.contract`,
+/// "" for none) under a runtime of `server` serves: what it says, when it is
+/// one voice knows; else, for a config from before the field, `decision`
+/// under the decision server and `generative` under any other.
+fn contract_served(declared: String, server: String) -> String {
+    if contract_known(declared) { return declared; }
+    return if server == "decision" { "decision" } else { "generative" };
+}
+
+/// The contract a managed seat's `config` (protocol.yaml `ManagedConfig`)
+/// serves (`contract_served`): its `contract` when it says one, else by its
+/// `runtime.server`.
+fn seat_contract(config: String) -> String {
+    return contract_served(
+        std::json::find_string_field(config, "contract"),
+        std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server"),
+    );
 }
 
 // ---- messages -------------------------------------------------------------

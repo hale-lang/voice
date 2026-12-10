@@ -1,0 +1,203 @@
+// A placement picks a runtime by its model's contract (lib/work
+// `serves_contract`), never by the server's name alone: a transcription
+// model's safetensors go to vLLM and never to sd-server, an image model's to
+// sd-server and never to vLLM or llama-server, a generative model's GGUF
+// never to sd-server; each refusal says what kind of runtime is missing. A
+// model that answers no text keeps no prompt cache: its seat reserves its
+// share of the variant alone, and its config says its contract.
+import ".." as api;
+
+/// A runtime of `server` on CUDA, linux/arm64, reading `f` (and GGUF too
+/// when `also_gguf`).
+fn runtime(id: String, server: String, f: api::ModelFormat, also_gguf: Bool) -> api::Runtime {
+    let mut r = api::Runtime {
+        id: id,
+        server: server,
+        accelerator: api::RuntimeAccelerator::cuda,
+    };
+    r.formats.push(f) or discard;
+    if also_gguf { r.formats.push(api::ModelFormat::gguf) or discard; }
+    r.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    return r;
+}
+
+/// A DGX Spark, as its node declares it: one GB10 sharing the machine's
+/// memory.
+const SPARK: String = "{\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 129922211840, \"model_memory_bytes\": 110000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 129922211840, \"unified\": true}], \"disk_free_bytes\": 3500000000000}";
+
+const IMAGE_BYTES: Int = 7000000000;
+
+/// A speech model's weights, as vLLM reads them.
+const WHISPER: String = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"memory_bytes\": 4000000000, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 3000000000}]}]";
+
+/// An image model's weights, as sd-server reads them.
+const PAINTER: String = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"memory_bytes\": 7000000000, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 6000000000}]}]";
+
+/// A text model's weights, as llama-server reads them.
+const GGUF: String = "[{\"id\": \"q8_0\", \"format\": \"gguf\", \"memory_bytes\": 3000000000, \"files\": [{\"path\": \"m.gguf\", \"bytes\": 2000000000}]}]";
+
+/// A recipe of `variants` whose contract is `contract`.
+fn recipe(id: String, variants: String, contract: api::ModelContract) -> api::Recipe {
+    return api::Recipe {
+        id: id,
+        variants: std::json::Value::parse(variants) or std::json::Value::null(),
+        contract: contract,
+    };
+}
+
+fn only(rts: api::RuntimeList, ids: String) -> api::RuntimeList {
+    let mut out = api::RuntimeList { };
+    for r in rts.data {
+        if std::str::contains(ids, "," + r.id + ",") { out.data.push(r) or discard; }
+    }
+    return out;
+}
+
+fn main() {
+    let mut all = api::RuntimeList { };
+    all.data.push(runtime("vllm-cuda", "vllm", api::ModelFormat::safetensors, false)) or discard;
+    all.data.push(runtime("llama-cuda", "llama-server", api::ModelFormat::gguf, false)) or discard;
+    all.data.push(runtime("decision-cuda", "decision", api::ModelFormat::gguf, false)) or discard;
+    // sd-server reads both forms here, so what keeps a text model off it is
+    // its contract, not its formats
+    all.data.push(runtime("sd-cuda", "sd-server", api::ModelFormat::safetensors, true)) or discard;
+    let room = 100000000000;
+
+    // ---- a transcription model: vLLM, never sd-server --------------------
+    let heard = api::judge_recipe(WHISPER, SPARK, all, room, 0, "transcription");
+    let h0 = heard.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        heard.best == 0 && h0.runtime == "vllm-cuda",
+        "a transcription model's safetensors are served by vLLM: " + h0.reason,
+    );
+    let no_vllm = api::judge_recipe(
+        WHISPER,
+        SPARK,
+        only(all, ",llama-cuda,decision-cuda,sd-cuda,"),
+        room,
+        0,
+        "transcription",
+    );
+    let n0 = no_vllm.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        no_vllm.best < 0
+            && std::str::starts_with(
+                n0.reason,
+                "no transcription runtime (vLLM) reads safetensors on linux/arm64",
+            ),
+        "without vLLM it does not fit, sd-server reading safetensors or not: " + n0.reason,
+    );
+
+    // ---- an image model: sd-server, never vLLM or llama-server ------------
+    let drawn = api::judge_recipe(PAINTER, SPARK, all, room, 0, "image");
+    let d0 = drawn.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        drawn.best == 0 && d0.runtime == "sd-cuda",
+        "an image model's safetensors are served by sd-server: " + d0.reason,
+    );
+    let no_sd = api::judge_recipe(
+        PAINTER,
+        SPARK,
+        only(all, ",vllm-cuda,llama-cuda,decision-cuda,"),
+        room,
+        0,
+        "image",
+    );
+    let s0 = no_sd.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        no_sd.best < 0
+            && std::str::starts_with(
+                s0.reason,
+                "no image runtime (sd-server) reads safetensors on linux/arm64",
+            ),
+        "without sd-server it does not fit, vLLM reading safetensors or not: " + s0.reason,
+    );
+
+    // ---- a text model: never sd-server, whatever it reads ------------------
+    let text = api::judge_recipe(GGUF, SPARK, all, room, 0, "generative");
+    let t0 = text.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        text.best == 0 && t0.runtime == "llama-cuda",
+        "a text model's GGUF is served by llama-server: " + t0.reason,
+    );
+    let sd_only = api::judge_recipe(GGUF, SPARK, only(all, ",sd-cuda,"), room, 0, "generative");
+    let o0 = sd_only.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        sd_only.best < 0
+            && std::str::starts_with(o0.reason, "no runtime reads gguf on linux/arm64"),
+        "sd-server reading GGUF serves no text model: " + o0.reason,
+    );
+    let as_decision = api::judge_recipe(GGUF, SPARK, all, room, 0, "decision");
+    let a0 = as_decision.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        as_decision.best == 0 && a0.runtime == "decision-cuda",
+        "the same GGUF served as a decision model goes to the decision server: " + a0.reason,
+    );
+
+    // ---- what a seat reserves: no prompt cache for a model with no text ----
+    let j = api::judging_add(api::Judging { }, "node-a", SPARK, 0);
+    let painted = api::fit_recipe(
+        recipe("painter", PAINTER, api::ModelContract::image),
+        j,
+        all,
+        "image",
+    );
+    std::test::assert(
+        painted.runtime == "sd-cuda" && painted.cache_tokens == 0
+            && painted.reserved_bytes == IMAGE_BYTES
+            && api::footprint(painted.reserved_bytes) == IMAGE_BYTES + api::SEAT_OVERHEAD_BYTES,
+        "an image model reserves its variant alone, its server's own beside it: "
+            + to_string(painted.cache_tokens) + " tokens, " + to_string(painted.reserved_bytes)
+            + " bytes",
+    );
+    let heard_fit = api::fit_recipe(
+        recipe("whisper", WHISPER, api::ModelContract::transcription),
+        j,
+        all,
+        "transcription",
+    );
+    std::test::assert(
+        heard_fit.runtime == "vllm-cuda" && heard_fit.cache_tokens == 0
+            && heard_fit.reserved_bytes == 4000000000,
+        "so does a transcription model under vLLM",
+    );
+    let spoken = api::fit_recipe(
+        recipe("text", GGUF, api::ModelContract::generative),
+        j,
+        all,
+        "generative",
+    );
+    std::test::assert(
+        spoken.runtime == "llama-cuda" && spoken.cache_tokens > 0
+            && spoken.reserved_bytes >= 3000000000,
+        "a text model keeps its prompt cache, as before: " + to_string(spoken.cache_tokens),
+    );
+
+    // ---- the seat's config says its contract ------------------------------
+    let variant = std::json::array_first(PAINTER).element;
+    let config = api::managed_config(
+        "painter-on-node-a",
+        "painter",
+        "image",
+        0,
+        painted.cache_tokens,
+        painted.reserved_bytes,
+        variant,
+        api::runtime_body_of(all, "sd-cuda"),
+        "",
+    );
+    std::test::assert(
+        std::str::contains(config, "\"contract\": \"image\"")
+            && std::str::contains(config, "\"cache_tokens\": 0"),
+        "the config carries the contract and no cache: " + config[0..120],
+    );
+    std::test::assert(
+        std::str::contains(
+            api::managed_config("t", "m", "generative", 32768, 65536, 1, "{}", "{}", ""),
+            "\"contract\": \"generative\"",
+        ),
+        "a text model's says generative",
+    );
+}

@@ -411,9 +411,9 @@ fn image_size() -> String {
 
 /// Why an image seat's answer (`status`, `body`) is no image, "" when it
 /// is one: 200 with `data[0].b64_json`, which must decode to a PNG of the
-/// size asked for, as its header says (`png_width`, `png_height`): a server
-/// that answers a PNG of another size, or bytes that only begin as a PNG
-/// does, did not draw what it was asked.
+/// size asked for, as its header says (`png_width`, `png_height`), and
+/// whole (`png_problem`): a server that answers a PNG of another size, or
+/// bytes that only begin as a PNG does, did not draw what it was asked.
 @unbounded
 fn image_judgment(status: Int, body: String) -> String {
     if status != 200 {
@@ -428,7 +428,12 @@ fn image_judgment(status: Int, body: String) -> String {
     let png = std::text::base64::decode(image.text);
     let width = png_width(png);
     let height = png_height(png);
-    if width == SMOKE_IMAGE_SIDE && height == SMOKE_IMAGE_SIDE { return ""; }
+    if width == SMOKE_IMAGE_SIDE && height == SMOKE_IMAGE_SIDE {
+        let whole = png_problem(png);
+        if len(whole) == 0 { return ""; }
+        return "its first image is not a " + to_string(SMOKE_IMAGE_SIDE) + "×"
+            + to_string(SMOKE_IMAGE_SIDE) + " PNG: " + whole;
+    }
     return "its first image is not a " + to_string(SMOKE_IMAGE_SIDE) + "×"
         + to_string(SMOKE_IMAGE_SIDE) + " PNG"
         + (
@@ -474,6 +479,89 @@ fn png_word(b: Bytes, at: Int) -> Int {
         k = k + 1;
     }
     return n;
+}
+
+/// The most chunks `png_problem` walks: a PNG of 256 by 256 as sd-server
+/// writes one has a handful.
+const PNG_CHUNKS_MAX: Int = 4096;
+
+/// Why `b`, a PNG whose header says the size asked for, is not one whole
+/// (its structure, as a decoder would read it), "" when it is: after its
+/// signature, chunks each of a length, a type, its data and a CRC-32 over
+/// the type and the data that holds; IHDR first; at least one IDAT with
+/// data, the first opening a zlib stream (RFC 1950: deflate, its header's
+/// check holding); IEND last, empty, and nothing after it. A header alone,
+/// an image cut short, or one whose bytes were changed in flight fails.
+/// It does not inflate the pixels (hale has no inflater), so a PNG whole in
+/// its structure with the wrong pixels passes; its size and its being whole
+/// are what a server that drew nothing cannot fake by accident.
+@bounded_by(b)
+fn png_problem(b: Bytes) -> String {
+    let n = len(b);
+    let mut at = 8;
+    let mut chunks = 0;
+    let mut idat = false;
+    while chunks < PNG_CHUNKS_MAX {
+        if at == n {
+            return if idat { "it ends without its IEND chunk" } else { "it holds no image data" };
+        }
+        if at + 12 > n { return "it is cut short in a chunk's head"; }
+        let size = png_u32(b, at);
+        if size < 0 || at + 12 + size > n { return "it is cut short in a chunk"; }
+        let kind = std::str::from_bytes(std::bytes::slice(b, at + 4, at + 8));
+        if png_crc(b, at + 4, at + 8 + size) != png_u32(b, at + 8 + size) {
+            return "its " + kind + " chunk's CRC does not hold";
+        }
+        if chunks == 0 && kind != "IHDR" { return "its first chunk is not IHDR"; }
+        if kind == "IDAT" && size > 0 && !idat {
+            let cmf = std::bytes::at(b, at + 8) or 0;
+            let flg = if size > 1 { std::bytes::at(b, at + 9) or 0 } else { 0 };
+            if size < 2 || (cmf & 15) != 8 || (cmf * 256 + flg) % 31 != 0 {
+                return "its image data is no zlib stream";
+            }
+            idat = true;
+        }
+        if kind == "IEND" {
+            if !idat { return "it holds no image data"; }
+            if size != 0 { return "its IEND chunk is not empty"; }
+            if at + 12 != n { return "it goes on past its IEND chunk"; }
+            return "";
+        }
+        at = at + 12 + size;
+        chunks = chunks + 1;
+    }
+    return "it holds more than " + to_string(PNG_CHUNKS_MAX) + " chunks";
+}
+
+/// The big-endian unsigned word at `at` of `b`, -1 past its end.
+fn png_u32(b: Bytes, at: Int) -> Int {
+    if at < 0 || at + 4 > len(b) { return -1; }
+    let mut n = 0;
+    let mut k = 0;
+    while k < 4 {
+        n = n * 256 + (std::bytes::at(b, at + k) or 0);
+        k = k + 1;
+    }
+    return n;
+}
+
+/// The CRC-32 (ISO 3309, as PNG's chunks carry it) of `b` from `from` to
+/// `to`: reflected, polynomial 0xEDB88320, a byte at a time and a bit at a
+/// time, which is plenty for the image a smoke check asks for.
+@bounded_by(b)
+fn png_crc(b: Bytes, from: Int, to: Int) -> Int {
+    let mut crc = 4294967295;
+    let mut i = from;
+    while i < to {
+        crc = crc ^ (std::bytes::at(b, i) or 0);
+        let mut k = 0;
+        while k < 8 {
+            crc = if (crc & 1) == 1 { (crc >> 1) ^ 3988292384 } else { crc >> 1 };
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
 }
 
 /// Why a transcription seat's answer (`status`, `body`) is no

@@ -44,6 +44,14 @@ type ServeOutcome {
     images: Int = 0;
     images_claimed: Int = 0;
     created: Int = 0;
+    // a transcription's (transcription.hl): whether one was asked (set
+    // before the seat is read), its answer as the seat sent it, the
+    // engine's `verbose_json` (the first that came; "" before it), and the
+    // audio's length in milliseconds, the answer's `duration` or else the
+    // result's `usage.audio_ms`, 0 when neither says
+    transcribing: Bool = false;
+    transcript: String = "";
+    audio_ms: Int = 0;
     // the result's `tool_arguments_repaired`: the calls whose arguments the
     // node repaired, each its call id, name and arguments as the engine
     // wrote them, as a JSON list; "" for none
@@ -121,14 +129,16 @@ type LinkMsg { kind: String = "none"; json: String = ""; }
 /// saying it is alive must not stretch, and which a result that lands
 /// after it does not beat.
 ///
-/// `each`, when not 0, is a media seat's span to each image (inference.hl
-/// `media_first`): the current image's expiry, set at the grant and renewed
-/// only when an image comes (`image.answer`), never by `alive` or any other
-/// message, so a seat that says it is at work and draws nothing is waited
-/// on no longer than its span. When it passes with no image, the seat sent
-/// no output in time (`unfinished`); with images already come, those are
-/// the answer, `incomplete`. A text seat passes 0: no expiry, every bound
-/// as it was. Each read is bound to the earliest of these left.
+/// `each`, when not 0, is a media seat's span to each answer (inference.hl
+/// `media_first`): the current answer's expiry, set at the grant and
+/// renewed only when an answer comes (an `image.answer`, a transcription's
+/// one `transcription.answer`), never by `alive` or any other message, so a
+/// seat that says it is at work and answers nothing is waited on no longer
+/// than its span. When it passes with no answer, the seat sent no output in
+/// time (`unfinished`); with answers already come, those are the answer,
+/// `incomplete`, as a transcript is when its result does not follow it
+/// within `idle`. A text seat passes 0: no expiry, every bound as it was.
+/// Each read is bound to the earliest of these left.
 fn read_over(
     offer: Offer,
     accepted: ServeOutcome,
@@ -147,15 +157,17 @@ fn read_over(
         let m = offer.next(if left < 1s / 1ns { left * 1ns } else { 1s });
         // the deadline passed while the read ran: whatever came is not taken
         if cutoff > 0 && std::time::monotonic_ns() >= cutoff { break; }
-        // so with the current image's span: a read may return past the time
-        // it was given, and an image that came after its span is not taken,
-        // nor does it renew the span
+        // so with the current answer's span: a read may return past the
+        // time it was given, and an answer that came after its span is not
+        // taken, nor does it renew the span
         if span > 0 && std::time::monotonic_ns() >= expiry { break; }
         if m.kind == "event" {
-            let had = out.images;
+            let had = media_answers(out);
             out = take_event(out, m.json);
-            // an image came: the next has its span from now
-            if span > 0 && out.images > had { expiry = std::time::monotonic_ns() + span; }
+            // an answer came: the next has its span from now
+            if span > 0 && media_answers(out) > had {
+                expiry = std::time::monotonic_ns() + span;
+            }
         } else if m.kind == "result" {
             out = take_result(out, m.json);
             done = true;
@@ -172,14 +184,23 @@ fn read_over(
             );
         }
     }
-    // the next image's span passed with images come: what came is answered
-    if !done && span > 0 && out.images > 0 && std::time::monotonic_ns() >= expiry
+    // the next answer's span passed with answers come, or a transcript came
+    // whole and its result did not within the idle span: what came is
+    // answered
+    if !done && span > 0 && media_answers(out) > 0
+        && (std::time::monotonic_ns() >= expiry || len(out.transcript) > 0)
         && (cutoff == 0 || std::time::monotonic_ns() < cutoff)
     {
         out.outcome = "incomplete";
     }
     offer.finish();
     return out;
+}
+
+/// The answers a media seat has sent that were taken: its images, and a
+/// transcription's one.
+fn media_answers(o: ServeOutcome) -> Int {
+    return o.images + (if len(o.transcript) > 0 { 1 } else { 0 });
 }
 
 /// `at`, or `cutoff` when that is set and sooner.
@@ -591,6 +612,21 @@ fn take_event(o: ServeOutcome, event: String) -> ServeOutcome {
             }
         }
     }
+    // a transcription's whole answer (protocol.yaml `TranscriptionAnswer`),
+    // the engine's `verbose_json`: the first that is one taken, on a
+    // transcription alone, the response the success checks read (and its
+    // record keeps), the audio's length the answer's
+    if kind == "transcription.answer" && out.transcribing && len(out.transcript) == 0 {
+        let answer = std::str::trim(std::json::find_field_raw(event, "answer"));
+        if std::json::valid_object(answer)
+            && std::json::string_field(answer, "text").kind == "string"
+        {
+            out.output = true;
+            out.transcript = answer;
+            out.response = answer;
+            out.audio_ms = audio_ms_of(answer);
+        }
+    }
     return out;
 }
 
@@ -623,6 +659,15 @@ fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
     if out.outcome == "served" && out.images_claimed > 0 && out.images_claimed != out.images {
         out.outcome = "incomplete";
     }
+    // a transcription's audio is the answer's `duration`, what its caller
+    // is shown; the result's measure only when the answer gave none, and
+    // none at all without an answer: no audio is priced that was not
+    // transcribed
+    let reported = std::json::find_int_field(
+        std::json::find_field_raw(result, "usage"),
+        "audio_ms",
+    );
+    if len(out.transcript) > 0 && out.audio_ms == 0 && reported > 0 { out.audio_ms = reported; }
     let repaired = std::str::trim(std::json::find_field_raw(result, "tool_arguments_repaired"));
     out.repairs = if std::str::starts_with(repaired, "[") && repaired != "[]" {
         repaired

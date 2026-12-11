@@ -6,7 +6,9 @@
 ///
 ///   - the caller plane: the OpenAI-compatible inference wire
 ///     (`/v1/responses`, `/v1/chat/completions`, streamed;
-///     `/v1/images/generations`, image.hl), the models a key
+///     `/v1/images/generations`, image.hl; `/v1/audio/transcriptions`,
+///     transcription.hl, the one route that reads the body's bytes), the
+///     models a key
 ///     sees and its capabilities, under the caller's project key (or the
 ///     operator token charged to a project, operator_key.hl). These are
 ///     the open standard's shapes and error envelope, which never move;
@@ -195,6 +197,9 @@ locus DataPlane {
         }
         if std::http::is_route(c, "POST", "/v1/images/generations") {
             return self.generate(req) or raise;
+        }
+        if std::http::is_route(c, "POST", "/v1/audio/transcriptions") {
+            return self.transcribe(req) or raise;
         }
         if std::http::is_route(c, "GET", "/v1/models") {
             let ctx = self.caller(req) or raise;
@@ -431,6 +436,45 @@ locus DataPlane {
         return served_answer(s, image_response(s));
     }
 
+    /// A transcription (transcription.hl): the caller's key, then the form
+    /// read from the body's bytes (`body_bytes`, every byte of it: the
+    /// String view of the body ends at the audio's first NUL), then
+    /// `Inference.transcribe`, which admits it as any request and has a seat
+    /// transcribe it. The answer is in the format the caller asked: `json`
+    /// and `verbose_json` with the `voice` object, as an image request's;
+    /// `text`, `srt` and `vtt` as themselves, which hold no `voice`, so what
+    /// served it and what it cost come as headers (`transcript_answer`), and
+    /// its usage record keeps all of it.
+    fn transcribe(req: std::http::Request) -> std::http::Response fallible(ApiError) {
+        let ctx = self.caller(req) or raise;
+        let mut r = read_transcription(
+            req.body_bytes,
+            std::http::header(req, "Content-Type"),
+        ) or raise;
+        r.conn_fd = req.conn_fd;
+        let s = self.inference.transcribe(r, ctx) or raise;
+        let format = transcription_format(r);
+        if format == "verbose_json" { return served_answer(s, transcription_verbose(s)); }
+        if format == "text" {
+            return transcript_answer(
+                s,
+                "text/plain; charset=utf-8",
+                transcription_text(s.response),
+            );
+        }
+        if format == "srt" {
+            return transcript_answer(
+                s,
+                "application/x-subrip",
+                transcription_cues(s.response, false),
+            );
+        }
+        if format == "vtt" {
+            return transcript_answer(s, "text/vtt", transcription_cues(s.response, true));
+        }
+        return served_answer(s, transcription_json(s));
+    }
+
     /// The node an enrollment token names.
     fn node_ctx(req: std::http::Request) -> std::api::Context fallible(ApiError) {
         return self.node_bearer.context(std::http::header(req, "Authorization")) or raise;
@@ -469,6 +513,23 @@ fn served_answer(s: Served, body: String) -> std::http::Response {
         status: 200,
         content_type: "application/json",
         headers: "X-Request-Id: " + s.request_id
+            + (if len(s.headers) > 0 { "\r\n" + s.headers } else { "" }),
+        body: body,
+    };
+}
+
+/// A served transcription in a format that is not JSON (`text`, `srt`,
+/// `vtt`), as `content_type`: under its request id with its rate-limit
+/// headers, as any served answer, and what a `voice` object would say of
+/// it, as headers: the seat that served it (`<node>/<seat>`), its price and
+/// the currency.
+fn transcript_answer(s: Served, content_type: String, body: String) -> std::http::Response {
+    return std::http::Response {
+        status: 200,
+        content_type: content_type,
+        headers: "X-Request-Id: " + s.request_id + "\r\nVoice-Served-Seat: " + s.voice.served.seat
+            + "\r\nVoice-Price-Micros: " + to_string(s.voice.price_micros)
+            + "\r\nVoice-Currency: " + s.voice.currency
             + (if len(s.headers) > 0 { "\r\n" + s.headers } else { "" }),
         body: body,
     };

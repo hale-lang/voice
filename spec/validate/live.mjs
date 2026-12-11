@@ -30,6 +30,8 @@ const setup = async (path, body) => {
 await setup('/admin/v1/models', { id: 'echo-1', context_length: 8192, max_output_tokens: 1024, price: { input_per_mtok_micros: 3000000, output_per_mtok_micros: 15000000, currency: 'USD' } });
 // an image model, priced per image, which no seat here serves
 await setup('/admin/v1/models', { id: 'live-image', contract: 'image', price: { input_per_mtok_micros: 0, output_per_mtok_micros: 0, per_image_micros: 40000, currency: 'USD' } });
+// a transcription model, priced per minute of audio, which no seat here serves
+await setup('/admin/v1/models', { id: 'live-whisper', contract: 'transcription', price: { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: 6000, currency: 'USD' } });
 // a recipe the operator allows, pinned (the one the delete withdraws)
 const recipe = id => ({ id, license: { name: 'apache-2.0', url: 'https://www.apache.org/licenses/LICENSE-2.0' }, variants: [{ id: 'gguf-q4_k_m', format: 'gguf', quantization: 'q4_k_m', source: { hub: 'huggingface', repo: 'example/live-GGUF', revision: '0123456789abcdef0123456789abcdef01234567' }, files: [{ path: 'live-Q4_K_M.gguf', bytes: 4920000000, sha256: 'a'.repeat(64) }], memory_bytes: 5600000000 }] });
 await setup('/admin/v1/recipes', recipe('live-sample'));
@@ -124,6 +126,8 @@ const refusals = {
   createChatCompletion: { json: [503, 'no_eligible_seat'], stream: [503, 'no_eligible_seat'] },
   // the image model is in the catalog, and no seat serves it
   createImage: { json: [503, 'no_eligible_seat'] },
+  // nor the transcription model
+  createTranscription: { json: [503, 'no_eligible_seat'] },
   // no brain works here, so no board reaches the api
   getQueues: { json: [503, 'board_unavailable'] },
   // nothing here can serve a request, so the ledger holds no record to read
@@ -132,6 +136,15 @@ const refusals = {
   getPeek: { json: [404, 'not_found', 'NotFound'] },
   // no two nodes here are cabled to each other: a node's link to itself is refused
   checkNodeLink: { json: [422, 'invalid_request', 'Invalid'] },
+};
+
+// a transcription's form (createTranscription is multipart/form-data, not
+// JSON): the model, and audio holding a NUL and 0xFF, read whole
+const transcriptionForm = () => {
+  const form = new FormData();
+  form.append('model', 'live-whisper');
+  form.append('file', new Blob([new Uint8Array([0x49, 0x44, 0x33, 0x00, 0xff, 0x0d, 0x0a, 0x00, 0x2d, 0x2d])], { type: 'audio/mpeg' }), 'talk.mp3');
+  return form;
 };
 
 // the query an operation needs to be answered at all
@@ -204,8 +217,10 @@ for (const [p, m, op] of [...calls, ...last]) {
     const generic = stream ? { model: 'echo-1', input: 'hi', stream: true } : { model: 'echo-1', input: 'hi' };
     const own = bodies[op.operationId] ?? nodeBodies[op.operationId];
     const payload = own ? (stream ? { ...own, stream: true } : own) : generic;
-    const body = ['post', 'put', 'patch'].includes(m) ? JSON.stringify(payload) : undefined;
-    const r = await fetch(url, { method: m.toUpperCase(), body, headers: body ? { 'content-type': 'application/json', ...who } : who });
+    // a form sets its own Content-Type, with its boundary
+    const form = op.operationId === 'createTranscription' ? transcriptionForm() : undefined;
+    const body = form ?? (['post', 'put', 'patch'].includes(m) ? JSON.stringify(payload) : undefined);
+    const r = await fetch(url, { method: m.toUpperCase(), body, headers: body && !form ? { 'content-type': 'application/json', ...who } : who });
     const text = await r.text();
     const refusal = refusals[op.operationId]?.[stream ? 'stream' : 'json'];
     if (refusal) {
@@ -241,6 +256,12 @@ for (const [p, m, op] of [...calls, ...last]) {
 const nf = await fetch(base + '/nope'); n++;
 const nfb = await nf.json().catch(() => null);
 if (nf.status !== 404 || nfb?.error?.code !== 'not_found') fail('unknown route', `${nf.status} ${JSON.stringify(nfb)}`);
+// a transcription that is not a form is refused, saying what to send
+{
+  const r = await fetch(base + '/v1/audio/transcriptions', { method: 'POST', body: JSON.stringify({ model: 'live-whisper' }), headers: { 'content-type': 'application/json', ...auth } }); n++;
+  const b = await r.json().catch(() => null);
+  if (r.status !== 400 || b?.error?.code !== 'invalid_request' || !b?.error?.message?.includes('multipart/form-data')) fail('a transcription as JSON', `${r.status} ${JSON.stringify(b)}`);
+}
 // a caller-plane read without a key is refused in the contract's envelope
 const anon = await fetch(base + '/v1/models'); n++;
 const anonb = await anon.json().catch(() => null);

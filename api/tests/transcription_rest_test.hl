@@ -1,0 +1,303 @@
+// A transcription over the api's real listener: `http::Rest` reads the
+// multipart upload as bytes and hands the data plane every byte of it in
+// `body_bytes`, though the audio holds NULs (where the body's String view
+// ends) across many of the listener's reads. The front is set up over the
+// wire, as an operator and a node do, and its link plays the one seat in
+// process: the seat checks the audio it is granted, base64, against the
+// audio the client sent, and says what it found as the transcript. A
+// toolchain without `body_bytes` (hale before #2380) does not build this.
+import ".." as api;
+import "../../store" as st;
+import "./seats" as seats;
+
+const OPERATOR: String = "va-transcription-test";
+const BOUNDARY: String = "----voiceRestTranscribe";
+
+/// The audio the client sends and the seat expects: 200 KiB of every byte
+/// value in turn, a NUL and a 0xFF in each 256, more than three of the
+/// listener's 64 KiB reads.
+fn audio() -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: 204800 + 1 };
+    let mut i = 0;
+    while i < 204800 {
+        out.append_u8(i % 256);
+        i = i + 1;
+    }
+    return out.finish() or b"";
+}
+
+/// The form the client posts: `model`, `response_format`, the audio.
+fn form(format: String) -> Bytes {
+    let a = audio();
+    let out = std::bytes::BytesBuilder { initial_cap: len(a) + 1024 };
+    out.append_str("--" + BOUNDARY
+            + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n");
+    out.append_str("--" + BOUNDARY
+            + "\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n" + format
+            + "\r\n");
+    out.append_str("--" + BOUNDARY
+            + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"talk.wav\"\r\nContent-Type: audio/wav\r\n\r\n");
+    out.append(a);
+    out.append_str("\r\n--" + BOUNDARY + "--\r\n");
+    return out.finish() or b"";
+}
+
+/// The one seat, `booth/static`, played in process: it claims every
+/// ticket, and its answer is what it found of the audio it was granted.
+locus Booth {
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn queues() -> Int { return 1; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return seats::Claiming {
+            play: self,
+            request_id: request_id,
+            attempt: attempt,
+            reply_to: reply_to,
+        };
+    }
+    fn assign(node: String, body: String) -> Bool { return true; }
+    fn claimers() -> String { return "booth/static\n"; }
+    fn pulls(seat: String, subject: String) -> Bool { return true; }
+    fn ticketed(subject: String) { }
+    @unbounded
+    fn granted(seat: String, request_id: String, reply_to: String, grant: Bytes) -> api::Offer {
+        let msg = std::str::from_bytes(grant);
+        let body = std::str::trim(std::json::find_field_raw(msg, "body"));
+        let file = std::json::find_field_raw(body, "file");
+        let data = std::json::find_string_field(file, "data");
+        let heard = if data == std::text::base64::encode(audio()) {
+            "every byte"
+        } else {
+            "not the audio sent: " + to_string(len(std::text::base64::decode(data))) + " bytes"
+        };
+        return Answer {
+            event: "{\"type\":\"transcription.answer\",\"answer\":{\"text\":\"" + heard
+                + "\",\"language\":\"en\",\"duration\":1.2,\"segments\":[{\"id\":0,\"start\":0.0,\"end\":1.2,\"text\":\" "
+                + heard + "\"}]}}",
+            result: "{\"type\":\"result\",\"request_id\":\"" + request_id
+                + "\",\"outcome\":\"served\",\"served\":{\"model\":\"whisper\"},\"usage\":{\"audio_ms\":1200},\"timing\":{\"first_output_ms\":5,\"engine_ms\":9}}",
+        };
+    }
+}
+
+/// A granted seat's answer: its event, then its result.
+locus Answer {
+    params {
+        event: String = "";
+        result: String = "";
+        at: Int = 0;
+    }
+    fn next(wait: Duration) -> api::LinkMsg {
+        self.at = self.at + 1;
+        if self.at == 1 { return api::LinkMsg { kind: "event", json: self.event }; }
+        if self.at == 2 { return api::LinkMsg { kind: "result", json: self.result }; }
+        std::time::sleep(wait);
+        return api::LinkMsg { kind: "none" };
+    }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String { return ""; }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+fn call(method: String, url: String, headers: String, body: Bytes) -> std::http::ClientResponse {
+    let u = std::http::parse_url(url) or std::http::Url { };
+    let req = std::http::ClientRequest { method: method, url: u, headers: headers, body: body };
+    return std::http::request(req) or std::http::ClientResponse {
+        status: -1,
+        headers: "",
+        body: b"",
+    };
+}
+
+fn text(r: std::http::ClientResponse) -> String { return std::str::from_bytes(r.body); }
+
+/// A JSON call that must answer `status`; its body.
+fn must(
+    method: String,
+    url: String,
+    headers: String,
+    body: String,
+    status: Int,
+    what: String
+) -> String {
+    let r = call(method, url, headers, std::bytes::from_string(body));
+    std::test::assert_eq_int(r.status, status, what + ": " + text(r));
+    return text(r);
+}
+
+/// The header `name` of a response's headers (any case), "" for none.
+fn header_of(headers: String, name: String) -> String {
+    let lower = std::str::lower(headers);
+    let at = std::str::index_of(lower, std::str::lower(name) + ":");
+    if at < 0 { return ""; }
+    let rest = headers[(at + len(name) + 1)..len(headers)];
+    let end = std::str::index_of(rest, "\r\n");
+    return std::str::trim(if end < 0 { rest } else { rest[0..end] });
+}
+
+type Done { ok: Bool; }
+type Go { address: String; }
+
+locus Driver {
+    bus {
+        publish "transcribe.done" of type Done;
+        subscribe "transcribe.go" as on_go of type Go;
+    }
+    fn on_go(g: Go) {
+        let base = "http://" + g.address;
+        let admin = "Authorization: Bearer " + OPERATOR + "\r\nContent-Type: application/json";
+        // the operator: a transcription model, an account, a project and its key
+        must(
+            "POST",
+            base + "/admin/v1/models",
+            admin,
+            "{\"id\": \"whisper-1\", \"contract\": \"transcription\", \"price\": {\"input_per_mtok_micros\": 0, \"output_per_mtok_micros\": 0, \"audio_per_minute_micros\": 6000, \"currency\": \"USD\"}}",
+            201,
+            "a transcription model",
+        );
+        must(
+            "POST",
+            base + "/admin/v1/accounts",
+            admin,
+            "{\"id\": \"static\", \"name\": \"Static\"}",
+            201,
+            "an account",
+        );
+        must(
+            "POST",
+            base + "/admin/v1/projects",
+            admin,
+            "{\"id\": \"work\", \"name\": \"Work\"}",
+            201,
+            "a project",
+        );
+        let secret = std::json::find_string_field(
+            must(
+                "POST",
+                base + "/admin/v1/projects/work/keys",
+                admin,
+                "{\"name\": \"ci\"}",
+                201,
+                "a key",
+            ),
+            "secret",
+        );
+        // a node with a seat serving it, registered with the endpoint, up
+        let token = std::json::find_string_field(
+            must("POST", base + "/admin/v1/nodes", admin, "{\"id\": \"booth\"}", 201, "a node"),
+            "enrollment_token",
+        );
+        must(
+            "POST",
+            base + "/admin/v1/nodes/booth/seats",
+            admin,
+            "{\"id\": \"static\", \"engine\": \"static\", \"account\": \"static\", \"serves\": [{\"model\": \"whisper-1\"}], \"config\": {\"text\": \"x\"}}",
+            201,
+            "a seat",
+        );
+        let node = "Authorization: Bearer " + token + "\r\nContent-Type: application/json";
+        let registered = must(
+            "POST",
+            base + "/node/v1/register",
+            node,
+            "{\"protocol\": 3, \"version\": \"0.1.0\", \"endpoints\": [\"responses\", \"decision\", \"transcription\"], \"capabilities\": {\"engines\": [{\"id\": \"static\", \"kind\": \"static\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}]}, \"local\": {\"paused\": false, \"paused_seats\": [], \"reason\": null}}",
+            200,
+            "registered",
+        );
+        let version = std::json::find_int_field(
+            std::json::find_field_raw(registered, "assignment"),
+            "version",
+        );
+        must(
+            "POST",
+            base + "/node/v1/seats",
+            node,
+            "{\"assignment_version\": " + to_string(version)
+                + ", \"seats\": [{\"id\": \"static\", \"status\": \"up\", \"in_flight\": 0}]}",
+            204,
+            "its seat up",
+        );
+
+        // the upload: 200 KiB of audio, NULs and all, read whole
+        let caller = "Authorization: Bearer " + secret
+            + "\r\nContent-Type: multipart/form-data; boundary=" + BOUNDARY;
+        let r = call("POST", base + "/v1/audio/transcriptions", caller, form("json"));
+        std::test::assert_eq_int(r.status, 200, "a transcription over the listener: " + text(r));
+        std::test::assert_eq_str(
+            std::json::find_string_field(text(r), "text"),
+            "every byte",
+            "the seat was granted every byte of the audio sent",
+        );
+        let v = std::json::find_field_raw(text(r), "voice");
+        std::test::assert_eq_int(
+            std::json::find_int_field(v, "price_micros"),
+            120,
+            "1.2 s at 6000 a minute",
+        );
+
+        // srt: the cues, and the voice headers through the transport
+        let srt = call("POST", base + "/v1/audio/transcriptions", caller, form("srt"));
+        std::test::assert_eq_int(srt.status, 200, "an srt transcription: " + text(srt));
+        std::test::assert_eq_str(
+            text(srt),
+            "1\n00:00:00,000 --> 00:00:01,200\nevery byte\n\n",
+            "its one cue",
+        );
+        std::test::assert(
+            std::str::starts_with(
+                std::str::lower(header_of(srt.headers, "Content-Type")),
+                "application/x-subrip",
+            )
+                && header_of(srt.headers, "Voice-Served-Seat") == "booth/static"
+                && header_of(srt.headers, "Voice-Price-Micros") == "120"
+                && header_of(srt.headers, "Voice-Currency") == "USD"
+                && std::str::starts_with(header_of(srt.headers, "X-Request-Id"), "resp_"),
+            "as SubRip, what served it and its price as headers: " + srt.headers,
+        );
+        "transcribe.done" <- Done { ok: true };
+    }
+}
+
+main locus App {
+    params {
+        // the link built with the front, in its pool
+        front: api::Front = api::Front {
+            bind: "127.0.0.1:0",
+            store: st::MemoryStore { operator: OPERATOR },
+            link: Booth { },
+        };
+        driver: Driver = Driver { };
+        finished: Bool = false;
+    }
+    bus {
+        subscribe "transcribe.done" as on_done of type Done;
+        publish "transcribe.go" of type Go;
+    }
+    placement {
+        front: cooperative(pool = edge) where async_io;
+        driver: cooperative(pool = client) where async_io;
+    }
+    run() {
+        let mut i = 0;
+        while std::str::ends_with(self.front.web.address, ":0") && i < 3000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        "transcribe.go" <- Go { address: std::str::clone(self.front.web.address) };
+        i = 0;
+        while !self.finished && i < 6000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.finished, "the client ran to its end");
+    }
+    fn on_done(d: Done) {
+        self.finished = d.ok;
+    }
+}
+
+fn main() { App { }; }

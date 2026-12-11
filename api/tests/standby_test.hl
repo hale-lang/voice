@@ -37,7 +37,7 @@ locus Lost {
     fn finish() { }
 }
 
-const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {\"type\": \"object\"}}]}";
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {\"type\": \"object\"}}, {\"id\": \"static\", \"kind\": \"static\", \"config_schema\": {\"type\": \"object\"}}]}";
 const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
 
 fn plane(
@@ -110,6 +110,7 @@ fn main() {
     let nodes = api::Nodes { store: e.store, link: link };
     let seats = api::Seats { store: e.store, link: link };
     catalog.create(api::CatalogModelCreate { id: "m" }) or discard;
+    catalog.create(api::CatalogModelCreate { id: "s" }) or discard;
     accounts.create(api::AccountCreate { id: "acct", name: "Acct" }) or discard;
     let made = nodes.create(api::NodeCreate { id: "laptop" }) or {
         api::Node { status: api::NodeStatus::down }
@@ -153,6 +154,21 @@ fn main() {
         std::test::assert(false, "a seat not on standby: " + why(err));
         api::SeatView { status: api::SeatStatus::down }
     };
+    // and so is a static engine's seat whose config says standby: only a
+    // managed engine's stands by, and the node serves this one as any
+    let mut canned = api::SeatCreate {
+        node: "laptop",
+        id: "canned",
+        engine: "static",
+        account: "acct",
+        config: std::json::Value::parse("{\"text\": \"ok\", \"standby\": true}")
+        or std::json::Value::null(),
+    };
+    canned.serves.push(st::SeatModel { model: "s" }) or discard;
+    seats.create(canned) or {
+        std::test::assert(false, "a static seat that says standby: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
 
     // the features a node registers: the ones voice knows, each once; one
     // it does not know is read past, and a list that is no list refused
@@ -191,7 +207,7 @@ fn main() {
 
     // its node reports it standby: it serves nothing
     let states = "{\"assignment_version\": " + to_string(version)
-        + ", \"seats\": [{\"id\": \"ready\", \"status\": \"standby\", \"reason\": \"fetched and ready\", \"in_flight\": 0}, {\"id\": \"plain\", \"status\": \"up\", \"in_flight\": 0}]}";
+        + ", \"seats\": [{\"id\": \"ready\", \"status\": \"standby\", \"reason\": \"fetched and ready\", \"in_flight\": 0}, {\"id\": \"plain\", \"status\": \"up\", \"in_flight\": 0}, {\"id\": \"canned\", \"status\": \"up\", \"in_flight\": 0}]}";
     expect(plane(e, "POST", "/node/v1/seats", token, states), 204, "a seat reported standby");
     let viewed = seats.get(api::SeatRef { node: "laptop", seat: "ready" }) or api::SeatView {
         status: api::SeatStatus::down
@@ -214,6 +230,18 @@ fn main() {
     );
     let avail = api::availability(e.store, "m") or api::Availability { };
     std::test::assert(avail.available, "the model is served by the one up");
+    // the static seat whose config says standby, reported up, serves: only
+    // a managed engine's seat stands by
+    let static_seat = e.store.seat("laptop", "canned") or st::SeatRow { };
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, static_seat) or "unread",
+        "",
+        "a static seat that says standby, up, takes requests",
+    );
+    std::test::assert(
+        (api::availability(e.store, "s") or api::Availability { }).available,
+        "and its model is available",
+    );
 
     // the healthy seat put on standby: its node, its next fetch still to
     // come, says the new assignment applied and the seat still up; it is
@@ -233,7 +261,7 @@ fn main() {
     let next = std::json::find_int_field(flipped.body, "version");
     std::test::assert(next > version, "a new assignment");
     let cached = "{\"assignment_version\": " + to_string(next)
-        + ", \"seats\": [{\"id\": \"ready\", \"status\": \"standby\", \"in_flight\": 0}, {\"id\": \"plain\", \"status\": \"up\", \"in_flight\": 0}]}";
+        + ", \"seats\": [{\"id\": \"ready\", \"status\": \"standby\", \"in_flight\": 0}, {\"id\": \"plain\", \"status\": \"up\", \"in_flight\": 0}, {\"id\": \"canned\", \"status\": \"up\", \"in_flight\": 0}]}";
     expect(plane(e, "POST", "/node/v1/seats", token, cached), 204, "the seat still reported up");
     let put_by = e.store.seat("laptop", "plain") or st::SeatRow { };
     std::test::assert(
@@ -274,6 +302,11 @@ fn main() {
         assigned_enabled(back.body, "plain"),
         "true",
         "the seat beside it as ever",
+    );
+    std::test::assert_eq_str(
+        assigned_enabled(back.body, "canned"),
+        "true",
+        "and a static seat that says standby: it does not stand by",
     );
     let mut said = false;
     let shown = seats.get(api::SeatRef { node: "laptop", seat: "ready" }) or api::SeatView {

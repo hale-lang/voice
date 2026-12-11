@@ -130,6 +130,33 @@ fn rules() {
             == 1,
         "taken off standby, it consumes its queues again",
     );
+    // a static seat whose config says standby is served as any: up, and
+    // consuming its queues (the api judges it so too)
+    let canned = "{\"id\": \"canned\", \"engine\": \"static\", \"account\": \"a\", \"serves\": [{\"model\": \"s\"}], \"config\": {\"text\": \"ok\", \"standby\": true}}";
+    let served = node::seat_of(
+        node::apply_assignment(
+            "{\"version\": 7, \"seats\": [" + canned + "]}",
+            "{\"engines\": [{\"id\": \"static\", \"kind\": \"static\"}]}",
+            node::LOCAL_DEFAULT,
+        ),
+        "canned",
+    );
+    std::test::assert(
+        served.status == "up" && !served.managed,
+        "a static seat that says standby is up: " + served.status + " " + served.reason,
+    );
+    std::test::assert(
+        node::seat_pull_of(
+            "voice",
+            "laptop",
+            canned,
+            "static",
+            work::ConsumePlan { },
+            false,
+        ).queues.count()
+            > 0 && len(node::pull_off_reason(served)) == 0,
+        "and pulls its queues",
+    );
     std::test::assert_eq_str(
         node::pull_off_reason(node::NodeSeat { id: "ready", status: "standby" }),
         "the seat is standby",
@@ -302,6 +329,27 @@ fn rules() {
         "a seat put on standby reports standby, and its last load with it: " + states,
     );
 
+    // what the assignment wants of a seat: what its server serves, and
+    // whether it is on standby
+    std::test::assert(
+        node::wanted_key(config("")) == node::wanted_key(config("false"))
+            && node::wanted_key(config("")) != node::wanted_key(config("true"))
+            && node::wanted_key(config("")) != node::wanted_key(moved("")),
+        "a config's key: its server's identity and its standby",
+    );
+    let wanted = "x\t" + node::wanted_key(config("")) + "\ny\t" + node::wanted_key(moved(""))
+        + "\n";
+    std::test::assert(
+        node::wanted_in(wanted, "x", config("false")) && node::wanted_in(wanted, "y", moved(""))
+            && !node::wanted_in(wanted, "y", config(""))
+            && !node::wanted_in(wanted, "x", config("true")),
+        "a config is wanted when its key is its seat's",
+    );
+    std::test::assert(
+        node::wanted_in(wanted, "z", config("")) && node::wanted_in("", "x", config("true")),
+        "a seat the assignment names no key for is not held to one",
+    );
+
     // only servers count against the memory for models
     let mut runs = node::Runs { };
     runs.items.push(node::Run { seat: "x", footprint: 6 * GIB }) or discard;
@@ -357,12 +405,21 @@ locus Session {
     bus {
         publish node::ManagedAssigned;
         publish node::FetchWanted;
+        publish node::RunWanted;
     }
-    fn assign(standby: String) {
-        node::ManagedAssigned <- node::ManagedSeats { ids: "a\nb\nc\n", standby: standby };
+    fn assign(standby: String, wanted: String) {
+        node::ManagedAssigned <- node::ManagedSeats {
+            ids: "a\nb\nc\nd\ne\n",
+            standby: standby,
+            wanted: wanted,
+        };
     }
     fn want(seat: String, config: String) {
         node::FetchWanted <- node::FetchJob { seat: seat, config: config };
+    }
+    /// A fetch begun before, of `config`, finishing now.
+    fn fetched(seat: String, config: String) {
+        node::RunWanted <- node::RunJob { seat: seat, config: config };
     }
 }
 
@@ -392,12 +449,18 @@ main locus App {
 
         // the running seat put on standby, on another variant whose fetch
         // fails; another assigned on standby
-        self.session.assign("a\n");
+        self.session.assign("a\n", "");
         self.session.want("a", moved("true"));
         self.session.want("b", config("true"));
+        // both: a's fetch failing and b's finishing, in either order
         let mut put = "";
         let mut waited = 0;
-        while waited < 40 && !std::str::contains(put, "a\tdown\t") {
+        while waited < 40
+            && (
+                !std::str::contains(put, "a\tdown\t")
+                    || !std::str::contains(put, "b\tstandby\t" + node::STANDBY_REASON + "\n")
+            )
+        {
             std::time::sleep(250ms);
             waited = waited + 1;
             put = std::io::fs::read_file(told_file) or "";
@@ -471,6 +534,45 @@ main locus App {
             "",
             "every flip of b found its files held: nothing downloaded, nothing failed",
         );
+
+        // a slow fetch of variant v outstanding on seats d and e: each is
+        // put on standby, and d then taken off it on variant v2; v's fetch,
+        // finishing then, starts nothing on either
+        self.session.assign(
+            "a\nd\ne\n",
+            "d\t" + node::wanted_key(config("true")) + "\ne\t" + node::wanted_key(config("true"))
+                + "\n",
+        );
+        self.session.assign(
+            "a\ne\n",
+            "d\t" + node::wanted_key(moved("")) + "\ne\t" + node::wanted_key(config("true")) + "\n",
+        );
+        std::time::sleep(500ms);
+        let before = std::io::fs::read_file(told_file) or "";
+        self.session.fetched("d", config(""));
+        self.session.fetched("e", config(""));
+        std::time::sleep(1500ms);
+        let stale = std::io::fs::read_file(told_file) or "";
+        let since = stale[len(before)..len(stale)];
+        std::test::assert(
+            !std::str::contains(since, "d\t") && !std::str::contains(since, "e\t"),
+            "a fetch of a variant no longer wanted starts nothing, on standby or off it: " + since,
+        );
+        // the fetch of what d is assigned now starts it
+        self.session.fetched("d", moved(""));
+        let mut now = "";
+        let mut looked = 0;
+        while looked < 40
+            && !std::str::contains(now, "d\tdown\tits weights could not be laid out")
+        {
+            std::time::sleep(250ms);
+            looked = looked + 1;
+            now = std::io::fs::read_file(told_file) or "";
+        }
+        std::test::assert(
+            std::str::contains(now, "d\tdown\tits weights could not be laid out"),
+            "what it is assigned now is started: " + now,
+        );
     }
 }
 
@@ -508,7 +610,7 @@ fn main() {
             id: "standby-test-" + to_string(std::process::pid()),
             data: data,
             runs: runs,
-            assigned: "a\nb\nc\n",
+            assigned: "a\nb\nc\nd\ne\n",
             heard: true,
             model_memory: 10 * GIB,
         },

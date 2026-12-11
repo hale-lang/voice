@@ -848,8 +848,14 @@ assignment's managed seats, `ManagedSeats.standby`, and the runner stops
 their servers and drops their starts and restarts waiting), whatever the
 fetch of what it is now assigned then does, so a fetch that fails (no
 room for another variant, say) never leaves the old server holding its
-memory, and a fetch of what it was assigned before, finishing late,
-starts nothing. From then the session reports it `standby`, never the
+memory. Nor does a fetch of anything a seat was assigned before start
+it: with each assignment the session hands the runner what each managed
+seat is assigned (`ManagedSeats.wanted`, a key of what its server serves
+and whether it is on standby, run.hl `wanted_key`), and the runner starts
+nothing, neither a fetch finishing nor a start or restart waiting, for a
+config with another key (`wants`): a slow fetch of variant A, outstanding
+while the seat goes on standby and comes off it on variant B, finishes
+and starts nothing, and B starts once its own fetch is done. From then the session reports it `standby`, never the
 `up` its server said (`reported`), or its fetch while one goes on, never
 kept `up` (`fetch_kept`), and the last load it reported (`SeatState.load`)
 with it, as any report does; one taken off standby is started by the
@@ -865,9 +871,13 @@ upgraded first still registers). A seat on standby is refused `409` on a
 node that has not registered `standby` (api/nodes.hl `check_standby`,
 naming the node and that it needs upgrading), and one a node registered
 again from before is assigned to it disabled, its view saying why
-(api/fleet.hl `standby_unknown`). A seat whose config says `standby` is
-never ready for a request, whatever its node last reported (`seat_ready`):
-the node stops its pulls as the assignment comes, before it reports.
+(api/fleet.hl `standby_unknown`). A managed engine's seat whose config
+says `standby` is never ready for a request, whatever its node last
+reported (`seat_ready`): the node stops its pulls as the assignment comes,
+before it reports. Only a managed engine's seat stands by, on the node and
+in the api alike (fleet.hl `seat_stands_by`, by the engine kind the node
+declared): a static or openai-compatible seat whose config says `standby`
+is served as any, never refused or held for it.
 
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an

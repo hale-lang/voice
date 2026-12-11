@@ -22,7 +22,11 @@
 // decision server; a transcription seat's under vLLM, started for audio
 // (`contract_env`) and without the flags that size a text model's context;
 // an image seat's under sd-server, on its variant's components. A seat
-// that answers no text has no context, and is never asked for one.
+// that answers no text has no context, and is never asked for one. Its
+// first answer may take minutes (sd-server loads its weights for it), so
+// it is probed a step each look (smoke.hl `SmokeProbe`), one seat at a
+// time, and the look goes on to the other servers between steps: one that
+// ends meanwhile is seen and started again.
 //
 // Voice decides how a runtime runs; nothing here is configured:
 // - a container runtime runs under docker, its image by digest, the
@@ -196,6 +200,9 @@ locus Runner {
         // the kernel's tables of TCP sockets, one a line, which say whether
         // a leader's follower has joined it (`awaits_follower`)
         sockets: String = "/proc/net/tcp\n/proc/net/tcp6";
+        // the first request of an image or transcription seat, advanced a
+        // step each look (smoke.hl `SmokeProbe`): one seat's at a time
+        probe: SmokeProbe = SmokeProbe { };
     }
 
     bus {
@@ -719,6 +726,7 @@ locus Runner {
             i = i + 1;
             if !alive(r.pid) {
                 std::io::fs::unlink(self.data + "/run/" + r.seat + ".pid") or discard;
+                if self.probe.seat == r.seat { self.probe.drop(); }
                 self.ended(r);
                 continue;
             }
@@ -728,28 +736,42 @@ locus Runner {
                 r.phase = "up";
                 changed = true;
                 self.tell_up(r);
-            } else if r.phase == "starting" && healthy(r.health, r.key) {
+            } else if r.phase == "starting"
+                && (self.probe.seat == r.seat || healthy(r.health, r.key))
+            {
                 // its first answers checked before it is up: a server that
                 // loaded a model may still read or write text wrong
                 // (smoke.hl), and one that does is stopped, its seat down
-                // with why
-                let wrong = smoke_problem(r.server, r.port, r.key, r.model, r.contract);
-                if len(wrong) > 0 {
+                // with why. A text seat's are checked in one call, a few
+                // seconds; an image or transcription seat's first answer
+                // may take minutes, so it is probed a step a look, and
+                // this look goes on to the other servers meanwhile
+                let v = if stepped(r.contract) {
+                    self.probe_step(r)
+                } else {
+                    Verdict {
+                        done: true,
+                        problem: smoke_problem(r.server, r.port, r.key, r.model, r.contract),
+                    }
+                };
+                if v.done && len(v.problem) > 0 {
                     self.stop(r);
-                    self.tell(r.seat, "down", wrong, "");
+                    self.tell(r.seat, "down", v.problem, "");
                     continue;
                 }
-                r.phase = "up";
-                if r.contract == "generative" {
-                    r.context = served_context(r.server, r.port, r.key);
-                    r.asked = 1;
-                } else {
-                    // a seat that answers no text has no context to ask for
-                    r.context = 0;
-                    r.asked = CONTEXT_ASKS;
+                if v.done {
+                    r.phase = "up";
+                    if r.contract == "generative" {
+                        r.context = served_context(r.server, r.port, r.key);
+                        r.asked = 1;
+                    } else {
+                        // a seat that answers no text has no context to ask for
+                        r.context = 0;
+                        r.asked = CONTEXT_ASKS;
+                    }
+                    changed = true;
+                    self.tell_up(r);
                 }
-                changed = true;
-                self.tell_up(r);
             } else if r.phase == "starting" && r.meet > 0 {
                 // a leader not yet answering: waiting for its follower, or
                 // loading
@@ -810,7 +832,20 @@ locus Runner {
 
     /// A server stopped (`stop_run`).
     fn stop(r: Run) {
+        if self.probe.seat == r.seat { self.probe.drop(); }
         stop_run(self.data, r);
+    }
+
+    /// One step of the probe of `r`'s first answer (smoke.hl `SmokeProbe`):
+    /// begun for `r` when no seat's is under way, advanced when `r`'s is;
+    /// a seat whose turn it is not waits, starting.
+    @unbounded
+    fn probe_step(r: Run) -> Verdict {
+        if self.probe.seat != r.seat {
+            if len(self.probe.seat) > 0 { return Verdict { }; }
+            self.probe.begin(r.seat, r.contract, r.port, r.key, r.model);
+        }
+        return self.probe.step();
     }
 
     /// What a node that stopped left running, stopped (`stop_left`).

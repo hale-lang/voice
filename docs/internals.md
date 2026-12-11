@@ -660,10 +660,24 @@ variant names no vae component"). sd-server answers `/v1/models` as soon
 as it listens and loads its weights on its first job, so its health says
 nothing of the model: the smoke check is its readiness. It is asked for
 one small image of a fixed prompt (`POST /v1/images/generations`, 256 by
-256, PNG), bounded at five minutes (the first job loads some 21 GB), and
-the `b64_json` that comes back must decode to a PNG, by its eight-byte
-signature ("its first image is not a PNG"; "it made no image: …" with the
-status and what the server said). A transcription seat runs vLLM (the
+256, PNG, the request an image request's run sends), bounded at five
+minutes (the first job loads some 21 GB), and the `b64_json` that comes
+back must decode to a PNG of that size, as its header says: the
+eight-byte signature, then the IHDR chunk, whole (33 bytes in all), its
+width and height big-endian at bytes 16 and 20 ("its first image is not a
+256×256 PNG: it is 1×1", or "…: it is no PNG, or one cut short"; "it made
+no image: …" with the status and what the server said). Neither an image's nor a transcription's first request is waited for in
+one call: the runner looks at every server twice a second, and a look
+held for minutes would leave a server that ended meanwhile neither seen
+nor started again. The request is a probe (smoke.hl `SmokeProbe`), a
+deferred `std::http::BodyReader` the runner advances a bounded step (1 s)
+each look, as a media request's run is stepped (compat.hl `EngineRun`):
+opened a window at a time until the answer's head arrives, then read a
+window at a time until it ends, or the contract's budget is spent. The
+reader is a locus, which a run (a copied value) cannot hold, so the runner
+holds one probe: a second seat that needs one waits its turn, starting,
+while its health is still checked each look. A text or decision seat's
+checks stay single calls of seconds. A transcription seat runs vLLM (the
 runtime a text seat runs), started for audio: `vllm serve <dir> --host
 --port --served-model-name --max-num-seqs <concurrency, 8>
 --gpu-memory-utilization <share> [--load-format <load>]` and none of a text
@@ -678,9 +692,9 @@ would refuse audio the api admitted). Its smoke check posts a quarter
 second of silence, a WAV the node builds (a 44-byte RIFF/WAVE header for
 16 kHz mono PCM16 and 8000 zero bytes), as a multipart transcription
 (`POST /v1/audio/transcriptions`, the form a transcription request is sent
-as: `model`, `response_format` `verbose_json`, `file`),
-bounded at 60 s, and a JSON object with a `text` must come back, whatever
-it says ("it transcribed nothing: …"). A variant may
+as: `model`, `response_format` `verbose_json`, `file`), through the same
+probe, bounded at 60 s, and a JSON object with a `text` must come back,
+whatever it says ("it transcribed nothing: …"). A variant may
 say the class its tokenizer is loaded as (`tokenizer_class`), for a model
 whose tokenizer_config.json names one the runtime loads wrong: the node
 lays that file out as the pinned one with that member changed, a file of

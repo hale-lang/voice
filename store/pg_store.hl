@@ -2493,6 +2493,69 @@ locus PgStore {
         ) or raise;
     }
 
+    fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
+        self.lock.enter();
+        self.put_seat_load_locked(row) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+    }
+
+    fn put_seat_load_locked(row: SeatLoadRow) fallible(StoreError) {
+        let a = db::Args { };
+        a.add(row.node);
+        a.add(row.seat);
+        a.add(to_string(row.id));
+        a.add(row.model);
+        a.add(row.variant);
+        a.add(row.runtime);
+        a.add(to_string(row.load_ms));
+        // the node reports its seat's last load on every report: one the
+        // store holds already is kept as it was
+        self.write(
+            "INSERT INTO seat_load (node, seat, id, model, variant, runtime, load_ms, recorded_at) VALUES ($1, $2, $3::bigint, $4, $5, $6, $7::bigint, now()) ON CONFLICT (node, seat, id) DO NOTHING",
+            a,
+        ) or raise;
+    }
+
+    fn load_time(
+        node: String,
+        model: String,
+        variant: String,
+        runtime: String
+    ) -> LoadTime fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.load_time_locked(node, model, variant, runtime) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    fn load_time_locked(
+        node: String,
+        model: String,
+        variant: String,
+        runtime: String
+    ) -> LoadTime fallible(StoreError) {
+        let a = db::Args { };
+        a.add(node);
+        a.add(model);
+        a.add(variant);
+        a.add(runtime);
+        a.add(to_string(RECENT_LOADS));
+        let line = self.row(
+            "SELECT row_to_json(t) FROM (SELECT count(*) AS loads, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY load_ms))::numeric)::bigint AS median_ms FROM (SELECT load_ms FROM seat_load WHERE node = $1 AND model = $2 AND variant = $3 AND runtime = $4 ORDER BY recorded_at DESC, id DESC LIMIT $5::int) r) t",
+            a,
+        ) or raise;
+        return LoadTime {
+            loads: std::json::find_int_field(line, "loads"),
+            median_ms: std::json::find_int_field(line, "median_ms"),
+        };
+    }
+
     fn put_flight(row: FlightRow) fallible(StoreError) {
         self.lock.enter();
         self.put_flight_locked(row) or {

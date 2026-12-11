@@ -115,6 +115,11 @@ type SeatRead {
     // reported them
     pull: String = "";
     prefill_rate: Int = 0;
+    // a placement's seat: how long its model's variant takes to load under
+    // its runtime on its node, the median of the latest loads there
+    // (`st::LoadTime`), and how many that is (0 for never measured)
+    loads: Int = 0;
+    load_ms: Int = 0;
 }
 
 /// How a seat pulls, as its node last reported it (protocol.yaml
@@ -185,6 +190,11 @@ type SeatView {
     pull: SeatPullRead = SeatPullRead { };
     has_prefill_rate: Bool = false;
     prefill_rate: Int = 0;
+    // how long it takes to load, and of how many loads, once measured
+    has_load_ms: Bool = false;
+    load_ms: Int = 0;
+    has_loads: Bool = false;
+    loads: Int = 0;
 }
 
 /// `SeatSummary`: a seat as a node and its lists carry it, without its
@@ -227,6 +237,11 @@ type SeatSummary {
     pull: SeatPullRead = SeatPullRead { };
     has_prefill_rate: Bool = false;
     prefill_rate: Int = 0;
+    // how long it takes to load, and of how many loads, once measured
+    has_load_ms: Bool = false;
+    load_ms: Int = 0;
+    has_loads: Bool = false;
+    loads: Int = 0;
 }
 
 /// A node's seats, at most 16 (`createSeat`), each a `SeatSummary`.
@@ -1057,6 +1072,10 @@ fn seat_view_of(r: SeatRead) -> SeatView fallible(CtlError) {
         pull: seat_pull_read(r.pull),
         has_prefill_rate: r.prefill_rate > 0,
         prefill_rate: r.prefill_rate,
+        has_load_ms: r.loads > 0,
+        load_ms: r.load_ms,
+        has_loads: r.loads > 0,
+        loads: r.loads,
     };
     v.serves = r.serves;
     v.data_classes = r.data_classes;
@@ -1113,6 +1132,10 @@ fn seat_summary_of(r: SeatRead) -> SeatSummary {
         pull: seat_pull_read(r.pull),
         has_prefill_rate: r.prefill_rate > 0,
         prefill_rate: r.prefill_rate,
+        has_load_ms: r.loads > 0,
+        load_ms: r.load_ms,
+        has_loads: r.loads > 0,
+        loads: r.loads,
     };
     for m in r.serves {
         v.serves.push(st::SeatModel {
@@ -1280,6 +1303,15 @@ fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead falli
             }
         }
     }
+    // what its node measured of the loads of what it runs, whatever the
+    // node is doing now
+    let key = placed_load(s.config);
+    if key.placed {
+        let lt = store.load_time(s.node, key.model, key.variant, key.runtime)
+        or fail store_down(err);
+        v.loads = lt.loads;
+        v.load_ms = lt.median_ms;
+    }
     if n.revoked {
         v.problems.push("node " + n.id + " is revoked") or discard;
     } else if !f.present {
@@ -1418,7 +1450,8 @@ fn seat_json(s: SeatRead) -> String {
             ""
         }) + (if s.has_context { ", \"context\": " + to_string(s.context) } else { "" })
         + (if s.has_since { ", \"since\": " + jtime(s.since) } else { "" }) + ", \"in_flight\": "
-        + to_string(s.in_flight) + ", \"problems\": [" + problems + "]" + pulled_json(s) + "}";
+        + to_string(s.in_flight) + ", \"problems\": [" + problems + "]" + pulled_json(s)
+        + loaded_json(s) + "}";
 }
 
 /// A seat as a node and its lists carry it (`SeatSummary`): `seat_json`
@@ -1452,7 +1485,7 @@ fn seat_summary_json(s: SeatRead) -> String {
             ", \"context_length\": " + to_string(v.context_length)
         } else {
             ""
-        }) + pulled_json(s) + "}";
+        }) + pulled_json(s) + loaded_json(s) + "}";
 }
 
 /// `, "pull": {...}, "prefill_rate": n` for what seat `s`'s node said of
@@ -1462,6 +1495,35 @@ fn pulled_json(s: SeatRead) -> String {
         + (
             if s.prefill_rate > 0 { ", \"prefill_rate\": " + to_string(s.prefill_rate) } else { "" }
         );
+}
+
+/// What a placement's seat loads, from its config (protocol.yaml
+/// `ManagedConfig`): its model, its variant's id and its runtime's id,
+/// which its load time is read by; `placed` false for any other seat.
+type PlacedLoad {
+    placed: Bool = false;
+    model: String = "";
+    variant: String = "";
+    runtime: String = "";
+}
+
+fn placed_load(config: String) -> PlacedLoad {
+    if std::json::string_field(config, "placement").kind != "string" { return PlacedLoad { }; }
+    let model = std::json::find_string_field(config, "model");
+    let variant = std::json::find_string_field(std::json::find_field_raw(config, "variant"), "id");
+    let runtime = std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "id");
+    return PlacedLoad {
+        placed: len(model) > 0 && len(variant) > 0 && len(runtime) > 0,
+        model: model,
+        variant: variant,
+        runtime: runtime,
+    };
+}
+
+/// `, "load_ms": n, "loads": n` once seat `s`'s loads were measured; "".
+fn loaded_json(s: SeatRead) -> String {
+    if s.loads <= 0 { return ""; }
+    return ", \"load_ms\": " + to_string(s.load_ms) + ", \"loads\": " + to_string(s.loads);
 }
 
 /// `Node`, or `NodeWithToken` when it carries its token: its seats as

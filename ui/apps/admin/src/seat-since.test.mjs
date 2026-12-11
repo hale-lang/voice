@@ -2,7 +2,7 @@
 // reports stamp, as a seat's state shows it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lasted, withLasted, sinceExact } from './seat-since.ts';
+import { lasted, withLasted, sinceExact, loadTime } from './seat-since.ts';
 
 const now = Date.parse('2026-11-15T12:00:00Z');
 const before = (s) => new Date(now - s * 1000).toISOString();
@@ -28,4 +28,13 @@ test('a state with how long it has held, and the exact time for a hover', () => 
   assert.equal(withLasted('pending', null, now), 'pending');
   assert.match(sinceExact(before(60)) ?? '', /^since /);
   assert.equal(sinceExact(null), undefined);
+});
+
+test('how long a placed seat takes to load, and of how many loads', () => {
+  assert.equal(loadTime(42000, 1), '42 s · 1 load');
+  assert.equal(loadTime(84400, 3), '1 m 24 s · median of 3 loads');
+  assert.equal(loadTime(120000, 5), '2 m · median of 5 loads');
+  assert.equal(loadTime(3_900_000, 2), '1 h 5 m · median of 2 loads');
+  assert.equal(loadTime(undefined, undefined), null);
+  assert.equal(loadTime(42000, 0), null);
 });

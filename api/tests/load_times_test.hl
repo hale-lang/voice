@@ -1,0 +1,414 @@
+// How long a placement's seat takes to load (docs/design/dynamic-placement.md,
+// Load times and the estimate): its node measures each load of a seat's
+// server and reports the last one with the seat's state (protocol.yaml
+// `SeatLoad`) until a newer one replaces it; the api records each once, by
+// node, seat and id, as the node said it, and shows with the seat the median
+// of the latest loads of what it runs. However the reports come (again, on
+// the heartbeat and the seats' report, naming an assignment the node has
+// moved past, across a config change or a registration), what is recorded is
+// what the node measured, once.
+import ".." as api;
+import "../../store" as st;
+
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}, {\"id\": \"static\", \"kind\": \"static\", \"models\": null, \"config_schema\": {\"type\": \"object\", \"required\": [\"text\"]}}]}";
+const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
+
+/// Placement qwen's seat's config: qwen3-8b's gguf-q8_0 under llama-server.
+const QWEN: String = "{\"placement\": \"qwen\", \"model\": \"qwen3-8b\", \"contract\": \"generative\", \"cache_tokens\": 65536, \"reserved_bytes\": 12000000000, \"variant\": {\"id\": \"gguf-q8_0\", \"format\": \"gguf\", \"quantization\": \"q8_0\", \"memory_bytes\": 9000000000}, \"runtime\": {\"id\": \"llama-server-b12977-cuda\", \"server\": \"llama-server\"}}";
+
+/// What node gpu registers with.
+fn reg() -> String {
+    return "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
+        + LOCAL + "}";
+}
+
+/// Placement qwen's config with its variant `variant`.
+fn qwen_config(variant: String) -> String {
+    return std::str::replace(QWEN, "gguf-q8_0", variant);
+}
+
+/// A load of qwen3-8b's `variant` as a node reports it.
+fn load(id: Int, variant: String, ms: Int) -> String {
+    return "{\"id\": " + to_string(id) + ", \"model\": \"qwen3-8b\", \"variant\": \"" + variant
+        + "\", \"runtime\": \"llama-server-b12977-cuda\", \"load_ms\": " + to_string(ms) + "}";
+}
+
+fn plane(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    token: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + token,
+            body: body,
+        },
+    );
+}
+
+/// Seat qwen's state as node gpu reports it: in `status`, its last load
+/// `last` ("" for none), with the static seat up.
+fn seats_json(status: String, last: String) -> String {
+    return "[{\"id\": \"qwen\", \"status\": \"" + status + "\", \"in_flight\": 0"
+        + (if len(last) > 0 { ", \"load\": " + last } else { "" })
+        + "}, {\"id\": \"static\", \"status\": \"up\", \"in_flight\": 0}]";
+}
+
+/// The seats' report, naming assignment `version`.
+fn report(e: api::DataPlane, token: String, version: Int, status: String, last: String) {
+    let r = plane(
+        e,
+        "POST",
+        "/node/v1/seats",
+        token,
+        "{\"assignment_version\": " + to_string(version) + ", \"seats\": "
+            + seats_json(status, last) + "}",
+    );
+    std::test::assert_eq_int(r.status, 204, "qwen " + status + ": " + r.body);
+}
+
+/// A heartbeat, naming assignment `version`.
+fn beat(e: api::DataPlane, token: String, version: Int, status: String, last: String) {
+    let r = plane(
+        e,
+        "POST",
+        "/node/v1/heartbeat",
+        token,
+        "{\"in_flight\": 0, \"assignment_version\": " + to_string(version) + ", \"seats\": "
+            + seats_json(status, last) + "}",
+    );
+    std::test::assert_eq_int(r.status, 204, "a heartbeat: " + r.body);
+}
+
+fn loads_of(e: api::DataPlane, variant: String) -> st::LoadTime {
+    return e.store.load_time("gpu", "qwen3-8b", variant, "llama-server-b12977-cuda")
+    or st::LoadTime { loads: -1 };
+}
+
+fn seat_of(seats: api::Seats, id: String) -> api::SeatView {
+    return seats.get(api::SeatRef { node: "gpu", seat: id }) or api::SeatView {
+        status: api::SeatStatus::down
+    };
+}
+
+fn version_of(nodes: api::Nodes) -> Int {
+    return (nodes.get(api::NodeRef { node: "gpu" }) or api::Node {
+        status: api::NodeStatus::down,
+    }).assignment_version;
+}
+
+fn main() {
+    let e = api::DataPlane { };
+    let catalog = api::Catalog { store: e.store };
+    let accounts = api::Accounts { store: e.store };
+    let nodes = api::Nodes { store: e.store, link: e.link };
+    let seats = api::Seats { store: e.store, link: e.link };
+    accounts.create(api::AccountCreate { id: "local", name: "Local" }) or discard;
+    catalog.create(api::CatalogModelCreate { id: "qwen3-8b" }) or discard;
+    let made = nodes.create(api::NodeCreate { id: "gpu" }) or api::Node {
+        status: api::NodeStatus::pending
+    };
+    let token = made.enrollment_token;
+    let mut qwen = api::SeatCreate {
+        node: "gpu",
+        id: "qwen",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse(QWEN) or std::json::Value::null(),
+    };
+    qwen.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(qwen) or {
+        std::test::assert(false, "placement qwen's seat: " + api::ctl_problem(err).message);
+    };
+    let mut fixed = api::SeatCreate {
+        node: "gpu",
+        id: "static",
+        engine: "static",
+        account: "local",
+        config: std::json::Value::parse("{\"text\": \"hello\"}") or std::json::Value::null(),
+    };
+    fixed.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(fixed) or discard;
+    let registered = plane(e, "POST", "/node/v1/register", token, reg());
+    std::test::assert_eq_int(registered.status, 200, "gpu registers: " + registered.body);
+    let first = version_of(nodes);
+
+    // no load reported: none on the seat
+    report(e, token, first, "starting", "");
+    let fresh = seat_of(seats, "qwen");
+    std::test::assert(
+        !fresh.has_load_ms && !fresh.has_loads,
+        "a seat whose node reported no load has no load time",
+    );
+    std::test::assert(
+        !std::str::contains(api::SeatView::api_encode(fresh), "load_ms"),
+        "left out on the wire: " + api::SeatView::api_encode(fresh),
+    );
+
+    // the node's measure, recorded as it said it
+    report(e, token, first, "up", load(1765000000000001, "gguf-q8_0", 41730));
+    let one = loads_of(e, "gguf-q8_0");
+    std::test::assert(
+        one.loads == 1 && one.median_ms == 41730,
+        "a reported load is recorded as the node measured it: " + to_string(one.median_ms),
+    );
+    // and once, however often it is reported again: the seats' report
+    // retried, the heartbeat, which says it on every beat
+    report(e, token, first, "up", load(1765000000000001, "gguf-q8_0", 41730));
+    beat(e, token, first, "up", load(1765000000000001, "gguf-q8_0", 41730));
+    beat(e, token, first, "up", load(1765000000000001, "gguf-q8_0", 41730));
+    std::test::assert_eq_int(
+        loads_of(e, "gguf-q8_0").loads,
+        1,
+        "a load reported again is one load",
+    );
+
+    // the seat shows it, and its node's list; a seat that is no
+    // placement's shows none
+    let shown = seat_of(seats, "qwen");
+    std::test::assert(
+        shown.has_load_ms && shown.load_ms == 41730 && shown.has_loads && shown.loads == 1,
+        "the seat shows its load time",
+    );
+    std::test::assert(
+        std::str::contains(api::SeatView::api_encode(shown), "\"load_ms\":41730"),
+        "on the wire: " + api::SeatView::api_encode(shown),
+    );
+    let node = nodes.get(api::NodeRef { node: "gpu" }) or api::Node {
+        status: api::NodeStatus::down,
+    };
+    let mut listed = false;
+    for s in node.seats {
+        if s.id == "qwen" && s.has_load_ms && s.load_ms == 41730 && s.loads == 1 {
+            listed = true;
+        }
+    }
+    std::test::assert(listed, "and so does its node");
+    std::test::assert(
+        !seat_of(seats, "static").has_load_ms,
+        "a seat that is no placement's has no load time",
+    );
+
+    // the operator gives the seat q4_k_m; the node, still on the old
+    // assignment, loads q8_0 again and reports it under the old version,
+    // through both reports: a load it has not reported before is what it
+    // loaded, recorded once, whatever assignment the report names
+    seats.update(
+        api::SeatUpdate {
+            node: "gpu",
+            seat: "qwen",
+            has_config: true,
+            config: std::json::Value::parse(qwen_config("gguf-q4_k_m")) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "qwen given another variant: " + api::ctl_problem(err).message);
+    };
+    let applied = version_of(nodes);
+    std::test::assert(applied > first, "the change is a new assignment");
+    report(e, token, first, "starting", load(1765000000000001, "gguf-q8_0", 41730));
+    report(e, token, first, "up", load(1765000000000002, "gguf-q8_0", 45001));
+    beat(e, token, first, "up", load(1765000000000002, "gguf-q8_0", 45001));
+    std::test::assert(
+        loads_of(e, "gguf-q8_0").loads == 2 && loads_of(e, "gguf-q4_k_m").loads == 0,
+        "a stale report's unseen load is recorded once, as what the node loaded",
+    );
+    // a heartbeat that names no assignment, and the node's report of the
+    // applied one, say it again: nothing more
+    let unnamed = plane(
+        e,
+        "POST",
+        "/node/v1/heartbeat",
+        token,
+        "{\"in_flight\": 0, \"seats\": "
+            + seats_json("up", load(1765000000000002, "gguf-q8_0", 45001))
+            + "}",
+    );
+    std::test::assert_eq_int(
+        unnamed.status,
+        204,
+        "a heartbeat naming no assignment: " + unnamed.body,
+    );
+    report(e, token, applied, "starting", load(1765000000000002, "gguf-q8_0", 45001));
+    std::test::assert(
+        loads_of(e, "gguf-q8_0").loads == 2 && loads_of(e, "gguf-q4_k_m").loads == 0,
+        "the same load said again, under any assignment, is one load",
+    );
+    std::test::assert_eq_int(
+        loads_of(e, "gguf-q8_0").median_ms,
+        43366,
+        "the median of both, the mean of the two rounded half up",
+    );
+    // the seat reads its load time by what it runs now: none yet
+    std::test::assert(
+        !seat_of(seats, "qwen").has_load_ms,
+        "the seat's load time is of what its config names now",
+    );
+    report(e, token, applied, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 1 && loads_of(e, "gguf-q8_0").loads == 2,
+        "the new variant's load is its own",
+    );
+    // the normal flow, by the heartbeat: another assignment (the static
+    // seat changed), the node's heartbeat of it carrying a new load
+    seats.update(
+        api::SeatUpdate {
+            node: "gpu",
+            seat: "static",
+            has_config: true,
+            config: std::json::Value::parse(
+                "{\"text\": \"hello again\"}",
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "the static seat changed: " + api::ctl_problem(err).message);
+    };
+    let next = version_of(nodes);
+    std::test::assert(next > applied, "another assignment");
+    beat(e, token, next, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 2 && seat_of(seats, "qwen").load_ms == 65500,
+        "a heartbeat of the current assignment records its load, the seat shows the median: "
+            + to_string(seat_of(seats, "qwen").load_ms),
+    );
+
+    // the node registers again (it restarted) and reports the last load
+    // it knows: still recorded once
+    let again = plane(e, "POST", "/node/v1/register", token, reg());
+    std::test::assert_eq_int(again.status, 200, "gpu registers again");
+    report(e, token, next, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
+    beat(e, token, next, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
+    std::test::assert_eq_int(
+        loads_of(e, "gguf-q4_k_m").loads,
+        2,
+        "a load reported across a registration is one load",
+    );
+
+    // the seat is removed and made again under the same id: a heartbeat
+    // from before carries its first load again, late, and the node, which
+    // kept its server, says the same load again of the new assignment:
+    // the store tells each by its node, seat and id
+    seats.remove(api::SeatRef { node: "gpu", seat: "qwen" }) or {
+        std::test::assert(false, "qwen removed: " + api::ctl_problem(err).message);
+    };
+    let mut made_again = api::SeatCreate {
+        node: "gpu",
+        id: "qwen",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse(qwen_config("gguf-q4_k_m")) or std::json::Value::null(),
+    };
+    made_again.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(made_again) or {
+        std::test::assert(false, "qwen made again: " + api::ctl_problem(err).message);
+    };
+    let latest = version_of(nodes);
+    beat(e, token, next, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
+    beat(e, token, latest, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
+    report(e, token, latest, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 2 && seat_of(seats, "qwen").load_ms == 65500,
+        "a seat made again under its id counts none of its loads twice: "
+            + to_string(loads_of(e, "gguf-q4_k_m").loads),
+    );
+    let applied = latest;
+
+    // a load that is not whole (its config named no variant) is read past,
+    // never the heartbeat it came in: the seat's state and its sibling's
+    // are taken, and no load is recorded
+    for ever in [0, 1] {
+        let r = plane(
+            e,
+            "POST",
+            "/node/v1/heartbeat",
+            token,
+            "{\"in_flight\": 0, \"assignment_version\": " + to_string(applied)
+                + ", \"seats\": [{\"id\": \"qwen\", \"status\": \"up\", \"in_flight\": "
+                + to_string(ever)
+                + ", \"load\": {\"id\": 1765000000000004, \"model\": \"qwen3-8b\", \"variant\": \"\", \"runtime\": \"llama-server-b12977-cuda\", \"load_ms\": 7000}}, {\"id\": \"static\", \"status\": \"down\", \"reason\": \"its text was taken away\", \"in_flight\": 0}]}",
+        );
+        std::test::assert_eq_int(
+            r.status,
+            204,
+            "a heartbeat with a load not whole is taken: " + r.body,
+        );
+    }
+    let sibling = seat_of(seats, "static");
+    std::test::assert(
+        sibling.status == api::SeatStatus::down && sibling.reason == "its text was taken away",
+        "the sibling's state is recorded",
+    );
+    std::test::assert_eq_int(seat_of(seats, "qwen").in_flight, 1, "and the seat's own");
+    std::test::assert(
+        (e.store.load_time("gpu", "qwen3-8b", "", "llama-server-b12977-cuda") or st::LoadTime {
+            loads: -1,
+        }).loads == 0,
+        "no load is recorded of it",
+    );
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 2 && loads_of(e, "gguf-q8_0").loads == 2,
+        "nor of anything else",
+    );
+    // nor is one that is no object, in the seats' report
+    report(e, token, applied, "up", "\"soon\"");
+
+    // a managed seat made static: the node's first report of its load is
+    // of the assignment before (it then applies the static one, and its
+    // managed seat's word goes with it): the load is recorded all the same
+    let mut spare = api::SeatCreate {
+        node: "gpu",
+        id: "spare",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse(qwen_config("gguf-q6_k")) or std::json::Value::null(),
+    };
+    spare.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(spare) or {
+        std::test::assert(false, "a spare seat: " + api::ctl_problem(err).message);
+    };
+    let managed = version_of(nodes);
+    seats.update(
+        api::SeatUpdate {
+            node: "gpu",
+            seat: "spare",
+            has_engine: true,
+            engine: "static",
+            has_config: true,
+            config: std::json::Value::parse(
+                "{\"text\": \"no model here\"}",
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "the spare seat made static: " + api::ctl_problem(err).message);
+    };
+    let made_static = version_of(nodes);
+    std::test::assert(made_static > managed, "a new assignment");
+    let late = plane(
+        e,
+        "POST",
+        "/node/v1/heartbeat",
+        token,
+        "{\"in_flight\": 0, \"assignment_version\": " + to_string(managed)
+            + ", \"seats\": [{\"id\": \"spare\", \"status\": \"up\", \"in_flight\": 0, \"load\": "
+            + load(1765000000000009, "gguf-q6_k", 41730) + "}]}",
+    );
+    std::test::assert_eq_int(late.status, 204, "the late heartbeat: " + late.body);
+    let current = plane(
+        e,
+        "POST",
+        "/node/v1/seats",
+        token,
+        "{\"assignment_version\": " + to_string(made_static)
+            + ", \"seats\": [{\"id\": \"spare\", \"status\": \"up\", \"in_flight\": 0}]}",
+    );
+    std::test::assert_eq_int(current.status, 204, "the static seat's report: " + current.body);
+    let q6 = loads_of(e, "gguf-q6_k");
+    std::test::assert(
+        q6.loads == 1 && q6.median_ms == 41730,
+        "the load the node reported under the assignment before is recorded: "
+            + to_string(q6.loads),
+    );
+}

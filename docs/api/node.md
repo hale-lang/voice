@@ -472,6 +472,36 @@ Type: object
 | `plan_version` | integer \| null | yes | The version of the plan it follows (`ConsumePlan.version`), null while it pulls on its own eligibility (no plan, or one that does not name it). |  |
 | `queues` | array of string | yes | The work subjects it consumes, in the order it sweeps them; empty when it is held. | items ≤ 64 |
 
+<a id="schema-seatload"></a>
+
+### SeatLoad
+
+A managed seat's last load, as its node measured it: from the moment
+its runner started the seat's server to the moment the server
+answered its first checks and the seat went `up`, by the node's
+monotonic clock. Fetching the seat's files, and readying its
+inputs, come before and are not part of it. A server that ended
+before `up` loaded nothing and reports none; a pair's follower,
+`up` while its server runs, reports none (its leader's load is the
+model's), nor does a seat whose config does not name its model,
+variant id and runtime id. A load that is not whole is read past
+by the coordinator, which takes the rest of the report as ever: it
+never refuses a report for its load. The node reports a seat's last load on every report of
+its state, heartbeat and seats' report alike, until a newer one
+replaces it, so one the coordinator did not take is sent again; the
+coordinator records each `id` once (store.md, `seat_load`). Left
+out until the seat's server first went up since the node started.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `id` | integer | yes | The load's id, unique among the node's loads of the seat: when the node started the server, by its wall clock, in microseconds since the epoch. It needs nothing kept on disk, survives the node's restarts, and is an integer every JSON reader holds exactly. | ≥ 1 |
+| `model` | string | yes | The catalog model the server was started with (its config's `model`). | length ≥ 1 |
+| `variant` | string | yes | The recipe variant it loaded (its config's `variant.id`). | length ≥ 1 |
+| `runtime` | string | yes | The runtime it ran under (its config's `runtime.id`). | length ≥ 1 |
+| `load_ms` | integer | yes | Milliseconds from the server's start to the seat's `up`. | ≥ 0 |
+
 <a id="schema-seatstate"></a>
 
 ### SeatState
@@ -491,6 +521,7 @@ Type: object
 | `pull` | [SeatPull](#schema-seatpull) |  |  |  |
 | `conversations` | array of string |  | The conversations the seat's engine holds, as far as its node knows: the `conversation` of each ticket it was granted, the newest first, at most as many as its runtime holds (llama-server its slots, TensorFold 80, vLLM 32 as a floor, a hosted seat none). The api corrects where it records each conversation by it (`seat_conversation`, store.md): this seat's rows older than the heartbeat, but for those listed, go. | items ≤ 128 |
 | `prefill_rate` | integer |  | How fast the seat's engine reads a prompt: input not cached read a second, as its node measures it from the requests the seat served (each one's input less what its engine's prompt cache held, over its time from the request to its first output; one with less than 256 such tokens is not counted), averaged over the recent ones. The api sets a conversation's window on this seat from it: half the estimated miss, `size / prefill_rate`, at most 10 s and half the time left. Left out until the node has measured one. | ≥ 1 |
+| `load` | [SeatLoad](#schema-seatload) |  |  |  |
 
 <a id="schema-engine"></a>
 

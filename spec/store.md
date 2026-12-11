@@ -1771,3 +1771,49 @@ sends no list, has none on record (null), which is read as `responses` and
 ```sql
 alter table node_state add column endpoints jsonb;  -- the Serve.endpoints the node last registered as known (protocol.yaml Registration.endpoints); null for one registered before migration 53, which knows responses and decision
 ```
+
+### Migration 54: how long a seat takes to load
+
+Dynamic placement's step 2 (docs/design/dynamic-placement.md, Load times
+and the estimate): the api records each load of a placement's seat, so
+the scheduler can say when a model it starts will be up, and later which
+to keep. The node measures each load itself (protocol.yaml `SeatLoad`):
+from the moment its runner starts the seat's server to the moment the
+server answers its first checks and the seat goes `up`, on its own
+monotonic clock, with the model, variant and runtime it started the
+server with. Fetching the seat's files and readying its inputs come
+before and are not part of it, and a server that ends before `up`
+reports none. The node reports a seat's last load on every report of its
+state until a newer one replaces it, and the api records each once, by
+its node, seat and `id` (the server's start by the node's clock, in
+microseconds): a report sent again, a heartbeat after the seats' report,
+one naming an assignment the node has since moved past, one after the
+node registered again, or one after the seat was removed and made again
+under the same id all record nothing more; and a load first reported
+under an assignment the node has since moved past is recorded all the
+same, as it is what the node loaded. What is recorded is what
+the node said it loaded, never what the seat's config names when the
+report arrives, so the order reports arrive in, and which api instance
+takes them, cannot credit one variant's load to another.
+
+A seat's load time is the median of the latest five loads of its model's
+variant under its runtime on its node, by any seat there (the latest by
+`recorded_at`, when the api first took each), and the admin plane shows
+it with the seat (`SeatView.load_ms` and `loads`), read by what the
+seat's config names now. Rows are kept: a load takes minutes, and their
+history is what residency will be decided from.
+
+```sql
+create table seat_load (
+  node        text not null references node,
+  seat        text not null,
+  id          bigint not null,          -- the load's id on its node (protocol.yaml SeatLoad.id): when its server was started, in microseconds of the node's clock
+  model       text not null,            -- what the node loaded, as it reported it (its config's model)
+  variant     text not null,            -- its config's variant.id, distinct within the model's recipe
+  runtime     text not null,            -- its config's runtime.id
+  load_ms     bigint not null check (load_ms >= 0),  -- from its server's start to its up, by the node's monotonic clock
+  recorded_at timestamptz not null default now(),    -- when the api first took it
+  primary key (node, seat, id)
+);
+create index seat_load_recent on seat_load (node, model, variant, runtime, recorded_at desc);
+```

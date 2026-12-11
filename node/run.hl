@@ -119,8 +119,13 @@ type Run {
     contract: String = "generative";
     // the config it was started with, to start it again should it end
     config: String = "";
-    // when it was started (monotonic ns)
+    // when it was started (monotonic ns), and its load's id: the same
+    // moment by the node's wall clock, in microseconds since the epoch
     began: Int = 0;
+    load_id: Int = 0;
+    // its load once it is up (protocol.yaml `SeatLoad`, its JSON;
+    // `completed_load`), "" until then and for a follower's part
+    load: String = "";
     // its starts again in a row, and its ends counted since `ends_from`
     // (`after_end`)
     attempt: Int = 0;
@@ -696,6 +701,7 @@ locus Runner {
         }
         r.pid = pid;
         r.began = std::time::monotonic_ns();
+        r.load_id = std::time::nanos(std::time::current()) / 1000;
         if len(r.container) == 0 {
             let pidf: std::io::file::File = std::io::file::open(
                 self.data + "/run/" + seat + ".pid",
@@ -761,6 +767,8 @@ locus Runner {
                 }
                 if v.done {
                     r.phase = "up";
+                    // its load, from its start to now, as it goes up
+                    r.load = completed_load(r, std::time::monotonic_ns());
                     if r.contract == "generative" {
                         r.context = served_context(r.server, r.port, r.key);
                         r.asked = 1;
@@ -921,7 +929,7 @@ locus Runner {
         return unpack_archive(self.data, sha);
     }
 
-    /// A seat's server answers: where, and the context it took.
+    /// A seat's server answers: where, the context it took, and its load.
     fn tell_up(r: Run) {
         FetchUpdated <- FetchState {
             seat: r.seat,
@@ -930,6 +938,7 @@ locus Runner {
             endpoint: r.endpoint,
             key: r.key,
             context: r.context,
+            load: r.load,
             by_runner: true,
         };
     }
@@ -943,6 +952,37 @@ locus Runner {
             by_runner: true,
         };
     }
+}
+
+/// Run `r`'s load as it goes up at `now` (monotonic ns), as the node
+/// reports it (protocol.yaml `SeatLoad`, its JSON): its id, the model, the
+/// variant and the runtime its config names, and the milliseconds from its
+/// server's start to now. Only a server that answered its first checks
+/// has one: a server that ends before then loaded nothing, and a
+/// follower's part, `up` while its server runs, is no load of the model
+/// (its leader's is), nor is a server whose config does not name its
+/// model, variant and runtime. Its id is when the server was started by the node's
+/// wall clock, in microseconds: unique among the node's loads of a seat
+/// without anything kept on disk (two starts of one seat are a fetch and a
+/// launch apart), across the node's restarts, and an integer a JSON reader
+/// holds exactly.
+fn completed_load(r: Run, now: Int) -> String {
+    let model = std::json::find_string_field(r.config, "model");
+    let variant = std::json::find_string_field(
+        std::json::find_field_raw(r.config, "variant"),
+        "id",
+    );
+    let runtime = std::json::find_string_field(
+        std::json::find_field_raw(r.config, "runtime"),
+        "id",
+    );
+    // a config that does not name all three runs all the same, but its load
+    // is of nothing the coordinator can keep: none
+    if len(model) == 0 || len(variant) == 0 || len(runtime) == 0 || r.load_id < 1 { return ""; }
+    let ms = (now - r.began) / 1000000;
+    return "{\"id\": " + to_string(r.load_id) + ", \"model\": " + q(model) + ", \"variant\": "
+        + q(variant) + ", \"runtime\": " + q(runtime) + ", \"load_ms\": "
+        + to_string(if ms > 0 { ms } else { 0 }) + "}";
 }
 
 /// What a seat's server that ended (`r`, having written `wrote` last) is

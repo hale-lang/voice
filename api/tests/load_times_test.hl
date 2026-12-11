@@ -195,7 +195,8 @@ fn main() {
 
     // the operator gives the seat q4_k_m; the node, still on the old
     // assignment, loads q8_0 again and reports it under the old version,
-    // through both reports: recorded as q8_0's, never q4_k_m's
+    // through both reports: a report of an assignment before the current
+    // one records no load
     seats.update(
         api::SeatUpdate {
             node: "gpu",
@@ -212,8 +213,31 @@ fn main() {
     report(e, token, first, "up", load(1765000000000002, "gguf-q8_0", 45001));
     beat(e, token, first, "up", load(1765000000000002, "gguf-q8_0", 45001));
     std::test::assert(
+        loads_of(e, "gguf-q8_0").loads == 1 && loads_of(e, "gguf-q4_k_m").loads == 0,
+        "a load reported under an old assignment is not recorded from it",
+    );
+    // a heartbeat that names no assignment records none either
+    let unnamed = plane(
+        e,
+        "POST",
+        "/node/v1/heartbeat",
+        token,
+        "{\"in_flight\": 0, \"seats\": "
+            + seats_json("up", load(1765000000000002, "gguf-q8_0", 45001))
+            + "}",
+    );
+    std::test::assert_eq_int(
+        unnamed.status,
+        204,
+        "a heartbeat naming no assignment: " + unnamed.body,
+    );
+    std::test::assert_eq_int(loads_of(e, "gguf-q8_0").loads, 1, "and records no load");
+    // the node applies the change: its report of it says its last load
+    // again, q8_0's, which is recorded now, as q8_0's
+    report(e, token, applied, "starting", load(1765000000000002, "gguf-q8_0", 45001));
+    std::test::assert(
         loads_of(e, "gguf-q8_0").loads == 2 && loads_of(e, "gguf-q4_k_m").loads == 0,
-        "a load reported under an old assignment is what the node loaded, once",
+        "the load is recorded from the node's report of the current assignment, as what it loaded",
     );
     std::test::assert_eq_int(
         loads_of(e, "gguf-q8_0").median_ms,
@@ -225,36 +249,73 @@ fn main() {
         !seat_of(seats, "qwen").has_load_ms,
         "the seat's load time is of what its config names now",
     );
-    // the node applies the change: while q4_k_m starts it still reports
-    // its last load, q8_0's, and then q4_k_m's own
-    report(e, token, applied, "starting", load(1765000000000002, "gguf-q8_0", 45001));
-    std::test::assert_eq_int(
-        loads_of(e, "gguf-q4_k_m").loads,
-        0,
-        "a load of the old variant, reported again, is never the new one's",
-    );
     report(e, token, applied, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
     std::test::assert(
         loads_of(e, "gguf-q4_k_m").loads == 1 && loads_of(e, "gguf-q8_0").loads == 2,
         "the new variant's load is its own",
     );
-    std::test::assert_eq_int(
-        seat_of(seats, "qwen").load_ms,
-        9000,
-        "and the seat shows it",
+    // the normal flow, by the heartbeat: another assignment (the static
+    // seat changed), the node's heartbeat of it carrying a new load
+    seats.update(
+        api::SeatUpdate {
+            node: "gpu",
+            seat: "static",
+            has_config: true,
+            config: std::json::Value::parse(
+                "{\"text\": \"hello again\"}",
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "the static seat changed: " + api::ctl_problem(err).message);
+    };
+    let next = version_of(nodes);
+    std::test::assert(next > applied, "another assignment");
+    beat(e, token, next, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 2 && seat_of(seats, "qwen").load_ms == 65500,
+        "a heartbeat of the current assignment records its load, the seat shows the median: "
+            + to_string(seat_of(seats, "qwen").load_ms),
     );
 
     // the node registers again (it restarted) and reports the last load
     // it knows: still recorded once
     let again = plane(e, "POST", "/node/v1/register", token, reg());
     std::test::assert_eq_int(again.status, 200, "gpu registers again");
-    report(e, token, applied, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
-    beat(e, token, applied, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
+    report(e, token, next, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
+    beat(e, token, next, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
     std::test::assert_eq_int(
         loads_of(e, "gguf-q4_k_m").loads,
-        1,
+        2,
         "a load reported across a registration is one load",
     );
+
+    // the seat is removed and made again under the same id: a heartbeat
+    // from before carries its first load again, late, and the node, which
+    // kept its server, says the same load again of the new assignment
+    seats.remove(api::SeatRef { node: "gpu", seat: "qwen" }) or {
+        std::test::assert(false, "qwen removed: " + api::ctl_problem(err).message);
+    };
+    let mut made_again = api::SeatCreate {
+        node: "gpu",
+        id: "qwen",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse(qwen_config("gguf-q4_k_m")) or std::json::Value::null(),
+    };
+    made_again.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(made_again) or {
+        std::test::assert(false, "qwen made again: " + api::ctl_problem(err).message);
+    };
+    let latest = version_of(nodes);
+    beat(e, token, next, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
+    beat(e, token, latest, "up", load(1765000000000004, "gguf-q4_k_m", 122000));
+    report(e, token, latest, "up", load(1765000000000003, "gguf-q4_k_m", 9000));
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 2 && seat_of(seats, "qwen").load_ms == 65500,
+        "a seat made again under its id counts none of its loads twice: "
+            + to_string(loads_of(e, "gguf-q4_k_m").loads),
+    );
+    let applied = latest;
 
     // a load that is not whole (its config named no variant) is read past,
     // never the heartbeat it came in: the seat's state and its sibling's
@@ -289,7 +350,7 @@ fn main() {
         "no load is recorded of it",
     );
     std::test::assert(
-        loads_of(e, "gguf-q4_k_m").loads == 1 && loads_of(e, "gguf-q8_0").loads == 2,
+        loads_of(e, "gguf-q4_k_m").loads == 2 && loads_of(e, "gguf-q8_0").loads == 2,
         "nor of anything else",
     );
     // nor is one that is no object, in the seats' report

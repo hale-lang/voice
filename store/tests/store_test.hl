@@ -2086,7 +2086,8 @@ fn main() {
     replayed(st::MemoryStore { }, "memory");
     delayed(st::MemoryStore { }, "memory");
     churned(st::MemoryStore { }, "memory");
-    released();
+    recreated(st::MemoryStore { }, "memory");
+    bounded_replay();
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2137,6 +2138,7 @@ fn main() {
     replayed(pg, "postgres");
     delayed(pg, "postgres");
     churned(pg, "postgres");
+    recreated(pg, "postgres");
 }
 
 /// A load of `ms` by seat `seat` on node `loader`, its id `id`, as the
@@ -2371,32 +2373,78 @@ fn churned(s: st::Store, label: String) {
     );
 }
 
-/// The memory store lets a seat's load ids go with the seat.
-fn released() {
+/// A held seat records two loads, is removed and made again under the same
+/// id, and its first load is reported again: still two loads, the median
+/// as it was.
+fn recreated(s: st::Store, label: String) {
+    held_seat(s, "again");
+    s.put_seat_load(load_of("again", "gguf-iq3_m", 21, 41730)) or discard;
+    s.put_seat_load(load_of("again", "gguf-iq3_m", 22, 90000)) or discard;
+    let before = load_time(s, "gguf-iq3_m");
+    s.delete_seat(
+        st::SeatRow { node: "loader", id: "again", engine: "managed", account: "loading" },
+        ch("delete", "nodes/loader/seats/again"),
+    ) or discard;
+    held_seat(s, "again");
+    s.put_seat_load(load_of("again", "gguf-iq3_m", 21, 41730)) or discard;
+    let after = load_time(s, "gguf-iq3_m");
+    std::test::assert(
+        before.loads == 2 && before.median_ms == 65865 && after.loads == 2
+            && after.median_ms == 65865,
+        label + ": a load reported again after its seat is made again is not recorded again: "
+            + to_string(after.loads) + " loads, median " + to_string(after.median_ms),
+    );
+}
+
+/// The memory store's bound (`SeatLoadIdRows`), exactly: a removed seat's
+/// load reported again is told while its seat's entry holds it, after the
+/// history has let it go; it is recorded again only once the entry has
+/// gone too, made room for when 512 seats' entries are kept and another's
+/// is added.
+fn bounded_replay() {
     let s = st::MemoryStore { };
     held_seat(s, "gone");
     s.put_seat_load(load_of("gone", "gguf-iq2_m", 9, 3000)) or discard;
-    let held = s.seat_load_ids.rows.count();
     s.delete_seat(
         st::SeatRow { node: "loader", id: "gone", engine: "managed", account: "loading" },
         ch("delete", "nodes/loader/seats/gone"),
     ) or discard;
-    std::test::assert(
-        held == 1 && s.seat_load_ids.rows.count() == 0,
-        "memory: a removed seat's load ids are let go: " + to_string(held) + " then "
-            + to_string(s.seat_load_ids.rows.count()),
-    );
+    s.put_seat_load(load_of("gone", "gguf-iq2_m", 9, 3000)) or discard;
     std::test::assert_eq_int(
-        (
-            s.load_time(
-                "loader",
-                "qwen3-8b",
-                "gguf-iq2_m",
-                "llama-server-b12977-cuda",
-            ) or st::LoadTime {
-            }).loads,
+        load_time(s, "gguf-iq2_m").loads,
         1,
-        "memory: its loads stay",
+        "memory: told by its entry and the history",
+    );
+    let mut i = 0;
+    while i < 300 {
+        s.put_seat_load(load_of("other-" + to_string(i), "gguf-x", 1, 1000)) or discard;
+        i = i + 1;
+    }
+    std::test::assert_eq_int(
+        load_time(s, "gguf-iq2_m").loads,
+        0,
+        "memory: the history has let it go",
+    );
+    s.put_seat_load(load_of("gone", "gguf-iq2_m", 9, 3000)) or discard;
+    std::test::assert_eq_int(
+        load_time(s, "gguf-iq2_m").loads,
+        0,
+        "memory: and its entry still tells it",
+    );
+    while i < 512 {
+        s.put_seat_load(load_of("other-" + to_string(i), "gguf-x", 1, 1000)) or discard;
+        i = i + 1;
+    }
+    std::test::assert_eq_int(
+        s.seat_load_ids.rows.count(),
+        512,
+        "memory: 512 seats' entries, the first of them gone's no more",
+    );
+    s.put_seat_load(load_of("gone", "gguf-iq2_m", 9, 3000)) or discard;
+    std::test::assert_eq_int(
+        load_time(s, "gguf-iq2_m").loads,
+        1,
+        "memory: past both, the bound: recorded again",
     );
 }
 

@@ -195,8 +195,8 @@ fn main() {
 
     // the operator gives the seat q4_k_m; the node, still on the old
     // assignment, loads q8_0 again and reports it under the old version,
-    // through both reports: a report of an assignment before the current
-    // one records no load
+    // through both reports: a load it has not reported before is what it
+    // loaded, recorded once, whatever assignment the report names
     seats.update(
         api::SeatUpdate {
             node: "gpu",
@@ -213,10 +213,11 @@ fn main() {
     report(e, token, first, "up", load(1765000000000002, "gguf-q8_0", 45001));
     beat(e, token, first, "up", load(1765000000000002, "gguf-q8_0", 45001));
     std::test::assert(
-        loads_of(e, "gguf-q8_0").loads == 1 && loads_of(e, "gguf-q4_k_m").loads == 0,
-        "a load reported under an old assignment is not recorded from it",
+        loads_of(e, "gguf-q8_0").loads == 2 && loads_of(e, "gguf-q4_k_m").loads == 0,
+        "a stale report's unseen load is recorded once, as what the node loaded",
     );
-    // a heartbeat that names no assignment records none either
+    // a heartbeat that names no assignment, and the node's report of the
+    // applied one, say it again: nothing more
     let unnamed = plane(
         e,
         "POST",
@@ -231,13 +232,10 @@ fn main() {
         204,
         "a heartbeat naming no assignment: " + unnamed.body,
     );
-    std::test::assert_eq_int(loads_of(e, "gguf-q8_0").loads, 1, "and records no load");
-    // the node applies the change: its report of it says its last load
-    // again, q8_0's, which is recorded now, as q8_0's
     report(e, token, applied, "starting", load(1765000000000002, "gguf-q8_0", 45001));
     std::test::assert(
         loads_of(e, "gguf-q8_0").loads == 2 && loads_of(e, "gguf-q4_k_m").loads == 0,
-        "the load is recorded from the node's report of the current assignment, as what it loaded",
+        "the same load said again, under any assignment, is one load",
     );
     std::test::assert_eq_int(
         loads_of(e, "gguf-q8_0").median_ms,
@@ -291,7 +289,8 @@ fn main() {
 
     // the seat is removed and made again under the same id: a heartbeat
     // from before carries its first load again, late, and the node, which
-    // kept its server, says the same load again of the new assignment
+    // kept its server, says the same load again of the new assignment:
+    // the store tells each by its node, seat and id
     seats.remove(api::SeatRef { node: "gpu", seat: "qwen" }) or {
         std::test::assert(false, "qwen removed: " + api::ctl_problem(err).message);
     };
@@ -355,4 +354,61 @@ fn main() {
     );
     // nor is one that is no object, in the seats' report
     report(e, token, applied, "up", "\"soon\"");
+
+    // a managed seat made static: the node's first report of its load is
+    // of the assignment before (it then applies the static one, and its
+    // managed seat's word goes with it): the load is recorded all the same
+    let mut spare = api::SeatCreate {
+        node: "gpu",
+        id: "spare",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse(qwen_config("gguf-q6_k")) or std::json::Value::null(),
+    };
+    spare.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(spare) or {
+        std::test::assert(false, "a spare seat: " + api::ctl_problem(err).message);
+    };
+    let managed = version_of(nodes);
+    seats.update(
+        api::SeatUpdate {
+            node: "gpu",
+            seat: "spare",
+            has_engine: true,
+            engine: "static",
+            has_config: true,
+            config: std::json::Value::parse(
+                "{\"text\": \"no model here\"}",
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "the spare seat made static: " + api::ctl_problem(err).message);
+    };
+    let made_static = version_of(nodes);
+    std::test::assert(made_static > managed, "a new assignment");
+    let late = plane(
+        e,
+        "POST",
+        "/node/v1/heartbeat",
+        token,
+        "{\"in_flight\": 0, \"assignment_version\": " + to_string(managed)
+            + ", \"seats\": [{\"id\": \"spare\", \"status\": \"up\", \"in_flight\": 0, \"load\": "
+            + load(1765000000000009, "gguf-q6_k", 41730) + "}]}",
+    );
+    std::test::assert_eq_int(late.status, 204, "the late heartbeat: " + late.body);
+    let current = plane(
+        e,
+        "POST",
+        "/node/v1/seats",
+        token,
+        "{\"assignment_version\": " + to_string(made_static)
+            + ", \"seats\": [{\"id\": \"spare\", \"status\": \"up\", \"in_flight\": 0}]}",
+    );
+    std::test::assert_eq_int(current.status, 204, "the static seat's report: " + current.body);
+    let q6 = loads_of(e, "gguf-q6_k");
+    std::test::assert(
+        q6.loads == 1 && q6.median_ms == 41730,
+        "the load the node reported under the assignment before is recorded: "
+            + to_string(q6.loads),
+    );
 }

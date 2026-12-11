@@ -489,10 +489,7 @@ by the coordinator, which takes the rest of the report as ever: it
 never refuses a report for its load. The node reports a seat's last load on every report of
 its state, heartbeat and seats' report alike, until a newer one
 replaces it, so one the coordinator did not take is sent again; the
-coordinator records each `id` once (store.md, `seat_load`), and
-only from a report naming the node's current assignment
-(`assignment_version`): a late report of one before is read for its
-states alone, and the next report says the load again. Left
+coordinator records each `id` once (store.md, `seat_load`). Left
 out until the seat's server first went up since the node started.
 
 Type: object

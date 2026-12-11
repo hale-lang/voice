@@ -1787,12 +1787,11 @@ reports none. The node reports a seat's last load on every report of its
 state until a newer one replaces it, and the api records each once, by
 its node, seat and `id` (the server's start by the node's clock, in
 microseconds): a report sent again, a heartbeat after the seats' report,
-one after the node registered again, or one after the seat was removed
-and made again under the same id all record nothing more. The api takes
-a load only from a report naming the node's current assignment: a late
-one, from before a change (a seat removed and made again among them),
-is read for its states alone, and the node says the load again on its
-next report, of the assignment it applies. What is recorded is what
+one naming an assignment the node has since moved past, one after the
+node registered again, or one after the seat was removed and made again
+under the same id all record nothing more; and a load first reported
+under an assignment the node has since moved past is recorded all the
+same, as it is what the node loaded. What is recorded is what
 the node said it loaded, never what the seat's config names when the
 report arrives, so the order reports arrive in, and which api instance
 takes them, cannot credit one variant's load to another.

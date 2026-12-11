@@ -243,7 +243,15 @@ chunk finished `error` with an `error` object and `voice`; a truncated
 answer never ends as a complete one. A seat is waited for between messages,
 not for the whole answer: 120 s until its first output (`--seat-first-s`; a
 slow model, or an engine that answers at the end), then 30 s between events
-(`--seat-idle-s`). A message is an event or the node's `alive`
+(`--seat-idle-s`); a seat granted an image request is instead waited for up
+to the request's deadline, at most ten minutes, to each image
+(`MEDIA_FIRST`, inference.hl): its engine answers only when an image is
+done. That span is the current image's expiry (link.hl `read_over`'s
+`each`), set at the grant and renewed only when an image comes, never by
+the node's `alive` (which it sends while the engine draws): a seat that
+says it is at work and draws nothing fails the attempt when the span
+passes, as a seat with no output in time does, and one that drew some
+answers with those, `incomplete`. A message is an event or the node's `alive`
 (protocol.yaml): the node reads an upstream's SSE itself
 (`std::http::BodyReader`, framed in node/compat.hl), and bytes that are no
 event (an engine's keep-alive comment, as TensorFold sends every 15 s while
@@ -1155,12 +1163,45 @@ when it cannot reach the coordinator.
    what the model answers, its `contract`: a decision model's request is
    checked against that contract and asked as the decision server asks it;
    a transcription or image model answers only its own surface
-   (`/v1/audio/transcriptions`, `/v1/images/generations`, which a later
-   release serves), so a request for text to one is refused `400` on
-   `model`, naming the right endpoint, never translated. The contract is
+   (`/v1/audio/transcriptions`, which a later release serves;
+   `/v1/images/generations`), so a request for text to one is refused `400`
+   on `model`, naming the right endpoint, never translated. The contract is
    also the model's unit: it is priced per minute of audio or per image as
    a text model is per million tokens, and its usage record counts
    `audio_ms` or `images` beside the tokens.
+
+   **An image request** (`POST /v1/images/generations`,
+   [`api/image.hl`](../api/image.hl)) is read into the `ImageBody` its seat
+   is granted (the prompt, `n` 1 to 4, `size` with each side 256 to 1536 and
+   a multiple of 64, a seed when given, PNG) and admitted as any request,
+   paired with its model: an image model takes only this surface, and this
+   surface takes only an image model (`400` on `model` either way, saying
+   what the model answers). It is queued with `endpoint: image` on its
+   ticket, so only a seat on a node that registered the endpoint pulls it.
+   The seat calls its engine once per image and sends each as its own
+   `image.answer` event; the api collects them, orders them by index and
+   answers whole, each image as base64 (`response_format` is `b64_json`
+   alone: voice stores nothing, so it returns no URL; `stream` is refused).
+   What is answered, priced and recorded is the images received (distinct
+   indices under `n`; a repeat or a stray index is dropped), each once in
+   ascending order of index, at the model's `per_image_micros`: a result
+   claiming more than reached the api leaves the request `incomplete`,
+   logged with both counts, and never prices what the caller did not get.
+   Its usage record counts `images` on the endpoint `images.generations`,
+   and a peek of it keeps `{"created", "images"}` as the response, never
+   the images. An image engine answers only when an image is done and
+   sends no `alive` meanwhile, so the seat has `MEDIA_FIRST` (ten minutes)
+   to each image, renewed on each message as any seat's wait is, in place
+   of the text seats' first-output and idle spans. The caller's
+   `voice.deadline` alone bounds the whole: it is a cutoff the wait never
+   runs past, however often the seat says it is alive (`read_over`'s
+   cutoff, exactly what is left of the deadline), nothing read after it is
+   taken, and a deadline that passes while the seat works is `504
+   deadline_exceeded`, the row `deadline_exceeded`. The path takes no
+   `Idempotency-Key`: voice stores no result to replay. One api instance serves at most 8
+   image requests at once (`MEDIA_IN_FLIGHT`), each holding its images while
+   it is answered; a ninth is refused `503 no_capacity` with `Retry-After:
+   1` before anything is held for it.
 2. **Reserve,** in one transaction. The api reserves the estimated input
    plus the requested maximum output against every limit that applies
    (project, key, model and account) and against the project's budget, at

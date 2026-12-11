@@ -1,0 +1,233 @@
+// An image request as it is read (POST /v1/images/generations): its
+// defaults, what is refused and on which field, the `ImageBody` its seat is
+// sent, and a served request as the caller is answered it.
+import ".." as api;
+
+/// The error of a refused request: `code param message`.
+fn refused(body: String) -> String {
+    let mut why = "";
+    api::read_image(body) or {
+        why = api::error_code_name(err.code) + " " + err.param + " " + err.message;
+        api::InferenceRequest { }
+    };
+    return why;
+}
+
+fn main() {
+    // the defaults: one image, 1024x1024, no seed, PNG
+    let r = api::read_image("{\"model\": \"painter-1\", \"prompt\": \"a lighthouse at dusk\"}")
+    or api::InferenceRequest { };
+    std::test::assert(
+        r.has_model && r.model == "painter-1" && r.endpoint == "image" && r.seat_endpoint == "image"
+            && !r.stream,
+        "an image request, asked of its seat as one",
+    );
+    std::test::assert_eq_str(
+        r.served_body,
+        "{\"prompt\": \"a lighthouse at dusk\", \"n\": 1, \"size\": \"1024x1024\", \"output_format\": \"png\"}",
+        "its ImageBody, with the defaults",
+    );
+    std::test::assert_eq_str(r.data_class, "internal", "the data class defaults");
+    std::test::assert_eq_int(api::estimated_images(r.served_body), 1, "one image");
+
+    // everything named
+    let full = api::read_image(
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 3, \"size\": \"512x768\", \"seed\": 7, \"response_format\": \"b64_json\", \"stream\": false, \"voice\": {\"account\": \"studio\", \"data_class\": \"public\", \"deadline\": \"2030-01-01T00:00:00Z\"}}",
+    ) or api::InferenceRequest { };
+    std::test::assert_eq_str(
+        full.served_body,
+        "{\"prompt\": \"a cat\", \"n\": 3, \"size\": \"512x768\", \"seed\": 7, \"output_format\": \"png\"}",
+        "its ImageBody as asked",
+    );
+    std::test::assert(
+        full.account == "studio" && full.data_class == "public"
+            && full.deadline == "2030-01-01T00:00:00Z",
+        "the voice object read as a text request's",
+    );
+    std::test::assert_eq_int(api::estimated_images(full.served_body), 3, "three images");
+    std::test::assert(
+        std::str::contains(full.body, "\"voice\""),
+        "the caller's body kept as it came, for what records it",
+    );
+
+    // what is refused, on which field
+    std::test::assert_eq_str(
+        refused("{\"prompt\": \"a cat\"}"),
+        "invalid_request model `model` is a required string",
+        "no model",
+    );
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\"}"),
+        "invalid_request prompt `prompt` is a required string",
+        "no prompt",
+    );
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 0}"),
+        "invalid_request n `n` is 1 to 4 images",
+        "n 0",
+    );
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 5}"),
+        "invalid_request n `n` is 1 to 4 images",
+        "n 5",
+    );
+    std::test::assert(
+        std::str::starts_with(
+            refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"size\": \"1000x1000\"}"),
+            "invalid_request size `size` is `WxH` in pixels, each side 256 to 1536 and a multiple of 64",
+        ),
+        "a side that is no multiple of 64",
+    );
+    std::test::assert(
+        std::str::starts_with(
+            refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"size\": \"3072x256\"}"),
+            "invalid_request size ",
+        ),
+        "a side past 1536",
+    );
+    std::test::assert(
+        std::str::starts_with(
+            refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"size\": \"1024\"}"),
+            "invalid_request size ",
+        ),
+        "no height",
+    );
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"response_format\": \"url\"}"),
+        "unsupported response_format voice stores nothing, so it returns no URL: ask for `response_format: b64_json`",
+        "a URL asked for",
+    );
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"stream\": true}"),
+        "unsupported stream an image request is answered whole, each image as it was drawn; send `stream: false`",
+        "a stream asked for",
+    );
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"seed\": -1}"),
+        "invalid_request seed `seed` is at least 0",
+        "a negative seed",
+    );
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\", \"prompt\": \"\"}"),
+        "invalid_request prompt `prompt` is not empty",
+        "an empty prompt",
+    );
+    // the prompt's length is its characters, not its bytes
+    let cjk = api::read_image(
+        "{\"model\": \"painter-1\", \"prompt\": \"" + std::str::repeat("漢", 2000) + "\"}",
+    ) or api::InferenceRequest { };
+    std::test::assert(
+        cjk.has_model && len(std::json::find_string_field(cjk.served_body, "prompt")) == 6000,
+        "two thousand CJK characters, six thousand bytes, are accepted",
+    );
+    std::test::assert_eq_str(
+        refused(
+            "{\"model\": \"painter-1\", \"prompt\": \"" + std::str::repeat("漢", 4001) + "\"}",
+        ),
+        "invalid_request prompt `prompt` is at most 4000 characters",
+        "4001 characters are refused",
+    );
+    let at_most = api::read_image(
+        "{\"model\": \"painter-1\", \"prompt\": \"" + std::str::repeat("漢", 4000) + "\"}",
+    ) or api::InferenceRequest { };
+    std::test::assert(at_most.has_model, "4000 characters, 12000 bytes, are accepted");
+    std::test::assert_eq_str(
+        refused("{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"voice\": {\"account\": 7}}"),
+        "invalid_request account `account` is a string or null",
+        "voice.account that is no string",
+    );
+
+    // a served request, as the caller is answered it: two images in the
+    // order of their index, when the first was done, and voice's object
+    let mut o = api::ServeOutcome { ack: "accepted", images_asked: 2 };
+    o = api::take_event(
+        o,
+        "{\"type\": \"image.answer\", \"index\": 1, \"created\": 1760000001, \"format\": \"png\", \"b64_json\": \"c2Vjb25k\"}",
+    );
+    o = api::take_event(
+        o,
+        "{\"type\": \"image.answer\", \"index\": 0, \"created\": 1760000000, \"format\": \"png\", \"b64_json\": \"Zmlyc3Q=\"}",
+    );
+    std::test::assert(
+        o.output && o.images == 2 && o.created == 1760000000 && len(o.response) > 0,
+        "two events: output, two images, the first's time, a response the checks read",
+    );
+    // the same index again, or one past those asked, is dropped
+    o = api::take_event(
+        o,
+        "{\"type\": \"image.answer\", \"index\": 1, \"created\": 1760000002, \"format\": \"png\", \"b64_json\": \"YWdhaW4=\"}",
+    );
+    o = api::take_event(
+        o,
+        "{\"type\": \"image.answer\", \"index\": 2, \"created\": 1760000002, \"format\": \"png\", \"b64_json\": \"c3RyYXk=\"}",
+    );
+    std::test::assert_eq_int(o.images, 2, "a repeated index and a stray one count nothing");
+    o = api::take_result(
+        o,
+        "{\"type\": \"result\", \"request_id\": \"resp_1\", \"outcome\": \"served\", \"served\": {\"model\": \"painter\"}, \"usage\": {\"images\": 2}, \"timing\": {\"first_output_ms\": 40, \"engine_ms\": 90}}",
+    );
+    std::test::assert(
+        o.outcome == "served" && o.images == 2 && o.images_claimed == 2,
+        "the result agrees: served",
+    );
+    // a result claiming more than came: the count is what came, incomplete
+    let mut one = api::ServeOutcome { ack: "accepted", images_asked: 2 };
+    one = api::take_event(
+        one,
+        "{\"type\": \"image.answer\", \"index\": 0, \"created\": 1760000000, \"format\": \"png\", \"b64_json\": \"Zmlyc3Q=\"}",
+    );
+    one = api::take_result(
+        one,
+        "{\"type\": \"result\", \"request_id\": \"resp_2\", \"outcome\": \"served\", \"served\": {\"model\": \"painter\"}, \"usage\": {\"images\": 2}}",
+    );
+    std::test::assert(
+        one.outcome == "incomplete" && one.images == 1 && one.images_claimed == 2,
+        "one received, two claimed: one, incomplete",
+    );
+    let s = api::Served {
+        request_id: "resp_1",
+        created: o.created,
+        images: o.images,
+        pictures: o.pictures,
+        voice: api::VoiceExtension { request_id: "resp_1", price_micros: 80000 },
+    };
+    let answer = api::image_response(s);
+    std::test::assert(
+        std::str::starts_with(
+            answer,
+            "{\"created\": 1760000000, \"data\": [{\"b64_json\": \"Zmlyc3Q=\", \"format\": \"png\"}, {\"b64_json\": \"c2Vjb25k\", \"format\": \"png\"}], \"voice\": {\"request_id\": \"resp_1\"",
+        ),
+        "the images in the order of their index, then voice: " + answer,
+    );
+    std::test::assert(std::json::valid_object(answer), "one JSON object");
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(answer, "voice"), "price_micros"),
+        80000,
+        "what it cost",
+    );
+    // indices 1 and 2 of three, 0 never sent: each once, in order
+    let mut sparse = api::ServeOutcome { ack: "accepted", images_asked: 3 };
+    sparse = api::take_event(
+        sparse,
+        "{\"type\": \"image.answer\", \"index\": 2, \"created\": 1760000002, \"format\": \"png\", \"b64_json\": \"dGhpcmQ=\"}",
+    );
+    sparse = api::take_event(
+        sparse,
+        "{\"type\": \"image.answer\", \"index\": 1, \"created\": 1760000001, \"format\": \"png\", \"b64_json\": \"c2Vjb25k\"}",
+    );
+    let sparse_answer = api::image_response(
+        api::Served { request_id: "resp_3", created: sparse.created, pictures: sparse.pictures },
+    );
+    std::test::assert(
+        std::str::contains(
+            sparse_answer,
+            "\"data\": [{\"b64_json\": \"c2Vjb25k\", \"format\": \"png\"}, {\"b64_json\": \"dGhpcmQ=\", \"format\": \"png\"}]",
+        ),
+        "two images, in order of index, neither twice: " + sparse_answer,
+    );
+    std::test::assert_eq_str(
+        api::image_summary(1760000000, 2),
+        "{\"created\": 1760000000, \"images\": 2}",
+        "what its record keeps of the response: never the images",
+    );
+}

@@ -1,7 +1,8 @@
-// Inference, served: POST /v1/responses and POST /v1/chat/completions
-// through a node that answers in process (the node's own static engine,
-// behind a link of the test's), with retries on another seat, and the
-// seats that are not eligible.
+// Inference, served: POST /v1/responses, POST /v1/chat/completions and
+// POST /v1/images/generations through a node that answers in process (the
+// node's own static engine, behind a link of the test's; an image seat's
+// answer scripted), with retries on another seat, and the seats that are
+// not eligible.
 import ".." as api;
 import "../../node" as node;
 import "../../store" as st;
@@ -42,6 +43,18 @@ locus Nodes {
         busy: String = "";
         busy_for: Int = 0;
         busy_looks: Int = 0;
+        // an image seat sends this many of the images asked (-1: all),
+        // never the index `image_skip` (-1: none skipped), each image
+        // `image_late_ms` after it is asked for (0: at once), its result
+        // claiming them all, or, with `image_stall`, no result: it says it
+        // is at work every wait after its last image; a node named
+        // `drawing` says it is at work on an image every wait, and never
+        // sends one
+        image_sent: Int = -1;
+        image_skip: Int = -1;
+        image_late_ms: Int = 0;
+        image_stall: Bool = false;
+        drawing: String = "";
         // when set, every seat answers as an openai-compatible one whose
         // upstream streamed this SSE (a tool call in fragments)
         compat_sse: String = "";
@@ -120,6 +133,38 @@ locus Nodes {
                 ended: false,
             };
         }
+        // an image request (image.hl): one `image.answer` per image, the
+        // later index first, then the result counting them
+        if std::json::find_string_field(body, "endpoint") == "image" {
+            if to == self.drawing {
+                return Scripted { tally: self.tally, alive_forever: true, ended: false };
+            }
+            let asked = std::str::trim(std::json::find_field_raw(body, "body"));
+            let n = std::json::find_int_field(asked, "n");
+            let sent = if self.image_sent >= 0 { self.image_sent } else { n };
+            let mut i = sent - 1;
+            while i >= 0 {
+                if i != self.image_skip {
+                    script = script + "{\"type\":\"image.answer\",\"index\":" + to_string(i)
+                        + ",\"created\":" + to_string(1760000000 + i)
+                        + ",\"format\":\"png\",\"b64_json\":\"" + IMAGE_B64 + to_string(i)
+                        + "\"}\n";
+                }
+                i = i - 1;
+            }
+            result = "{\"type\":\"result\",\"request_id\":\"" + id
+                + "\",\"outcome\":\"served\",\"served\":{\"model\":\"painter\",\"quantization\":null,\"provider\":null},\"usage\":{\"images\":"
+                + to_string(n) + "},\"timing\":{\"first_output_ms\":40,\"engine_ms\":90}}";
+            return Scripted {
+                tally: self.tally,
+                script: script,
+                result: if self.image_stall { "" } else { result },
+                hold: hold,
+                late_ms: self.image_late_ms,
+                then_alive: self.image_stall,
+                ended: false,
+            };
+        }
         let model = std::json::find_string_field(body, "model");
         let named = std::json::string_field(body, "engine_model");
         let cfg = node::compat_config(
@@ -177,6 +222,10 @@ locus Nodes {
     }
 }
 
+/// What an image seat's images are made of here: this, and the image's
+/// index after it.
+const IMAGE_B64: String = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+
 /// The node of a seat, `<node>/<seat>`.
 fn node_of(seat: String) -> String {
     let slash = std::str::index_of(seat, "/");
@@ -198,10 +247,25 @@ locus Scripted {
         lull: Int = 0;
         lull_alive: Bool = false;
         said: Bool = false;
+        // a seat at work on what never comes: `alive` every wait, no end
+        alive_forever: Bool = false;
+        // an image seat whose engine takes this long to each image: the
+        // event comes after it, whatever the wait asked (as a result read
+        // off the wire after the caller's deadline does)
+        late_ms: Int = 0;
+        // once its events are read, `alive` every wait and no result
+        then_alive: Bool = false;
     }
     /// The script's next event, then its result.
     @unbounded
     fn next(wait: Duration) -> api::LinkMsg {
+        if self.alive_forever {
+            std::time::sleep(wait);
+            return api::LinkMsg { kind: "alive" };
+        }
+        if self.late_ms > 0 && self.at < len(self.script) {
+            std::time::sleep(self.late_ms * 1ms);
+        }
         while self.at < len(self.script) {
             let rest = self.script[self.at..len(self.script)];
             let nl = std::str::index_of(rest, "\n");
@@ -223,6 +287,10 @@ locus Scripted {
             if !std::str::starts_with(line, "pause ") && len(line) > 0 {
                 return api::LinkMsg { kind: "event", json: line };
             }
+        }
+        if self.then_alive {
+            std::time::sleep(wait);
+            return api::LinkMsg { kind: "alive" };
         }
         if !self.ended && len(self.result) > 0 {
             self.ended = true;
@@ -1079,8 +1147,22 @@ fn expect(r: std::http::Response, status: Int, what: String) {
 const CAPS: String = "{\"engines\": [{\"id\": \"static\", \"kind\": \"static\", \"models\": null, \"config_schema\": {\"type\": \"object\", \"required\": [\"text\"]}}]}";
 const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
 
-/// A node with one static seat, registered and reporting it up.
+/// A node with one static seat serving echo-1, registered and reporting it
+/// up.
 fn bring_up(e: api::DataPlane, id: String) -> String {
+    return bring_up_serving(e, id, "echo-1", "echo", "");
+}
+
+/// A node with one static seat serving `model` (which its engine names
+/// `named`), registering `endpoints` (a JSON list; "" names none, a node
+/// from before the field), reporting its seat up.
+fn bring_up_serving(
+    e: api::DataPlane,
+    id: String,
+    model: String,
+    named: String,
+    endpoints: String
+) -> String {
     let nodes = api::Nodes { store: e.store, link: e.link };
     let seats = api::Seats { store: e.store, link: e.link };
     let made = nodes.create(api::NodeCreate { id: id }) or api::Node {
@@ -1100,7 +1182,7 @@ fn bring_up(e: api::DataPlane, id: String) -> String {
             "{\"text\": \"hello from voice\", \"tool_call\": {\"name\": \"lookup\", \"arguments\": \"{}\"}}",
         ) or std::json::Value::null(),
     };
-    sc.serves.push(st::SeatModel { model: "echo-1", has_engine_name: true, engine_name: "echo" })
+    sc.serves.push(st::SeatModel { model: model, has_engine_name: true, engine_name: named })
     or discard;
     seats.create(sc) or {
         std::test::assert(false, "a seat on " + id + ": " + api::ctl_problem(err).message);
@@ -1109,8 +1191,9 @@ fn bring_up(e: api::DataPlane, id: String) -> String {
         e,
         "/node/v1/register",
         token,
-        "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
-            + LOCAL + "}",
+        "{\"protocol\": 3, \"version\": \"0.1.0\", "
+            + (if len(endpoints) > 0 { "\"endpoints\": " + endpoints + ", " } else { "" })
+            + "\"capabilities\": " + CAPS + ", \"local\": " + LOCAL + "}",
     );
     let version = std::json::find_int_field(
         std::json::find_field_raw(reg.body, "assignment"),
@@ -1416,6 +1499,438 @@ fn change_backlog() {
 /// An input whose conversation, derived from it (`derived_conversation`),
 /// prefers the laptop's seat to the desktop's: the order the tests of a
 /// seat that refuses or fails rely on.
+/// An image model's request (image.hl), paired with its model: an image
+/// request to a text model, and a text request to an image model, are each
+/// refused on `model`. Granted to a seat on a node that registered the
+/// endpoint, it is answered with one `image.answer` per image, the images
+/// in the order of their index, priced per image; its usage record counts
+/// the images, on the images endpoint, and its peek never holds them. A
+/// ninth media request at once is refused before anything is held.
+fn images(e: api::DataPlane, key: String, nodes: Nodes) {
+    let catalog = api::Catalog { store: e.store };
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "painter-1",
+            has_contract: true,
+            contract: api::ModelContract::image,
+            has_price: true,
+            price: st::ModelPrice { per_image_micros: 40000 },
+        },
+    ) or discard;
+    // a studio node serving it, registering the image endpoint; the text
+    // seats claim first and are declined, serving no such model
+    nodes.order = "laptop/static\ndesktop/static\nstudio/static\n";
+    bring_up_serving(
+        e,
+        "studio",
+        "painter-1",
+        "painter",
+        "[\"responses\", \"decision\", \"image\"]",
+    );
+    let projects = api::Projects { store: e.store };
+    projects.update(api::ProjectUpdate { project: "work", has_peek: true, peek: true }) or discard;
+
+    let r = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a lighthouse at dusk\", \"n\": 2, \"size\": \"512x512\", \"voice\": {\"data_class\": \"internal\"}}",
+    );
+    expect(r, 200, "an image request served");
+    let v = std::json::find_field_raw(r.body, "voice");
+    let id = std::json::find_string_field(v, "request_id");
+    std::test::assert(
+        std::str::starts_with(id, "resp_")
+            && std::str::starts_with(r.headers, "X-Request-Id: " + id),
+        "under its request id: " + r.headers,
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(r.body, "created"),
+        1760000000,
+        "when the first image was done",
+    );
+    let data = std::json::find_field_raw(r.body, "data");
+    let first = std::json::array_first(data);
+    std::test::assert_eq_str(
+        std::json::find_string_field(first.element, "b64_json"),
+        IMAGE_B64 + "0",
+        "the first image first, though its event came second",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(first.element, "format"),
+        "png",
+        "as PNG",
+    );
+    let second = std::json::array_next(first);
+    std::test::assert_eq_str(
+        std::json::find_string_field(second.element, "b64_json"),
+        IMAGE_B64 + "1",
+        "then the second",
+    );
+    std::test::assert(std::json::array_next(second).done, "two images");
+    std::test::assert_eq_int(
+        std::json::find_int_field(v, "price_micros"),
+        80000,
+        "two images at the model's price per image",
+    );
+    let served = std::json::find_field_raw(v, "served");
+    std::test::assert(
+        std::json::find_string_field(served, "seat") == "studio/static"
+            && std::json::find_string_field(served, "model") == "painter",
+        "served by the studio's seat, the model as its engine named it: " + served,
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(v, "timing"), "engine_ms"),
+        90,
+        "with the seat's own timing",
+    );
+    std::test::assert(
+        std::str::contains(nodes.last_body, "\"endpoint\": \"image\"")
+            && std::str::contains(
+                nodes.last_body,
+                "\"body\": {\"prompt\": \"a lighthouse at dusk\", \"n\": 2, \"size\": \"512x512\", \"output_format\": \"png\"}",
+            )
+            && !std::str::contains(nodes.last_body, "\"voice\""),
+        "the seat is sent the ImageBody, as an image request: " + nodes.last_body,
+    );
+
+    // its record, and its peek
+    let usage = api::Usage { store: e.store };
+    let g = usage.get(api::UsageRef { request_id: id }) or api::UsageRecord { };
+    std::test::assert_eq_str(g.id, id, "the ledger has it");
+    std::test::assert_eq_str(g.endpoint, "images.generations", "on the images endpoint");
+    std::test::assert_eq_str(g.status, "served", "served");
+    std::test::assert_eq_int(g.images, 2, "two images");
+    std::test::assert_eq_int(g.price_micros, 80000, "its price");
+    std::test::assert(g.input_tokens == 0 && g.output_tokens == 0, "no tokens");
+    std::test::assert_eq_str(g.served.seat, "studio/static", "what served it");
+    let peek = e.store.peek(id) or st::PeekRow { };
+    std::test::assert(peek.present, "a project that peeks has the request recorded");
+    std::test::assert_eq_str(
+        peek.output,
+        "{\"created\": 1760000000, \"images\": 2}",
+        "its output is the summary",
+    );
+    std::test::assert(
+        !std::str::contains(peek.output, IMAGE_B64)
+            && std::str::contains(peek.input, "\"prompt\": \"a lighthouse at dusk\"")
+            && !std::str::contains(peek.input, "\"voice\""),
+        "never the images; its input the request without the voice object: " + peek.input,
+    );
+    projects.update(api::ProjectUpdate { project: "work", clear_peek: true }) or discard;
+
+    // the pairing
+    let to_text = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"echo-1\", \"prompt\": \"a cat\"}",
+    );
+    expect(to_text, 400, "an image request to a text model");
+    let te = std::json::find_field_raw(to_text.body, "error");
+    std::test::assert(
+        std::json::find_string_field(te, "code") == "invalid_request"
+            && std::json::find_string_field(te, "param") == "model"
+            && std::json::find_string_field(te, "message")
+            == "model echo-1 answers text, not images: send /v1/images/generations a model whose contract is image",
+        "refused on `model`, saying what it answers: " + te,
+    );
+    let to_image = ask(
+        e,
+        "/v1/chat/completions",
+        key,
+        "{\"model\": \"painter-1\", \"messages\": [{\"role\": \"user\", \"content\": \"a cat\"}]}",
+    );
+    expect(to_image, 400, "a chat request to an image model");
+    let ie = std::json::find_field_raw(to_image.body, "error");
+    std::test::assert(
+        std::json::find_string_field(ie, "param") == "model"
+            && std::json::find_string_field(ie, "message")
+            == "model painter-1 makes images: send it to /v1/images/generations",
+        "refused on `model`, naming its endpoint: " + ie,
+    );
+
+    // a seat that claims more images than it sent: what came is answered
+    // and priced, and the request is incomplete
+    nodes.image_sent = 1;
+    let short = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 2}",
+    );
+    nodes.image_sent = -1;
+    expect(short, 200, "one image of two asked, the result claiming two");
+    let short_data = std::json::find_field_raw(short.body, "data");
+    std::test::assert(
+        std::json::array_next(std::json::array_first(short_data)).done
+            && std::str::contains(short_data, IMAGE_B64 + "0"),
+        "the one image received is answered: " + short_data,
+    );
+    let short_voice = std::json::find_field_raw(short.body, "voice");
+    std::test::assert_eq_int(
+        std::json::find_int_field(short_voice, "price_micros"),
+        40000,
+        "priced for the one received, never the two claimed",
+    );
+    let short_row = usage.get(
+        api::UsageRef { request_id: std::json::find_string_field(short_voice, "request_id") },
+    ) or api::UsageRecord { };
+    std::test::assert(
+        short_row.status == "incomplete" && short_row.images == 1
+            && short_row.price_micros == 40000,
+        "recorded incomplete, one image, its price: " + short_row.status,
+    );
+
+    // a seat that never sends one of the indices asked: the images that
+    // came, each once, in order of index, priced as two, incomplete
+    nodes.image_skip = 0;
+    let sparse = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 3}",
+    );
+    nodes.image_skip = -1;
+    expect(sparse, 200, "indices 1 and 2 of three, 0 never sent");
+    let sparse_data = std::json::find_field_raw(sparse.body, "data");
+    let sparse_first = std::json::array_first(sparse_data);
+    let sparse_second = std::json::array_next(sparse_first);
+    std::test::assert(
+        std::json::find_string_field(sparse_first.element, "b64_json") == IMAGE_B64 + "1"
+            && std::json::find_string_field(sparse_second.element, "b64_json") == IMAGE_B64 + "2"
+            && std::json::array_next(sparse_second).done,
+        "two distinct images, in order of index, no image twice: " + sparse_data,
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(sparse.body, "voice"), "price_micros"),
+        80000,
+        "priced as two",
+    );
+
+    // no deadline: each image has the media span to itself, however many
+    // there are and however long the whole takes
+    e.inference.media_first = 2s;
+    nodes.image_late_ms = 1500;
+    let t_slow = std::time::monotonic_ns();
+    let slow = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 2}",
+    );
+    let slow_ms = (std::time::monotonic_ns() - t_slow) / 1000000;
+    expect(slow, 200, "two images each within the span, the whole past it");
+    std::test::assert(
+        slow_ms >= 3000
+            && std::json::array_next(
+                std::json::array_first(std::json::find_field_raw(slow.body, "data")),
+            ).element
+            != "",
+        "both images, after " + to_string(slow_ms) + " ms",
+    );
+    std::test::assert(
+        !(e.inference.media_wait(api::InferenceRequest { })).by_deadline
+            && (e.inference.media_wait(api::InferenceRequest { })).cutoff == 0,
+        "a request with no deadline has no cutoff",
+    );
+
+    // no deadline, a seat that says it is at work every second and draws
+    // nothing: its keep-alives renew no image's span, and it has sent no
+    // output when the span passes, the first-output failure
+    e.inference.media_first = 1s;
+    nodes.drawing = "studio";
+    let t_idle = std::time::monotonic_ns();
+    let idle = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\"}",
+    );
+    let idle_ms = (std::time::monotonic_ns() - t_idle) / 1000000;
+    nodes.drawing = "";
+    expect(idle, 502, "a seat alive every second that draws nothing");
+    let idle_error = std::json::find_field_raw(idle.body, "error");
+    std::test::assert(
+        std::json::find_string_field(idle_error, "code") == "upstream_failed"
+            && std::str::contains(
+                std::json::find_string_field(idle_error, "message"),
+                "no output within the first-output span",
+            ),
+        "upstream_failed, no output in time: " + idle_error,
+    );
+    std::test::assert(
+        idle_ms >= 900 && idle_ms < 2500,
+        "at the image's span, not after its keep-alives: " + to_string(idle_ms) + " ms",
+    );
+
+    // image 0 at 0.8 s, then only keep-alives: the second image's span runs
+    // from the first, and when it passes the one image is the answer,
+    // incomplete, priced for one
+    nodes.image_sent = 1;
+    nodes.image_late_ms = 800;
+    nodes.image_stall = true;
+    let t_stall = std::time::monotonic_ns();
+    let stall = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 2}",
+    );
+    let stall_ms = (std::time::monotonic_ns() - t_stall) / 1000000;
+    nodes.image_sent = -1;
+    nodes.image_stall = false;
+    expect(stall, 200, "one image of two, the second's span passed");
+    let stall_data = std::json::find_field_raw(stall.body, "data");
+    std::test::assert(
+        std::json::array_next(std::json::array_first(stall_data)).done
+            && std::str::contains(stall_data, IMAGE_B64 + "0"),
+        "the one image that came: " + stall_data,
+    );
+    std::test::assert(
+        stall_ms >= 1600 && stall_ms < 3000,
+        "a span after image 0, not after its keep-alives: " + to_string(stall_ms) + " ms",
+    );
+    let stall_voice = std::json::find_field_raw(stall.body, "voice");
+    std::test::assert_eq_int(
+        std::json::find_int_field(stall_voice, "price_micros"),
+        40000,
+        "priced for the one image",
+    );
+    std::test::assert(
+        !std::str::contains(std::json::find_field_raw(stall_voice, "timing"), "engine_ms"),
+        "no engine timing, no result having come: " + stall_voice,
+    );
+    let stall_row = usage.get(
+        api::UsageRef { request_id: std::json::find_string_field(stall_voice, "request_id") },
+    ) or api::UsageRecord { };
+    std::test::assert(
+        stall_row.status == "incomplete" && stall_row.images == 1
+            && stall_row.price_micros == 40000,
+        "recorded incomplete, one image, its price: " + stall_row.status,
+    );
+    // an image that lands after its span, inside the read that was waiting
+    // for it (a read may return past the time it was given): not taken, the
+    // first-output failure, no image returned or billed
+    e.inference.media_first = 100ms;
+    nodes.image_late_ms = 350;
+    let after_span = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\"}",
+    );
+    nodes.image_late_ms = 0;
+    expect(after_span, 502, "an image drawn after its span is not taken");
+    std::test::assert(
+        std::str::contains(
+            std::json::find_string_field(
+                std::json::find_field_raw(after_span.body, "error"),
+                "message",
+            ),
+            "no output within the first-output span",
+        ),
+        "the first-output failure, not one image: " + after_span.body,
+    );
+    e.inference.media_first = api::MEDIA_FIRST;
+
+    // a result that lands after the deadline, inside the read that was
+    // waiting for it: not taken, the deadline failure
+    let soon_s = std::time::nanos(std::time::current()) / 1000000000 + 2;
+    let soon_exact = std::time::iso8601(std::time::from_nanos(soon_s * 1000000000));
+    nodes.image_late_ms = 2500;
+    let t_late = std::time::monotonic_ns();
+    let too_late = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"voice\": {\"deadline\": \""
+            + soon_exact + "\"}}",
+    );
+    let too_late_ms = (std::time::monotonic_ns() - t_late) / 1000000;
+    nodes.image_late_ms = 0;
+    expect(too_late, 504, "an image drawn after the deadline is not taken");
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(too_late.body, "error"), "code"),
+        "deadline_exceeded",
+        "deadline_exceeded, " + to_string(too_late_ms) + " ms",
+    );
+
+    // a seat at work past the request's deadline, saying so every second:
+    // its keep-alives stretch nothing, and the deadline failure comes at
+    // the deadline
+    nodes.drawing = "studio";
+    let soon = std::time::iso8601(
+        std::time::from_nanos(std::time::nanos(std::time::current()) + 2000000000),
+    );
+    let t0 = std::time::monotonic_ns();
+    let late = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"voice\": {\"deadline\": \""
+            + soon + "\"}}",
+    );
+    let late_ms = (std::time::monotonic_ns() - t0) / 1000000;
+    nodes.drawing = "";
+    expect(late, 504, "a seat at work past the deadline");
+    let late_error = std::json::find_field_raw(late.body, "error");
+    std::test::assert_eq_str(
+        std::json::find_string_field(late_error, "code"),
+        "deadline_exceeded",
+        "deadline_exceeded",
+    );
+    std::test::assert(
+        late_ms >= 1500 && late_ms < 6000,
+        "at the deadline, not stretched by the keep-alives: " + to_string(late_ms) + " ms",
+    );
+    let late_id = std::json::find_string_field(
+        std::json::find_field_raw(late_error, "voice"),
+        "request_id",
+    );
+    let late_row = usage.get(api::UsageRef { request_id: late_id }) or api::UsageRecord { };
+    std::test::assert(
+        late_row.status == "deadline_exceeded"
+            && late_row.images == 0
+            && late_row.price_micros == 0,
+        "recorded as such, nothing charged: " + late_row.status,
+    );
+
+    // the in-flight cap: a ninth media request at once is refused before
+    // anything is held for it, and served once one has landed
+    let offered = nodes.offers;
+    e.inference.media_in_flight = api::MEDIA_IN_FLIGHT;
+    let ninth = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\"}",
+    );
+    expect(ninth, 503, "a ninth media request at once");
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(ninth.body, "error"), "code"),
+        "no_capacity",
+        "no_capacity",
+    );
+    std::test::assert_eq_str(ninth.headers, "Retry-After: 1", "with Retry-After");
+    std::test::assert_eq_int(nodes.offers, offered, "nothing was offered");
+    e.inference.media_in_flight = api::MEDIA_IN_FLIGHT - 1;
+    let eighth = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\"}",
+    );
+    expect(eighth, 200, "the eighth is served");
+    std::test::assert_eq_int(
+        e.inference.media_in_flight,
+        api::MEDIA_IN_FLIGHT - 1,
+        "and counted out again",
+    );
+    e.inference.media_in_flight = 0;
+    nodes.order = "laptop/static\ndesktop/static\n";
+}
+
 /// A request every seat failed, in the ledger: `failed`, its input voice's
 /// estimate, the model it was routed as, and every seat's attempt with its
 /// error, the last one's saying `why`.
@@ -1868,6 +2383,7 @@ fn main() {
         "a cut answer stopped for length",
     );
 
+    images(e, key, nodes);
     let before = requests_of_work(e);
     streamed_with_sse(e, key, nodes);
     std::test::assert_eq_int(

@@ -1,0 +1,233 @@
+// An image model's contract (`CatalogModel.contract: image`): it answers
+// `POST /v1/images/generations`, a prompt in and images out, and nothing
+// else. The request is read here into the `ImageBody` its seat is granted
+// (protocol.yaml, `Serve.endpoint: image`): the node calls its engine once
+// per image and publishes each as its own `image.answer` event, which the
+// api collects (link.hl `take_event`) and answers whole, each image as
+// base64 in `data`, in the order of its index. Voice stores nothing, so it
+// returns no URL. An image model is priced per image (`ModelPrice.
+// per_image_micros`), and its usage record counts `images`.
+
+/// The most images one request asks for, each its own engine call and
+/// event (protocol.yaml `ImageBody.n`).
+const IMAGE_N_MAX: Int = 4;
+
+/// A side of an image, in pixels: between these, a multiple of the step.
+const IMAGE_SIDE_LEAST: Int = 256;
+const IMAGE_SIDE_MOST: Int = 1536;
+const IMAGE_SIDE_STEP: Int = 64;
+
+/// The size a request that names none gets.
+const IMAGE_SIZE_DEFAULT: String = "1024x1024";
+
+/// The most characters a prompt has, counted as code points.
+const IMAGE_PROMPT_MOST: Int = 4000;
+
+/// An image request's images as its seat sent them (protocol.yaml
+/// `ImageAnswer`): each the base64 its event carried, with the index it
+/// said, in the order they came; the indices are distinct and under the
+/// `n` asked (link.hl `take_event`), so the count is the images received.
+type Pictures {
+    b64: bounded[String; 4];
+    index: bounded[Int; 4];
+}
+
+/// `createImage`'s request as an `InferenceRequest`: `model` and `prompt`
+/// required, `n` 1 to `IMAGE_N_MAX` (1 when absent), `size` `WxH` within
+/// the sides allowed (`IMAGE_SIZE_DEFAULT` when absent), `seed` an integer
+/// of at least 0 when given, `response_format` only `b64_json`, no
+/// `stream`; the `voice` object read as a text request's is (account, data
+/// class, deadline). `body` is the caller's request, as it came (what
+/// records it reads it, its coordinator members cut), `served_body` the
+/// `ImageBody` its seat is sent.
+fn read_image(raw: String) -> InferenceRequest fallible(ApiError) {
+    let body = model_text(raw);
+    object_body(body) or raise;
+    let model = required_string(body, "model") or raise;
+    let prompt = required_string(body, "prompt") or raise;
+    if len(prompt) == 0 { fail invalid("`prompt` is not empty", "prompt"); }
+    if code_points(prompt) > IMAGE_PROMPT_MOST {
+        fail invalid(
+            "`prompt` is at most " + to_string(IMAGE_PROMPT_MOST) + " characters",
+            "prompt"
+        );
+    }
+    let n = image_count(body) or raise;
+    let size = image_size(body) or raise;
+    let seed = image_seed(body) or raise;
+    if sets(body, "response_format") {
+        let format = string_or(body, "response_format", "b64_json") or raise;
+        if format == "url" {
+            fail unsupported(
+                "voice stores nothing, so it returns no URL: ask for `response_format: b64_json`",
+                "response_format"
+            );
+        }
+        if format != "b64_json" {
+            fail invalid("`response_format` is `b64_json`", "response_format");
+        }
+    }
+    if sets(body, "stream") && (bool_or(body, "stream", false) or raise) {
+        fail unsupported(
+            "an image request is answered whole, each image as it was drawn; send `stream: false`",
+            "stream"
+        );
+    }
+    let voice = std::json::find_field_raw(body, "voice");
+    let has_voice = kind_of(body, "voice") == "object";
+    return InferenceRequest {
+        endpoint: "image",
+        seat_endpoint: "image",
+        has_model: true,
+        model: model,
+        stream: false,
+        account: if has_voice { nullable_string(voice, "account") or raise } else { "" },
+        data_class: if has_voice {
+            string_or(voice, "data_class", "internal") or raise
+        } else {
+            "internal"
+        },
+        deadline: if has_voice { nullable_string(voice, "deadline") or raise } else { "" },
+        body: body,
+        served_body: image_body(prompt, n, size, seed),
+    };
+}
+
+/// The characters of `s`: its UTF-8 code points, a byte that begins none
+/// counted as one (web_fetch.hl `clip_text` walks text the same way).
+fn code_points(s: String) -> Int {
+    let v = std::str::bytes_view(s);
+    let mut i = 0;
+    let mut n = 0;
+    while i < v.n {
+        let size = std::str::view_cp_size(v, i);
+        i = i + (if size < 1 { 1 } else { size });
+        n = n + 1;
+    }
+    return n;
+}
+
+/// The request's `n`: 1 when absent, else an integer 1 to `IMAGE_N_MAX`.
+fn image_count(body: String) -> Int fallible(ApiError) {
+    if !sets(body, "n") { return 1; }
+    let raw = std::str::trim(std::json::find_field_raw(body, "n"));
+    if kind_of(body, "n") != "number" || !is_integer(raw) {
+        fail invalid("`n` is an integer", "n");
+    }
+    let n = std::str::parse_int(raw) or fail invalid("`n` is out of range", "n");
+    if n < 1 || n > IMAGE_N_MAX {
+        fail invalid("`n` is 1 to " + to_string(IMAGE_N_MAX) + " images", "n");
+    }
+    return n;
+}
+
+/// The request's `size`, `WxH`: `IMAGE_SIZE_DEFAULT` when absent, else each
+/// side `IMAGE_SIDE_LEAST` to `IMAGE_SIDE_MOST` and a multiple of
+/// `IMAGE_SIDE_STEP`.
+fn image_size(body: String) -> String fallible(ApiError) {
+    if !sets(body, "size") { return IMAGE_SIZE_DEFAULT; }
+    let size = string_or(body, "size", IMAGE_SIZE_DEFAULT) or raise;
+    let x = std::str::index_of(size, "x");
+    let why = "`size` is `WxH` in pixels, each side " + to_string(IMAGE_SIDE_LEAST) + " to "
+        + to_string(IMAGE_SIDE_MOST) + " and a multiple of " + to_string(IMAGE_SIDE_STEP);
+    if x <= 0 || x >= len(size) - 1 { fail invalid(why, "size"); }
+    let w = size[0..x];
+    let h = size[(x + 1)..len(size)];
+    if !side_allowed(w) || !side_allowed(h) { fail invalid(why, "size"); }
+    return size;
+}
+
+/// True when `s` is a side an image may have.
+fn side_allowed(s: String) -> Bool {
+    if !is_integer(s) || std::str::starts_with(s, "-") || len(s) > 4 { return false; }
+    let n = std::str::parse_int(s) or 0;
+    return n >= IMAGE_SIDE_LEAST && n <= IMAGE_SIDE_MOST && n % IMAGE_SIDE_STEP == 0;
+}
+
+/// The request's `seed`: -1 when absent or `null`, else an integer of at
+/// least 0.
+fn image_seed(body: String) -> Int fallible(ApiError) {
+    let kind = kind_of(body, "seed");
+    if kind == "missing" || kind == "null" { return -1; }
+    let raw = std::str::trim(std::json::find_field_raw(body, "seed"));
+    if kind != "number" || !is_integer(raw) {
+        fail invalid("`seed` is an integer of at least 0, or null", "seed");
+    }
+    let seed = std::str::parse_int(raw) or fail invalid("`seed` is out of range", "seed");
+    if seed < 0 { fail invalid("`seed` is at least 0", "seed"); }
+    return seed;
+}
+
+/// The `ImageBody` a seat is granted (protocol.yaml): the prompt, how many,
+/// the size, the first image's seed when one was given, and the format the
+/// images come in, PNG.
+fn image_body(prompt: String, n: Int, size: String, seed: Int) -> String {
+    return "{\"prompt\": " + jq(prompt) + ", \"n\": " + to_string(n) + ", \"size\": " + jq(size)
+        + (if seed >= 0 { ", \"seed\": " + to_string(seed) } else { "" })
+        + ", \"output_format\": \"png\"}";
+}
+
+/// How many images an `ImageBody` (or a caller's request) asks for: its
+/// `n`, 1 when it names none.
+fn estimated_images(body: String) -> Int {
+    let n = std::json::find_int_field(body, "n");
+    return if n < 1 { 1 } else { n };
+}
+
+/// A served image request as `ImageGenerationResponse`: when the engine
+/// finished the first image, each image received as `b64_json` with its
+/// format, once each in ascending order of index (an index the seat never
+/// sent is simply not there: `data` holds what came), and voice's `voice`
+/// object. Written through a builder: the images are megabytes each, and
+/// are copied once, escaped, where they are written.
+fn image_response(s: Served) -> String {
+    let voice = voice_json(s.voice);
+    let mut cap = 64 + len(voice);
+    for b in s.pictures.b64 {
+        cap = cap + len(b) + 40;
+    }
+    let out = std::bytes::BytesBuilder { initial_cap: cap };
+    out.append_str("{\"created\": " + to_string(s.created) + ", \"data\": [");
+    let n = s.pictures.b64.count();
+    let mut written = 0;
+    let mut last = -1;
+    while written < n {
+        let at = picture_after(s.pictures, last);
+        if at < 0 { break; }
+        if written > 0 { out.append_str(", "); }
+        out.append_str("{\"b64_json\": \"");
+        out.append_str(std::json::escape_string(s.pictures.b64.at(at) or ""));
+        out.append_str("\", \"format\": \"png\"}");
+        last = s.pictures.index.at(at) or last;
+        written = written + 1;
+    }
+    out.append_str("], \"voice\": " + voice + "}");
+    let b = out.finish() or b"{}";
+    return std::str::from_bytes(b);
+}
+
+/// Where the image of `p` with the smallest index above `last` is, -1 for
+/// none: the indices are distinct (link.hl `take_event`), so walking from
+/// -1 visits each image once, in ascending order of index.
+fn picture_after(p: Pictures, last: Int) -> Int {
+    let n = p.index.count();
+    let mut best = -1;
+    let mut best_index = -1;
+    let mut j = 0;
+    while j < n {
+        let index = p.index.at(j) or - 1;
+        if index > last && (best < 0 || index < best_index) {
+            best = j;
+            best_index = index;
+        }
+        j = j + 1;
+    }
+    return best;
+}
+
+/// What a served image request's response says of itself, where its
+/// record keeps the response (`Served.response`, the peek's output): when
+/// the first image was done and how many there are, never the images.
+fn image_summary(created: Int, images: Int) -> String {
+    return "{\"created\": " + to_string(created) + ", \"images\": " + to_string(images) + "}";
+}

@@ -33,6 +33,17 @@ type ServeOutcome {
     decision: String = "";
     // whether output reached the api before the seat failed
     output: Bool = false;
+    // an image request's: how many images were asked (image.hl, set before
+    // the seat is read; 0 takes `IMAGE_N_MAX`), the images received, each
+    // with its index (distinct, under the count asked; a repeat or a stray
+    // index is dropped), how many that is (what is priced and recorded),
+    // how many the result claimed (`usage.images`; 0 when it said none),
+    // and when the engine finished the first, Unix seconds
+    images_asked: Int = 0;
+    pictures: Pictures = Pictures { };
+    images: Int = 0;
+    images_claimed: Int = 0;
+    created: Int = 0;
     // the result's `tool_arguments_repaired`: the calls whose arguments the
     // node repaired, each its call id, name and arguments as the engine
     // wrote them, as a JSON list; "" for none
@@ -103,20 +114,48 @@ type LinkMsg { kind: String = "none"; json: String = ""; }
 /// that is not streamed. The seat has `first` from each message to the
 /// next until its first output, and `idle` once output has come; `alive`
 /// is a message, so a seat at work on what it sends at the end is waited
-/// for while it says so.
+/// for while it says so. `cutoff`, when not 0, is an instant (monotonic
+/// ns) no wait runs past, however many messages renew it, and past which
+/// nothing is taken, not even a result already read: the caller's
+/// `voice.deadline` (inference.hl `media_wait`), which a seat that keeps
+/// saying it is alive must not stretch, and which a result that lands
+/// after it does not beat.
+///
+/// `each`, when not 0, is a media seat's span to each image (inference.hl
+/// `media_first`): the current image's expiry, set at the grant and renewed
+/// only when an image comes (`image.answer`), never by `alive` or any other
+/// message, so a seat that says it is at work and draws nothing is waited
+/// on no longer than its span. When it passes with no image, the seat sent
+/// no output in time (`unfinished`); with images already come, those are
+/// the answer, `incomplete`. A text seat passes 0: no expiry, every bound
+/// as it was. Each read is bound to the earliest of these left.
 fn read_over(
     offer: Offer,
     accepted: ServeOutcome,
     first: Duration,
-    idle: Duration
+    idle: Duration,
+    cutoff: Int,
+    each: Duration
 ) -> ServeOutcome {
     let mut out = accepted;
-    let mut deadline = std::time::monotonic() + first;
+    let span = each / 1ns;
+    let mut expiry = if span > 0 { std::time::monotonic_ns() + span } else { 0 };
+    let mut deadline = cut_at(cut_at(std::time::monotonic_ns() + first / 1ns, cutoff), expiry);
     let mut done = false;
-    while !done && std::time::monotonic() < deadline {
-        let m = offer.next(1s);
+    while !done && std::time::monotonic_ns() < deadline {
+        let left = deadline - std::time::monotonic_ns();
+        let m = offer.next(if left < 1s / 1ns { left * 1ns } else { 1s });
+        // the deadline passed while the read ran: whatever came is not taken
+        if cutoff > 0 && std::time::monotonic_ns() >= cutoff { break; }
+        // so with the current image's span: a read may return past the time
+        // it was given, and an image that came after its span is not taken,
+        // nor does it renew the span
+        if span > 0 && std::time::monotonic_ns() >= expiry { break; }
         if m.kind == "event" {
+            let had = out.images;
             out = take_event(out, m.json);
+            // an image came: the next has its span from now
+            if span > 0 && out.images > had { expiry = std::time::monotonic_ns() + span; }
         } else if m.kind == "result" {
             out = take_result(out, m.json);
             done = true;
@@ -124,11 +163,28 @@ fn read_over(
             done = true;
         }
         if m.kind == "event" || m.kind == "result" || m.kind == "alive" {
-            deadline = std::time::monotonic() + (if out.output { idle } else { first });
+            deadline = cut_at(
+                cut_at(
+                    std::time::monotonic_ns() + (if out.output { idle } else { first }) / 1ns,
+                    cutoff,
+                ),
+                expiry,
+            );
         }
+    }
+    // the next image's span passed with images come: what came is answered
+    if !done && span > 0 && out.images > 0 && std::time::monotonic_ns() >= expiry
+        && (cutoff == 0 || std::time::monotonic_ns() < cutoff)
+    {
+        out.outcome = "incomplete";
     }
     offer.finish();
     return out;
+}
+
+/// `at`, or `cutoff` when that is set and sooner.
+fn cut_at(at: Int, cutoff: Int) -> Int {
+    return if cutoff > 0 && cutoff < at { cutoff } else { at };
 }
 
 /// The link over core NATS. Each use opens a connection of its own and
@@ -514,7 +570,36 @@ fn take_event(o: ServeOutcome, event: String) -> ServeOutcome {
         out.response = decision_response(answer, "");
         out.decision = std::str::trim(std::json::find_field_raw(answer, "answers"));
     }
+    // one image of an image request (protocol.yaml): kept with its index
+    // when that is one of those asked and not seen yet, the count of them
+    // the response the success checks read, never the image
+    if kind == "image.answer" {
+        out.output = true;
+        let index = std::json::find_int_field(event, "index");
+        let asked = if out.images_asked > 0 { out.images_asked } else { IMAGE_N_MAX };
+        if index >= 0 && index < asked && !has_index(out.pictures, index) {
+            let mut kept = true;
+            out.pictures.b64.push(std::json::find_string_field(event, "b64_json")) or {
+                kept = false;
+            };
+            if kept {
+                out.pictures.index.push(index) or discard;
+                out.images = out.pictures.b64.count();
+                let at = std::json::find_int_field(event, "created");
+                if at > 0 && (out.created == 0 || at < out.created) { out.created = at; }
+                out.response = image_summary(out.created, out.images);
+            }
+        }
+    }
     return out;
+}
+
+/// True when an image of index `index` has come.
+fn has_index(p: Pictures, index: Int) -> Bool {
+    for i in p.index {
+        if i == index { return true; }
+    }
+    return false;
 }
 
 fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
@@ -528,6 +613,16 @@ fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
     out.error_code = std::json::find_string_field(e, "code");
     out.error_message = std::json::find_string_field(e, "message");
     out.retryable = std::json::find_bool_field(e, "retryable");
+    // an image request's count is the images received, never the run's
+    // claim: a run that says it made more than reached the api did not
+    // finish, as far as the caller is concerned, and is `incomplete`
+    out.images_claimed = std::json::find_int_field(
+        std::json::find_field_raw(result, "usage"),
+        "images",
+    );
+    if out.outcome == "served" && out.images_claimed > 0 && out.images_claimed != out.images {
+        out.outcome = "incomplete";
+    }
     let repaired = std::str::trim(std::json::find_field_raw(result, "tool_arguments_repaired"));
     out.repairs = if std::str::starts_with(repaired, "[") && repaired != "[]" {
         repaired

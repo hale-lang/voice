@@ -1082,18 +1082,22 @@ minute.
 Which model a dynamic placement runs is the brain's to decide (see "The
 brain") and the api's to apply: `POST
 /admin/v1/placements/{id}/schedule` (api/schedule.hl; the design's "The
-scheduler") takes `{model, interests, revision}` with the scheduler token
+scheduler") takes `{model, revision, asked_by}` with the scheduler token
 and no other credential. The api checks the placement is dynamic and the
 model one of its own, refuses a revision it is not at (`409`), and hands
 the store one write (`Store.schedule_placement`; spec/store.md, "A dynamic
 placement's schedule"): in one transaction, the placement's body updated
 only at that revision (which also holds its row until the commit), the
 model's seat read and locked, and the write rolled back (`409`) when it
-is gone or its config no longer names this placement and this model, the
-named interests still live that name this placement and the model
-deleted, a start or switch (a model not the active one) rolled back when
+is gone or its config no longer names this placement and this model,
+every interest still live in the model that names this placement and was
+first asked by `asked_by` (when the brain read what it decided from)
+deleted, however many, so demand one start answers is left to no other
+placement, a start or switch (a model not the active one) rolled back when
 it deleted none (`409`, nothing changed), then the new model's seat out of
-standby and the old one's back into it in the database's own JSON
+standby and the old one's back into it, while it is still this
+placement's seat for its model (one of that id made since for another
+is left as it is), in the database's own JSON
 (`config - 'standby'`, `config || '{"standby": true}'`), the node's
 assignment raised when a seat turned, and the placement's and each seat's
 change written under the principal `scheduler` (`change.principal`, null
@@ -1113,10 +1117,15 @@ operator's) issues one and answers it once; `voice-api scheduler-token
 database and writes it into vault directory `DIR` (`--vault`, else
 `VOICE_SCHEDULER_VAULT`) as entry `NAME` (`scheduler-token`), a new mode
 600 file renamed over the one before, printing no secret. It keeps the
-token in force until the new one is in the vault: the new file is written
-beside the entry first, the store takes the new digest only then, and if
-the file cannot be put in the entry's place the digest before is put
-back (`rotate_into_vault`). The one before stops admitting at once, on every api instance, since each check of a
+token in force until the new one is in the vault: it takes the vault
+entry's lock (`.<entry>.lock`, made by a hard link, so one rotation into
+a vault runs at a time across processes, from reading the token in
+force to publishing the new one), writes the new file beside the entry,
+has the store take the new digest only while the token it read is still
+the one in force (`replace_scheduler_token`, compared in the write, so
+an endpoint's rotation meanwhile refuses it), and if the file cannot be
+put in the entry's place puts the digest before back, only while its own
+is still the one in force (`rotate_into_vault`). The one before stops admitting at once, on every api instance, since each check of a
 `vs-` bearer reads the digest kept. The exposure's principal source
 (`AdminBearer`) names its holder `scheduler`, and `AdminRoles` gives it the
 role `scheduler`, which the schedule row alone requires: every other admin
@@ -1288,18 +1297,18 @@ Each second the one that works:
   ([`brain/schedule.hl`](../brain/schedule.hl); the design's "The
   scheduler"): it reads every dynamic placement (its models, its active
   model since when, its tenure, its revision) and the live interest
-  summed by placement and model, every interest counted, as the policy
-  page sums it (store `DYNAMIC_PLACEMENTS`, `INTEREST_SCORES`, at the
-  store's clock), and decides each placement, at most one decision
+  summed by model for each placement whose tenure is not running, every
+  interest counted, as the policy page sums it (store
+  `DYNAMIC_PLACEMENTS`, `PLACEMENT_SCORES`, at the store's clock, at most
+  eight rows a read), and decides each placement, at most one decision
   applied to it every 30 s (`due`): idle with interest, it starts the
   model most asked for (lib/work `next_of`);
   with a tenure running, nothing, whatever is asked; at the tenure's end,
   a switch to a model asked for more, else the active model kept for
   another tenure answering what asks for it, else, nothing asked, it is
-  left running (`decide`). A decision that acts reads the interests it
-  answers (those live naming the placement and the model, first asked
-  first, at most 1024: `INTERESTS_ANSWERED`) and is one call to the
-  schedule endpoint, one a tick, through
+  left running (`decide`). A decision that acts names when it read what
+  it decided from (`asked_by`), so the api answers all the demand it saw
+  and lists none, and is one call to the schedule endpoint, one a tick, through
   [`lib/scheduler_client`](../lib/scheduler_client/scheduler_client.hl),
   which reads the scheduler token from the vault (the brain's
   `HALE_VAULT_DIR`, entry `--scheduler-token`, else the habitat's

@@ -109,6 +109,10 @@ RUN --mount=type=cache,id=voice-hale-runtime,sharing=private,target=/root/.cache
 FROM store AS test-brain
 COPY api api
 COPY brain brain
+# the recipe and runtime fixtures the scheduler's end-to-end test places
+# a dynamic placement with (brain/tests/schedule_test.hl)
+COPY spec/validate/recipes spec/validate/recipes
+COPY spec/validate/runtimes spec/validate/runtimes
 RUN --mount=type=cache,id=voice-hale-runtime,sharing=private,target=/root/.cache/hale/runtime \
     hale test brain && mkdir /tested
 

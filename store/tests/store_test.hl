@@ -4029,20 +4029,14 @@ fn on_standby(s: st::Store, id: String) -> Bool {
     return std::json::find_bool_field(seat.config, "standby");
 }
 
-fn claim_ids(a: String, b: String) -> st::InterestIds {
-    let mut out = st::InterestIds { };
-    if len(a) > 0 { out.items.push(a) or discard; }
-    if len(b) > 0 { out.items.push(b) or discard; }
-    return out;
-}
-
 /// A decision for placement `id`: `model` on its revision `revision`,
-/// answering `interests`, turning seats `on` and `off` of node-s.
+/// answering what was asked by `asked_by`, turning seats `on` and `off` of
+/// node-s (`off` the seat of flex's other model).
 fn decided(
     id: String,
     revision: Int,
     model: String,
-    interests: st::InterestIds,
+    asked_by: Time,
     demand: Bool,
     on: String,
     off: String
@@ -4060,13 +4054,14 @@ fn decided(
         },
         revision: revision,
         model: model,
-        interests: interests,
+        asked_by: asked_by,
         demand: demand,
         now: past_ten(100),
         node: "node-s",
         seat: on,
         seat_change: on_c,
         off: off,
+        off_model: if model == "m-1" { "m-2" } else { "m-1" },
         off_change: off_c,
         change: c,
     };
@@ -4124,20 +4119,21 @@ fn schedules(s: st::Store, label: String) {
     }
     let both = "[\"flex\", \"flex-b\"]";
     s.renew_interest(asked("oi_a", "k1", "m-1", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
-    s.renew_interest(asked("oi_b", "k2", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
+    // asked after the decisions below read what they answer
+    s.renew_interest(asked("oi_b", "k2", "m-2", "[\"flex\"]", 1, 60, 600, "{}"), false) or discard;
     s.renew_interest(asked("oi_c", "k3", "m-2", both, 1, 0, 600, "{}"), false) or discard;
     s.renew_interest(asked("oi_old", "k4", "m-1", "[\"flex\"]", 1, 0, 60, "{}"), false) or discard;
     let first = assignment(s);
 
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-1", claim_ids("oi_a", ""), true, "flex-1", "")),
+        outcome(s, decided("flex", 2, "m-1", past_ten(50), true, "flex-1", "")),
         "stale",
         label + ": a decision on a revision the placement is not at",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 1, "m-1", claim_ids("oi_old", "oi_b"), true, "flex-1", "")),
+        outcome(s, decided("flex", 1, "m-1", past_ten(-1), true, "flex-1", "")),
         "unclaimed",
-        label + ": for demand, a lapsed interest and another model's claim nothing",
+        label + ": for demand, a decision made before any interest was asked claims none",
     );
     std::test::assert(
         st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 1
@@ -4146,17 +4142,18 @@ fn schedules(s: st::Store, label: String) {
     );
 
     let applied = s.schedule_placement(
-        decided("flex", 1, "m-1", claim_ids("oi_a", "oi_b"), true, "flex-1", ""),
+        decided("flex", 1, "m-1", past_ten(50), true, "flex-1", ""),
     ) or st::Scheduled { };
     std::test::assert(
         applied.outcome == "applied" && applied.claimed == 1,
-        label + ": applied, claiming the interest in its model alone: " + applied.outcome,
+        label + ": applied, claiming the live interest asked by then in its model alone: "
+            + applied.outcome,
     );
     let now = past_ten(100);
     std::test::assert(
         !(s.interest("oi_a", now) or st::InterestRow { }).present
             && (s.interest("oi_b", now) or st::InterestRow { }).present,
-        label + ": the claimed interest deleted, another model's kept",
+        label + ": the claimed interest deleted, one asked since in another model kept",
     );
     let body = (s.placement("flex") or st::PlacementRow { }).body;
     std::test::assert(
@@ -4205,12 +4202,12 @@ fn schedules(s: st::Store, label: String) {
 
     // two placements answer one interest: the first claims it
     std::test::assert_eq_str(
-        outcome(s, decided("flex-b", 1, "m-2", claim_ids("oi_c", ""), true, "flex-b-2", "")),
+        outcome(s, decided("flex-b", 1, "m-2", past_ten(50), true, "flex-b-2", "")),
         "applied",
         label + ": flex-b claims the shared interest",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_c", ""), true, "flex-2", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-2", "flex-1")),
         "unclaimed",
         label + ": flex finds it claimed",
     );
@@ -4220,17 +4217,17 @@ fn schedules(s: st::Store, label: String) {
     // interest and the revision as they were
     s.renew_interest(asked("oi_d", "k5", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_d", ""), true, "flex-9", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-9", "flex-1")),
         "seat",
         label + ": a seat that is not there",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_d", ""), true, "flex-b-2", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-b-2", "flex-1")),
         "seat",
         label + ": another placement's seat",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_d", ""), true, "flex-1", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-1", "flex-1")),
         "seat",
         label + ": its seat for another model",
     );
@@ -4241,16 +4238,27 @@ fn schedules(s: st::Store, label: String) {
         label + ": nothing written",
     );
 
+    // a switch whose outgoing seat is another placement's now: left running
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-2", "flex-b-2")),
+        "applied",
+        label + ": flex switches to m-2",
+    );
+    std::test::assert(
+        !on_standby(s, "flex-2") && !on_standby(s, "flex-b-2"),
+        label + ": its seat out of standby, flex-b's seat of that id left running",
+    );
+
     // kept: no interest, its seat already out of standby, no new assignment
     let before = assignment(s);
     let kept = s.schedule_placement(
-        decided("flex", 2, "m-1", claim_ids("", ""), false, "flex-1", ""),
+        decided("flex", 3, "m-2", past_ten(-1), false, "flex-2", ""),
     ) or {
         st::Scheduled { }
     };
     std::test::assert(
         kept.outcome == "applied" && kept.claimed == 0 && !kept.turned && assignment(s) == before
-            && st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 3,
+            && st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 4,
         label + ": a keep answers nothing and raises the revision alone",
     );
     s.remove_placement(
@@ -4258,9 +4266,54 @@ fn schedules(s: st::Store, label: String) {
         ch("delete", "placements/flex-b"),
     ) or discard;
     std::test::assert_eq_str(
-        outcome(s, decided("flex-b", 2, "m-2", claim_ids("", ""), false, "", "")),
+        outcome(s, decided("flex-b", 2, "m-2", past_ten(-1), false, "", "")),
         "stale",
         label + ": a removed placement",
+    );
+
+    // demand one start answers, however much, is left to no other placement
+    s.insert_placement(
+        st::PlacementRow { id: "qa", model: "", body: placed_body("qa", 1, ""), created_at: at },
+        ch("create", "placements/qa"),
+    ) or discard;
+    s.insert_placement(
+        st::PlacementRow {
+            id: "qb",
+            model: "",
+            body: std::str::replace(placed_body("qb", 1, ""), "\"node-b\"", "\"node-c\""),
+            created_at: at,
+        },
+        ch("create", "placements/qb"),
+    ) or discard;
+    placed_seat(s, "qa", "qa-1", "m-1");
+    let mut i = 0;
+    while i < 1025 {
+        s.renew_interest(
+            asked(
+                "oi_q" + to_string(i),
+                "kq" + to_string(i),
+                "m-1",
+                "[\"qa\", \"qb\"]",
+                1,
+                0,
+                600,
+                "{}",
+            ),
+            false,
+        ) or discard;
+        i = i + 1;
+    }
+    let all = s.schedule_placement(decided("qa", 1, "m-1", past_ten(50), true, "qa-1", "")) or {
+        st::Scheduled { }
+    };
+    std::test::assert(
+        all.outcome == "applied" && all.claimed == 1025,
+        label + ": qa's start claims all 1025: " + to_string(all.claimed),
+    );
+    std::test::assert_eq_int(
+        (s.interests_for("qb", "m-1", now) or st::InterestRows { }).rows.count(),
+        0,
+        label + ": none left to start m-1 on qb",
     );
 }
 
@@ -4271,14 +4324,29 @@ fn scheduler_tokens(s: st::Store, label: String) {
         !(s.scheduler_token() or st::SchedulerTokenRow { present: true }).present,
         label + ": none issued yet",
     );
-    s.put_scheduler_token(
-        st::SchedulerTokenRow { digest: "d1", issued_at: t("2026-12-11T10:00:00Z") },
-        ch("create", "scheduler/token"),
-    ) or discard;
-    s.put_scheduler_token(
-        st::SchedulerTokenRow { digest: "d2", issued_at: t("2026-12-11T11:00:00Z") },
-        ch("rotate", "scheduler/token"),
-    ) or discard;
+    let d1 = st::SchedulerTokenRow { digest: "d1", issued_at: t("2026-12-11T10:00:00Z") };
+    let d2 = st::SchedulerTokenRow { digest: "d2", issued_at: t("2026-12-11T11:00:00Z") };
+    let d3 = st::SchedulerTokenRow { digest: "d3", issued_at: t("2026-12-11T12:00:00Z") };
+    std::test::assert(
+        !(s.replace_scheduler_token(d1, "d0", ch("create", "scheduler/token")) or true),
+        label + ": none kept: one that expects another refused",
+    );
+    std::test::assert(
+        s.replace_scheduler_token(d1, "", ch("create", "scheduler/token")) or false,
+        label + ": the first kept",
+    );
+    std::test::assert(
+        !(s.replace_scheduler_token(d2, "", ch("create", "scheduler/token")) or true),
+        label + ": a second first refused",
+    );
+    std::test::assert(
+        s.replace_scheduler_token(d2, "d1", ch("rotate", "scheduler/token")) or false,
+        label + ": rotated from the one in force",
+    );
+    std::test::assert(
+        !(s.replace_scheduler_token(d3, "d1", ch("rotate", "scheduler/token")) or true),
+        label + ": a rotation from one replaced meanwhile refused",
+    );
     let kept = s.scheduler_token() or st::SchedulerTokenRow { };
     std::test::assert(
         kept.present && kept.digest == "d2"

@@ -62,6 +62,11 @@ await setup('/admin/v1/models', { id: 'live-dynamic', recipe: 'live-placed' });
 await setup('/admin/v1/models', { id: 'live-dynamic-2', recipe: 'live-placed' });
 await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', nodes: ['laptop'], account: 'claude-work', runtime: 'llama-server-b12977-cuda' });
 await setup('/admin/v1/placements', { id: 'live-dynamic', kind: 'dynamic', models: [{ model: 'live-dynamic', runtime: 'llama-server-b12977-cuda' }, { model: 'live-dynamic-2', runtime: 'llama-server-b12977-cuda' }], nodes: ['laptop'], account: 'claude-work' });
+// and a second, which the scheduler's decision starts (a decision answers
+// all its model's interest there, so the first's is left to the caller
+// plane's interest calls)
+await setup('/admin/v1/models', { id: 'live-scheduled', recipe: 'live-placed' });
+await setup('/admin/v1/placements', { id: 'live-scheduled', kind: 'dynamic', models: [{ model: 'live-scheduled', runtime: 'llama-server-b12977-cuda' }], nodes: ['laptop'], account: 'claude-work' });
 // an arrangement kept (a PUT, so not `setup`'s POST), which the reads and the re-plan name
 {
   const r = await fetch(base + '/admin/v1/arrangements/live-sample', { method: 'PUT', body: JSON.stringify({ wants: { roles: [{ role: 'small' }] } }), headers: { 'content-type': 'application/json', ...operator } });
@@ -201,15 +206,15 @@ const queries = { summarizeUsage: '?group_by=project,account', getUsageTotals: '
     const v = j?.error?.voice ?? {};
     if (!String(v.interest).startsWith('oi_') || v.retry_after !== 900 || Number.isNaN(Date.parse(v.estimate))) fail(label, `voice ${JSON.stringify(v)}`);
   }
-  // another key's interest, which the scheduler's decision answers (the
-  // first key's is the one the caller plane's interest calls renew and
-  // withdraw): the dynamic placement starts the model, at the revision it
-  // was made at
+  // interest in the second placement's model, which the scheduler's
+  // decision answers: it starts the model, at the revision it was made at,
+  // answering what was asked by now
+  // (another key's, so the first key's interests stay the paging check's)
   const other = await setup('/admin/v1/projects/work/keys', { name: 'scheduled' });
-  const r = await fetch(base + '/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'live-dynamic', input: 'hi' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${other.secret}` } });
+  const r = await fetch(base + '/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'live-scheduled', input: 'hi' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${other.secret}` } });
   const asked = (await r.json())?.error?.voice?.interest;
   if (!String(asked).startsWith('oi_')) { console.log('FAIL setup the scheduled interest', r.status); process.exit(1); }
-  bodies.schedulePlacement = { model: 'live-dynamic', interests: [asked], revision: 1 };
+  bodies.schedulePlacement = { model: 'live-scheduled', revision: 1, asked_by: new Date(Date.now() + 1000).toISOString().replace(/\.\d{3}Z$/, 'Z') };
 }
 // the key's interests, a page of one at a time: a second interest (in the
 // placement's other model), then every page by its `next_cursor`, each
@@ -240,7 +245,7 @@ for (const [p, item] of Object.entries(spec.paths)) for (const [m, op] of Object
 for (const [p, m, op] of [...calls, ...last]) {
   const code = Object.keys(op.responses).find(c => c.startsWith('2'));
   // the schedule is the dynamic placement's
-  const url = base + p.replace(/\{(\w+)\}/g, (_, k) => (op.operationId === 'schedulePlacement' && k === 'placement') ? 'live-dynamic' : sample[k]) + (queries[op.operationId] ?? '');
+  const url = base + p.replace(/\{(\w+)\}/g, (_, k) => (op.operationId === 'schedulePlacement' && k === 'placement') ? 'live-scheduled' : sample[k]) + (queries[op.operationId] ?? '');
   const content = op.responses[code].content;
   // each plane's credential; an operation that takes none (the probes) is sent none
   const who = Array.isArray(op.security) && op.security.length === 0 ? {} : op.operationId === 'schedulePlacement' ? scheduler : p.startsWith('/node/') ? nodeAuth : p.startsWith('/admin/') ? operator : auth;
@@ -355,7 +360,7 @@ for (const [label, headers] of [['no token', {}], ['the scheduler token', schedu
 }
 // and the schedule takes the scheduler token alone, not the operator's
 {
-  const r = await fetch(base + '/admin/v1/placements/live-dynamic/schedule', { method: 'POST', body: JSON.stringify({ model: 'live-dynamic', interests: [], revision: 1 }), headers: { 'content-type': 'application/json', ...operator } }); n++;
+  const r = await fetch(base + '/admin/v1/placements/live-dynamic/schedule', { method: 'POST', body: JSON.stringify({ model: 'live-dynamic', revision: 1, asked_by: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }), headers: { 'content-type': 'application/json', ...operator } }); n++;
   if (r.status !== 403) fail('schedule with the operator token', `${r.status}`);
 }
 console.log(`${n} live calls, ${fails} failures`);

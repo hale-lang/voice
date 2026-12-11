@@ -2264,24 +2264,29 @@ Authentication: schedulerToken
 
 The scheduler's call (voice's brain), with the scheduler token,
 which no other operation takes; the operator token is refused here
-(`403`). The model is one of the placement's `models`; the
-interests are those the choice answers; the revision is the
-placement's the decision was made on.
+(`403`). The model is one of the placement's `models`; the revision
+is the placement's the decision was made on; `asked_by` is when the
+scheduler read what it decided from.
 
 In one transaction: the revision is compared (a placement changed
 since is `409`, and so is a decision retried after it applied); the
-interests still live that name this placement and the model are
-claimed and deleted; a start or a switch, made for demand, is `409`
-when it claims none (withdrawn, lapsed, or claimed by another
-placement meanwhile), nothing changed. Then the model's seat leaves
-standby and the one it replaces goes back to it, `active` says the
-model, since now and why, the revision is raised, each change is
-written under the principal `scheduler`, and the node is sent its
-new assignment; the changes go out on the admin event stream.
+model's seat must still be there, this placement's seat for the
+model (`409` otherwise); every interest still live in the model
+that names this placement and was first asked by `asked_by` is
+claimed and deleted, however many, so demand one start answers is
+left to no other placement; a start or a switch, made for demand,
+is `409` when it claims none (withdrawn, lapsed, or claimed by
+another placement meanwhile), nothing changed. Then the model's seat
+leaves standby and the one it replaces goes back to it while it is
+still this placement's seat for that model (one of that id made
+since for another is left as it is), `active` says the model, since
+now and why, the revision is raised, each change is written under
+the principal `scheduler`, and the node is sent its new assignment;
+the changes go out on the admin event stream.
 
 The model already active keeps the node for another tenure: it
-answers whatever asks for it, `interests` may be empty, and no seat
-is turned. The api does not judge the tenure: the scheduler never
+answers whatever asks for it, it may be asked for by none, and no
+seat is turned. The api does not judge the tenure: the scheduler never
 cuts one short.
 
 Parameters:
@@ -2299,8 +2304,8 @@ Schema: [ScheduleDecision](#schema-scheduledecision)
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `model` | string | yes | The model to run, one of the placement's `models`; the one active to keep it for another tenure. |  |
-| `interests` | array of string | yes | The ids of the live interests the choice answers (`OpenInterest.id`), each naming this placement and the model; claimed and deleted as it applies. May be empty only to keep the active model. | items ≤ 1024 |
 | `revision` | integer | yes | The placement's `revision` the decision was made on. | ≥ 1 |
+| `asked_by` | string (date-time) | yes | When the scheduler read what it decided from. The decision answers every live interest in the model that names the placement and was first asked by then, however many; one asked since is left for the next decision. |  |
 
 Responses:
 
@@ -5240,8 +5245,8 @@ Type: object
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `model` | string | yes | The model to run, one of the placement's `models`; the one active to keep it for another tenure. |  |
-| `interests` | array of string | yes | The ids of the live interests the choice answers (`OpenInterest.id`), each naming this placement and the model; claimed and deleted as it applies. May be empty only to keep the active model. | items ≤ 1024 |
 | `revision` | integer | yes | The placement's `revision` the decision was made on. | ≥ 1 |
+| `asked_by` | string (date-time) | yes | When the scheduler read what it decided from. The decision answers every live interest in the model that names the placement and was first asked by then, however many; one asked since is left for the next decision. |  |
 
 <a id="schema-schedulertoken"></a>
 

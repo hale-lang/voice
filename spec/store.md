@@ -474,17 +474,21 @@ the decision was made on, as above, which also holds the placement's row
 until the commit, so its decisions apply one at a time; then the model's
 seat, read and locked to the commit, which must still be there and still
 name the placement and the model in its config, else the write is rolled
-back; then the interests the decision names claimed by deleting those
-still live that name the placement and the model. A start or a switch, made for demand, is rolled
+back; then every interest still live in the model that names the
+placement and was first asked by the decision's `asked_by` (when its
+scheduler read what it decided from) claimed by deleting it, however
+many, so demand one start answers is left to no other placement. A start or a switch, made for demand, is rolled
 back when it deleted none: nothing is written, the revision and the tenure
 stand. Of two placements naming one interest, the second one's delete
 waits on the first's row lock and, once the first commits, finds the row
 gone. Then the model's seat leaves standby and the one it replaces goes
-back to it, each in the database's own JSON, so an operator's change to
+back to it, while it is still this placement's seat for the model it
+ran (a seat of that id made since for another is left as it is), each in
+the database's own JSON, so an operator's change to
 another member of the seat's config stands; the node's assignment is
 raised when a seat turned (Assignment, above); and the placement's change
 and each seat's are written with `principal` `scheduler`. A keep (the
-active model again) names any interests or none and turns no seat.
+active model again) may answer none and turns no seat.
 
 ```sql
 update placement set body = $body
@@ -494,11 +498,12 @@ select coalesce((config->>'standby')::boolean, false) from seat
  where node = $node and id = $seat
    and config->>'placement' = $id and config->>'model' = $model for update;  -- none: rolled back
 delete from interest
- where id in (select jsonb_array_elements_text($ids))
-   and lease_until > $now and model = $model
+ where first_at <= $asked_by and lease_until > $now and model = $model
    and placements @> jsonb_build_array($id);                        -- none, for demand: rolled back
 update seat set config = config - 'standby' where node = $node and id = $seat;  -- where on standby
-update seat set config = config || '{"standby": true}' where node = $node and id = $off;
+update seat set config = config || '{"standby": true}'
+ where node = $node and id = $off
+   and config->>'placement' = $id and config->>'model' = $off_model;
 update node set assignment_version = assignment_version + 1 where id = $node;
 insert into change (at, principal, action, target, before, after) values (..., 'scheduler', 'update', ...);
 ```
@@ -2086,7 +2091,11 @@ key are kept: the api answers the token once as it issues it (`POST
 /admin/v1/scheduler/token`, or `voice-api scheduler-token`, which writes it
 into the brain's vault), and issuing another replaces the row, so the one
 before admits nothing from then, on every api instance (each reads the
-digest as it checks a `vs-` bearer). Grafted, the habitat draws the token
+digest as it checks a `vs-` bearer). A replacement is written only while
+the digest it read is still the one kept (`replace_scheduler_token`:
+`update ... where digest = $held`, or an insert with none kept), so of
+two rotations at once one is refused, and a rotation put back where its
+token never reached the brain is put back only over its own. Grafted, the habitat draws the token
 and the row is never written.
 
 ```sql

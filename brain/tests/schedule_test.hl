@@ -52,11 +52,11 @@ fn decisions() {
     std::test::assert_eq_str(started.model, "medium", "the model most asked for");
     std::test::assert_eq_int(started.revision, 4, "on the revision it read");
     std::test::assert(brain::calls(started), "a call to make");
-    // the call, answering the interests read as it calls
-    started.interests = brain::answered_of("{\"id\": \"oi_1\"}\n{\"id\": \"oi_4\"}\n");
+    // the call, answering what was asked by when it read it, listing none
+    started.asked_by = now;
     std::test::assert_eq_str(
         brain::decision_json(started),
-        "{\"model\": \"medium\", \"interests\": [\"oi_1\", \"oi_4\"], \"revision\": 4}",
+        "{\"model\": \"medium\", \"revision\": 4, \"asked_by\": \"1970-01-12T13:46:40Z\"}",
         "the call's body",
     );
 
@@ -85,20 +85,15 @@ fn decisions() {
     std::test::assert_eq_str(kept.act, "keep", "no other model asked for more: kept");
     std::test::assert_eq_str(kept.model, "small", "small, for another tenure");
 
-    // only this placement's scores count (store `interest_scores`, by placement)
-    let mut all = st::InterestScores { };
-    all.rows.push(
-        st::InterestScore { placement: "other", model: "medium", interests: 3, score: 900 },
-    ) or discard;
-    all.rows.push(
-        st::InterestScore { placement: "flex", model: "small", interests: 1, score: 70 },
-    ) or discard;
-    let mine = brain::scores_for(all, "flex");
+    // a placement's own scores, as PLACEMENT_SCORES reads them
+    let mine = brain::scores_of("{\"model\": \"small\", \"interests\": 1, \"score\": 70}\n");
     std::test::assert(
-        mine.items.count() == 1 && (mine.items.at(0) or work::ModelScore { }).model == "small",
-        "flex's alone",
+        mine.items.count() == 1 && (mine.items.at(0) or work::ModelScore { }).score == 70,
+        "read",
     );
     std::test::assert_eq_str(brain::decide(ended, mine, now).act, "keep", "and kept on them");
+    std::test::assert(brain::holding(running, now), "a tenure running: nothing read for it");
+    std::test::assert(!brain::holding(ended, now) && !brain::holding(idle, now), "else, read");
 
     // the tenure over, medium active, small (listed first) asked for as much:
     // medium kept, no model asked for more
@@ -232,10 +227,12 @@ fn end_to_end() {
         shipped: api::shipped_recipes(fixtures("recipes/ok")),
     };
     let catalog = api::Catalog { store: store, recipes: recipes };
-    let runtimes = api::Runtimes {
-        store: store,
-        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
-    };
+    let shipped = api::shipped_runtimes(fixtures("runtimes/ok"));
+    std::test::assert(
+        len(shipped) > 0,
+        "the runtime fixtures are read (spec/validate/runtimes/ok, beside the brain's tests)",
+    );
+    let runtimes = api::Runtimes { store: store, shipped: shipped };
     let seats = api::Seats { store: store, link: e.link };
     let placements = api::Placements {
         store: store,
@@ -282,26 +279,26 @@ fn end_to_end() {
     let row = store.placement("flex") or st::PlacementRow { };
     let line = "{\"id\": \"flex\", \"body\": " + row.body + ", \"now\": "
         + to_string(std::time::unix(now)) + "}";
-    let scores = brain::scores_for(
-        store.interest_scores(now) or st::InterestScores { },
-        "flex",
-    );
+    let mut scores = work::ModelScores { };
+    let summed = store.interest_scores(now) or st::InterestScores { };
+    for r in summed.rows {
+        if r.placement == "flex" {
+            scores.items.push(
+                work::ModelScore { model: r.model, interests: r.interests, score: r.score },
+            ) or discard;
+        }
+    }
     let d = brain::decide(brain::dynamic_of(line), scores, std::time::unix(now));
     std::test::assert_eq_str(d.act, "start", "the brain starts it");
     std::test::assert_eq_str(d.model, "small", "small");
-    // the interests it answers, as INTERESTS_ANSWERED reads them
-    let answered = store.interests_for("flex", "small", now) or st::InterestRows { };
-    std::test::assert_eq_int(answered.rows.count(), 1, "answering the request's interest");
 
-    // called as the brain calls it: the body it sends, decoded as the row
-    let mut call = api::ScheduleDecision {
+    // called as the brain calls it, answering what was asked by now
+    let call = api::ScheduleDecision {
         placement: "flex",
         model: d.model,
         revision: d.revision,
+        asked_by: now,
     };
-    for r in answered.rows {
-        call.interests.push(r.id) or discard;
-    }
     let active = placements.schedule(call) or {
         std::test::assert(false, "scheduled: " + api::ctl_message(err));
         api::Placement { }

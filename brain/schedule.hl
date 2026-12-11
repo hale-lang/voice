@@ -6,7 +6,8 @@
 // Each tick it reads every dynamic placement (its models, its active model
 // since when, its tenure and its revision) and the live interest summed by
 // placement and model, every interest counted (store `DYNAMIC_PLACEMENTS`,
-// `INTEREST_SCORES`), and decides (`decide`), each placement at most one
+// and `PLACEMENT_SCORES` for a placement whose tenure is not running),
+// and decides (`decide`), each placement at most one
 // decision applied every `DECIDE_EVERY_S`:
 //
 // - with no model active, it starts the one most asked for (lib/work
@@ -20,9 +21,10 @@
 //   leaves it as it is (not stopped: nothing wants the memory).
 //
 // It acts by calling `POST /admin/v1/placements/{id}/schedule` with the
-// model, the interests the choice answers (those live that name the
-// placement and the model, read as it calls: `INTERESTS_ANSWERED`) and the
-// revision it decided on,
+// model, the revision it decided on, and when it read what it decided from
+// (`asked_by`, the store's clock): the api answers every interest in the
+// model naming the placement first asked by then, however many, so demand
+// one start answers never starts the model on a second placement,
 // through lib/scheduler_client, which presents the scheduler token from the
 // vault (lib/law: the brain's own code holds no secret). One call a tick at
 // most, bounded well inside the ten seconds Postgres waits on the brain's
@@ -52,13 +54,14 @@ type Dynamic {
 /// What the scheduler decides for one dynamic placement (`decide`): `act`
 /// is `start`, `switch` or `keep`, each a call to make, or `wait` (its
 /// tenure runs) or `leave` (nothing asked for it), neither of which calls;
-/// the model to run, the interests it answers (their ids), the revision it
-/// was decided on, and why, said in the brain's log.
+/// the model to run, the revision it was decided on, when what it was
+/// decided from was read (`asked_by`, Unix seconds), and why, said in the
+/// brain's log.
 type Decision {
     act: String = "";
     model: String = "";
-    interests: st::InterestIds = st::InterestIds { };
     revision: Int = 0;
+    asked_by: Int = 0;
     why: String = "";
 }
 
@@ -108,46 +111,40 @@ fn decide(p: Dynamic, scores: work::ModelScores, now: Int) -> Decision {
     };
 }
 
-/// Placement `placement`'s models' summed interest, of every live dynamic
-/// placement's (`INTEREST_SCORES`, store `interest_scores_of`).
-@bounded_by(all)
-fn scores_for(all: st::InterestScores, placement: String) -> work::ModelScores {
-    let mut out = work::ModelScores { };
-    for r in all.rows {
-        if r.placement == placement {
-            out.items.push(
-                work::ModelScore { model: r.model, interests: r.interests, score: r.score },
-            ) or discard;
-        }
-    }
-    return out;
-}
-
-/// The `INTERESTS_ANSWERED` rows (`csv`, one a line), their ids.
+/// A placement's `PLACEMENT_SCORES` rows (`csv`, one a line): its models'
+/// summed interest, as the choice weighs it.
 @bounded_by(csv)
-fn answered_of(csv: String) -> st::InterestIds {
-    let mut out = st::InterestIds { };
+fn scores_of(csv: String) -> work::ModelScores {
+    let mut out = work::ModelScores { };
     let v = std::str::bytes_view(csv);
     let mut start = 0;
     while start < v.n {
         let nl = st::line_end(v, start);
         let line = std::str::trim(std::str::slice(v, start, nl));
         start = nl + 1;
-        if len(line) > 0 { out.items.push(std::json::find_string_field(line, "id")) or discard; }
+        if len(line) == 0 { continue; }
+        out.items.push(
+            work::ModelScore {
+                model: std::json::find_string_field(line, "model"),
+                interests: std::json::find_int_field(line, "interests"),
+                score: std::json::find_int_field(line, "score"),
+            },
+        ) or discard;
     }
     return out;
 }
 
+/// True when placement `p`'s tenure runs at `now`: nothing is decided for
+/// it, and its interest is not read.
+fn holding(p: Dynamic, now: Int) -> Bool {
+    return len(p.active) > 0 && now < p.since + p.tenure;
+}
+
 /// The body of the call decision `d` makes (`ScheduleDecision`).
-@bounded_by(d)
 fn decision_json(d: Decision) -> String {
-    let ids = st::JsonList { };
-    for id in d.interests.items {
-        ids.add(st::jq(id));
-    }
-    return "{\"model\": " + st::jq(d.model) + ", \"interests\": [" + ids.text()
-        + "], \"revision\": "
-        + to_string(d.revision) + "}";
+    return "{\"model\": " + st::jq(d.model) + ", \"revision\": " + to_string(d.revision)
+        + ", \"asked_by\": " + st::jq(std::time::iso8601(std::time::time_from_unix(d.asked_by)))
+        + "}";
 }
 
 /// A `DYNAMIC_PLACEMENTS` row as the scheduler reads it.

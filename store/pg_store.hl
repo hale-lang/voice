@@ -760,12 +760,8 @@ locus PgStore {
             self.rollback();
             return Scheduled { outcome: "seat" };
         }
-        let ids = JsonList { };
-        for id in w.interests.items {
-            ids.add(jq(id));
-        }
         let c = db::Args { };
-        c.add("[" + ids.text() + "]");
+        c.add(std::time::iso8601(w.asked_by));
         c.add(std::time::iso8601(w.now));
         c.add(w.model);
         c.add(w.placement.id);
@@ -779,7 +775,7 @@ locus PgStore {
         } else {
             false
         };
-        let turned_off = self.turn(w.node, w.off, true, w.off_change) or raise;
+        let turned_off = self.turn_off(w) or raise;
         if turned_on || turned_off { self.bump(w.node) or raise; }
         self.commit_with(w.change) or raise;
         return Scheduled {
@@ -787,6 +783,26 @@ locus PgStore {
             claimed: claimed,
             turned: turned_on || turned_off,
         };
+    }
+
+    /// Inside the open transaction: the seat of the model a decision
+    /// replaces (`w.off`) back on standby, its change recorded, only while
+    /// it is still this placement's seat for that model (`w.off_model`): a
+    /// seat of that id made since for another is left as it is.
+    fn turn_off(w: ScheduleWrite) -> Bool fallible(StoreError) {
+        if len(w.off) == 0 { return false; }
+        let a = db::Args { };
+        a.add(w.node);
+        a.add(w.off);
+        a.add(w.placement.id);
+        a.add(w.off_model);
+        let n = self.step(
+            "UPDATE seat SET config = config || '{\"standby\": true}'::jsonb WHERE node = $1 AND id = $2 AND config->>'placement' = $3 AND config->>'model' = $4",
+            a,
+        ) or raise;
+        if n == 0 { return false; }
+        self.record(w.off_change) or raise;
+        return true;
     }
 
     /// Inside the open transaction: seat `id` on `node` set on standby or
@@ -1690,25 +1706,46 @@ locus PgStore {
         };
     }
 
-    fn put_scheduler_token(row: SchedulerTokenRow, change: ChangeRow) fallible(StoreError) {
+    fn replace_scheduler_token(
+        row: SchedulerTokenRow,
+        held: String,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        self.put_scheduler_token_locked(row, change) or {
+        let done = self.replace_scheduler_token_locked(row, held, change) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
+        return done;
     }
 
-    fn put_scheduler_token_locked(row: SchedulerTokenRow, change: ChangeRow) fallible(StoreError) {
+    /// None kept: inserted only while none is (the row's one key); one
+    /// kept: updated only while its digest is `held`.
+    fn replace_scheduler_token_locked(
+        row: SchedulerTokenRow,
+        held: String,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError) {
         self.begin() or raise;
         let a = db::Args { };
         a.add(row.digest);
         a.add(std::time::iso8601(row.issued_at));
-        self.step(
-            "INSERT INTO scheduler_token (digest, issued_at) VALUES ($1, $2::timestamptz) ON CONFLICT (id) DO UPDATE SET digest = excluded.digest, issued_at = excluded.issued_at",
+        if len(held) > 0 { a.add(held); }
+        let n = self.step(
+            if len(held) == 0 {
+                "INSERT INTO scheduler_token (digest, issued_at) VALUES ($1, $2::timestamptz) ON CONFLICT (id) DO NOTHING"
+            } else {
+                "UPDATE scheduler_token SET digest = $1, issued_at = $2::timestamptz WHERE digest = $3"
+            },
             a,
         ) or raise;
+        if n == 0 {
+            self.rollback();
+            return false;
+        }
         self.commit_with(change) or raise;
+        return true;
     }
 
     fn habitat_grant() -> String fallible(StoreError) {
@@ -3949,11 +3986,11 @@ const RENEW_INTEREST: String = "WITH w AS (INSERT INTO interest AS i (id, model,
 /// `sweep_interests`, and the brain's sweep each minute (brain/main.hl).
 const SWEEP_INTERESTS: String = "WITH gone AS (DELETE FROM interest WHERE lease_until <= $1::timestamptz RETURNING 1) SELECT row_to_json(t) FROM (SELECT count(*) AS n FROM gone) t";
 
-/// The interests named in `$1` (a JSON list of ids) still live at `$2`
-/// that name model `$3` and dynamic placement `$4`, deleted: a scheduler's
-/// decision's claim (`Store.schedule_placement`); the rows affected are
-/// how many it claimed.
-const CLAIM_INTERESTS: String = "DELETE FROM interest WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)) AND lease_until > $2::timestamptz AND model = $3 AND placements @> jsonb_build_array($4::text)";
+/// The interests a scheduler's decision answers, deleted: every one live at
+/// `$2` in model `$3` naming dynamic placement `$4`, first asked by `$1`
+/// (when the scheduler read what it decided from), however many
+/// (`Store.schedule_placement`); the rows affected are how many it claimed.
+const CLAIM_INTERESTS: String = "DELETE FROM interest WHERE first_at <= $1::timestamptz AND lease_until > $2::timestamptz AND model = $3 AND placements @> jsonb_build_array($4::text)";
 
 /// Inside a schedule's transaction: seat `$2` on node `$1`, locked to the
 /// commit, when it is placement `$3`'s seat for model `$4`, and whether it
@@ -3972,10 +4009,10 @@ const DYNAMIC_PLACEMENTS: String = "SELECT row_to_json(t) FROM (SELECT p.id, p.b
 /// (`Store.interest_scores`, and the brain's scheduler's choice).
 const INTEREST_SCORES: String = "SELECT row_to_json(t) FROM (SELECT p.id AS placement, i.model, count(*) AS interests, sum(i.weight::bigint * (60 + greatest(0, $1::bigint - extract(epoch FROM i.first_at)::bigint)))::bigint AS score FROM interest i CROSS JOIN LATERAL jsonb_array_elements_text(i.placements) AS p(id) JOIN placement pl ON pl.id = p.id AND pl.removed_at IS NULL WHERE i.lease_until > $2::timestamptz GROUP BY p.id, i.model ORDER BY p.id, i.model) t";
 
-/// The ids of the interests live now that name dynamic placement `$1` in
-/// model `$2`, first asked first, as many as a decision names
-/// (`InterestIds`): what the scheduler's choice answers (brain/schedule.hl).
-const INTERESTS_ANSWERED: String = "SELECT row_to_json(t) FROM (SELECT id FROM interest WHERE lease_until > now() AND model = $2 AND placements @> jsonb_build_array($1::text) ORDER BY first_at, id LIMIT 1024) t";
+/// The same sum for dynamic placement `$3` alone: its models' summed live
+/// interest (at most 8 rows), every interest counted, what the brain's
+/// scheduler chooses from (brain/schedule.hl).
+const PLACEMENT_SCORES: String = "SELECT row_to_json(t) FROM (SELECT i.model, count(*) AS interests, sum(i.weight::bigint * (60 + greatest(0, $1::bigint - extract(epoch FROM i.first_at)::bigint)))::bigint AS score FROM interest i WHERE i.lease_until > $2::timestamptz AND i.placements @> jsonb_build_array($3::text) GROUP BY i.model ORDER BY i.model) t";
 
 /// An `interest` row as Postgres answers it (`row_to_json`).
 fn interest_row(j: String) -> InterestRow {

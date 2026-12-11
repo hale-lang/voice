@@ -34,7 +34,7 @@ type Go { address: String; }
 
 /// A decision for a placement there is none of: the row's own answer (404)
 /// once the credential is taken.
-const DECISION: String = "{\"model\": \"small\", \"interests\": [], \"revision\": 1}";
+const DECISION: String = "{\"model\": \"small\", \"revision\": 1, \"asked_by\": \"2026-12-11T10:00:00Z\"}";
 
 locus Driver {
     bus {
@@ -266,8 +266,76 @@ fn rotated_once_the_brain_has_it() {
     std::io::fs::unlink(file) or discard;
 }
 
+/// Rotations at once: one into a vault another holds the lock of is
+/// refused, nothing changed; a rotation whose token in force was replaced
+/// meanwhile is not kept; and a rotation put back only while its own token
+/// is in force, never over one made since.
+fn rotations_at_once() {
+    let store = st::MemoryStore { };
+    let tokens = api::SchedulerTokens { store: store };
+    tokens.issue() or {
+        std::test::assert(false, "a first token");
+        api::SchedulerToken { }
+    };
+    let first = (store.scheduler_token() or st::SchedulerTokenRow { }).digest;
+    let file = std::io::fs::mktemp("/tmp/voice-rotations-", "") or "";
+    let vault = file + ".vault";
+    std::io::fs::mkdir(vault) or discard;
+
+    // the lock held by another rotation
+    std::io::fs::write_file(vault + "/.scheduler-token.lock", "") or discard;
+    let held = api::rotate_into_vault(tokens, vault, "scheduler-token");
+    std::test::assert(std::str::contains(held, "under way"), "refused while another runs: " + held);
+    std::test::assert_eq_str(
+        (store.scheduler_token() or st::SchedulerTokenRow { }).digest,
+        first,
+        "the token in force untouched",
+    );
+    std::test::assert(!std::io::fs::file_exists(vault + "/scheduler-token"), "nothing published");
+    std::io::fs::unlink(vault + "/.scheduler-token.lock") or discard;
+    std::test::assert_eq_str(
+        api::rotate_into_vault(tokens, vault, "scheduler-token"),
+        "",
+        "then rotated",
+    );
+    std::test::assert(
+        !std::io::fs::file_exists(vault + "/.scheduler-token.lock"),
+        "the lock given back",
+    );
+
+    // replaced meanwhile: not kept
+    let before = store.scheduler_token() or st::SchedulerTokenRow { };
+    let other = tokens.issue() or api::SchedulerToken { };
+    let late = tokens.mint() or "";
+    let refused = tokens.keep(late, before) or { api::SchedulerToken { } };
+    std::test::assert_eq_str(refused.token, "", "a rotation from a token replaced meanwhile");
+    std::test::assert_eq_str(
+        (store.scheduler_token() or st::SchedulerTokenRow { }).digest,
+        api::secret_digest(other.token),
+        "the other rotation's token stands",
+    );
+
+    // put back only over its own
+    let mine_before = store.scheduler_token() or st::SchedulerTokenRow { };
+    let mine = tokens.keep(tokens.mint() or "", mine_before) or api::SchedulerToken { };
+    let since = tokens.issue() or api::SchedulerToken { };
+    std::test::assert(
+        !(tokens.restore(mine_before, mine) or true),
+        "not put back over a token rotated since",
+    );
+    std::test::assert_eq_str(
+        (store.scheduler_token() or st::SchedulerTokenRow { }).digest,
+        api::secret_digest(since.token),
+        "the one rotated since stands",
+    );
+    std::io::fs::unlink(vault + "/scheduler-token") or discard;
+    std::process::run("rmdir\n" + vault) or discard;
+    std::io::fs::unlink(file) or discard;
+}
+
 fn main() {
     written_into_the_vault();
+    rotations_at_once();
     rotated_once_the_brain_has_it();
     App { };
 }

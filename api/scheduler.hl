@@ -97,11 +97,13 @@ locus SchedulerTokens {
 
     /// `token` kept as the scheduler token, its digest in place of `before`
     /// (the one in force), the change written.
+    /// Refused when another rotation replaced `before` meanwhile.
     @unbounded
     fn keep(token: String, before: st::SchedulerTokenRow) -> SchedulerToken fallible(CtlError) {
         let at = now_seconds();
-        self.store.put_scheduler_token(
+        let kept = self.store.replace_scheduler_token(
             st::SchedulerTokenRow { digest: secret_digest(token), issued_at: at },
+            if before.present { before.digest } else { "" },
             change(
                 if before.present { "rotate" } else { "create" },
                 "scheduler/token",
@@ -109,16 +111,24 @@ locus SchedulerTokens {
                 scheduler_token_json(at),
             ),
         ) or fail store_down(err);
+        if !kept {
+            fail clash(
+                "another rotation replaced the scheduler token meanwhile: this one is not kept"
+            );
+        }
         return SchedulerToken { token: token, issued_at: at };
     }
 
     /// The token `before` in force again, in place of `issued`, which never
-    /// reached the brain: the change written. None before: `issued` stays,
-    /// which no scheduler was holding a token in place of.
-    fn restore(before: st::SchedulerTokenRow, issued: SchedulerToken) fallible(CtlError) {
-        if !before.present { return; }
-        self.store.put_scheduler_token(
+    /// reached the brain, while `issued` is still the one in force (one
+    /// rotated since is left as it is): the change written; true when it
+    /// was put back. None before: `issued` stays, which no scheduler was
+    /// holding a token in place of.
+    fn restore(before: st::SchedulerTokenRow, issued: SchedulerToken) -> Bool fallible(CtlError) {
+        if !before.present { return false; }
+        return self.store.replace_scheduler_token(
             before,
+            secret_digest(issued.token),
             change(
                 "rotate",
                 "scheduler/token",
@@ -186,6 +196,16 @@ fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
 /// then put in the entry's place; if that fails, the token before is put
 /// back in force. Why it was not rotated, "" when it was.
 fn rotate_into_vault(tokens: SchedulerTokens, vault: String, entry: String) -> String {
+    let lock = vault_lock(vault, entry);
+    if len(lock.failure) > 0 { return lock.failure + "; the token before is still in force"; }
+    let failed = rotate_locked(tokens, vault, entry);
+    std::io::fs::unlink(lock.path) or discard;
+    return failed;
+}
+
+/// `rotate_into_vault`, holding the vault entry's lock: one rotation at a
+/// time from reading the token in force to publishing the new one.
+fn rotate_locked(tokens: SchedulerTokens, vault: String, entry: String) -> String {
     let token = tokens.mint() or { return ctl_message(err); };
     let draft = draft_vault_entry(vault, entry, token);
     if len(draft.failure) > 0 { return draft.failure + "; the token before is still in force"; }
@@ -199,13 +219,44 @@ fn rotate_into_vault(tokens: SchedulerTokens, vault: String, entry: String) -> S
     };
     let placed = place_vault_entry(draft.path, vault, entry);
     if len(placed) > 0 {
-        tokens.restore(before, issued) or {
+        let back = tokens.restore(before, issued) or {
             return placed + ", and the token before could not be put back in force ("
                 + ctl_message(err) + "): issue another once the vault is writable";
         };
-        return placed + "; the token before is in force again";
+        return placed + (
+            if back {
+                "; the token before is in force again"
+            } else {
+                "; another rotation has replaced the token since, and is left in force"
+            }
+        );
     }
     return "";
+}
+
+/// The lock that serializes rotations into vault entry `entry` of `dir`
+/// across processes: `.<entry>.lock` beside it, made only when no other
+/// is there (a hard link, which fails when the name is taken); its path,
+/// which the holder removes, or why there is none.
+fn vault_lock(dir: String, entry: String) -> VaultDraft {
+    let path = dir + "/." + entry + ".lock";
+    let mark = std::io::fs::mktemp(dir + "/." + entry + "-lock-", "") or {
+        return VaultDraft { failure: "no file could be made in " + dir };
+    };
+    let ln = std::process::run("ln\n" + mark + "\n" + path) or std::process::ProcessOutput {
+        code: 1,
+        signal: 0,
+        stdout: "",
+        stderr: "",
+    };
+    std::io::fs::unlink(mark) or discard;
+    if ln.code != 0 {
+        return VaultDraft {
+            failure: "another rotation into " + dir + " is under way (or one stopped and left "
+                + path + ": remove it if none runs)",
+        };
+    }
+    return VaultDraft { path: path };
 }
 
 /// True when `name` may name a vault entry: a file's name in the vault

@@ -174,12 +174,14 @@ It reads what it decides from as it reads the fleet today, from Postgres
 (the live interests, the seats and their states, the load times, and the
 placement with its **revision**, a number every change to the placement
 raises). It acts by calling `POST /admin/v1/placements/{id}/schedule`
-with the model to run, the interests that choice answers, and the
-revision it decided on. The api takes it as any placement change: it
+with the model to run, the revision it decided on, and when it read
+what it decided from. The api takes it as any placement change: it
 checks the placement is dynamic and the model one of its own, and then,
 in one Postgres transaction, compares the revision (a stale one is
-refused `409`), claims the submitted interests that are still live and
-name this placement and model, and, for a start or switch made for
+refused `409`), claims every interest still live that names this
+placement and model and was first asked by when the scheduler read it
+(however many: demand one start answers is left to no other placement),
+and, for a start or switch made for
 demand, commits only if it claimed at least one (none left, withdrawn or
 consumed by another placement meanwhile: refused `409`, the revision and
 the tenure untouched, and the brain chooses again); then it sets the new

@@ -124,6 +124,19 @@ code conforms to them.
   declared their hardware. It keeps why for every variant; a variant or
   runtime the operator names is taken only if it fits. One node today, but nothing assumes it: a model split across nodes
   changes the judging, not the shape.
+- `axiom` **The operator may hand a node to the scheduler.** A dynamic
+  placement ([`dynamic-placement.md`](./docs/design/dynamic-placement.md))
+  names a node and the catalog models voice may run there; its weights
+  are fetched as any placement's, and voice decides which of the models
+  runs, one at a time, from the interest callers leave. That is the one
+  place voice starts and stops a model on its own; every other placement
+  is the operator's alone.
+- `derived` **A request for a model the scheduler may start is a wait, not
+  a refusal.** It records the caller's interest and answers `503` with
+  `Retry-After` (a quarter of the placement's tenure, at least 5 minutes);
+  the caller asks again. Interest and the scheduler's decisions live in
+  Postgres, never in git, and each decision is told on the admin event
+  stream as a placement change.
 - `derived` **Projects and keys** name the accounts they may spend. A request may name
   one account; it is then served on that account or refused, never moved to
   another. A key for client work names the work account, so everything it

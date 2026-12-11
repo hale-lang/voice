@@ -918,6 +918,11 @@ how a request is served before (d):
 
 ## Phase 2: loading and unloading by demand
 
+Superseded by [dynamic-placement.md](./dynamic-placement.md): the
+operator hands a node to the scheduler with a dynamic placement, and
+demand is the interest callers leave. The sketch below is kept for its
+reasoning.
+
 Not built first; a sketch, to show phase 1 leaves room for it.
 
 **The loop.** Every 30 s the working brain reads each catalog model's

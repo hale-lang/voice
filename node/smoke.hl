@@ -488,9 +488,10 @@ const PNG_CHUNKS_MAX: Int = 4096;
 /// Why `b`, a PNG whose header says the size asked for, is not one whole
 /// (its structure, as a decoder would read it), "" when it is: after its
 /// signature, chunks each of a length, a type, its data and a CRC-32 over
-/// the type and the data that holds; IHDR first; at least one IDAT with
-/// data, the first opening a zlib stream (RFC 1950: deflate, its header's
-/// check holding); IEND last, empty, and nothing after it. A header alone,
+/// the type and the data that holds; IHDR first; IDAT data whose bytes,
+/// taken together across its chunks, open a zlib stream (RFC 1950:
+/// deflate, its header's check holding); IEND last, empty, and nothing
+/// after it. A header alone,
 /// an image cut short, or one whose bytes were changed in flight fails.
 /// It does not inflate the pixels (hale has no inflater), so a PNG whole in
 /// its structure with the wrong pixels passes; its size and its being whole
@@ -501,6 +502,11 @@ fn png_problem(b: Bytes) -> String {
     let mut at = 8;
     let mut chunks = 0;
     let mut idat = false;
+    // the zlib header's two bytes, the first of the IDAT chunks' data taken
+    // together: a writer may split the stream anywhere, its header too
+    let mut head = 0;
+    let mut cmf = 0;
+    let mut flg = 0;
     while chunks < PNG_CHUNKS_MAX {
         if at == n {
             return if idat { "it ends without its IEND chunk" } else { "it holds no image data" };
@@ -513,16 +519,21 @@ fn png_problem(b: Bytes) -> String {
             return "its " + kind + " chunk's CRC does not hold";
         }
         if chunks == 0 && kind != "IHDR" { return "its first chunk is not IHDR"; }
-        if kind == "IDAT" && size > 0 && !idat {
-            let cmf = std::bytes::at(b, at + 8) or 0;
-            let flg = if size > 1 { std::bytes::at(b, at + 9) or 0 } else { 0 };
-            if size < 2 || (cmf & 15) != 8 || (cmf * 256 + flg) % 31 != 0 {
-                return "its image data is no zlib stream";
+        if kind == "IDAT" && size > 0 {
+            let mut k = 0;
+            while head < 2 && k < size {
+                let byte = std::bytes::at(b, at + 8 + k) or 0;
+                if head == 0 { cmf = byte; } else { flg = byte; }
+                head = head + 1;
+                k = k + 1;
             }
             idat = true;
         }
         if kind == "IEND" {
             if !idat { return "it holds no image data"; }
+            if head < 2 || (cmf & 15) != 8 || (cmf * 256 + flg) % 31 != 0 {
+                return "its image data is no zlib stream";
+            }
             if size != 0 { return "its IEND chunk is not empty"; }
             if at + 12 != n { return "it goes on past its IEND chunk"; }
             return "";

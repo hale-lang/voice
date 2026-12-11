@@ -2290,6 +2290,54 @@ fn main() {
     revisions(pg, "postgres");
     pg.conn.exec("TRUNCATE placement_claim, placement");
     claims(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
+    shared_before(pg);
+}
+
+/// Migration 56 over placements two api instances placed at once before
+/// it, one model on one node: it fails, naming them, and changes nothing;
+/// with one of them removed, it claims what the other places.
+fn shared_before(pg: st::PgStore) {
+    let file = "store/migrations/0056_placement_claim.sql";
+    let at = if std::io::fs::file_exists(file) { file } else { "../" + file };
+    let sql = std::io::fs::read_file(at) or "";
+    std::test::assert(len(sql) > 0, "postgres: migration 56 is read from " + at);
+    pg.conn.exec("TRUNCATE placement_claim, placement");
+    pg.conn.exec("DROP TABLE placement_claim");
+    pg.conn.exec(
+        "INSERT INTO placement (id, model, body) VALUES ('one', 'big', '{\"nodes\": [\"node-a\"]}'), ('two', 'big', '{\"kind\": \"pinned\", \"nodes\": [\"node-a\", \"node-b\"]}'), ('flex', '', '{\"kind\": \"dynamic\", \"nodes\": [\"node-b\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"big\"}]}'), ('gone', 'big', '{\"nodes\": [\"node-a\"]}')",
+    );
+    pg.conn.exec("UPDATE placement SET removed_at = now() WHERE id = 'gone'");
+    let refused = pg.conn.exec(sql);
+    std::test::assert(
+        !refused.ok,
+        "postgres: two live placements of one model on one node fail it",
+    );
+    std::test::assert(
+        std::str::contains(refused.err.detail, "big on node node-a: one and two")
+            && std::str::contains(refused.err.detail, "big on node node-b: flex and two")
+            && std::str::contains(refused.err.detail, "Remove all but one of each"),
+        "postgres: naming each model, node and the placements that share it: "
+            + refused.err.detail,
+    );
+    std::test::assert(
+        !pg.conn.exec("SELECT 1 FROM placement_claim").ok,
+        "postgres: and changes nothing",
+    );
+    pg.conn.exec("UPDATE placement SET removed_at = now() WHERE id = 'two'");
+    std::test::assert(pg.conn.exec(sql).ok, "postgres: one of them removed, it migrates");
+    std::test::assert_eq_str(
+        claims_said(pg),
+        "node-a big one,node-b big flex,node-b small flex",
+        "postgres: claiming what the live placements place",
+    );
+}
+
+/// The claims Postgres holds, `<node> <model> <placement>`, a comma between.
+fn claims_said(pg: st::PgStore) -> String {
+    let r = pg.conn.query_one(
+        "SELECT string_agg(node || ' ' || model || ' ' || placement, ',' ORDER BY node, model) FROM placement_claim",
+    );
+    return if r.ok { r.data } else { "refused: " + r.err.detail };
 }
 
 // ---- two reports of one node at once, on two connections ------------------

@@ -999,7 +999,7 @@ locus Placements {
         out.has_reserved_bytes = true;
         out.has_held_bytes = true;
         out.held_bytes = footprint(out.reserved_bytes);
-        let full = self.disk_together(node, hw, out, made, existing, stored, readied) or raise;
+        let full = self.disk_together(node, hw, out, made, existing, stored, readied, all) or raise;
         if len(full) > 0 { fail bad(full, "models"); }
 
         // the seats, each on standby, in the order of its models; those
@@ -1078,16 +1078,17 @@ locus Placements {
     }
 
     /// Why the models of dynamic placement `p` (their recipes in `made`, in
-    /// order) do not fit node `node`'s disk together, "" when they do.
-    /// Every model is fetched: what none of them the node holds
-    /// (`unheld_bytes`, against its store's files `stored` and the file sets
-    /// a seat there fetched whole, `readied`), each file counted once however
-    /// many variants list it, and what readying a variant it does not hold
-    /// whole makes (`disk_need` past its files), must fit the disk it
-    /// declared free (`hw`'s `disk_free_bytes`) less what the downloads under
-    /// way on it will take: what its other placements (`rows`) fetch that it
-    /// does not hold yet. Two uncached 60 GB models on a node with 100 GB
-    /// free are refused, though each would fit alone.
+    /// order, served by runtimes of `all`) do not fit node `node`'s disk
+    /// together, "" when they do. Every model is fetched and readied, so
+    /// what the node does not hold yet of any of them, each counted once by
+    /// its sha256 (or its key) however many need it, must fit the disk it
+    /// declared free (`hw`'s `disk_free_bytes`) less what its other
+    /// placements (`rows`) will still take there, the downloads under way:
+    /// their files and runtime archives (`unheld_bytes`, `unheld_runtime`,
+    /// against its store's files `stored` and what it is known to hold,
+    /// `readied`) and what readying their inputs makes (`readying_bytes`).
+    /// Two uncached 60 GB models on a node with 100 GB free are refused,
+    /// though each would fit alone.
     @unbounded
     fn disk_together(
         node: String,
@@ -1096,7 +1097,8 @@ locus Placements {
         made: ModelsMade,
         rows: st::PlacementRows,
         stored: String,
-        readied: String
+        readied: String,
+        all: RuntimeList
     ) -> String fallible(CtlError) {
         let held = HeldBlobs { };
         hold_blobs(held, stored);
@@ -1104,13 +1106,16 @@ locus Placements {
         let mut under_way = 0;
         for r in rows.rows {
             if r.removed || !places_on(r.body, node) { continue; }
+            let rank = rank_on(r.body, node);
             let theirs = placed_models(r);
             for t in theirs.items {
                 let recipe = self.recipes.get_in_gate(t.recipe) or Recipe { };
                 if len(recipe.id) == 0 { continue; }
                 under_way = under_way
-                    + unheld_bytes(
+                    + disk_once(
                         variant_body_of(recipe.variants.text, t.variant),
+                        runtime_body_of(all, t.runtime),
+                        rank,
                         held,
                         counted,
                         readied,
@@ -1122,11 +1127,15 @@ locus Placements {
         for pm in p.models {
             let recipe = made.recipes.at(i) or Recipe { };
             i = i + 1;
-            let v = variant_body_of(recipe.variants.text, pm.variant);
-            need = need + unheld_bytes(v, held, counted, readied);
-            if unheld_bytes(v, held, HeldBlobs { }, readied) > 0 {
-                need = need + disk_need(v, 0) - fetched_bytes(v);
-            }
+            need = need
+                + disk_once(
+                    variant_body_of(recipe.variants.text, pm.variant),
+                    runtime_body_of(all, pm.runtime),
+                    0,
+                    held,
+                    counted,
+                    readied,
+                );
         }
         let free = std::json::find_int_field(hw, "disk_free_bytes");
         if need <= free - under_way { return ""; }
@@ -1143,13 +1152,23 @@ locus Placements {
             );
     }
 
-    /// The manifests whose file sets a seat on node `node` has fetched
-    /// whole, a sha256 a line between newlines: each set a seat its node
-    /// reports `up` or `standby` names in its config's variant (a managed
-    /// seat is either only once its node fetched and verified every file it
-    /// names, the files its manifests list among them).
+    /// What node `node` is known to hold whole beyond its store's report, a
+    /// line each between newlines: the sha256 of each manifest whose file
+    /// set a seat there fetched whole, and `prepared <key>` for the inputs
+    /// a seat there readied (`prepared_key`). Known from a seat its node
+    /// reports `up` or `standby` (a managed seat is either only once its
+    /// node fetched and verified every file it names, its manifests' among
+    /// them, and readied what its variant's prepare step makes), and only
+    /// while that report answers the node's assignment now (its
+    /// `applied_version` at the node's `assignment_version`): a seat's config
+    /// changed since names files its node has not said it holds, so nothing
+    /// is known of it until the node answers the assignment that carries
+    /// it, as a seat's view reads its state (nodes.hl `seat_view`).
     @unbounded
     fn readied_on(node: String) -> String fallible(CtlError) {
+        let n = self.store.node(node) or fail store_down(err);
+        let f = self.store.fleet(node) or fail store_down(err);
+        if !n.present || !f.present || f.applied_version < n.assignment_version { return "\n"; }
         let states = self.store.seat_states(node) or fail store_down(err);
         let mut out = "\n";
         for s in states.rows {
@@ -1162,6 +1181,17 @@ locus Placements {
                 let m = std::json::find_field_raw(it.element, "manifest");
                 if len(m) > 0 { out = out + std::json::find_string_field(m, "sha256") + "\n"; }
                 it = std::json::array_next(it);
+            }
+            if len(std::json::find_field_raw(v, "prepared")) > 0 {
+                let cluster = std::str::trim(std::json::find_field_raw(seat.config, "cluster"));
+                let rank = if len(cluster) > 0 {
+                    std::json::find_int_field(cluster, "rank")
+                } else {
+                    0
+                };
+                out = out + "prepared "
+                    + prepared_key(v, std::json::find_field_raw(seat.config, "runtime"), rank)
+                    + "\n";
             }
         }
         return out;
@@ -2292,17 +2322,144 @@ fn not_held(sha: String, bytes: Int, held: HeldBlobs, counted: HeldBlobs) -> Int
     return bytes;
 }
 
-/// What variant `v` adds to the disk of a node whose store holds what it
-/// last reported (`stored`, `InventoryText.blobs`) and the file sets of
-/// `readied`, as its rank `rank`: what it fetches that is not held there
-/// (`unheld_bytes`) and, unless it holds the variant whole already, what
-/// its prepare step makes there (`disk_need` past its files).
+/// What variant `v`, served by runtime `runtime` (its `RuntimeCreate`
+/// JSON) as rank `rank`, adds to the disk of a node whose store holds what
+/// it last reported (`stored`, `InventoryText.blobs`) and that is known to
+/// hold `readied` (`readied_on`): what it fetches that is not held there
+/// (`unheld_bytes`), the runtime's archive when it is not held
+/// (`unheld_runtime`), and what its prepare step makes there unless a seat
+/// there readied those same inputs (`readying_bytes`). A node checks its
+/// readied inputs apart from its store and makes again what is missing, so
+/// its inputs held are no inputs readied.
 @unbounded
-fn disk_now(v: String, rank: Int, stored: String, readied: String) -> Int {
+fn disk_now(v: String, runtime: String, rank: Int, stored: String, readied: String) -> Int {
     let held = HeldBlobs { };
     hold_blobs(held, stored);
-    let fetch = unheld_bytes(v, held, HeldBlobs { }, readied);
-    return if fetch > 0 { fetch + disk_need(v, rank) - fetched_bytes(v) } else { 0 };
+    let counted = HeldBlobs { };
+    return unheld_bytes(v, held, counted, readied) + unheld_runtime(runtime, held, counted)
+        + readying_bytes(v, runtime, rank, readied);
+}
+
+/// What runtime `runtime` (its `RuntimeCreate` JSON) fetches to a node's
+/// store (`held`) beside a variant, each file once across calls
+/// (`counted`): its archive, or the engine archive its image runs, by its
+/// sha256, as the node fetches it (node/fetch.hl `archive_pins`); an image
+/// is pulled into the container runtime, not the store, and is none.
+@unbounded
+fn unheld_runtime(runtime: String, held: HeldBlobs, counted: HeldBlobs) -> Int {
+    let artifact = std::json::find_field_raw(runtime, "artifact");
+    let a = if std::json::find_string_field(artifact, "kind") == "archive" {
+        artifact
+    } else {
+        std::json::find_field_raw(artifact, "archive")
+    };
+    if len(a) == 0 { return 0; }
+    return not_held(
+        std::json::find_string_field(a, "sha256"),
+        std::json::find_int_field(a, "bytes"),
+        held,
+        counted,
+    );
+}
+
+/// What variant `v`, served by `runtime` as rank `rank`, adds to a node's
+/// disk beside what is counted already (`counted`, which this adds to): its
+/// files and its set's payloads not held (`unheld_bytes`), its runtime's
+/// archive not held (`unheld_runtime`), and what readying its inputs makes
+/// unless the node is known to hold it (`readying_bytes`), once by its key.
+@unbounded
+fn disk_once(
+    v: String,
+    runtime: String,
+    rank: Int,
+    held: HeldBlobs,
+    counted: HeldBlobs,
+    readied: String
+) -> Int {
+    let made = readying_bytes(v, runtime, rank, readied);
+    return unheld_bytes(v, held, counted, readied) + unheld_runtime(runtime, held, counted)
+        + (
+            if made > 0 {
+                not_held("prepared " + prepared_key(v, runtime, rank), made, HeldBlobs { }, counted)
+            } else {
+                0
+            }
+        );
+}
+
+/// Node `node`'s rank in a placement (`body` its row's body): its place in
+/// the placement's `nodes`, the leader 0.
+@bounded_by(body)
+fn rank_on(body: String, node: String) -> Int {
+    let mut i = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "nodes"));
+    while !it.done {
+        if std::str::trim(it.element) == jq(node) { return i; }
+        i = i + 1;
+        it = std::json::array_next(it);
+    }
+    return 0;
+}
+
+/// What variant `v`'s prepare step makes on a node as rank `rank` under
+/// runtime `runtime` (`disk_need` past its files): none when a seat there
+/// readied the same inputs (`prepared <key>` in `readied`, `prepared_key`).
+@unbounded
+fn readying_bytes(v: String, runtime: String, rank: Int, readied: String) -> Int {
+    let made = disk_need(v, rank) - fetched_bytes(v);
+    if made <= 0 { return 0; }
+    if std::str::contains(readied, "\nprepared " + prepared_key(v, runtime, rank) + "\n") {
+        return 0;
+    }
+    return made;
+}
+
+/// What a seat's readied inputs are made from, as a key: the prepare step,
+/// the runtime's image and engine archive, every file of the variant and
+/// of its sets (a manifest's for a set it pins), every file the step makes
+/// as the variant pins it, and the rank, read field by field, so a
+/// variant's or runtime's JSON however written keys alike. Two seats with
+/// the same key read the same inputs (node/tensorfold.hl
+/// `prepared_identity`, which keys where the node keeps them).
+@unbounded
+fn prepared_key(v: String, runtime: String, rank: Int) -> String {
+    let artifact = std::json::find_field_raw(runtime, "artifact");
+    let mut text = "prepare " + std::json::find_string_field(v, "prepare") + "\nimage "
+        + std::json::find_string_field(artifact, "image") + "@"
+        + std::json::find_string_field(artifact, "digest") + "\nengine "
+        + std::json::find_string_field(std::json::find_field_raw(artifact, "archive"), "sha256")
+        + "\n";
+    let mut f = std::json::array_first(std::json::find_field_raw(v, "files"));
+    while !f.done {
+        text = text + "file " + std::json::find_string_field(f.element, "sha256") + "\n";
+        f = std::json::array_next(f);
+    }
+    let mut s = std::json::array_first(std::json::find_field_raw(v, "file_sets"));
+    while !s.done {
+        let m = std::json::find_field_raw(s.element, "manifest");
+        if len(m) > 0 {
+            text = text + "set " + std::json::find_string_field(m, "sha256") + "\n";
+        } else {
+            let mut g = std::json::array_first(std::json::find_field_raw(s.element, "files"));
+            while !g.done {
+                text = text + "file " + std::json::find_string_field(g.element, "sha256") + "\n";
+                g = std::json::array_next(g);
+            }
+        }
+        s = std::json::array_next(s);
+    }
+    let mut p = std::json::array_first(std::json::find_field_raw(v, "prepared"));
+    while !p.done {
+        let ranked = len(std::json::find_field_raw(p.element, "rank")) > 0;
+        text = text + "makes " + std::json::find_string_field(p.element, "path") + " "
+            + to_string(std::json::find_int_field(p.element, "bytes")) + " "
+            + std::json::find_string_field(p.element, "sha256") + " "
+            + (if ranked { to_string(std::json::find_int_field(p.element, "rank")) } else { "-" })
+            + "\n";
+        p = std::json::array_next(p);
+    }
+    text = text + "rank " + to_string(rank) + "\n";
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(text)));
 }
 
 /// `j` with what its next node holds (in the order `judging_add` added
@@ -3107,12 +3264,14 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
         if need > room { short = true; }
         let free = j.disk.at(i) or 0;
         // what it adds to the disk: all of it, or, judged with what the
-        // node holds (`stored`), what it does not hold yet
+        // node holds (`stored`, `readied`), what it fetches and makes that
+        // the node does not hold yet, its runtime's archive among it
+        // (`disk_now`)
         let whole = disk_need(v, i);
         let stored = j.stored.at(i) or "";
         let readied = j.readied.at(i) or "";
         let size = if len(stored) > 0 || len(readied) > 0 {
-            disk_now(v, i, stored, readied)
+            disk_now(v, runtime_body_of(rts, rt), i, stored, readied)
         } else {
             whole
         };

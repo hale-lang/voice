@@ -1876,8 +1876,16 @@ and two api instances placing at once both pass that check, so the store
 holds it: a placement's row claims each of its node's models in the
 transaction that inserts it, the claim's primary key refuses a second, and
 its removal gives them back. Of two transactions claiming one, the second
-waits on the first and finds it taken once it commits. The live placements
-migrated claim what they place.
+waits on the first and finds it taken once it commits.
+
+The live placements migrated claim what they place. Two of them that
+place one model on one node already (two api instances placed them at
+once before this) cannot both hold it, and neither is the store's to drop:
+the migration fails, naming each such model, node and the placements that
+share it, and changes nothing; the operator removes all but one of each and
+migrates again. Claiming one and skipping the other would leave a live
+placement that claims nothing, whose model a removal of the other frees
+while it still runs.
 
 ```sql
 create table placement_claim (
@@ -1887,13 +1895,29 @@ create table placement_claim (
   primary key (node, model)                             -- a node serves a model once
 );
 create index placement_claim_placement on placement_claim (placement);
-insert into placement_claim (node, model, placement)
+create temporary view placement_live_claim as
   select n.node, p.model, p.id
     from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node)
    where p.removed_at is null and p.model <> ''
   union all
   select n.node, m->>'model', p.id
     from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node), jsonb_array_elements(p.body->'models') as m
-   where p.removed_at is null and p.body->>'kind' = 'dynamic'
-  on conflict do nothing;
+   where p.removed_at is null and p.body->>'kind' = 'dynamic';
+do '
+declare
+  shared text;
+begin
+  select string_agg(model || '' on node '' || node || '': '' || ids, ''; '' order by node, model)
+    into shared
+    from (select node, model, string_agg(id, '' and '' order by id) as ids
+            from placement_live_claim
+           group by node, model
+          having count(*) > 1) d;
+  if shared is not null then
+    raise exception ''live placements place one model on one node, which serves a model once: %. Remove all but one of each, then migrate again'', shared;
+  end if;
+end';
+insert into placement_claim (node, model, placement)
+  select node, model, id from placement_live_claim;
+drop view placement_live_claim;
 ```

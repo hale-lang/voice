@@ -961,13 +961,23 @@ operator's variant and runtime per model, `fit_recipe` and `reserve`),
 beside what the node's other placements hold, and the placement is refused
 `422`, naming the model, with the same reasons when one does not fit.
 Either kind is judged with what its nodes hold (`judging_store`: each
-node's last `Inventory` and the file sets a seat there fetched whole,
-`readied_on`): a variant's files a node holds take none of its free disk
-(`disk_now`), nor does readying a variant it holds whole; a set pinned by
-a manifest counts its manifest and, apart, what it lists (its `bytes`,
-whose files the recipe does not name, so no report can say they are held)
-until a seat on the node reports `up` or `standby` with it, so a manifest
-held from a fetch cut off is no set held (`unheld_bytes`). A judgment of
+node's last `Inventory`, and what a seat there is known to have fetched and
+readied, `readied_on`): a variant's files a node holds take none of its
+free disk (`disk_now`); its runtime's archive (or the engine archive its
+image runs), fetched into the same store, counts when the node does not
+hold it (`unheld_runtime`); a set pinned by a manifest counts its manifest
+and, apart, what it lists (its `bytes`, whose files the recipe does not
+name, so no report can say they are held), so a manifest held from a fetch
+cut off is no set held (`unheld_bytes`); and what a variant's prepare step
+makes counts unless a seat there readied the same inputs (`readying_bytes`,
+`prepared_key`: the step, the runtime's image and engine, every file and
+every output pinned, and the rank), since the node checks its readied
+inputs apart from its store and makes again what is missing. A seat
+counts as having fetched and readied what its config names when its node
+reports it `up` or `standby`, and only while that report answers the
+node's assignment now (its `applied_version` at the node's
+`assignment_version`): a seat whose config changed says nothing of the new
+one until its node answers the assignment that carries it. A judgment of
 the hardware alone (the fit view, the arranger) counts every file, as
 before. A node serves a model once: no model of it may be one another
 placement there places, pinned or dynamic (`beside_row`, for each model a
@@ -981,12 +991,12 @@ largest model's footprint, one running at a time: its body's
 `reserved_bytes` is that model's, so `held_by`, and through it every later
 placement's fit, the fit view and the arranger, count that and nothing
 more; and since each model was fitted in what the others leave, that much
-is free when it is made. Every model is fetched, so `disk_together` holds
-their files to the node's disk at once: what none of them the node holds
-(`unheld_bytes`, by sha256, each once however many variants name it) and
-what readying a variant it does not hold whole makes, against the disk it
-declared free less what its other placements fetch that it does not hold
-yet, the downloads under way there; two models that each fit alone may not
+is free when it is made. Every model is fetched and readied, so
+`disk_together` holds them to the node's disk at once (`disk_once`): what
+none of them the node holds, each file and archive once by its sha256 and
+each set of readied inputs once by its key however many models need it,
+against the disk it declared free less what its other placements will
+still fetch and make there, the downloads under way; two models that each fit alone may not
 fit together. Each model gets a seat, `<id>-<n>` in its order, config
 `standby: true`, through the one `make_seat`, so the first refused on a
 node that has not registered `standby` (`check_standby`, `409`) is refused

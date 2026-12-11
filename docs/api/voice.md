@@ -1945,13 +1945,15 @@ own (an accelerator not `unified`), no more than that GPU's
 A variant or runtime the operator names
 is taken only if it fits. Refused when none fits, with each
 variant's reason. A variant's files a node's store holds already
-(its last `Inventory`) take none of its free disk, nor does what
-readying a variant it holds whole makes; a file set pinned by a
-manifest counts whole until a seat on the node has fetched it (is
-`up` or `standby`), since what the manifest lists is not named in
-the recipe. A node serves a model once, whichever placement and
-whichever api instance places it: refused `409`, naming the
-placement that has it.
+(its last `Inventory`) take none of its free disk; its runtime's
+archive counts beside them unless held. A file set pinned by a
+manifest counts whole, and what a variant's prepare step makes
+counts, until a seat on the node has fetched and readied the same
+(it is `up` or `standby` as the node answers the assignment that
+carries its config), since what a manifest lists is not named in
+the recipe and a node makes again readied inputs it lacks. A node
+serves a model once, whichever placement and whichever api instance
+places it: refused `409`, naming the placement that has it.
 
 It creates the seat that serves it: `<leader>/<id>`, on the leader's
 managed engine, spending `account`, serving `model`, its config the
@@ -1970,9 +1972,10 @@ the placement is refused, naming the model, when one does not fit.
 What it holds of the node's memory for models is its largest
 model's, since one runs at a time: a later placement there fits in
 what that leaves. Every model is fetched, so the files the node
-does not hold yet, across all of them, each counted once, and what
-readying them makes, must fit the disk it declared free less what
-its other placements' downloads under way will take: refused
+does not hold yet, across all of them and their runtimes' archives,
+each counted once, and what readying them makes, must fit the disk
+it declared free less what its other placements will still fetch
+and make there: refused
 otherwise, though each would fit alone. Each model gets a seat,
 `<leader>/<id>-<n>` in the order of `models`, on standby
 (protocol.yaml `ManagedConfig.standby`): fetched and readied, not

@@ -417,6 +417,111 @@ fn seat_contract(config: String) -> String {
     );
 }
 
+// ---- a transcription's audio ----------------------------------------------
+
+// A transcription's engine measures its audio in seconds (`duration`, a
+// JSON number), and voice counts and prices it in milliseconds
+// (protocol.yaml `usage.audio_ms`): the node reads it from its engine's
+// answer (node/compat.hl `audio_ms_of`) and the api from the answer it is
+// sent (api/transcription.hl `audio_ms_of`), both by `duration_ms`, so the
+// two agree to the millisecond.
+
+/// The most milliseconds a duration is: past it (over 31 years) a number
+/// counts as no duration, as no audio is that long and its price would
+/// overflow.
+const DURATION_MS_MOST: Int = 1000000000000;
+
+/// The most an exponent is taken as: any larger moves every digit past
+/// `DURATION_MS_MOST` (or, below zero, below a millisecond) all the same.
+const DURATION_EXPONENT_MOST: Int = 1000000000;
+
+/// `raw`, a JSON number of seconds as written (`std::json::find_field_raw`),
+/// in whole milliseconds, exactly and rounded up: read from its digits, never
+/// as a float, so `4.03` is 4030 (as a float, 4030.000000000001, which a
+/// ceiling makes 4031). The integer part times 1000 and the first three
+/// fractional digits, one more when any digit past them is not 0, so
+/// `1.0001` is 1001 and `0.0005` is 1. An exponent (`e` or `E`, a sign, its
+/// digits) moves the point as JSON says: `1e1` is 10000, `25E-3` is 25,
+/// `1e-4` is 1. 0 for a number under nothing or past `DURATION_MS_MOST`,
+/// and for anything that is no JSON number (a string, `null`, nothing).
+fn duration_ms(raw: String) -> Int {
+    let v = std::str::bytes_view(std::str::trim(raw));
+    let mut i = 0;
+    let negative = v.n > 0 && std::str::byte_at(v, 0) == 45;
+    if negative { i = 1; }
+    // the integer part's digits, then the fraction's, the mantissa
+    let int_at = i;
+    while i < v.n && is_digit(std::str::byte_at(v, i)) { i = i + 1; }
+    let int_n = i - int_at;
+    if int_n == 0 { return 0; }
+    let mut frac_at = i;
+    let mut frac_n = 0;
+    if i < v.n && std::str::byte_at(v, i) == 46 {
+        i = i + 1;
+        frac_at = i;
+        while i < v.n && is_digit(std::str::byte_at(v, i)) { i = i + 1; }
+        frac_n = i - frac_at;
+        if frac_n == 0 { return 0; }
+    }
+    // the exponent, held at `DURATION_EXPONENT_MOST` either way
+    let mut exponent = 0;
+    if i < v.n && (std::str::byte_at(v, i) == 101 || std::str::byte_at(v, i) == 69) {
+        i = i + 1;
+        let mut below = false;
+        if i < v.n && (std::str::byte_at(v, i) == 43 || std::str::byte_at(v, i) == 45) {
+            below = std::str::byte_at(v, i) == 45;
+            i = i + 1;
+        }
+        let exp_at = i;
+        while i < v.n && is_digit(std::str::byte_at(v, i)) {
+            if exponent < DURATION_EXPONENT_MOST {
+                exponent = exponent * 10 + std::str::byte_at(v, i) - 48;
+            }
+            i = i + 1;
+        }
+        if i == exp_at { return 0; }
+        if exponent > DURATION_EXPONENT_MOST { exponent = DURATION_EXPONENT_MOST; }
+        if below { exponent = 0 - exponent; }
+    }
+    if i < v.n { return 0; }
+    let n = int_n + frac_n;
+    let mut zero = true;
+    let mut k = 0;
+    while k < n {
+        if mantissa_digit(v, int_at, int_n, frac_at, k) != 0 { zero = false; }
+        k = k + 1;
+    }
+    if negative || zero { return 0; }
+    // the mantissa's first `whole` digits are milliseconds (0s past its end),
+    // and any after them a part of one
+    let whole = n + exponent + 3 - frac_n;
+    let mut ms = 0;
+    k = 0;
+    while k < whole {
+        ms = ms * 10 + (if k < n { mantissa_digit(v, int_at, int_n, frac_at, k) } else { 0 });
+        if ms > DURATION_MS_MOST { return 0; }
+        k = k + 1;
+    }
+    k = if whole > 0 { whole } else { 0 };
+    while k < n {
+        if mantissa_digit(v, int_at, int_n, frac_at, k) != 0 { return ms + 1; }
+        k = k + 1;
+    }
+    return ms;
+}
+
+/// True when byte `b` is an ASCII digit.
+fn is_digit(b: Int) -> Bool {
+    return b >= 48 && b <= 57;
+}
+
+/// The `k`th digit of a number's mantissa in `v`: its integer part's
+/// `int_n` digits at `int_at`, then its fraction's at `frac_at`.
+fn mantissa_digit(v: std::str::ByteView, int_at: Int, int_n: Int, frac_at: Int, k: Int) -> Int {
+    let at = if k < int_n { int_at + k } else { frac_at + k - int_n };
+    return std::str::byte_at(v, at) - 48;
+}
+
 // ---- messages -------------------------------------------------------------
 
 /// What is wrong with a message that is refused.

@@ -1277,10 +1277,15 @@ locus SeatStateTable { capacity { pool rows of SeatStateRow indexed_by ref; } }
 /// report delayed past a newer one).
 type SeatLoadIds { ref: String = ""; ids: bounded[Int; 64]; }
 
-/// Each seat's recorded load ids, the seat whose load was recorded last
-/// at the end: as many seats as voice holds (`SeatRows`), the one longest
-/// without a load going first past them.
-type SeatLoadIdRows { rows: bounded[SeatLoadIds; 256]; }
+/// Each seat's recorded load ids, in the order each was first recorded. A
+/// seat the store holds keeps its entry for as long as it is held, whatever
+/// other seats do; its entry goes with it (`delete_seat`). At most 512:
+/// the 256 seats voice holds (`insert_seat`) and as many seats it does not,
+/// whose entry is the first to go when it is full (`unheld_first`).
+type SeatLoadIdRows { rows: bounded[SeatLoadIds; 512]; }
+
+/// How many seats' load ids the memory store keeps (`SeatLoadIdRows`).
+const SEAT_LOAD_IDS: Int = 512;
 
 /// An account's windows, as JSON.
 type WindowRow { account: String = ""; json: String = ""; present: Bool = false; }
@@ -1850,6 +1855,8 @@ locus MemoryStore {
         r.ref = row.node + "/" + row.id;
         r.present = false;
         self.seat_rows.set(r);
+        // its loads stay in the history; the ids that tell them go with it
+        self.forget_load_ids(r.ref);
         self.bump(row.node);
         self.append(change);
     }
@@ -2598,25 +2605,26 @@ locus MemoryStore {
 
     /// A load is told by its node, seat and id, as Postgres's key tells it:
     /// by the ids recorded of its seat (`seat_load_ids`), whatever the
-    /// history of loads has let go since, and in whatever order its reports
-    /// come.
+    /// history of loads has let go since, whatever other seats record, and
+    /// in whatever order its reports come. A load of a seat the store does
+    /// not hold is recorded as Postgres records it (its key is the node's,
+    /// not the seat's); the api never sends one, as it records the loads of
+    /// the seats it holds alone (fleet.hl `put_states`).
     @unbounded
     fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
         let ref = row.node + "/" + row.seat;
         let mut seat = SeatLoadIds { ref: ref };
-        let mut others = SeatLoadIdRows { };
+        let mut found = false;
         for held in self.seat_load_ids.rows {
             if held.ref == ref {
                 for id in held.ids {
                     if id == row.id { return; }
                 }
                 seat = held;
-            } else {
-                others.rows.push(held) or discard;
+                found = true;
             }
         }
-        // the seat's ids, the oldest going past 64; the seat's entry last,
-        // the one longest without a load going past 256
+        // the seat's ids, the oldest going past 64, in its entry's place
         let mut ids = SeatLoadIds { ref: ref };
         let mut drop = if seat.ids.count() >= 64 { 1 } else { 0 };
         for id in seat.ids {
@@ -2627,16 +2635,24 @@ locus MemoryStore {
             }
         }
         ids.ids.push(row.id) or discard;
+        // a new seat's entry last, room made for it when it is full
+        let gone = if !found && self.seat_load_ids.rows.count() >= SEAT_LOAD_IDS {
+            self.unheld_first()
+        } else {
+            ""
+        };
         let mut kept = SeatLoadIdRows { };
-        let mut skip = if others.rows.count() >= 256 { 1 } else { 0 };
-        for held in others.rows {
-            if skip > 0 {
-                skip = 0;
+        let mut dropped = false;
+        for held in self.seat_load_ids.rows {
+            if held.ref == ref {
+                kept.rows.push(ids) or discard;
+            } else if !dropped && len(gone) > 0 && held.ref == gone {
+                dropped = true;
             } else {
                 kept.rows.push(held) or discard;
             }
         }
-        kept.rows.push(ids) or discard;
+        if !found { kept.rows.push(ids) or discard; }
         self.seat_load_ids = kept;
         let mut next = SeatLoadRows { };
         // the oldest goes when it is full
@@ -2650,6 +2666,26 @@ locus MemoryStore {
         }
         next.rows.push(row) or discard;
         self.seat_load_rows = next;
+    }
+
+    /// The first seat among `seat_load_ids` the store does not hold, whose
+    /// entry goes to make room when it is full. There is always one: the
+    /// store holds at most 256 seats, and a seat's entry goes as the seat
+    /// does, so a seat it holds never loses its entry to another's.
+    fn unheld_first() -> String {
+        for held in self.seat_load_ids.rows {
+            if !(self.seat_rows.get(held.ref) or SeatRow { }).present { return held.ref; }
+        }
+        return "";
+    }
+
+    /// Seat `ref`'s load ids let go, with the seat.
+    fn forget_load_ids(ref: String) {
+        let mut kept = SeatLoadIdRows { };
+        for held in self.seat_load_ids.rows {
+            if held.ref != ref { kept.rows.push(held) or discard; }
+        }
+        self.seat_load_ids = kept;
     }
 
     fn load_time(

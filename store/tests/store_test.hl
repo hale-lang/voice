@@ -2085,6 +2085,8 @@ fn main() {
     loads_kept();
     replayed(st::MemoryStore { }, "memory");
     delayed(st::MemoryStore { }, "memory");
+    churned(st::MemoryStore { }, "memory");
+    released();
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2134,6 +2136,7 @@ fn main() {
     loads(pg, "postgres");
     replayed(pg, "postgres");
     delayed(pg, "postgres");
+    churned(pg, "postgres");
 }
 
 /// A load of `ms` by seat `seat` on node `loader`, its id `id`, as the
@@ -2290,6 +2293,110 @@ fn delayed(s: st::Store, label: String) {
         both.loads == 2 && both.median_ms == 5000,
         label + ": a load reported again after a newer one is not recorded again: "
             + to_string(both.loads) + " loads, median " + to_string(both.median_ms),
+    );
+}
+
+/// Seat `id` on node `loader`, held by the store.
+fn held_seat(s: st::Store, id: String) {
+    let mut row = st::SeatRow {
+        node: "loader",
+        id: id,
+        engine: "managed",
+        account: "loading",
+        config: "{\"placement\": \"qwen\"}",
+    };
+    row.serves.items.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    s.insert_seat(row, ch("create", "nodes/loader/seats/" + id)) or discard;
+}
+
+/// A held seat keeps serving its first server and reports its load on
+/// every heartbeat, while 300 other seats come and go over time, each
+/// with a load of its own, and 600 seats the store does not hold report
+/// one each, more than the memory store keeps the ids of: the steady seat's load is still told when it is reported
+/// again, and the median stays as it was.
+fn churned(s: st::Store, label: String) {
+    s.insert_node(
+        st::NodeRow {
+            id: "loader",
+            name: "loader",
+            token_digest: "ab01",
+            created_at: `2026-12-01T00:00:00Z`,
+        },
+        ch("create", "nodes/loader"),
+    )
+    or discard;
+    s.insert_account(
+        st::AccountRow {
+            id: "loading",
+            name: "Loading",
+            billing: "none",
+            created_at: `2026-12-01T00:00:00Z`,
+        },
+        ch("create", "accounts/loading"),
+    ) or discard;
+    held_seat(s, "steady-held");
+    s.put_seat_load(load_of("steady-held", "gguf-iq4_xs", 1, 7000)) or discard;
+    let mut i = 0;
+    while i < 300 {
+        let id = "churn-" + to_string(i);
+        held_seat(s, id);
+        s.put_seat_load(load_of(id, "gguf-iq4_xs", 1000 + i, 1000 + i)) or discard;
+        s.put_seat_load(load_of("steady-held", "gguf-iq4_xs", 1, 7000)) or discard;
+        s.delete_seat(
+            st::SeatRow { node: "loader", id: id, engine: "managed", account: "loading" },
+            ch("delete", "nodes/loader/seats/" + id),
+        ) or discard;
+        i = i + 1;
+    }
+    i = 0;
+    while i < 600 {
+        s.put_seat_load(load_of("ghost-" + to_string(i), "gguf-iq4_xs", 5000 + i, 2000 + i))
+        or discard;
+        s.put_seat_load(load_of("steady-held", "gguf-iq4_xs", 1, 7000)) or discard;
+        i = i + 1;
+    }
+    let before = s.load_time("loader", "qwen3-8b", "gguf-iq4_xs", "llama-server-b12977-cuda")
+    or st::LoadTime { };
+    s.put_seat_load(load_of("steady-held", "gguf-iq4_xs", 1, 7000)) or discard;
+    let after = s.load_time("loader", "qwen3-8b", "gguf-iq4_xs", "llama-server-b12977-cuda")
+    or st::LoadTime { };
+    // the latest five are the last seats' the store does not hold: 2595
+    // to 2599 ms
+    std::test::assert(
+        before.loads == 5 && before.median_ms == 2597 && after.loads == 5
+            && after.median_ms == 2597,
+        label
+            + ": a held seat's load, reported again through other seats' churn, is not recorded again: "
+            + to_string(before.median_ms) + " then " + to_string(after.median_ms),
+    );
+}
+
+/// The memory store lets a seat's load ids go with the seat.
+fn released() {
+    let s = st::MemoryStore { };
+    held_seat(s, "gone");
+    s.put_seat_load(load_of("gone", "gguf-iq2_m", 9, 3000)) or discard;
+    let held = s.seat_load_ids.rows.count();
+    s.delete_seat(
+        st::SeatRow { node: "loader", id: "gone", engine: "managed", account: "loading" },
+        ch("delete", "nodes/loader/seats/gone"),
+    ) or discard;
+    std::test::assert(
+        held == 1 && s.seat_load_ids.rows.count() == 0,
+        "memory: a removed seat's load ids are let go: " + to_string(held) + " then "
+            + to_string(s.seat_load_ids.rows.count()),
+    );
+    std::test::assert_eq_int(
+        (
+            s.load_time(
+                "loader",
+                "qwen3-8b",
+                "gguf-iq2_m",
+                "llama-server-b12977-cuda",
+            ) or st::LoadTime {
+            }).loads,
+        1,
+        "memory: its loads stay",
     );
 }
 

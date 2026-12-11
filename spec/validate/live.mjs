@@ -155,6 +155,14 @@ const transcriptionForm = () => {
   if (r.status !== 400 || b?.error?.code !== 'invalid_request' || !b?.error?.message?.includes('multipart/form-data')) fail('a transcription as JSON', `${r.status} ${JSON.stringify(b)}`);
 }
 
+// the admin plane refuses a project key 401 unauthenticated (asked here,
+// while the key is live, so a key the caller plane takes is what it refuses)
+{
+  const r = await fetch(base + '/admin/v1/projects', { headers: auth }); n++;
+  const b = await r.json().catch(() => null);
+  if (r.status !== 401 || b?.refusal?.kind !== 'unauthenticated') fail('admin with a project key', `${r.status} ${JSON.stringify(b)}`);
+}
+
 // the query an operation needs to be answered at all
 const queries = { summarizeUsage: '?group_by=project,account', getUsageTotals: '?group_by=project,key&from=2026-11-01T00:00:00Z' };
 
@@ -268,10 +276,10 @@ if (nf.status !== 404 || nfb?.error?.code !== 'not_found') fail('unknown route',
 const anon = await fetch(base + '/v1/models'); n++;
 const anonb = await anon.json().catch(() => null);
 if (anon.status !== 401 || anonb?.error?.code !== 'invalid_key') fail('no key', `${anon.status} ${JSON.stringify(anonb)}`);
-// the admin plane without the operator token, or with a project key, is refused
-for (const [label, headers] of [['no token', {}], ['a project key', auth]]) {
-  const r = await fetch(base + '/admin/v1/projects', { headers }); n++;
-  if (r.status !== 401 && r.status !== 403) fail(`admin with ${label}`, `${r.status}`);
+// the admin plane without the operator token is refused
+{
+  const r = await fetch(base + '/admin/v1/projects'); n++;
+  if (r.status !== 401 && r.status !== 403) fail('admin with no token', `${r.status}`);
 }
 console.log(`${n} live calls, ${fails} failures`);
 process.exit(fails ? 1 : 0);

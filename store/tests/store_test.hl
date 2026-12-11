@@ -2728,6 +2728,75 @@ fn interests(s: st::Store, label: String) {
         0,
         label + ": and swept once",
     );
+    scores(s, label);
+}
+
+/// The interest summed by placement and model, over every live interest:
+/// more than one read of rows answers, each counted once for each live
+/// placement it names, a removed placement's and a lapsed interest's not.
+fn scores(s: st::Store, label: String) {
+    let at = t("2026-12-11T09:00:00Z");
+    for id in names("busy", "quiet").items {
+        s.insert_placement(
+            st::PlacementRow { id: id, body: "{\"kind\": \"dynamic\"}", created_at: at },
+            ch("create", "placements/" + id),
+        ) or discard;
+    }
+    s.insert_placement(
+        st::PlacementRow { id: "gone", body: "{\"kind\": \"dynamic\"}", created_at: at },
+        ch("create", "placements/gone"),
+    ) or discard;
+    s.remove_placement(
+        st::PlacementRow { id: "gone", removed_at: at },
+        ch("delete", "placements/gone"),
+    ) or discard;
+    // 1030 on busy, first asked at 1000 s past ten, each weight 2
+    let mut i = 0;
+    while i < 1030 {
+        s.renew_interest(
+            asked(
+                "oi_b" + to_string(10000 + i),
+                "kb" + to_string(i),
+                "small",
+                "[\"busy\"]",
+                2,
+                1000,
+                3600,
+                "{}",
+            ),
+            true,
+        ) or discard;
+        i = i + 1;
+    }
+    // asked last, past what one read answers: on quiet, busy and gone
+    s.renew_interest(
+        asked("oi_q", "kq", "large", "[\"busy\", \"gone\", \"quiet\"]", 3, 1100, 3600, "{}"),
+        true,
+    ) or discard;
+    // lapsed: never counted
+    s.renew_interest(
+        asked("oi_l", "kl", "large", "[\"quiet\"]", 9, 1000, 50, "{}"),
+        true,
+    ) or discard;
+    let now = past_ten(1160);
+    let read = s.interests("", now) or st::InterestRows { };
+    std::test::assert(
+        read.rows.count() == 1024 && read.more,
+        label + ": one read answers 1024, and says there are more: "
+            + to_string(read.rows.count()),
+    );
+    let summed = s.interest_scores(now) or st::InterestScores { };
+    let mut said = "";
+    for e in summed.rows {
+        said = said + e.placement + "/" + e.model + " " + to_string(e.interests) + " "
+            + to_string(e.score) + "; ";
+    }
+    // busy/small: 1030 × 2 × (60 + 160); busy/large and quiet/large: 3 × (60 + 60)
+    std::test::assert_eq_str(
+        said,
+        "busy/large 1 360; busy/small 1030 453200; quiet/large 1 360; ",
+        label + ": every live interest summed, a removed placement left out",
+    );
 }
 
 /// A dynamic placement's body as the api keeps it (api/placements.hl

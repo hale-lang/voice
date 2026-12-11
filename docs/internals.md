@@ -1042,9 +1042,11 @@ would refuse it for want of a seat and after an exhausted account has
 refused it (`spent_refusal`): only when the placement's seat for the model
 would take the request once it runs (`would_take`: `allowed`, the rule
 `admit` holds every seat to, its account not archived, its node not
-revoked and knowing the request's endpoint, its contract the endpoint's),
-and the placement does not run the model now with its seat up. Every such
-placement's id is kept on the interest, sorted (`wait_for`), so the row
+revoked and knowing the request's endpoint, its contract the endpoint's,
+and, for a request that lists tools, carrying them, `carries_tools` as
+queueing judges it), and the placement does not run the model now with its
+seat up. Every such placement's id is kept on the interest, sorted
+(`wait_for`, as many as voice holds placements, 256), so the row
 (`interest`, spec/store.md, migration 57) is one per key, model and that
 list, renewed in one statement, its id and first asking kept; a request
 naming account A and one naming B hold a row each. The answer's
@@ -1057,15 +1059,19 @@ that node (`Store.load_time`), or its seat's variant read at 1 GB/s,
 never before now, the earliest of the placements. The caller's `metadata`
 is kept as it came. A key's request limits bound how many it leaves; none
 caps them. `/v1/open-interest` asks the same ahead of need, with a weight
-(1 to 10; a request's renewal keeps it), lists a key's own, renews and
+(1 to 10; a request's renewal keeps it), its alias resolved before the
+key's limits are held, as a request's is; it names no tools, so it is
+judged as a request without them. It lists a key's own, renews and
 withdraws one (the owner's alone; another key's is `404`); a model no
-placement lists for it is `409`. `GET /admin/v1/open-interest` reads every
-live interest at once (so the data plane serves it, beside the board: no
-page bounds it, and a row's answer crosses a 64 KiB frame) and groups them
-by dynamic placement, with each one's active model, tenure left, each
-model's weighed interest and what it would run next (lib/work
-`next_model`, which the brain's scheduler takes as its own). Reads never
-count a lapsed interest; the brain deletes them once a minute.
+placement lists for it is `409`. `GET /admin/v1/open-interest` lists the
+first 1024 live interests (so the data plane serves it, beside the board:
+no page bounds it, and a row's answer crosses a 64 KiB frame) by dynamic
+placement, with each one's active model, tenure left, each model's
+weighed interest and what it would run next, these summed by the store
+over every live interest (`interest_scores`, an aggregate in Postgres)
+and chosen by lib/work `next_of`, which the brain's scheduler takes as its
+own. Reads never count a lapsed interest; the brain deletes them once a
+minute.
 
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an

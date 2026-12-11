@@ -67,6 +67,40 @@ fn model(
     catalog.create(api::CatalogModelCreate { id: id, has_recipe: true, recipe: id }) or discard;
 }
 
+/// A path of the repository, from where the test runs.
+fn repo(path: String) -> String {
+    return if std::io::fs::file_exists(path) { path } else { "../" + path };
+}
+
+/// Recipe and catalog model `id`: one safetensors variant, for vLLM, whose
+/// variant names no tool-call parser.
+fn safetensors_model(recipes: api::Recipes, catalog: api::Catalog, id: String) {
+    let text = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"config.json\", \"bytes\": 859, \"sha256\": \""
+        + std::str::repeat("1", 64)
+        + "\"}, {\"path\": \"model.safetensors\", \"bytes\": 8000000000, \"sha256\": \""
+        + std::str::repeat("2", 64) + "\"}], \"memory_bytes\": 10000000000}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(api::CatalogModelCreate { id: id, has_recipe: true, recipe: id }) or discard;
+}
+
+/// Dynamic placement `id`'s schedule in the admin view `body`.
+fn schedule_of(body: String, id: String) -> String {
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "data"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "placement") == id { return it.element; }
+        it = std::json::array_next(it);
+    }
+    return "";
+}
+
 /// A dynamic placement `id` of `models` (a model a line) on `node`,
 /// spending `account`, for `tenure` seconds (0: the default).
 fn dynamic(
@@ -333,10 +367,17 @@ fn main() {
     std::test::assert_eq_str(retry_of(on_b), "300", "flex-b alone");
     let three = live(store, work_key.id);
     std::test::assert_eq_int(three.rows.count(), 3, "a row each for no account, local and other");
-    let a_row = three.rows.at(1) or st::InterestRow { };
-    let b_row = three.rows.at(2) or st::InterestRow { };
+    let a_row = store.interest(
+        std::json::find_string_field(voice_of(on_a), "interest"),
+        api::now_seconds(),
+    ) or st::InterestRow { };
+    let b_row = store.interest(
+        std::json::find_string_field(voice_of(on_b), "interest"),
+        api::now_seconds(),
+    ) or st::InterestRow { };
     std::test::assert(
-        a_row.placements == "[\"flex\"]" && b_row.placements == "[\"flex-b\"]",
+        a_row.placements == "[\"flex\"]" && b_row.placements == "[\"flex-b\"]"
+            && a_row.id != interest && b_row.id != interest && a_row.id != b_row.id,
         "each answered only by its own placements",
     );
 
@@ -558,6 +599,175 @@ fn main() {
         "the lapsed one swept",
     );
     std::test::assert_eq_int(live(store, "").rows.count(), 4, "the live ones kept");
+
+    // ---- tools: a vLLM seat whose variant names no tool-call parser never
+    // takes a request that lists tools, so no interest waits for it
+    let vplacements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: api::Runtimes {
+            store: store,
+            shipped: api::shipped_runtimes(fixtures("runtimes/ok"))
+                + api::shipped_runtimes(repo("runtimes")),
+        },
+        seats: seats,
+    };
+    safetensors_model(recipes, catalog, "toolless");
+    node(store, "node-v");
+    let mut vc = dynamic("flex-v", "node-v", "local", "", 0);
+    vc.models.push(
+        api::PlacementModelCreate {
+            model: "toolless",
+            has_runtime: true,
+            runtime: "vllm-26.09",
+        },
+    ) or discard;
+    let mut why = "";
+    let flex_v = vplacements.create(vc) or {
+        why = api::ctl_message(err);
+        api::Placement { }
+    };
+    std::test::assert_eq_str(flex_v.id, "flex-v", "a vLLM placement: " + why);
+    let tools = ", \"tools\": [{\"type\": \"function\", \"name\": \"look\", \"parameters\": {\"type\": \"object\"}}]";
+    let tooled = ask(e, other_key.secret, "toolless", tools);
+    std::test::assert_eq_int(tooled.status, 503, tooled.body);
+    std::test::assert_eq_str(
+        code_of(tooled),
+        "no_eligible_seat",
+        "a request with tools its seat would never carry waits for nothing: " + tooled.body,
+    );
+    std::test::assert_eq_int(len(retry_of(tooled)), 0, "and is told no wait");
+    let plain_v = ask(e, other_key.secret, "toolless", "");
+    std::test::assert_eq_str(code_of(plain_v), "model_not_loaded", "one without tools waits");
+
+    // ---- an alias and the model it names are held to the same limit
+    let mut aliased = api::ProjectCreate { id: "aliased", name: "aliased", has_accounts: true };
+    aliased.accounts.push("local") or discard;
+    aliased.aliases.push(api::ModelAlias { name: "tiny", model: "small" }) or discard;
+    projects.create(aliased) or {
+        std::test::assert(false, "project aliased: " + api::ctl_message(err));
+        api::Project { status: api::Lifecycle::active }
+    };
+    let mut once = api::LimitsRequest { project: "aliased" };
+    once.limits.push(
+        st::counted(
+            st::Limit {
+                scope: st::LimitScope::model,
+                model: "small",
+                window_seconds: 3600,
+                requests: 1,
+            },
+        ),
+    ) or discard;
+    projects.set_limits(once) or discard;
+    let alias_key = key_of(keys, "aliased", "k");
+    let by_alias = call(
+        e,
+        "POST",
+        "/v1/open-interest",
+        alias_key.secret,
+        "{\"model\": \"tiny\"}",
+    );
+    std::test::assert_eq_int(by_alias.status, 200, "asked by its alias: " + by_alias.body);
+    std::test::assert_eq_str(
+        std::json::find_string_field(by_alias.body, "model"),
+        "small",
+        "as the model it names",
+    );
+    let by_name = call(
+        e,
+        "POST",
+        "/v1/open-interest",
+        alias_key.secret,
+        "{\"model\": \"small\"}",
+    );
+    std::test::assert_eq_int(
+        by_name.status,
+        429,
+        "the model's limit of one counted the alias's: " + by_name.body,
+    );
+    std::test::assert_eq_str(code_of(by_name), "rate_limited", by_name.body);
+
+    // ---- 33 placements that would serve one model: every one kept
+    model(recipes, catalog, "many", "f", 1000000000, 2000000000);
+    let mut i = 1;
+    while i <= 33 {
+        let n = "m-" + to_string(100 + i);
+        node(store, "node-" + n);
+        let made = placements.create(dynamic(n, "node-" + n, "local", "many\n", 0)) or {
+            api::Placement { }
+        };
+        std::test::assert_eq_str(made.id, n, "placed " + n);
+        i = i + 1;
+    }
+    let wide = ask(e, other_key.secret, "many", "");
+    std::test::assert_eq_str(code_of(wide), "model_not_loaded", wide.body);
+    let wide_id = std::json::find_string_field(voice_of(wide), "interest");
+    let wide_row = store.interest(wide_id, api::now_seconds()) or st::InterestRow { };
+    let mut counted = 0;
+    let mut it = std::json::array_first(wide_row.placements);
+    while !it.done {
+        counted = counted + 1;
+        it = std::json::array_next(it);
+    }
+    std::test::assert_eq_int(counted, 33, "the interest names all 33: " + wide_row.placements);
+    std::test::assert(
+        std::str::contains(
+            std::json::find_string_field(std::json::find_field_raw(wide.body, "error"), "message"),
+            "m-101, ",
+        )
+            && std::str::contains(wide.body, "m-133)"),
+        "and the answer names them: " + wide.body,
+    );
+
+    // ---- the admin view sums every live interest, not the first 1024
+    // read: 1100 on m-101 asked first, then one more on m-133 past them
+    let base_at = std::time::unix(api::now_seconds());
+    let mut b = 0;
+    while b < 1100 {
+        store.renew_interest(
+            st::InterestRow {
+                id: "oi_bulk" + to_string(10000 + b),
+                model: "many",
+                project: "work",
+                key: "bulk-" + to_string(b),
+                placements: "[\"m-101\"]",
+                last_at: std::time::time_from_unix(base_at - 1000),
+                lease_until: std::time::time_from_unix(base_at + 3600),
+            },
+            true,
+        ) or discard;
+        b = b + 1;
+    }
+    store.renew_interest(
+        st::InterestRow {
+            id: "oi_zzz",
+            model: "many",
+            project: "work",
+            key: "late",
+            placements: "[\"m-133\"]",
+            last_at: std::time::time_from_unix(base_at),
+            lease_until: std::time::time_from_unix(base_at + 3600),
+        },
+        true,
+    ) or discard;
+    let crowded = e.handle(
+        std::http::Request { method: "GET", path: "/admin/v1/open-interest", headers: admin },
+    );
+    std::test::assert(std::str::contains(crowded.body, "\"more\": true"), "more than one read");
+    let last = schedule_of(crowded.body, "m-133");
+    std::test::assert(
+        std::json::find_string_field(last, "next") == "many"
+            && std::str::contains(last, "{\"model\": \"many\", \"interests\": 2,")
+            && !std::str::contains(last, "oi_zzz"),
+        "m-133 counts its two (the request's and the late one) and chooses many, though neither is listed: "
+            + last,
+    );
+    let first_one = schedule_of(crowded.body, "m-101");
+    std::test::assert(
+        std::str::contains(first_one, "{\"model\": \"many\", \"interests\": 1101,"),
+        "m-101 counts all 1101: " + std::json::find_field_raw(first_one, "queue"),
+    );
 
     choices();
 }

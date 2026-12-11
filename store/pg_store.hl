@@ -2825,6 +2825,24 @@ locus PgStore {
         return interest_row(line);
     }
 
+    /// Summed in Postgres, over every live interest, each once per live
+    /// dynamic placement it names.
+    fn interest_scores(now: Time) -> InterestScores fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(to_string(std::time::unix(now)));
+        a.add(std::time::iso8601(now));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT p.id AS placement, i.model, count(*) AS interests, sum(i.weight::bigint * (60 + greatest(0, $1::bigint - extract(epoch FROM i.first_at)::bigint)))::bigint AS score FROM interest i CROSS JOIN LATERAL jsonb_array_elements_text(i.placements) AS p(id) JOIN placement pl ON pl.id = p.id AND pl.removed_at IS NULL WHERE i.lease_until > $2::timestamptz GROUP BY p.id, i.model ORDER BY p.id, i.model) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return interest_scores_of(all);
+    }
+
     fn withdraw_interest(id: String, key: String, now: Time) -> Bool fallible(StoreError) {
         self.lock.enter();
         let a = db::Args { };
@@ -3782,6 +3800,27 @@ fn interest_row(j: String) -> InterestRow {
         lease_until: pg_time(pg_text(j, "lease_until")),
         present: true
     };
+}
+
+/// Summed interest, a placement and model a line (`row_to_json`).
+@bounded_by(all)
+fn interest_scores_of(all: String) -> InterestScores {
+    let mut out = InterestScores { };
+    let v = std::str::bytes_view(all);
+    let mut start = 0;
+    while start < v.n {
+        let nl = line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) == 0 { continue; }
+        out.rows.push(InterestScore {
+            placement: pg_text(line, "placement"),
+            model: pg_text(line, "model"),
+            interests: std::json::find_int_field(line, "interests"),
+            score: std::json::find_int_field(line, "score"),
+        }) or discard;
+    }
+    return out;
 }
 
 /// Interests, a row a line (`row_to_json`): the first `INTEREST_ROWS`, and

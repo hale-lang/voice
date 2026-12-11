@@ -508,8 +508,37 @@ type InterestRow {
 /// others past them.
 type InterestRows { rows: bounded[InterestRow; 1024]; more: Bool = false; }
 
-/// The most interests one read answers, and the memory store holds.
+/// The most interests one read answers.
 const INTEREST_ROWS: Int = 1024;
+
+/// The most interests the memory store holds: more than one read answers,
+/// as Postgres holds any number.
+const INTEREST_HELD: Int = 4096;
+
+/// The memory store's interests, first asked first.
+type HeldInterests { rows: bounded[InterestRow; 4096]; }
+
+/// One live dynamic placement's live interest in one model, summed: how
+/// many interests name it and their score together, each its weight times
+/// (60 + the seconds it has waited) at the time read (lib/work
+/// `ask_score`, which this sum is of).
+type InterestScore {
+    placement: String = "";
+    model: String = "";
+    interests: Int = 0;
+    score: Int = 0;
+}
+
+/// Every live dynamic placement's summed interest by model: at most 256
+/// placements (the most voice holds), each of at most 8 models.
+type InterestScores { rows: bounded[InterestScore; 2048]; }
+
+/// What interest of `weight`, first asked at `first_at`, counts at `now`
+/// (Unix seconds): lib/work `ask_score`, as the memory store sums it and
+/// Postgres's `interest_scores` does.
+fn interest_score(weight: Int, first_at: Int, now: Int) -> Int {
+    return weight * (60 + (if now > first_at { now - first_at } else { 0 }));
+}
 
 /// True when interest `r` is live at `now`: its lease not past.
 fn interest_live(r: InterestRow, now: Time) -> Bool {
@@ -527,6 +556,45 @@ fn names_placement(placements: String, placement: String) -> Bool {
         it = std::json::array_next(it);
     }
     return false;
+}
+
+/// `s` with one more interest of `score` naming `placement` in `model`, in
+/// the order of placement and model, as Postgres answers them.
+@bounded_by(s)
+fn score_added(s: InterestScores, placement: String, model: String, score: Int) -> InterestScores {
+    let mut out = InterestScores { };
+    let mut done = false;
+    for e in s.rows {
+        if e.placement == placement && e.model == model {
+            let mut f = e;
+            f.interests = f.interests + 1;
+            f.score = f.score + score;
+            out.rows.push(f) or discard;
+            done = true;
+        } else {
+            if !done
+                && (placement < e.placement || (placement == e.placement && model < e.model))
+            {
+                out.rows.push(InterestScore {
+                    placement: placement,
+                    model: model,
+                    interests: 1,
+                    score: score,
+                }) or discard;
+                done = true;
+            }
+            out.rows.push(e) or discard;
+        }
+    }
+    if !done {
+        out.rows.push(InterestScore {
+            placement: placement,
+            model: model,
+            interests: 1,
+            score: score,
+        }) or discard;
+    }
+    return out;
 }
 
 /// Which changes, newest first: under `target` (all when ""), in
@@ -1454,6 +1522,10 @@ interface Store {
         at: Time,
         lease_until: Time
     ) -> InterestRow fallible(StoreError);
+    /// Every live interest at `now`, summed by each live dynamic placement it
+    /// names and its model (`InterestScore`): all of them, however many one
+    /// read of rows would answer.
+    fn interest_scores(now: Time) -> InterestScores fallible(StoreError);
     /// Withdraw interest `id`, `key`'s and live at `now`; true when it was.
     fn withdraw_interest(id: String, key: String, now: Time) -> Bool fallible(StoreError);
     /// Delete the interests lapsed at `now`; how many.
@@ -1658,7 +1730,7 @@ locus MemoryStore {
         // each conversation's seat, oldest first
         conversation_rows: SeatConversationRows = SeatConversationRows { };
         // interests, first asked first: the lapsed swept by each write
-        interest_rows: InterestRows = InterestRows { };
+        interest_rows: HeldInterests = HeldInterests { };
     }
 
     fn kind() -> String { return "memory"; }
@@ -3046,7 +3118,7 @@ locus MemoryStore {
         // the lapsed go first, as Postgres's sweeper takes them, so a row
         // lapsed is asked anew
         self.sweep_interests(row.last_at) or raise;
-        let mut next = InterestRows { };
+        let mut next = HeldInterests { };
         let mut out = InterestRow { };
         for held in self.interest_rows.rows {
             if held.key == row.key && held.model == row.model && held.placements == row.placements {
@@ -3065,16 +3137,29 @@ locus MemoryStore {
             }
         }
         if !out.present {
-            if next.rows.count() >= INTEREST_ROWS {
+            if next.rows.count() >= INTEREST_HELD {
                 fail StoreError {
                     kind: "full",
-                    message: "the memory store holds at most 1024 interests",
+                    message: "the memory store holds at most 4096 interests",
                 };
             }
             out = row;
             out.first_at = row.last_at;
             out.present = true;
-            next.rows.push(out) or discard;
+            // first asked first, by id within a second, as Postgres reads them
+            let mut ordered = HeldInterests { };
+            let at = std::time::unix(out.first_at);
+            let mut placed = false;
+            for held in next.rows {
+                let held_at = std::time::unix(held.first_at);
+                if !placed && (at < held_at || (at == held_at && out.id < held.id)) {
+                    ordered.rows.push(out) or discard;
+                    placed = true;
+                }
+                ordered.rows.push(held) or discard;
+            }
+            if !placed { ordered.rows.push(out) or discard; }
+            next = ordered;
         }
         self.interest_rows = next;
         return out;
@@ -3084,6 +3169,10 @@ locus MemoryStore {
         let mut out = InterestRows { };
         for r in self.interest_rows.rows {
             if interest_live(r, now) && (len(key) == 0 || r.key == key) {
+                if out.rows.count() >= INTEREST_ROWS {
+                    out.more = true;
+                    return out;
+                }
                 out.rows.push(r) or discard;
             }
         }
@@ -3108,6 +3197,10 @@ locus MemoryStore {
                 && (len(model) == 0 || r.model == model)
                 && names_placement(r.placements, placement)
             {
+                if out.rows.count() >= INTEREST_ROWS {
+                    out.more = true;
+                    return out;
+                }
                 out.rows.push(r) or discard;
             }
         }
@@ -3121,7 +3214,7 @@ locus MemoryStore {
         at: Time,
         lease_until: Time
     ) -> InterestRow fallible(StoreError) {
-        let mut next = InterestRows { };
+        let mut next = HeldInterests { };
         let mut out = InterestRow { };
         for held in self.interest_rows.rows {
             if held.id == id && held.key == key && interest_live(held, at) {
@@ -3141,8 +3234,26 @@ locus MemoryStore {
     }
 
     @bounded_by(self.interest_rows)
+    fn interest_scores(now: Time) -> InterestScores fallible(StoreError) {
+        let at = std::time::unix(now);
+        let mut out = InterestScores { };
+        for r in self.interest_rows.rows {
+            if !interest_live(r, now) { continue; }
+            let score = interest_score(r.weight, std::time::unix(r.first_at), at);
+            let mut it = std::json::array_first(std::str::trim(r.placements));
+            while !it.done {
+                let id = std::json::string_field("{\"p\": " + it.element + "}", "p").text;
+                it = std::json::array_next(it);
+                let p = self.placement_rows.get(id) or PlacementRow { };
+                if p.present && !p.removed { out = score_added(out, id, r.model, score); }
+            }
+        }
+        return out;
+    }
+
+    @bounded_by(self.interest_rows)
     fn withdraw_interest(id: String, key: String, now: Time) -> Bool fallible(StoreError) {
-        let mut next = InterestRows { };
+        let mut next = HeldInterests { };
         let mut gone = false;
         for held in self.interest_rows.rows {
             if held.id == id && held.key == key && interest_live(held, now) {
@@ -3157,7 +3268,7 @@ locus MemoryStore {
 
     @bounded_by(self.interest_rows)
     fn sweep_interests(now: Time) -> Int fallible(StoreError) {
-        let mut next = InterestRows { };
+        let mut next = HeldInterests { };
         let mut n = 0;
         for held in self.interest_rows.rows {
             if interest_live(held, now) {

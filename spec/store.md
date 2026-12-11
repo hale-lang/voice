@@ -2003,7 +2003,10 @@ finds its row lapsed replaces it whole (a new id, asked anew). The brain,
 voice's one singleton, deletes the lapsed once a minute in its tick; no
 read depends on it. Interests are never in the change log: they are the
 callers', not configuration. The scheduler reads a model's live interests
-by `interest_by_model`.
+by `interest_by_model`; what each live dynamic placement's models are
+asked for is summed over every live interest in one aggregate (each
+interest once per placement it names, `jsonb_array_elements_text`), never
+from a page of rows.
 
 ```sql
 create table interest (

@@ -43,9 +43,33 @@ type PlacementWait {
 /// the earliest estimate (Unix seconds). No placements: no wait would
 /// bring it.
 type Wait {
-    placements: st::Names = st::Names { };
+    placements: PlacementIds = PlacementIds { };
     retry_after: Int = 0;
     estimate: Int = 0;
+}
+
+/// Dynamic placements' ids: as many as voice holds placements (256,
+/// st::PlacementRows), so a model every one of them lists keeps every id.
+type PlacementIds { items: bounded[String; 256]; }
+
+/// `ids` as the JSON list an interest keeps (`["a", "b"]`).
+@bounded_by(ids)
+fn ids_json(ids: PlacementIds) -> String {
+    let out = st::JsonList { };
+    for id in ids.items {
+        out.add(jq(id));
+    }
+    return "[" + out.text() + "]";
+}
+
+/// `ids` as a phrase: "a, b".
+@bounded_by(ids)
+fn ids_text(ids: PlacementIds) -> String {
+    let mut out = "";
+    for id in ids.items {
+        out = if len(out) == 0 { id } else { out + ", " + id };
+    }
+    return out;
 }
 
 /// The wait for `r`'s model, for key `k` of project `p`, of the dynamic
@@ -169,7 +193,10 @@ fn seat_at(seats: st::SeatRows, ref: String) -> st::SeatRow {
 /// True when seat `s`, once it runs, would take `r` for key `k` of project
 /// `p`: as `admit` judges a seat (`allowed`), its account not archived, its
 /// node not revoked and knowing `r`'s endpoint (lib/work `knows_endpoint`),
-/// and the contract it serves the one that endpoint asks.
+/// the contract it serves the one that endpoint asks, and, for a request
+/// that lists tools, carrying them (lib/work `carries_tools`, as queueing
+/// judges a seat: a vLLM seat whose variant names no tool-call parser it
+/// knows never takes such a request, so none waits for it).
 fn would_take(
     store: st::Store,
     s: st::SeatRow,
@@ -184,6 +211,11 @@ fn would_take(
     let n = store.node(s.node) or raise;
     if !n.present || n.revoked { return false; }
     let f = store.fleet(s.node) or raise;
+    if work::need_of(r.body) == "tools"
+        && !work::carries_tools(engine_kind_of(f.capabilities, s.engine), s.config)
+    {
+        return false;
+    }
     return work::knows_endpoint(f.endpoints, r.seat_endpoint);
 }
 
@@ -264,7 +296,7 @@ fn interest_row_of(
         model: model,
         project: k.project,
         key: k.id,
-        placements: st::jnames(w.placements.items),
+        placements: ids_json(w.placements),
         weight: weight,
         metadata: metadata,
         first_at: now,
@@ -297,7 +329,7 @@ fn model_not_loaded(model: String, row: st::InterestRow, w: Wait) -> ApiError {
         kind: "server_error",
         code: ErrorCode::model_not_loaded,
         message: "model " + model + " is not loaded now: it runs on demand ("
-            + names_text(w.placements.items) + "), and this request's interest in it is kept as "
+            + ids_text(w.placements) + "), and this request's interest in it is kept as "
             + row.id + "; it is expected up at " + std::time::iso8601(estimate)
             + ": ask again after " + to_string(w.retry_after) + " s",
         has_voice: true,
@@ -328,7 +360,9 @@ const WEIGHT_MOST: Int = 10;
 
 /// `OpenInterestCreate`, read: the request it stands for (its `model`, its
 /// `voice.account` and `voice.data_class`, defaulting as a request's do),
-/// its weight and its metadata.
+/// its weight and its metadata. It names no tools, so it is judged as a
+/// request that lists none: a placement whose seat could not take a request
+/// with tools still counts for it (the contract says so).
 type InterestAsk {
     request: InferenceRequest = InferenceRequest { };
     weight: Int = 1;
@@ -373,12 +407,31 @@ fn read_interest_ask(raw: String) -> InterestAsk fallible(ApiError) {
 locus Interests {
     params { store: st::Store; }
 
-    /// `createOpenInterest`: interest in `a`'s model ahead of need, for
-    /// the caller `ctx` names, judged as a request to the model would be
-    /// (`admissible`, then `wait_for`), recorded or renewed with its weight.
-    /// A model no dynamic placement lists for such a request is refused
-    /// `409 conflict`: the model is there and the request well made, but
-    /// no wait would bring it.
+    /// `a` asked as what it is served as: a model the caller's project
+    /// names by an alias (aliases.hl) as that catalog model, the alias kept,
+    /// as `Inference.served_as` resolves a request's, so the key's limits
+    /// are held on the model it names (`Inference.hold`) whatever name it
+    /// is asked by. A caller that is no key is refused after, by `hold`.
+    fn resolved(a: InterestAsk, ctx: std::api::Context) -> InterestAsk fallible(ApiError) {
+        let mut out = a;
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { return out; }
+        let p = self.store.project(k.project) or fail metering_failed(err);
+        if !p.present { return out; }
+        let target = alias_target(self.store, p, a.request.model) or fail metering_failed(err);
+        if len(target) > 0 {
+            out.request.alias = a.request.model;
+            out.request.model = target;
+        }
+        return out;
+    }
+
+    /// `createOpenInterest`: interest in `a`'s model (`resolved`) ahead of
+    /// need, for the caller `ctx` names, judged as a request to the model
+    /// would be (`admissible`, then `wait_for`), recorded or renewed with
+    /// its weight. A model no dynamic placement lists for such a request is
+    /// refused `409 conflict`: the model is there and the request well
+    /// made, but no wait would bring it.
     fn open(a: InterestAsk, ctx: std::api::Context) -> String fallible(ApiError) {
         let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
         if !k.present { fail invalid_key(); }
@@ -387,11 +440,6 @@ locus Interests {
             self.store.project(k.project) or fail metering_failed(err),
         ) or fail metering_failed(err);
         let mut r = a.request;
-        let target = alias_target(self.store, p, r.model) or fail metering_failed(err);
-        if len(target) > 0 {
-            r.alias = r.model;
-            r.model = target;
-        }
         admissible(self.store, p, k, r) or raise;
         let m = self.store.model(r.model) or fail metering_failed(err);
         let contract = contract_of(m.contract);
@@ -469,46 +517,35 @@ locus Interests {
 
     /// `listInterestSchedules`: every dynamic placement with the live
     /// interests that name it, its active model, its tenure left and what
-    /// it would run next (lib/work `next_model`), each of its models'
-    /// interest weighed (`queue`). `more` when there were more live
-    /// interests than one read answers.
+    /// it would run next (lib/work `next_of`), each of its models' interest
+    /// weighed (`queue`). The counts, the scores and the choice are summed
+    /// by the store over every live interest (`interest_scores`); only the
+    /// interests listed are those one read answers, `more` when there were
+    /// others.
     fn schedules() -> String fallible(ApiError) {
         let now = now_seconds();
         let at = std::time::unix(now);
         let rows = self.store.placements() or fail store_failed(err);
         let all = self.store.interests("", now) or fail store_failed(err);
+        let scores = self.store.interest_scores(now) or fail store_failed(err);
         let waits = waits_now(self.store, now) or fail store_failed(err);
-        let asks = asks_of(all);
         let out = st::JsonList { };
         for row in rows.rows {
             if row.removed || !dynamic_body(row.body) { continue; }
-            out.add(schedule_json(row, all, asks, waits, at));
+            out.add(schedule_json(row, all, scores, waits, at));
         }
         return "{\"data\": [" + out.text() + "], \"more\": " + jbool(all.more) + "}";
     }
 }
 
-/// Interests as the choice counts them (lib/work `Asked`).
-@bounded_by(rows)
-fn asks_of(rows: st::InterestRows) -> work::Asks {
-    let mut out = work::Asks { };
-    for r in rows.rows {
-        out.items.push(work::Asked {
-            model: r.model,
-            placements: r.placements,
-            weight: r.weight,
-            first_at: std::time::unix(r.first_at),
-        }) or discard;
-    }
-    return out;
-}
-
 /// Dynamic placement `row`'s schedule (`InterestSchedule`) at `at` (Unix
-/// seconds): of `all`, the live interests that name it.
+/// seconds): its models' summed interest of `scores`, and of `all` (the
+/// interests one read answers) those that name it.
+@bounded_by(scores)
 fn schedule_json(
     row: st::PlacementRow,
     all: st::InterestRows,
-    asks: work::Asks,
+    scores: st::InterestScores,
     waits: PlacedWaits,
     at: Int
 ) -> String {
@@ -526,27 +563,26 @@ fn schedule_json(
     let left = if len(running) > 0 && since + tenure > at { since + tenure - at } else { 0 };
     let theirs = placed_models(row);
     let mut models = work::ModelIds { };
+    let mut summed = work::ModelScores { };
     let ids = st::JsonList { };
+    let queue = st::JsonList { };
     for t in theirs.items {
         models.items.push(t.model) or discard;
         ids.add(jq(t.model));
-    }
-    let next = work::next_model(row.id, models, running, asks, at);
-    let queue = st::JsonList { };
-    for m in models.items {
-        let mut n = 0;
-        let mut score = 0;
-        for a in asks.items {
-            if a.model == m && work::lists(a.placements, row.id) {
-                n = n + 1;
-                score = score + work::ask_score(a, at);
+        let mut s = work::ModelScore { model: t.model };
+        for e in scores.rows {
+            if e.placement == row.id && e.model == t.model {
+                s.interests = e.interests;
+                s.score = e.score;
             }
         }
+        summed.items.push(s) or discard;
         queue.add(
-            "{\"model\": " + jq(m) + ", \"interests\": " + to_string(n) + ", \"score\": "
-                + to_string(score) + "}",
+            "{\"model\": " + jq(t.model) + ", \"interests\": " + to_string(s.interests)
+                + ", \"score\": " + to_string(s.score) + "}",
         );
     }
+    let next = work::next_of(models, running, summed);
     let listed = st::JsonList { };
     for r in all.rows {
         if st::names_placement(r.placements, row.id) {

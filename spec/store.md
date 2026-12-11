@@ -1777,58 +1777,40 @@ alter table node_state add column endpoints jsonb;  -- the Serve.endpoints the n
 Dynamic placement's step 2 (docs/design/dynamic-placement.md, Load times
 and the estimate): the api records each load of a placement's seat, so
 the scheduler can say when a model it starts will be up, and later which
-to keep. A load begins as the seat goes `starting` from any other status
-(its fetch, `fetching`, comes before and is not part of it) and ends as it
-goes `up` from `starting`; going any other way (`down`, `fetching`) ends it
-unmeasured. The seat's state keeps the load in flight: when it began,
-`loading_since`, and what it loads, as the seat's config named it then:
-the model, the variant's id (distinct only within the model's recipe, so
-the model is part of the key) and the runtime's id. They are written with
-the report that took the seat `starting`, and kept while it stays
-`starting`, its reason changed or not (its prepare step, a leader waiting
-for its follower, a server begun again), so `loading_since` is not
-`since`, which a changed reason stamps anew.
-
-As the seat goes `up`, the load is written to `seat_load`, in the
-transaction that writes the seat's state: the row is read and locked, the
-load inserted and the state advanced together, so a report retried after
-a write that failed finds the load still in flight and records it, and
-two reports of one `up` at once record it once (the second waits on the
-lock and finds the seat up). It is written only when the seat's config
-names what the load began loading: a seat given another variant while it
-loaded, whose node reports the old one `up` before it applies the change,
-records nothing for either. And a load is begun and ended only by a
-report of the node's current assignment: a report naming an older one
-(or none), from a node that has not applied a change yet and may still
-run what the seat's config named before, is written as any other but
-leaves the load in flight as it is and records none, so a load of the
-old variant is never counted for the new. A node registers as it starts, and its
-registration clears every load in flight on its seats in the same
-statement, so a server it may have begun again never reads as one long
-load; a seat starting then, or since before this migration, has no load
-on record and records none until it starts again. Both times are the
-api's clock, as `since` is, so a load is measured to the second. A seat
-that is not a placement's (static, openai-compatible) records none.
+to keep. The node measures each load itself (protocol.yaml `SeatLoad`):
+from the moment its runner starts the seat's server to the moment the
+server answers its first checks and the seat goes `up`, on its own
+monotonic clock, with the model, variant and runtime it started the
+server with. Fetching the seat's files and readying its inputs come
+before and are not part of it, and a server that ends before `up`
+reports none. The node reports a seat's last load on every report of its
+state until a newer one replaces it, and the api records each once, by
+its node, seat and `id` (the server's start by the node's clock, in
+microseconds): a report sent again, a heartbeat after the seats' report,
+one naming an assignment the node has since moved past, or one after the
+node registered again all record nothing more. What is recorded is what
+the node said it loaded, never what the seat's config names when the
+report arrives, so the order reports arrive in, and which api instance
+takes them, cannot credit one variant's load to another.
 
 A seat's load time is the median of the latest five loads of its model's
-variant under its runtime on its node, by any seat there, and the admin
-plane shows it with the seat (`SeatView.load_ms` and `loads`). Rows are
-kept: a load takes minutes, and their history is what residency will be
-decided from.
+variant under its runtime on its node, by any seat there (the latest by
+`recorded_at`, when the api first took each), and the admin plane shows
+it with the seat (`SeatView.load_ms` and `loads`), read by what the
+seat's config names now. Rows are kept: a load takes minutes, and their
+history is what residency will be decided from.
 
 ```sql
-alter table seat_state add column loading_since timestamptz;  -- when the seat's load began: the report that took it starting from any other status; kept while it starts, null in any other status and once its node registers again
-alter table seat_state add column load_model text, add column load_variant text, add column load_runtime text;  -- what that load loads, as the seat's config named it then (model, variant.id, runtime.id); null with loading_since
 create table seat_load (
-  id         bigint generated always as identity primary key,
-  node       text not null references node,
-  seat       text not null,
-  model      text not null,          -- its config's model (ManagedConfig.model)
-  variant    text not null,          -- its config's variant.id, distinct within the model's recipe
-  runtime    text not null,          -- its config's runtime.id
-  started_at timestamptz not null,   -- the seat's loading_since
-  up_at      timestamptz not null,   -- the report that took it up, in the transaction that wrote this row
-  load_ms    bigint not null check (load_ms >= 0)
+  node        text not null references node,
+  seat        text not null,
+  id          bigint not null,          -- the load's id on its node (protocol.yaml SeatLoad.id): when its server was started, in microseconds of the node's clock
+  model       text not null,            -- what the node loaded, as it reported it (its config's model)
+  variant     text not null,            -- its config's variant.id, distinct within the model's recipe
+  runtime     text not null,            -- its config's runtime.id
+  load_ms     bigint not null check (load_ms >= 0),  -- from its server's start to its up, by the node's monotonic clock
+  recorded_at timestamptz not null default now(),    -- when the api first took it
+  primary key (node, seat, id)
 );
-create index seat_load_recent on seat_load (node, model, variant, runtime, up_at desc);
+create index seat_load_recent on seat_load (node, model, variant, runtime, recorded_at desc);
 ```

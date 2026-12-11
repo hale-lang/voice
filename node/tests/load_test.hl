@@ -1,0 +1,127 @@
+// A seat's load, as its node measures and reports it (protocol.yaml
+// `SeatLoad`): from the runner's start of the seat's server to its `up`, on
+// the node's monotonic clock, its id the start by the wall clock
+// (run.hl `completed_load`); built only as a server goes up, so one that
+// ends before then reports none; and reported with the seat's state on
+// every report until a newer one replaces it (session.hl `with_load`,
+// assignment.hl `states_json`).
+import ".." as node;
+
+const CONFIG: String = "{\"placement\": \"qwen\", \"model\": \"qwen3-8b\", \"variant\": {\"id\": \"gguf-q8_0\", \"files\": []}, \"runtime\": {\"id\": \"llama-server-b12977-cuda\", \"server\": \"llama-server\"}}";
+
+/// Seat s1's state as the node reports it, with what the runner and the
+/// fetcher said of it (`f`).
+fn reported(f: node::FetchState) -> String {
+    let mut seats = node::NodeSeats { version: 3 };
+    seats.items.push(
+        node::NodeSeat {
+            id: "s1",
+            engine: "managed",
+            config: CONFIG,
+            status: f.status,
+            load: f.load,
+            managed: true,
+        },
+    ) or discard;
+    return node::states_json(seats, "", node::SeatPulls { });
+}
+
+fn main() {
+    // a launch to up: one load, of what the server was started with, from
+    // its start to now
+    let run = node::Run {
+        seat: "s1",
+        config: CONFIG,
+        began: 5000000000,
+        load_id: 1765000000123456,
+    };
+    let load = node::completed_load(run, 5000000000 + 41730600000);
+    std::test::assert_eq_int(std::json::find_int_field(load, "id"), 1765000000123456, "its id");
+    std::test::assert_eq_str(std::json::find_string_field(load, "model"), "qwen3-8b", "its model");
+    std::test::assert_eq_str(
+        std::json::find_string_field(load, "variant"),
+        "gguf-q8_0",
+        "its variant",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(load, "runtime"),
+        "llama-server-b12977-cuda",
+        "its runtime",
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(load, "load_ms"),
+        41730,
+        "from its server's start to its up, in milliseconds",
+    );
+    std::test::assert(std::json::valid_object(load), "a JSON object: " + load);
+
+    // the runner says it as the seat goes up
+    let up = node::FetchState { seat: "s1", status: "up", load: load, by_runner: true };
+    std::test::assert(
+        std::str::contains(reported(up), "\"load\": " + load),
+        "reported with the seat's state: " + reported(up),
+    );
+
+    // a server that ends before up reports none: the runner's word of it
+    // carries no load, and a seat with none on record reports none
+    let started = node::FetchState { seat: "s1", status: "starting", by_runner: true };
+    let ended = node::with_load(
+        node::merged_fetch(
+            started,
+            node::FetchState {
+                seat: "s1",
+                status: "starting",
+                reason: "its server ended",
+                by_runner: true,
+            },
+        ),
+        started,
+    );
+    std::test::assert(
+        !std::str::contains(reported(ended), "\"load\""),
+        "a server that ended before up reports no load: " + reported(ended),
+    );
+
+    // the last load persists across the reports that follow: the server
+    // starting again, the seat down, fetching what it is assigned next
+    let mut held = up;
+    for next in [
+        node::FetchState {
+            seat: "s1",
+            status: "starting",
+            reason: "its server is replaced",
+            by_runner: true,
+        },
+        node::FetchState {
+            seat: "s1",
+            status: "down",
+            reason: "its server ended",
+            by_runner: true,
+        },
+        node::FetchState { seat: "s1", status: "fetching", done: 1, total: 2 },
+        node::FetchState { seat: "s1", status: "starting", by_runner: true },
+    ] {
+        held = node::with_load(node::merged_fetch(held, next), held);
+        std::test::assert(
+            held.status == next.status && std::str::contains(reported(held), "\"load\": " + load),
+            "the last load is reported while the seat is " + next.status + ": " + reported(held),
+        );
+    }
+    // until a newer one replaces it
+    let newer = node::completed_load(
+        node::Run { seat: "s1", config: CONFIG, began: 90000000000, load_id: 1765000000999999 },
+        90000000000 + 9000000000,
+    );
+    held = node::with_load(
+        node::merged_fetch(
+            held,
+            node::FetchState { seat: "s1", status: "up", load: newer, by_runner: true },
+        ),
+        held,
+    );
+    std::test::assert(
+        std::str::contains(reported(held), "\"load\": " + newer)
+            && !std::str::contains(reported(held), "1765000000123456"),
+        "a newer load replaces it: " + reported(held),
+    );
+}

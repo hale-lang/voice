@@ -176,6 +176,21 @@ type SeatState {
     // said)
     pull: String = "";
     prefill_rate: Int = 0;
+    // a managed seat's last load, as its node measured it (protocol.yaml
+    // `SeatLoad`), when it says one
+    has_load: Bool = false;
+    load: SeatLoad = SeatLoad { };
+}
+
+/// One load of a managed seat's server, as its node measured it
+/// (protocol.yaml `SeatLoad`): its id, unique on the node, what it loaded,
+/// and how long from the server's start to its `up`.
+type SeatLoad {
+    id: Int = 0;
+    model: String = "";
+    variant: String = "";
+    runtime: String = "";
+    load_ms: Int = 0;
 }
 
 /// How long the api keeps where a conversation is with nothing telling it
@@ -303,10 +318,7 @@ locus NodePlane {
         declared_engines(caps) or raise;
         let n = self.own(ctx) or raise;
         let now = now_seconds();
-        // a node registers as it starts: a load its seats were in is
-        // forgotten with it, since a server begun again would read as one
-        // long load
-        self.store.register(
+        self.store.put_fleet(
             st::FleetRow {
                 node: n.id,
                 version: r.version,
@@ -340,8 +352,7 @@ locus NodePlane {
     fn heartbeat(h: Heartbeat, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
         self.store.put_beat(n.id, now_seconds(), h.in_flight) or fail store_failed(err);
-        // a heartbeat that does not say what it applied is behind
-        self.put_states(n.id, h.seats, h.assignment_version < n.assignment_version) or raise;
+        self.put_states(n.id, h.seats) or raise;
         if h.assignment_version >= 0 && h.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
@@ -389,7 +400,7 @@ locus NodePlane {
             now_seconds(),
             (self.store.beat(n.id) or st::Beat { }).in_flight,
         ) or fail store_failed(err);
-        self.put_states(n.id, s.seats, s.assignment_version < n.assignment_version) or raise;
+        self.put_states(n.id, s.seats) or raise;
         if s.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
@@ -473,18 +484,10 @@ locus NodePlane {
     /// that is not (one deleted while the node still runs it, or an id the
     /// node made up) is refused: no row is kept for it. Each is stamped
     /// with now as its `since`, which the store keeps while the seat's
-    /// status and reason are the ones it holds. A placement's seat's load
-    /// is kept with it by the store, against what its config names now
-    /// (`st::load_step`): begun as it goes `starting`, recorded as it goes
-    /// `up`, in the one write. A report of an assignment older than the
-    /// node's current one (`behind`) is written as any other, but neither
-    /// begins nor ends a load: the seat may still run what its config
-    /// named before.
-    fn put_states(
-        node: String,
-        seats: bounded[SeatState; 16],
-        behind: Bool
-    ) -> Bool fallible(ApiError) {
+    /// status and reason are the ones it holds. The last load a seat's
+    /// node says it measured is recorded as the node said it, once: a node
+    /// says it again on every report until another replaces it.
+    fn put_states(node: String, seats: bounded[SeatState; 16]) -> Bool fallible(ApiError) {
         let at = now_seconds();
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
@@ -504,28 +507,23 @@ locus NodePlane {
                 prefill_rate: st.prefill_rate,
                 since: at,
             };
-            let mut key = load_key(configured.config);
-            key.behind = behind;
-            self.store.put_seat_state(row, key) or fail store_failed(err);
+            self.store.put_seat_state(row) or fail store_failed(err);
+            if st.has_load {
+                self.store.put_seat_load(
+                    st::SeatLoadRow {
+                        node: node,
+                        seat: st.id,
+                        id: st.load.id,
+                        model: st.load.model,
+                        variant: st.load.variant,
+                        runtime: st.load.runtime,
+                        load_ms: st.load.load_ms,
+                    },
+                ) or fail store_failed(err);
+            }
         }
         return true;
     }
-}
-
-/// What a placement's seat loads, from its config (protocol.yaml
-/// `ManagedConfig`): its model, its variant's id and its runtime's id;
-/// none for any other seat (static, openai-compatible).
-fn load_key(config: String) -> st::LoadKey {
-    if std::json::string_field(config, "placement").kind != "string" { return st::LoadKey { }; }
-    let model = std::json::find_string_field(config, "model");
-    let variant = std::json::find_string_field(std::json::find_field_raw(config, "variant"), "id");
-    let runtime = std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "id");
-    return st::LoadKey {
-        placed: len(model) > 0 && len(variant) > 0 && len(runtime) > 0,
-        model: model,
-        variant: variant,
-        runtime: runtime,
-    };
 }
 
 fn is_seat_status(s: String) -> Bool {
@@ -729,8 +727,30 @@ fn seat_state_list(body: String, name: String) -> SeatStateList fallible(ApiErro
             st.prefill_rate = required_amount(e, "prefill_rate") or raise;
             if st.prefill_rate < 1 { fail invalid("a seat's prefill rate is at least 1", name); }
         }
+        if kind_of(e, "load") == "object" {
+            st.has_load = true;
+            st.load = seat_load_of(std::json::find_field_raw(e, "load"), name) or raise;
+        }
         out.items.push(st) or fail invalid("at most 16 seat states", name);
         it = std::json::array_next(it);
+    }
+    return out;
+}
+
+/// A seat's last load as its node reported it (protocol.yaml `SeatLoad`):
+/// every field required, its id at least 1, its time at least 0.
+fn seat_load_of(raw: String, name: String) -> SeatLoad fallible(ApiError) {
+    let l = std::str::trim(raw);
+    let out = SeatLoad {
+        id: required_amount(l, "id") or raise,
+        model: required_string(l, "model") or raise,
+        variant: required_string(l, "variant") or raise,
+        runtime: required_string(l, "runtime") or raise,
+        load_ms: required_amount(l, "load_ms") or raise,
+    };
+    if out.id < 1 { fail invalid("a seat's load's id is at least 1", name); }
+    if len(out.model) == 0 || len(out.variant) == 0 || len(out.runtime) == 0 {
+        fail invalid("a seat's load names its model, variant and runtime", name);
     }
     return out;
 }

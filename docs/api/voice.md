@@ -5426,14 +5426,12 @@ Type: object
 
 How long a placement's seat takes to load, in milliseconds: the
 median of the latest loads (at most 5) of its model's variant under
-its runtime on its node, by any seat. A load runs from the seat's
-going `starting` (its files fetched) to its going `up`, by the api's
-clock as the node's reports reach it, so to the second; one that
-ends any other way, was in flight as the node registered again (as
-a node does when it starts), or loaded another variant, model or
-runtime than the seat's config names as it goes up, is not
-counted, and only the node's reports of its current assignment
-begin or end one. What a dynamic
+its runtime on its node, by any seat, read by what the seat's
+config names now. Each load is as the node measured and reported it
+(protocol.yaml `SeatLoad`): from its runner starting the seat's
+server (its files fetched) to the seat's going `up`, by the node's
+own clock; a server that ends before `up` reports none, and each is
+counted once however often it is reported. What a dynamic
 placement's estimate of when a model is up is made from. Left out
 until one is measured, and for a seat that is no placement's.
 
@@ -7392,6 +7390,33 @@ Type: object
 | `nats.password` | string |  | That account's password, present with `user` alone; the answer is sent `Cache-Control: no-store`. |  |
 | `assignment` | [Assignment](#schema-assignment) | yes |  |  |
 
+<a id="schema-seatload"></a>
+
+### SeatLoad
+
+A managed seat's last load, as its node measured it: from the moment
+its runner started the seat's server to the moment the server
+answered its first checks and the seat went `up`, by the node's
+monotonic clock. Fetching the seat's files, and readying its
+inputs, come before and are not part of it. A server that ended
+before `up` loaded nothing and reports none; a pair's follower,
+`up` while its server runs, reports none (its leader's load is the
+model's). The node reports a seat's last load on every report of
+its state, heartbeat and seats' report alike, until a newer one
+replaces it, so one the coordinator did not take is sent again; the
+coordinator records each `id` once (store.md, `seat_load`). Left
+out until the seat's server first went up since the node started.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `id` | integer | yes | The load's id, unique among the node's loads of the seat: when the node started the server, by its wall clock, in microseconds since the epoch. It needs nothing kept on disk, survives the node's restarts, and is an integer every JSON reader holds exactly. | ≥ 1 |
+| `model` | string | yes | The catalog model the server was started with (its config's `model`). | length ≥ 1 |
+| `variant` | string | yes | The recipe variant it loaded (its config's `variant.id`). | length ≥ 1 |
+| `runtime` | string | yes | The runtime it ran under (its config's `runtime.id`). | length ≥ 1 |
+| `load_ms` | integer | yes | Milliseconds from the server's start to the seat's `up`. | ≥ 0 |
+
 <a id="schema-seatstate"></a>
 
 ### SeatState
@@ -7411,6 +7436,7 @@ Type: object
 | `pull` | [SeatPull](#schema-seatpull) |  |  |  |
 | `conversations` | array of string |  | The conversations the seat's engine holds, as far as its node knows: the `conversation` of each ticket it was granted, the newest first, at most as many as its runtime holds (llama-server its slots, TensorFold 80, vLLM 32 as a floor, a hosted seat none). The api corrects where it records each conversation by it (`seat_conversation`, store.md): this seat's rows older than the heartbeat, but for those listed, go. | items ≤ 128 |
 | `prefill_rate` | integer |  | How fast the seat's engine reads a prompt: input not cached read a second, as its node measures it from the requests the seat served (each one's input less what its engine's prompt cache held, over its time from the request to its first output; one with less than 256 such tokens is not counted), averaged over the recent ones. The api sets a conversation's window on this seat from it: half the estimated miss, `size / prefill_rate`, at most 10 s and half the time left. Left out until the node has measured one. | ≥ 1 |
+| `load` | [SeatLoad](#schema-seatload) |  |  |  |
 
 <a id="schema-heartbeat"></a>
 

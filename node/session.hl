@@ -50,6 +50,9 @@ locus Session {
         // the assignments taken so far, each the runner is handed
         // (`ManagedSeats.generation`)
         generation: Int = 0;
+        // the inputs the fetcher has verified, a seat a line
+        // (`verified_after`), kept apart from the seats' word
+        verified: String = "";
         subscribed: Bool = false;
         // the requests being served, one a line: the slot, its seat and its
         // request id, tab-separated (serve.hl)
@@ -226,6 +229,7 @@ locus Session {
             g,
         );
         self.fetches = adopted(self.fetches, self.seats, next, self.capabilities);
+        self.verified = verified_for(self.verified, next);
         self.generation = g;
         self.seats = next;
         self.pulls.configure(self.client, self.seats, assignment, self.capabilities);
@@ -282,19 +286,29 @@ locus Session {
         // word of what it was assigned before (`fresh`)
         if !self.assigned(f.seat) { return; }
         let seat = seat_of(self.seats, f.seat);
-        if !fresh(f, seat) { return; }
+        // what the fetcher has verified, apart from any status
+        self.verified = verified_after(self.verified, f);
+        // the word itself, only when it is of what the seat is assigned
+        // now; the load it carries whatever it is (`with_sample`)
+        let take = fresh(f, seat);
         let standby = work::seat_standby(seat.config);
         let mut next = FetchStates { };
         let mut found = false;
         for held in self.fetches.items {
             if held.seat == f.seat {
-                next.items.push(with_load(fetch_kept(held, f, standby), held)) or discard;
+                next.items.push(
+                    if take {
+                        with_load(fetch_kept(held, f, standby), held)
+                    } else {
+                        with_sample(held, f.load)
+                    },
+                ) or discard;
                 found = true;
             } else {
                 next.items.push(held) or discard;
             }
         }
-        if !found { next.items.push(f) or discard; }
+        if !found { next.items.push(if take { f } else { waiting(f) }) or discard; }
         self.fetches = next;
         self.overlay();
         self.applied();
@@ -307,8 +321,10 @@ locus Session {
         while i < self.seats.items.count() {
             let mut s = self.seats.items.at(i) or NodeSeat { };
             if s.managed {
+                let verified = verified_of(self.verified, s.id);
+                s.verified = verified;
                 for f in self.fetches.items {
-                    if f.seat == s.id { s = reported(s, f); }
+                    if f.seat == s.id { s = reported(s, f, verified); }
                 }
                 self.seats.items.set(i, s) or discard;
             }
@@ -621,12 +637,90 @@ fn is_output(event: String) -> Bool {
 }
 
 /// `f`, which says a seat's state, keeping the last load `held` said when
-/// it says none: a seat's last load is reported on every report until a
-/// newer one replaces it, so a report the api did not take is sent again.
+/// it says none or an older one (`newer_load`): a seat's last load is
+/// reported on every report until a newer one replaces it, so a report the
+/// api did not take is sent again.
 fn with_load(f: FetchState, held: FetchState) -> FetchState {
-    if len(f.load) > 0 || len(held.load) == 0 { return f; }
+    if newer_load(f.load, held.load) { return f; }
     let mut out = f;
     out.load = held.load;
+    return out;
+}
+
+/// `held` with the load `load` in place of its own when `load` is newer
+/// (`newer_load`), and nothing else of the word that carried it: a load is
+/// a fact about a server that ran, taken whatever the word around it says
+/// (session.hl `on_fetch`), its status and endpoint, of a server from
+/// before an assignment, dropped.
+fn with_sample(held: FetchState, load: String) -> FetchState {
+    if len(load) == 0 || !newer_load(load, held.load) { return held; }
+    let mut out = held;
+    out.load = load;
+    return out;
+}
+
+/// True when load `a` (protocol.yaml `SeatLoad`, its JSON; "" for none) is
+/// to be reported over `b`: `b` is none, or `a`'s id (when its server
+/// started, run.hl `completed_load`) is not older than `b`'s. A load that
+/// comes late, after a newer one, is not reported over it.
+fn newer_load(a: String, b: String) -> Bool {
+    if len(a) == 0 { return len(b) == 0; }
+    if len(b) == 0 { return true; }
+    return std::json::find_int_field(a, "id") >= std::json::find_int_field(b, "id");
+}
+
+/// The inputs the fetcher has verified, a seat a line (`seat`, a tab, its
+/// run.hl `input_key`), once it has said `f`: a fetch done
+/// (`FetchState.verified`) sets the seat's to its inputs; a fetch of those
+/// very inputs that finds bytes missing, or fails, takes them back. The
+/// runner's word never touches it: a server serving is not inputs
+/// verified.
+@unbounded
+fn verified_after(verified: String, f: FetchState) -> String {
+    if f.by_runner || len(f.inputs) == 0 { return verified; }
+    if f.verified { return with_line(verified, f.seat, f.inputs); }
+    let lost = f.status == "down" || (f.status == "fetching" && f.done < f.total);
+    if lost && verified_of(verified, f.seat) == f.inputs {
+        return with_line(verified, f.seat, "");
+    }
+    return verified;
+}
+
+/// The inputs verified for seat `seat` in `verified` (`verified_after`),
+/// "" for none.
+@unbounded
+fn verified_of(verified: String, seat: String) -> String {
+    let lines = "\n" + verified;
+    let at = std::str::index_of(lines, "\n" + seat + "\t");
+    if at < 0 { return ""; }
+    let rest = lines[(at + len(seat) + 2)..len(lines)];
+    let nl = std::str::index_of(rest, "\n");
+    return if nl >= 0 { rest[0..nl] } else { rest };
+}
+
+/// `lines` (a seat a line, a tab, a value) with seat `seat`'s value
+/// `value`, its line gone for "".
+@unbounded
+fn with_line(lines: String, seat: String, value: String) -> String {
+    let mut out = "";
+    let it = std::iter::Lines { };
+    let mut from = 0;
+    while from >= 0 {
+        let line = it.line_at(lines, from);
+        from = it.next_idx(lines, from);
+        if len(line) > 0 && !std::str::starts_with(line, seat + "\t") { out = out + line + "\n"; }
+    }
+    return if len(value) > 0 { out + seat + "\t" + value + "\n" } else { out };
+}
+
+/// `verified` (`verified_after`) for the seats `seats` assigns alone.
+@unbounded
+fn verified_for(verified: String, seats: NodeSeats) -> String {
+    let mut out = "";
+    for s in seats.items {
+        let v = verified_of(verified, s.id);
+        if len(v) > 0 { out = out + s.id + "\t" + v + "\n"; }
+    }
     return out;
 }
 
@@ -640,7 +734,11 @@ fn with_load(f: FetchState, held: FetchState) -> FetchState {
 // seat's `since` is the first assignment that asked of the runner what the
 // seat asks now (`with_since`). Word of anything else is dropped as it
 // comes (`fresh`), and what an assignment keeps of the word held before it
-// is only what holds for what it assigns (`adopted`, `carried`).
+// is only what holds for what it assigns (`adopted`, `carried`). Two things
+// are kept apart from the word: the inputs the fetcher has verified
+// (`verified_after`), on which alone a seat is `standby` (`reported`) and
+// which the node reports, and a load, taken from any word that carries
+// one, the newest (`with_sample`).
 
 /// `seats`, as an assignment applied in the session's generation `g`, each
 /// managed seat saying what it asks of the runner (run.hl `wanted_key`; ""
@@ -668,11 +766,17 @@ fn with_since(seats: NodeSeats, before: NodeSeats, g: Int) -> NodeSeats {
 /// of the inputs its config names (a fetch of another, begun before, says
 /// nothing of these); the runner's, said after it took the assignment
 /// since which the seat asks what it asks now (a server's word from before,
-/// its `up` among it, is of another). Neither is of a seat the node does
-/// not fetch or run.
+/// its `up` among it, is of another), and, saying a server ready (`up`,
+/// `standby`), of a server of the inputs the seat is assigned. Neither is of
+/// a seat the node does not fetch or run. A load a word carries is taken
+/// whether or not the word is (`with_sample`).
 fn fresh(f: FetchState, s: NodeSeat) -> Bool {
     if !s.managed { return false; }
-    if f.by_runner { return f.generation >= s.since; }
+    if f.by_runner {
+        if f.generation < s.since { return false; }
+        if f.status == "up" || f.status == "standby" { return f.inputs == input_key(s.config); }
+        return true;
+    }
     return f.inputs == input_key(s.config);
 }
 
@@ -704,11 +808,15 @@ fn adopted(
 /// - the same inputs, taken off standby: `f`, the fetcher's word of them
 ///   or the runner's `standby`, until the runner starts it and says so;
 /// - other inputs, both assignments running a server, and the old one
-///   `up`: `f`, the old server serving while the new is fetched
-///   (`merged_fetch`), as the runner keeps it until the new one replaces it;
+///   `up`: `f`, the old server serving the model while the new inputs are
+///   fetched (a re-place, `merged_fetch`), as the runner keeps it until the
+///   new one replaces it; the seat's `verified` says the old inputs, so
+///   the coordinator knows the new are not on disk yet;
 /// - else (other inputs, a seat new to the node, or one a local control
 ///   held): `waiting`, nothing of it carried but its last load, until the
 ///   fetcher verifies what it is assigned now.
+/// Whatever is carried, the seat is `standby` only on inputs the fetcher
+/// has verified (`reported`).
 fn carried(f: FetchState, prev: NodeSeat, s: NodeSeat) -> FetchState {
     if len(prev.id) > 0 && len(s.wanted) > 0 && prev.wanted == s.wanted { return f; }
     let both = len(prev.id) > 0 && prev.managed && s.managed;
@@ -756,8 +864,13 @@ fn waiting(f: FetchState) -> FetchState {
 /// it (`f`) says it is. One whose config says `standby` runs no server from
 /// the moment it is so assigned (run.hl `Runner.on_assigned`): an `up` its
 /// server said before is `standby`, with no endpoint, key or context, and
-/// never served or reported up while its fetch goes on.
-fn reported(s: NodeSeat, f: FetchState) -> NodeSeat {
+/// never served or reported up while its fetch goes on. And a seat is
+/// `standby` only on the inputs its config names, as the fetcher has
+/// verified them (`verified`, `verified_after`): else it is fetching. `up`
+/// is a server of the seat serving the model, during a re-place the old
+/// inputs' (`carried`), whatever is verified; `verified` is reported beside
+/// (`SeatState.verified`), and says which inputs are on disk.
+fn reported(s: NodeSeat, f: FetchState, verified: String) -> NodeSeat {
     let mut out = s;
     out.status = f.status;
     out.reason = f.reason;
@@ -774,6 +887,14 @@ fn reported(s: NodeSeat, f: FetchState) -> NodeSeat {
     if work::seat_standby(s.config) && out.status == "up" {
         out.status = "standby";
         out.reason = STANDBY_STOPPED;
+        out.endpoint = "";
+        out.key = "";
+        out.context = 0;
+    }
+    out.verified = verified;
+    if out.status == "standby" && verified != input_key(s.config) {
+        out.status = "fetching";
+        out.reason = "waiting to fetch";
         out.endpoint = "";
         out.key = "";
         out.context = 0;
@@ -801,7 +922,8 @@ fn fetch_kept(held: FetchState, f: FetchState, standby: Bool) -> FetchState {
 /// A seat whose server is up stays up, its endpoint served, while the
 /// fetcher fetches what it is assigned next (or cannot): only the runner,
 /// which replaces the server once the new one is fetched, takes it
-/// `starting` or `down`. What the fetch has done is kept, and why.
+/// `starting` or `down`. What the fetch has done is kept, and why; what is
+/// verified is kept apart (`verified_after`).
 fn merged_fetch(held: FetchState, f: FetchState) -> FetchState {
     if f.by_runner || held.status != "up" { return f; }
     let mut out = held;

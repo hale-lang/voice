@@ -2,21 +2,33 @@
 // under the fetcher's and the runner's word (session.hl, "what the session
 // keeps, and of what"): every word says what produced it, the fetcher's the
 // inputs it fetched (run.hl `input_key`), the runner's the session's
-// assignment it had taken (`ManagedSeats.generation`), and the session
-// keeps it only for what produced it. A real session, its assignments and
+// assignment it had taken (`ManagedSeats.generation`) and, saying a server
+// ready, its inputs; the session keeps it only for what produced it, keeps
+// apart the inputs the fetcher has verified (`SeatState.verified`), which
+// alone let a seat be `standby`, and takes a load a word carries
+// whatever the word is, the newest. A real session, its assignments and
 // the word on its seats handed it on the bus as the plane, the fetcher and
 // the runner hand them; what it reports read as the plane reads it
 // (`SeatsApplied`).
 //
-// Each transition, on a seat of its own: a variant started and then put on
-// standby on other weights (finding: `standby` before its weights were
-// fetched); a server's late `up` while its seat is on standby, the seat then
-// taken off it on the same variant (finding: the old server's `up` taken
-// for the new); a variant put on standby and back, each word in either
-// order; an assignment that changes nothing a server serves; a variant
-// replaced by another while both run a server; a fetch of one variant
-// finishing after the seat moved to another; a seat removed and added
-// again; a seat a local control holds and releases.
+// Each transition, on a seat of its own:
+//  1. a variant started, then put on standby on other weights: `standby`
+//     only once those are fetched (review finding);
+//  2. a server's late `up` while its seat is on standby, the seat then
+//     taken off it on the same variant: not up on it (review finding);
+//  3. a variant put on standby and back, each word in either order;
+//  4. an assignment that changes nothing a server serves;
+//  5. a variant replaced by another (a re-place): the old server serves,
+//     up, while the new inputs are fetched, `verified` the old ones'
+//     until the new are; a new word of the old server is not taken;
+//  6. a fetch of one variant failing after the seat moved to another;
+//  7. a seat removed and added again;
+//  8. a seat a local control holds and releases;
+//  9. a replacement partly fetched, then put on standby: fetching through
+//     it, not ready on the old server's up (review finding);
+// 10. the old server's last word, carrying its first load, coming after an
+//     assignment moved the seat on: its status dropped, its load reported,
+//     and an older load coming later never over it (review finding).
 import ".." as node;
 
 const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
@@ -126,9 +138,17 @@ main locus App {
         std::time::sleep(300ms);
     }
 
-    /// The runner's word on `seat`, said after it took the current
+    /// The runner's word on `seat`, of a server of `config`'s inputs,
+    /// carrying `load` ("" for none), said after it took the current
     /// assignment, or, `late`, the one before.
-    fn runner(seat: String, status: String, endpoint: String, late: Bool) {
+    fn runner_load(
+        seat: String,
+        status: String,
+        endpoint: String,
+        late: Bool,
+        config: String,
+        load: String
+    ) {
         self.around.say(
             node::FetchState {
                 seat: seat,
@@ -136,14 +156,20 @@ main locus App {
                 reason: "",
                 endpoint: endpoint,
                 key: if len(endpoint) > 0 { "k" } else { "" },
+                load: load,
                 by_runner: true,
                 generation: if late { self.generation - 1 } else { self.generation },
+                inputs: node::input_key(config),
             },
         );
         std::time::sleep(300ms);
     }
 
-    /// The fetcher's word on `seat`, of a fetch of `config`.
+    fn runner(seat: String, status: String, endpoint: String, late: Bool, config: String) {
+        self.runner_load(seat, status, endpoint, late, config, "");
+    }
+
+    /// The fetcher's word on `seat`, of a fetch of `config` under way.
     fn fetcher(seat: String, config: String, status: String, done: Int, total: Int) {
         self.around.say(
             node::FetchState {
@@ -157,18 +183,41 @@ main locus App {
         std::time::sleep(300ms);
     }
 
-    /// What the session last reported of `seat`: its status.
+    /// The fetcher's word that its fetch of `config` is done, all of it
+    /// verified, as it hands the seat to the runner.
+    fn fetched(seat: String, config: String) {
+        let standby = std::str::contains(config, "\"standby\": true");
+        self.around.say(
+            node::FetchState {
+                seat: seat,
+                status: if standby { "standby" } else { "starting" },
+                done: 7,
+                total: 7,
+                inputs: node::input_key(config),
+                verified: true,
+            },
+        );
+        std::time::sleep(300ms);
+    }
+
+    /// What the session last reported of `seat`: field `name`, as JSON.
     @unbounded
-    fn status(seat: String) -> String {
+    fn field(seat: String, name: String) -> String {
         let states = std::io::fs::read_file(self.data + "/applied") or "";
         let mut it = std::json::array_first(states);
         while !it.done {
             if std::json::find_string_field(it.element, "id") == seat {
-                return std::json::find_string_field(it.element, "status");
+                return std::str::trim(std::json::find_field_raw(it.element, name));
             }
             it = std::json::array_next(it);
         }
         return "";
+    }
+
+    fn status(seat: String) -> String {
+        return std::json::unescape_string(
+            std::str::replace(self.field(seat, "status"), "\"", ""),
+        );
     }
 
     fn expect(seat: String, status: String, what: String) {
@@ -177,13 +226,59 @@ main locus App {
 
     run() {
         std::time::sleep(300ms);
+        // 9. v serving while w downloads; w's bytes 3 of 7; then w on
+        // standby: fetching through it, never ready on v's up
+        self.put("s9", a("v"));
+        self.fetched("s9", a("v"));
+        self.runner("s9", "up", "http://127.0.0.1:47109/v1", false, a("v"));
+        self.put("s9", a("w"));
+        self.fetcher("s9", a("w"), "fetching", 3, 7);
+        self.put("s9", on_standby("w"));
+        self.expect("s9", "fetching", "w on standby with 4 bytes still to come is not ready");
+        self.fetched("s9", on_standby("w"));
+        self.expect("s9", "standby", "w fetched and verified: standby");
+
+        // 10. v starting; the seat moved to w on standby; v's last word, its
+        // up and its first load, comes late: the up dropped, the load kept
+        let load = "{\"id\": 1765000000123456, \"model\": \"m\", \"variant\": \"v\", \"runtime\": \"rt\", \"load_ms\": 41730}";
+        self.put("s10", a("v"));
+        self.fetched("s10", a("v"));
+        self.runner("s10", "starting", "", false, a("v"));
+        self.put("s10", on_standby("w"));
+        self.runner_load("s10", "up", "http://127.0.0.1:47110/v1", true, a("v"), load);
+        self.expect("s10", "fetching", "w fetching, v's up dropped");
+        std::test::assert_eq_str(
+            self.field("s10", "load"),
+            load,
+            "s10: v's load reported all the same",
+        );
+        let older = "{\"id\": 1765000000000001, \"model\": \"m\", \"variant\": \"v\", \"runtime\": \"rt\", \"load_ms\": 9000}";
+        self.runner_load("s10", "up", "http://127.0.0.1:47110/v1", true, a("v"), older);
+        std::test::assert_eq_str(
+            self.field("s10", "load"),
+            load,
+            "s10: an older load, coming later, is not reported over it",
+        );
+        self.fetched("s10", on_standby("w"));
+        self.expect("s10", "standby", "w fetched");
+        std::test::assert_eq_str(
+            self.field("s10", "load"),
+            load,
+            "s10: the load reported on every report",
+        );
 
         // 1. variant v started; then on standby on variant w, other weights,
         // before anything of w is fetched: fetching, never standby, until
-        // w is fetched and the runner says it ready
+        // w is fetched
         self.put("s1", a("v"));
-        self.runner("s1", "up", "http://127.0.0.1:47101/v1", false);
+        self.fetched("s1", a("v"));
+        self.runner("s1", "up", "http://127.0.0.1:47101/v1", false, a("v"));
         self.expect("s1", "up", "v started");
+        std::test::assert_eq_str(
+            self.field("s1", "verified"),
+            "\"" + node::input_key(a("v")) + "\"",
+            "s1: v's inputs verified, and said so",
+        );
         self.put("s1", on_standby("w"));
         self.expect(
             "s1",
@@ -194,82 +289,120 @@ main locus App {
         self.expect("s1", "fetching", "fetching w");
         self.fetcher("s1", on_standby("v"), "fetching", 7, 7);
         self.expect("s1", "fetching", "v's fetch says nothing of w");
-        self.runner("s1", "standby", "", false);
-        self.expect("s1", "standby", "w fetched, and the runner says it ready");
+        self.runner("s1", "standby", "", false, on_standby("w"));
+        self.expect("s1", "fetching", "the runner's word alone never says w fetched");
+        self.fetched("s1", on_standby("w"));
+        self.expect("s1", "standby", "w fetched and verified");
+        std::test::assert_eq_str(
+            self.field("s1", "verified"),
+            "\"" + node::input_key(a("w")) + "\"",
+            "s1: w's inputs verified, and said so",
+        );
 
         // 2. variant v up; on standby on v; the old server's `up`, said
         // before the runner took that assignment, comes late; then off
         // standby on v: never up until the runner says its new server is
         self.put("s2", a("v"));
-        self.runner("s2", "up", "http://127.0.0.1:47102/v1", false);
+        self.fetched("s2", a("v"));
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", false, a("v"));
         self.expect("s2", "up", "v started");
         self.put("s2", on_standby("v"));
-        self.expect("s2", "standby", "on standby on the same weights: standby at once");
-        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true);
+        self.expect(
+            "s2",
+            "standby",
+            "on standby on the same, verified weights: standby at once",
+        );
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true, a("v"));
         self.expect("s2", "standby", "a late up of the old server is dropped");
         self.put("s2", a("v"));
         std::test::assert(
             self.status("s2") != "up",
             "s2: off standby, not up on the old server's word: " + self.status("s2"),
         );
-        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true);
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true, a("v"));
         std::test::assert(
             self.status("s2") != "up",
             "s2: nor on any word from before: " + self.status("s2"),
         );
-        self.runner("s2", "starting", "", false);
+        self.runner("s2", "starting", "", false, a("v"));
         self.expect("s2", "starting", "its new server starting");
-        self.runner("s2", "up", "http://127.0.0.1:47112/v1", false);
+        self.runner("s2", "up", "http://127.0.0.1:47112/v1", false, a("v"));
         self.expect("s2", "up", "and up on its own word");
 
         // 3. v on standby and back, the fetcher's and the runner's word in
         // either order
         self.put("s3", a("v"));
-        self.runner("s3", "up", "http://127.0.0.1:47103/v1", false);
+        self.fetched("s3", a("v"));
+        self.runner("s3", "up", "http://127.0.0.1:47103/v1", false, a("v"));
         self.put("s3", on_standby("v"));
         self.fetcher("s3", on_standby("v"), "fetching", 7, 7);
         self.expect("s3", "standby", "its weights held: standby");
-        self.runner("s3", "standby", "", false);
-        self.expect("s3", "standby", "the runner says it ready");
+        self.fetched("s3", on_standby("v"));
+        self.runner("s3", "standby", "", false, on_standby("v"));
+        self.expect("s3", "standby", "fetched, and the runner says it ready");
         self.put("s3", a("v"));
         std::test::assert(
             self.status("s3") != "up",
             "s3: off standby, not up: " + self.status("s3"),
         );
         self.fetcher("s3", a("v"), "fetching", 7, 7);
-        self.expect("s3", "fetching", "off standby, its weights held");
-        self.runner("s3", "starting", "", false);
+        self.expect("s3", "fetching", "off standby, its weights looked at");
+        self.fetched("s3", a("v"));
+        self.runner("s3", "starting", "", false, a("v"));
         self.expect("s3", "starting", "its server starting");
-        self.runner("s3", "up", "http://127.0.0.1:47113/v1", false);
+        self.runner("s3", "up", "http://127.0.0.1:47113/v1", false, a("v"));
         self.expect("s3", "up", "up");
         self.put("s3", on_standby("v"));
-        self.runner("s3", "standby", "", false);
+        self.runner("s3", "standby", "", false, on_standby("v"));
         self.fetcher("s3", on_standby("v"), "fetching", 7, 7);
         self.expect("s3", "standby", "the runner's word before the fetcher's: standby");
+        self.fetcher("s3", on_standby("v"), "fetching", 5, 7);
+        self.expect("s3", "fetching", "its files found missing: not verified, not ready");
+        std::test::assert_eq_str(
+            self.field("s3", "verified"),
+            "",
+            "s3: and no inputs verified",
+        );
 
         // 4. an assignment that changes nothing its server serves (another
         // placement id): the server's word stands
         self.put("s4", a("v"));
-        self.runner("s4", "up", "http://127.0.0.1:47104/v1", false);
+        self.fetched("s4", a("v"));
+        self.runner("s4", "up", "http://127.0.0.1:47104/v1", false, a("v"));
         self.put("s4", cfg("v", "", "renamed"));
         self.expect("s4", "up", "the same server, assigned again, stays up");
-        self.runner("s4", "up", "http://127.0.0.1:47104/v1", true);
+        self.runner("s4", "up", "http://127.0.0.1:47104/v1", true, a("v"));
         self.expect("s4", "up", "its word from before still of it");
 
-        // 5. variant v replaced by w, both running a server: v serves while
-        // w is fetched, then w's server replaces it; v's word from before
-        // the change is dropped, its word after it (it ended) taken
+        // 5. variant v replaced by w (a re-place): v's server serves the
+        // model, up, while w is fetched, the seat's inputs verified still
+        // v's; a new word of v's server is not of w, its word from before
+        // is dropped; once w is verified, w's server replaces v's
         self.put("s5", a("v"));
-        self.runner("s5", "up", "http://127.0.0.1:47105/v1", false);
+        self.fetched("s5", a("v"));
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", false, a("v"));
         self.put("s5", a("w"));
         self.expect("s5", "up", "v serves while w is fetched");
+        std::test::assert_eq_str(
+            self.field("s5", "verified"),
+            "\"" + node::input_key(a("v")) + "\"",
+            "s5: only v's inputs verified",
+        );
         self.fetcher("s5", a("w"), "fetching", 3, 7);
         self.expect("s5", "up", "still, while w's bytes come");
-        self.runner("s5", "starting", "", false);
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", true, a("v"));
+        self.expect("s5", "up", "v's word from before dropped, its server still serving");
+        self.fetched("s5", a("w"));
+        std::test::assert_eq_str(
+            self.field("s5", "verified"),
+            "\"" + node::input_key(a("w")) + "\"",
+            "s5: w's inputs verified",
+        );
+        self.runner("s5", "starting", "", false, a("w"));
         self.expect("s5", "starting", "w's server replaces v's");
-        self.runner("s5", "up", "http://127.0.0.1:47105/v1", true);
-        self.expect("s5", "starting", "v's up from before is dropped");
-        self.runner("s5", "up", "http://127.0.0.1:47115/v1", false);
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", false, a("v"));
+        self.expect("s5", "starting", "v's server's up, said since, is not of w");
+        self.runner("s5", "up", "http://127.0.0.1:47115/v1", false, a("w"));
         self.expect("s5", "up", "w up");
 
         // 6. a fetch of v under way; the seat moved to w: v's word, coming
@@ -280,22 +413,25 @@ main locus App {
         self.expect("s6", "fetching", "w waits to be fetched");
         self.fetcher("s6", on_standby("v"), "down", 3, 7);
         self.expect("s6", "fetching", "v's failure says nothing of w");
-        self.runner("s6", "standby", "", true);
+        self.runner("s6", "standby", "", true, on_standby("v"));
         self.expect("s6", "fetching", "nor the runner's word of v");
 
         // 7. removed and added again: nothing of before is kept
         self.put("s7", a("v"));
-        self.runner("s7", "up", "http://127.0.0.1:47107/v1", false);
+        self.fetched("s7", a("v"));
+        self.runner("s7", "up", "http://127.0.0.1:47107/v1", false, a("v"));
         self.put("s7", "");
         self.expect("s7", "", "removed");
         self.put("s7", a("v"));
         self.expect("s7", "fetching", "added again: fetched before it is anything else");
-        self.runner("s7", "up", "http://127.0.0.1:47107/v1", true);
+        std::test::assert_eq_str(self.field("s7", "verified"), "", "s7: nothing verified kept");
+        self.runner("s7", "up", "http://127.0.0.1:47107/v1", true, a("v"));
         self.expect("s7", "fetching", "the old server's word dropped");
 
         // 8. held by a local control and released: fetched and started anew
         self.put("s8", a("v"));
-        self.runner("s8", "up", "http://127.0.0.1:47108/v1", false);
+        self.fetched("s8", a("v"));
+        self.runner("s8", "up", "http://127.0.0.1:47108/v1", false, a("v"));
         self.generation = self.generation + 1;
         self.around.local("{\"paused\": false, \"paused_seats\": [\"s8\"], \"reason\": null}");
         std::time::sleep(300ms);
@@ -304,7 +440,7 @@ main locus App {
         self.around.local("{\"paused\": false, \"paused_seats\": [], \"reason\": null}");
         std::time::sleep(300ms);
         self.expect("s8", "fetching", "released: fetched before it is anything else");
-        self.runner("s8", "up", "http://127.0.0.1:47108/v1", true);
+        self.runner("s8", "up", "http://127.0.0.1:47108/v1", true, a("v"));
         self.expect("s8", "fetching", "the server stopped as it was held says nothing");
     }
 }

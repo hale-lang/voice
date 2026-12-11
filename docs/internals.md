@@ -871,15 +871,34 @@ it is what holds for what it assigns (`adopted`, `carried`): all of it
 when the seat asks the same; on standby on the same inputs, `standby`,
 its inputs verified and its server stopped (`stood_by`); off standby on
 the same inputs, the fetcher's word or the runner's `standby` until the
-runner starts it; on other inputs while both assignments run a server,
-the old server's `up` while the new is fetched, as the runner keeps it;
+runner starts it; on other inputs while both assignments run a server
+(a re-place), the old server's `up` while the new inputs are fetched, as
+the runner keeps it serving the model until the new one replaces it;
 else (other inputs, a seat new to the node or a local control's)
 `fetching`, nothing kept but its last load, until the fetcher verifies
-what it is assigned now. So a seat moved to standby on other weights is
-`fetching`, never `standby`, until they are fetched, and one taken off
-standby is `up` only on its new server's word. It
-keeps the last load it reported (`SeatState.load`) through all of it, as
-any report does; one taken off standby is started by the
+what it is assigned now. Apart
+from all word, the session keeps the inputs the fetcher has verified for
+each seat (`verified_after`): set when a fetch is done, all of it
+fetched and verified (`FetchState.verified`, as the fetcher hands the
+seat to the runner), taken back when a fetch of those very inputs finds
+bytes missing or fails, never touched by the runner's word. A seat is
+`standby` only on the inputs its config names as verified (`reported`);
+`up` is a server of the seat serving the model, during a re-place the
+old inputs' server, whatever is verified; and the runner's `up` or
+`standby` is taken only of a server of the inputs the seat is assigned
+(`fresh`), so a new word of the old server is not. The node reports the
+verified inputs beside the
+status (`SeatState.verified`, lib/work `inputs_key`, which the api
+computes alike of the config it assigned), and the api is to judge a
+fetch complete by it, never by status: a seat up on a server of other
+inputs while its own are fetched is no fetch done. So a seat moved to
+standby on other weights, or on weights partly fetched, is `fetching`,
+never `standby`, until they are all fetched, and one taken off standby
+is `up` only on its new server's word. A load is kept apart from the word
+that carried it (`with_sample`): a runner's word whose status is dropped
+still has its load taken, and of two, the newest by its id
+(`newer_load`). It keeps the last load it reported (`SeatState.load`)
+through all of it, as any report does; one taken off standby is started by the
 runner as any seat, so its server's start to `up` is one load, of the
 model, variant and runtime its config names. `standby` is no part of
 what a server serves (`serving_identity`), so a flip is a start or a stop,

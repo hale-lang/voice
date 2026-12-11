@@ -195,7 +195,7 @@ fn rules() {
         context: 4096,
         by_runner: true,
     };
-    let flipped = node::reported(ready, healthy);
+    let flipped = node::reported(ready, healthy, node::input_key(config("true")));
     std::test::assert(
         flipped.status == "standby" && flipped.reason == node::STANDBY_STOPPED
             && flipped.endpoint == "" && flipped.key == "" && flipped.context == 0,
@@ -216,9 +216,32 @@ fn rules() {
         "ready",
     );
     std::test::assert_eq_str(
-        node::reported(active, healthy).status,
+        node::reported(active, healthy, node::input_key(config(""))).status,
         "up",
-        "a seat not on standby is as its server says",
+        "a seat not on standby, its inputs verified, is as its server says",
+    );
+    // up is a server serving; verified, apart, says which inputs are on
+    // disk: a seat up on a server whose inputs are not verified (a
+    // re-place's old server) says so
+    let unverified = node::reported(active, healthy, "");
+    std::test::assert(
+        unverified.status == "up" && unverified.verified == "",
+        "a server's up stands, and is no inputs verified: " + unverified.status,
+    );
+    // standby is verified inputs alone
+    let standing_by = node::FetchState {
+        seat: "ready",
+        status: "standby",
+        reason: node::STANDBY_REASON,
+        by_runner: true,
+    };
+    std::test::assert(
+        node::reported(ready, standing_by, "").status == "fetching"
+            && node::reported(ready, standing_by, node::input_key(moved(""))).status
+            == "fetching"
+            && node::reported(ready, standing_by, node::input_key(config(""))).status
+            == "standby",
+        "standby only on its own inputs verified",
     );
     // its fetch: progress and failures are its own, never kept up
     std::test::assert_eq_str(
@@ -299,6 +322,7 @@ fn rules() {
         node::reported(
             node::seat_of(on_v, "ready"),
             served_v.items.at(0) or node::FetchState { },
+            node::input_key(config("")),
         ).status,
         "up",
         "serving v",
@@ -315,6 +339,7 @@ fn rules() {
         node::reported(
             node::seat_of(put_by, "ready"),
             kept_by.items.at(0) or node::FetchState { },
+            node::input_key(config("")),
         ).status,
         "standby",
         "put on standby",
@@ -328,6 +353,7 @@ fn rules() {
     let back_on = node::reported(
         node::seat_of(on_v2, "ready"),
         kept_v2.items.at(0) or node::FetchState { },
+        node::input_key(config("")),
     );
     std::test::assert(
         back_on.status != "up" && back_on.endpoint == "" && back_on.key == ""
@@ -357,13 +383,14 @@ fn rules() {
     let up_v2 = node::reported(
         node::seat_of(on_v2, "ready"),
         fresh.items.at(0) or node::FetchState { },
+        node::input_key(moved("")),
     );
     std::test::assert(
         up_v2.status == "up" && up_v2.endpoint == "http://127.0.0.1:47101/v1",
         "up on v2 once its server says so: " + up_v2.status,
     );
-    // a seat not put on standby, moved to v2, keeps v's server serving
-    // while v2 is fetched
+    // a seat not put on standby, moved to v2: v's server, which the runner
+    // keeps until v2 replaces it, serves the model meanwhile
     std::test::assert_eq_str(
         (
             node::adopted(served_v, had_v, node::with_since(on_v2, had_v, 2), caps).items.at(0)
@@ -421,12 +448,17 @@ fn rules() {
         );
     }
     let mut seats = node::NodeSeats { version: 9 };
-    seats.items.push(node::reported(ready, loaded)) or discard;
+    seats.items.push(node::reported(ready, loaded, node::input_key(config("true")))) or discard;
     let states = node::states_json(seats, "", node::SeatPulls { });
     std::test::assert(
         std::str::contains(states, "\"status\": \"standby\"")
-            && std::str::contains(states, "\"load\": " + off_standby),
-        "a seat put on standby reports standby, and its last load with it: " + states,
+            && std::str::contains(states, "\"load\": " + off_standby)
+            && std::str::contains(
+                states,
+                "\"verified\": \"" + node::input_key(config("true")) + "\"",
+            ),
+        "a seat put on standby reports standby, its last load and its inputs verified: "
+            + states,
     );
 
     // what the assignment wants of a seat: what its server serves, and

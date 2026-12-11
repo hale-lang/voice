@@ -313,7 +313,7 @@ locus Runner {
         self.queue = queue_without(self.queue, j.seat);
         self.drop_restart(j.seat);
         if work::seat_standby(j.config) {
-            self.stand_by(j.seat);
+            self.stand_by(j.seat, j.config);
             return;
         }
         // a fetch of what the seat was assigned before it went on standby,
@@ -409,10 +409,11 @@ locus Runner {
     /// Seat `seat`, fetched and ready, on standby: the server it runs, if
     /// any, stopped (`stop_run`), so it holds none of the memory for
     /// models and a start after it counts none of it (`start`); the seat
-    /// says `standby`. Its laid-out weights and the store are left as they
-    /// are, so leaving standby fetches nothing again.
+    /// says `standby`, of `config`'s inputs. Its laid-out weights and the
+    /// store are left as they are, so leaving standby fetches nothing
+    /// again.
     @unbounded
-    fn stand_by(seat: String) {
+    fn stand_by(seat: String, config: String) {
         let mut next = Runs { };
         let mut stopped = false;
         for r in self.runs.items {
@@ -424,7 +425,14 @@ locus Runner {
             }
         }
         if stopped { self.runs = next; }
-        self.tell(seat, "standby", STANDBY_REASON, "");
+        FetchUpdated <- FetchState {
+            seat: seat,
+            status: "standby",
+            reason: STANDBY_REASON,
+            by_runner: true,
+            generation: self.generation,
+            inputs: input_key(config),
+        };
     }
 
     /// True when the assignment holds managed seat `seat` (or the session
@@ -1053,6 +1061,9 @@ locus Runner {
             load: r.load,
             by_runner: true,
             generation: self.generation,
+            // the inputs this server serves, so its up is taken only for a
+            // seat assigned them (session.hl `fresh`)
+            inputs: input_key(r.config),
         };
     }
 
@@ -1937,23 +1948,7 @@ fn find_program(dir: String, program: String) -> String {
 /// another kind to fetch and replace it with.
 @unbounded
 fn serving_identity(config: String) -> String {
-    let b = std::bytes::BytesBuilder { };
-    for key in [
-        "runtime",
-        "variant",
-        "model",
-        "contract",
-        "context_length",
-        "cache_tokens",
-        "reserved_bytes",
-        "cluster",
-    ] {
-        b.append_str(key);
-        b.append_str("=");
-        b.append_str(std::str::trim(std::json::find_field_raw(config, key)));
-        b.append_str("\n");
-    }
-    return std::str::clone(b.text_view());
+    return work::serving_identity(config);
 }
 
 /// What a managed seat's `config` asks of the runner, as one key: what its
@@ -1971,10 +1966,13 @@ fn wanted_key(config: String) -> String {
 /// What a managed seat's `config` has fetched and verified, as one key:
 /// what its server serves (`serving_identity`), which its weights, its
 /// runtime and what is readied from them all are; `standby` is no part of
-/// it. What the fetcher says of a fetch carries it (`FetchState.inputs`).
+/// it (lib/work `inputs_key`, which the api computes alike). What the
+/// fetcher says of a fetch carries it (`FetchState.inputs`), and so does
+/// the runner's word of a server's readiness; the node reports the inputs
+/// it has verified for a seat by it (`SeatState.verified`).
 @unbounded
 fn input_key(config: String) -> String {
-    return digest_of(serving_identity(config));
+    return work::inputs_key(config);
 }
 
 /// `what`'s sha256, in hex.

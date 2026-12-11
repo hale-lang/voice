@@ -720,21 +720,29 @@ Caller plane. Interest in models dynamic placements run on demand; for the opera
 
 Authentication: projectKey, or operatorToken
 
-Every live interest of the presented key, first asked first: those
-its requests left and those it asked for, each with its wait as it
-stands now. A lapsed one is never listed.
+Every live interest of the presented key, first asked first (by
+`first_at`, then by `id`): those its requests left and those it
+asked for, each with its wait as it stands now. A lapsed one is
+never listed. A page holds at most 100. A `cursor` is a page's
+`next_cursor`, the page after it, which a page that is the last
+has as `null`: following it reaches every interest live all the
+while, each once, however many there are, since a page begins past
+the last one listed and not at a count. A `cursor` that is no
+page's `next_cursor`, or a `limit` outside 1 to 100, is a `400`.
 
 Parameters:
 
 | Name | In | Type | Required | Description |
 |---|---|---|---|---|
+| `limit` | query | integer |  |  |
+| `cursor` | query | string |  |  |
 | `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
 
 Responses:
 
 | Status | Description | Body |
 |---|---|---|
-| 200 | The key's live interests. | `application/json` [OpenInterestList](#schema-openinterestlist) |
+| 200 | A page of the key's live interests. | `application/json` [OpenInterestList](#schema-openinterestlist) |
 | 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
@@ -4356,7 +4364,8 @@ Type: object
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `object` | `"list"` | yes |  |  |
-| `data` | array of [OpenInterest](#schema-openinterest) | yes |  |  |
+| `data` | array of [OpenInterest](#schema-openinterest) | yes |  | items ≤ 100 |
+| `next_cursor` | string \| null | yes | The `cursor` of the page after this one; `null` when this is the last. |  |
 
 <a id="schema-interestschedules"></a>
 

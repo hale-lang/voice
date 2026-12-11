@@ -508,6 +508,26 @@ type InterestRow {
 /// others past them.
 type InterestRows { rows: bounded[InterestRow; 1024]; more: Bool = false; }
 
+/// The most interests one page of a key's holds (`Store.interest_page`).
+const INTEREST_PAGE: Int = 100;
+
+/// A page of a key's live interests, in the order of `first_at` and then
+/// `id`: at most `INTEREST_PAGE`, `more` when another follows.
+type InterestPage { rows: bounded[InterestRow; 100]; more: Bool = false; }
+
+/// Where a page of interests begins: past the interest first asked at
+/// `first_at` (Unix seconds) with id `id`, in the order of the two; `id` ""
+/// for the first page.
+type InterestAfter { first_at: Int = 0; id: String = ""; }
+
+/// True when interest `r` comes after `a` in the order of `first_at` and
+/// then `id`.
+fn interest_after(r: InterestRow, a: InterestAfter) -> Bool {
+    if len(a.id) == 0 { return true; }
+    let at = std::time::unix(r.first_at);
+    return at > a.first_at || (at == a.first_at && r.id > a.id);
+}
+
 /// The most interests one read answers.
 const INTEREST_ROWS: Int = 1024;
 
@@ -1513,6 +1533,16 @@ interface Store {
     fn renew_interest(row: InterestRow, weighted: Bool) -> InterestRow fallible(StoreError);
     /// The interests live at `now`: `key`'s, or every key's when "".
     fn interests(key: String, now: Time) -> InterestRows fallible(StoreError);
+    /// A page of `key`'s interests live at `now`, those after `after` in the
+    /// order of `first_at` and then `id`: at most `limit` (1 to
+    /// `INTEREST_PAGE`), `more` when another follows. A keyset, so a page
+    /// read while rows lapse or are added skips none that stay live.
+    fn interest_page(
+        key: String,
+        now: Time,
+        after: InterestAfter,
+        limit: Int
+    ) -> InterestPage fallible(StoreError);
     /// Interest `id`, live at `now`; `present` false when it is not.
     fn interest(id: String, now: Time) -> InterestRow fallible(StoreError);
     /// The interests live at `now` that name dynamic placement `placement`,
@@ -3189,6 +3219,32 @@ locus MemoryStore {
             let r = self.interest_rows.get(id) or InterestRow { };
             if interest_live(r, now) && (len(key) == 0 || r.key == key) {
                 if out.rows.count() >= INTEREST_ROWS {
+                    out.more = true;
+                    return out;
+                }
+                out.rows.push(self.interest_rows.get(id) or InterestRow { }) or discard;
+            }
+        }
+        return out;
+    }
+
+    /// The order is `interest_order`'s, first asked first and then by id.
+    @bounded_by(self.interest_rows)
+    fn interest_page(
+        key: String,
+        now: Time,
+        after: InterestAfter,
+        limit: Int
+    ) -> InterestPage fallible(StoreError) {
+        let most = if limit < 1 || limit > INTEREST_PAGE { INTEREST_PAGE } else { limit };
+        let mut out = InterestPage { };
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let id = self.interest_order.get(i) or "";
+            i = i + 1;
+            let r = self.interest_rows.get(id) or InterestRow { };
+            if r.key == key && interest_live(r, now) && interest_after(r, after) {
+                if out.rows.count() >= most {
                     out.more = true;
                     return out;
                 }

@@ -367,6 +367,36 @@ fn open_interest_json(row: st::InterestRow, w: Wait) -> String {
         + jtime(std::time::time_from_unix(std::time::unix(row.last_at) + retry)) + "}";
 }
 
+/// `listOpenInterest`'s `limit` in `path`'s query: 1 to 100, 100 when it
+/// names none.
+fn page_limit(path: String) -> Int fallible(ApiError) {
+    let said = query_all(path, "limit");
+    if said.items.count() == 0 { return st::INTEREST_PAGE; }
+    let raw = said.items.at(0) or "";
+    let n = std::str::parse_int(raw) or fail invalid("`limit` is 1 to 100", "limit");
+    if !is_integer(raw) || n < 1 || n > st::INTEREST_PAGE {
+        fail invalid("`limit` is 1 to 100", "limit");
+    }
+    return n;
+}
+
+/// Where `listOpenInterest`'s page begins, from `path`'s `cursor`: a page's
+/// `next_cursor`, `<first_at in Unix seconds>.<id>` of the last interest it
+/// listed; the first page when there is none.
+fn cursor_of(path: String) -> st::InterestAfter fallible(ApiError) {
+    let said = query_all(path, "cursor");
+    if said.items.count() == 0 { return st::InterestAfter { }; }
+    let raw = said.items.at(0) or "";
+    let dot = std::str::index_of(raw, ".");
+    if dot < 1 || dot == len(raw) - 1 || !is_integer(raw[0..dot]) {
+        fail invalid("`cursor` is a page's `next_cursor`", "cursor");
+    }
+    return st::InterestAfter {
+        first_at: std::str::parse_int(raw[0..dot]) or 0,
+        id: raw[(dot + 1)..len(raw)],
+    };
+}
+
 /// The weights `OpenInterestCreate` may name, least and most.
 const WEIGHT_MOST: Int = 10;
 
@@ -479,17 +509,31 @@ locus Interests {
     }
 
     /// `listOpenInterest`: the caller's live interests, first asked first.
-    fn list(ctx: std::api::Context) -> String fallible(ApiError) {
+    /// A page of them (`limit`, 1 to 100, and the `cursor` of the page
+    /// before), in the order of `first_at` and then `id`: every live one
+    /// reached by following `next_cursor`, each once.
+    fn list(ctx: std::api::Context, path: String) -> String fallible(ApiError) {
         let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
         if !k.present { fail invalid_key(); }
+        let limit = page_limit(path) or raise;
+        let after = cursor_of(path) or raise;
         let now = now_seconds();
-        let rows = self.store.interests(k.id, now) or fail metering_failed(err);
+        let page = self.store.interest_page(k.id, now, after, limit) or fail metering_failed(err);
         let waits = waits_now(self.store, now) or fail metering_failed(err);
         let out = st::JsonList { };
-        for row in rows.rows {
+        let mut last = st::InterestRow { };
+        for row in page.rows {
             out.add(open_interest_json(row, wait_in(waits, row.placements, row.model)));
+            last = row;
         }
-        return "{\"object\": \"list\", \"data\": [" + out.text() + "]}";
+        return "{\"object\": \"list\", \"data\": [" + out.text() + "], \"next_cursor\": "
+            + (
+                if page.more {
+                    jq(to_string(std::time::unix(last.first_at)) + "." + last.id)
+                } else {
+                    "null"
+                }
+            ) + "}";
     }
 
     /// `renewOpenInterest`: interest `id` of the caller's, live, asked

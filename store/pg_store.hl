@@ -2760,6 +2760,34 @@ locus PgStore {
         return interest_rows_of(all);
     }
 
+    /// A keyset over (first_at, id), ids compared byte for byte (`COLLATE
+    /// "C"`) as the memory store compares them.
+    fn interest_page(
+        key: String,
+        now: Time,
+        after: InterestAfter,
+        limit: Int
+    ) -> InterestPage fallible(StoreError) {
+        let most = if limit < 1 || limit > INTEREST_PAGE { INTEREST_PAGE } else { limit };
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(key);
+        a.add(std::time::iso8601(now));
+        a.add(to_string(after.first_at));
+        a.add(after.id);
+        a.add(to_string(most + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT " + INTEREST_COLUMNS
+                + " FROM interest WHERE key = $1 AND lease_until > $2::timestamptz AND ($4 = '' OR (first_at, id COLLATE \"C\") > (to_timestamp($3::bigint), $4 COLLATE \"C\")) ORDER BY first_at, id COLLATE \"C\" LIMIT $5::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return interest_page_of(all, most);
+    }
+
     fn interest(id: String, now: Time) -> InterestRow fallible(StoreError) {
         self.lock.enter();
         let a = db::Args { };
@@ -3820,6 +3848,27 @@ fn interest_scores_of(all: String) -> InterestScores {
             interests: std::json::find_int_field(line, "interests"),
             score: std::json::find_int_field(line, "score"),
         }) or discard;
+    }
+    return out;
+}
+
+/// A page of interests, a row a line (`row_to_json`): the first `most`,
+/// and `more` when there was one past them.
+@bounded_by(all)
+fn interest_page_of(all: String, most: Int) -> InterestPage {
+    let mut out = InterestPage { };
+    let v = std::str::bytes_view(all);
+    let mut start = 0;
+    while start < v.n {
+        let nl = line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) == 0 { continue; }
+        if out.rows.count() >= most {
+            out.more = true;
+            return out;
+        }
+        out.rows.push(interest_row(line)) or discard;
     }
     return out;
 }

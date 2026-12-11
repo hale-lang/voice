@@ -769,6 +769,88 @@ fn main() {
         "m-101 counts all 1101: " + std::json::find_field_raw(first_one, "queue"),
     );
 
+    // ---- a key's interests, paged: 1,050 over seven seconds, many asked in
+    // one; every one reached by following `next_cursor`, each once, in the
+    // order of first_at and then id
+    let pager = key_of(keys, "work", "pager");
+    let paged_at = std::time::unix(api::now_seconds()) - 30;
+    let mut q = 0;
+    while q < 1050 {
+        let hash = std::hex::encode(std::crypto::sha256(std::bytes::from_string(to_string(q))));
+        store.renew_interest(
+            st::InterestRow {
+                id: "oi_" + hash[0..24],
+                model: "small",
+                project: "work",
+                key: pager.id,
+                placements: "[\"flex\", \"m-" + to_string(q) + "\"]",
+                last_at: std::time::time_from_unix(paged_at + q % 7),
+                lease_until: std::time::time_from_unix(paged_at + 3600),
+            },
+            false,
+        ) or discard;
+        q = q + 1;
+    }
+    let mut seen = "\n";
+    let mut walked = 0;
+    let mut pages = 0;
+    let mut cursor = "";
+    let mut previous = "";
+    let mut more = true;
+    while more && pages < 20 {
+        let page = call(
+            e,
+            "GET",
+            "/v1/open-interest" + (if len(cursor) > 0 { "?cursor=" + cursor } else { "" }),
+            pager.secret,
+            "",
+        );
+        std::test::assert_eq_int(page.status, 200, page.body);
+        pages = pages + 1;
+        let mut it = std::json::array_first(std::json::find_field_raw(page.body, "data"));
+        while !it.done {
+            let id = std::json::find_string_field(it.element, "id");
+            let key = std::json::find_string_field(it.element, "first_at") + " " + id;
+            std::test::assert(
+                !std::str::contains(seen, "\n" + id + "\n") && key > previous,
+                "each interest once, in order: " + key + " after " + previous,
+            );
+            seen = seen + id + "\n";
+            previous = key;
+            walked = walked + 1;
+            it = std::json::array_next(it);
+        }
+        let next = std::json::string_field(page.body, "next_cursor");
+        more = next.kind == "string";
+        cursor = next.text;
+    }
+    std::test::assert(
+        walked == 1050 && pages == 11,
+        "every live interest over 11 pages of 100: " + to_string(walked) + " in "
+            + to_string(pages),
+    );
+    let small_page = call(e, "GET", "/v1/open-interest?limit=7", pager.secret, "");
+    let mut seven = 0;
+    let mut sit = std::json::array_first(std::json::find_field_raw(small_page.body, "data"));
+    while !sit.done {
+        seven = seven + 1;
+        sit = std::json::array_next(sit);
+    }
+    std::test::assert(
+        seven == 7 && std::json::string_field(small_page.body, "next_cursor").kind == "string",
+        "a page of the limit asked, with a cursor: " + to_string(seven),
+    );
+    std::test::assert_eq_int(
+        call(e, "GET", "/v1/open-interest?limit=101", pager.secret, "").status,
+        400,
+        "a limit past 100",
+    );
+    std::test::assert_eq_int(
+        call(e, "GET", "/v1/open-interest?cursor=nope", pager.secret, "").status,
+        400,
+        "a cursor that is no page's",
+    );
+
     // ---- a seat that is no longer the placement's: flex's seat for small
     // removed, and an ordinary seat serving medium made at its id
     let gone = store.seat("node-a", "flex-1") or st::SeatRow { };

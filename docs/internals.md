@@ -1065,7 +1065,9 @@ is kept as it came. A key's request limits bound how many it leaves; none
 caps them. `/v1/open-interest` asks the same ahead of need, with a weight
 (1 to 10; a request's renewal keeps it), its alias resolved before the
 key's limits are held, as a request's is; it names no tools, so it is
-judged as a request without them. It lists a key's own, renews and
+judged as a request without them. It lists a key's own a page of 100 at
+a time, a keyset over (first_at, id) its `next_cursor` carries
+(`Store.interest_page`), so every live one is reached, renews and
 withdraws one (the owner's alone; another key's is `404`); a model no
 placement lists for it is `409`. `GET /admin/v1/open-interest` lists the
 first 1024 live interests (so the data plane serves it, beside the board:

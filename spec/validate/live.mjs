@@ -59,8 +59,9 @@ await setup('/admin/v1/recipes', recipe('live-placed'));
 await setup('/admin/v1/models', { id: 'live-local', recipe: 'live-placed' });
 await setup('/admin/v1/models', { id: 'live-local-2', recipe: 'live-placed' });
 await setup('/admin/v1/models', { id: 'live-dynamic', recipe: 'live-placed' });
+await setup('/admin/v1/models', { id: 'live-dynamic-2', recipe: 'live-placed' });
 await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', nodes: ['laptop'], account: 'claude-work', runtime: 'llama-server-b12977-cuda' });
-await setup('/admin/v1/placements', { id: 'live-dynamic', kind: 'dynamic', models: [{ model: 'live-dynamic', runtime: 'llama-server-b12977-cuda' }], nodes: ['laptop'], account: 'claude-work' });
+await setup('/admin/v1/placements', { id: 'live-dynamic', kind: 'dynamic', models: [{ model: 'live-dynamic', runtime: 'llama-server-b12977-cuda' }, { model: 'live-dynamic-2', runtime: 'llama-server-b12977-cuda' }], nodes: ['laptop'], account: 'claude-work' });
 // an arrangement kept (a PUT, so not `setup`'s POST), which the reads and the re-plan name
 {
   const r = await fetch(base + '/admin/v1/arrangements/live-sample', { method: 'PUT', body: JSON.stringify({ wants: { roles: [{ role: 'small' }] } }), headers: { 'content-type': 'application/json', ...operator } });
@@ -190,6 +191,27 @@ const queries = { summarizeUsage: '?group_by=project,account', getUsageTotals: '
     const v = j?.error?.voice ?? {};
     if (!String(v.interest).startsWith('oi_') || v.retry_after !== 900 || Number.isNaN(Date.parse(v.estimate))) fail(label, `voice ${JSON.stringify(v)}`);
   }
+}
+// the key's interests, a page of one at a time: a second interest (in the
+// placement's other model), then every page by its `next_cursor`, each
+// interest once
+{
+  n++;
+  const label = 'listOpenInterest paged';
+  const made = await fetch(base + '/v1/open-interest', { method: 'POST', body: JSON.stringify({ model: 'live-dynamic-2' }), headers: { 'content-type': 'application/json', ...auth } });
+  if (made.status !== 200) fail(label, `a second interest: ${made.status}`);
+  const f = ajv.compile(strip(spec.paths['/v1/open-interest'].get.responses['200'].content['application/json'].schema));
+  const ids = [];
+  let cursor = null, pages = 0;
+  do {
+    const r = await fetch(base + '/v1/open-interest?limit=1' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''), { headers: auth });
+    const j = await r.json();
+    if (r.status !== 200 || !f(j)) { fail(label, `${r.status} ${JSON.stringify(f.errors?.slice(0, 3))}`); break; }
+    ids.push(...j.data.map(d => d.id));
+    cursor = j.next_cursor;
+    pages++;
+  } while (cursor && pages < 10);
+  if (pages !== 2 || ids.length !== 2 || new Set(ids).size !== 2) fail(label, `${pages} pages of ${JSON.stringify(ids)}`);
 }
 const calls = [], last = [];
 for (const [p, item] of Object.entries(spec.paths)) for (const [m, op] of Object.entries(item)) {

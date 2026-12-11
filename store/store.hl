@@ -515,8 +515,10 @@ const INTEREST_ROWS: Int = 1024;
 /// as Postgres holds any number.
 const INTEREST_HELD: Int = 4096;
 
-/// The memory store's interests, first asked first.
-type HeldInterests { rows: bounded[InterestRow; 4096]; }
+/// The memory store's interests, by id (`MemoryStore.interest_order` has
+/// their ids first asked first).
+@form(hashmap)
+locus InterestTable { capacity { pool rows of InterestRow indexed_by id; } }
 
 /// One live dynamic placement's live interest in one model, summed: how
 /// many interests name it and their score together, each its weight times
@@ -543,6 +545,13 @@ fn interest_score(weight: Int, first_at: Int, now: Int) -> Int {
 /// True when interest `r` is live at `now`: its lease not past.
 fn interest_live(r: InterestRow, now: Time) -> Bool {
     return std::time::unix(r.lease_until) > std::time::unix(now);
+}
+
+/// An interest's placement set's identity (`interest.placements_key`): the
+/// sha256, in hex, of its list as the api writes it (`["a", "b"]`, the
+/// ids sorted), of one size however many ids it holds.
+fn placements_key(placements: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(placements)));
 }
 
 /// True when `placements`, an interest's JSON list of ids, names
@@ -1729,8 +1738,10 @@ locus MemoryStore {
         board_at: Time = `1970-01-01T00:00:00Z`;
         // each conversation's seat, oldest first
         conversation_rows: SeatConversationRows = SeatConversationRows { };
-        // interests, first asked first: the lapsed swept by each write
-        interest_rows: HeldInterests = HeldInterests { };
+        // interests by id, and their ids first asked first: the lapsed
+        // swept by each write
+        interest_rows: InterestTable = InterestTable { };
+        interest_order: IdOrder = IdOrder { };
     }
 
     fn kind() -> String { return "memory"; }
@@ -3112,15 +3123,21 @@ locus MemoryStore {
     }
 
     // ---- interest
+    //
+    // Each row in a table by its id, and its id in `interest_order`, first
+    // asked first: no method holds the rows in a list of its own, so none
+    // takes a frame of their size (hale 0.40 gives a local list of records
+    // 24 bytes of frame an element of its bound: 4096 of them are 96 KiB,
+    // past a request coroutine's 64 KiB stack).
 
-    @bounded_by(self.interest_rows)
+    @unbounded
     fn renew_interest(row: InterestRow, weighted: Bool) -> InterestRow fallible(StoreError) {
         // the lapsed go first, as Postgres's sweeper takes them, so a row
         // lapsed is asked anew
         self.sweep_interests(row.last_at) or raise;
-        let mut next = HeldInterests { };
-        let mut out = InterestRow { };
-        for held in self.interest_rows.rows {
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let held = self.interest_rows.get(self.interest_order.get(i) or "") or InterestRow { };
             if held.key == row.key && held.model == row.model && held.placements == row.placements {
                 let mut r = held;
                 if weighted { r.weight = row.weight; }
@@ -3130,69 +3147,74 @@ locus MemoryStore {
                 if std::time::unix(row.lease_until) > std::time::unix(r.lease_until) {
                     r.lease_until = row.lease_until;
                 }
-                out = r;
-                next.rows.push(r) or discard;
-            } else {
-                next.rows.push(held) or discard;
+                self.interest_rows.set(r);
+                return r;
             }
+            i = i + 1;
         }
-        if !out.present {
-            if next.rows.count() >= INTEREST_HELD {
-                fail StoreError {
-                    kind: "full",
-                    message: "the memory store holds at most 4096 interests",
-                };
-            }
-            out = row;
-            out.first_at = row.last_at;
-            out.present = true;
-            // first asked first, by id within a second, as Postgres reads them
-            let mut ordered = HeldInterests { };
-            let at = std::time::unix(out.first_at);
-            let mut placed = false;
-            for held in next.rows {
-                let held_at = std::time::unix(held.first_at);
-                if !placed && (at < held_at || (at == held_at && out.id < held.id)) {
-                    ordered.rows.push(out) or discard;
-                    placed = true;
-                }
-                ordered.rows.push(held) or discard;
-            }
-            if !placed { ordered.rows.push(out) or discard; }
-            next = ordered;
+        if self.interest_order.len() >= INTEREST_HELD {
+            fail StoreError {
+                kind: "full",
+                message: "the memory store holds at most 4096 interests",
+            };
         }
-        self.interest_rows = next;
+        let mut out = row;
+        out.first_at = row.last_at;
+        out.present = true;
+        self.interest_rows.set(out);
+        // first asked first, by id within a second, as Postgres reads them:
+        // its id moved back past those asked after it
+        self.interest_order.push(out.id);
+        let at = std::time::unix(out.first_at);
+        let mut j = self.interest_order.len() - 1;
+        while j > 0 {
+            let before = self.interest_order.get(j - 1) or "";
+            let b = self.interest_rows.get(before) or InterestRow { };
+            let b_at = std::time::unix(b.first_at);
+            if b_at < at || (b_at == at && b.id < out.id) { break; }
+            self.interest_order.set(j, before) or discard;
+            j = j - 1;
+        }
+        self.interest_order.set(j, out.id) or discard;
         return out;
     }
 
+    @bounded_by(self.interest_rows)
     fn interests(key: String, now: Time) -> InterestRows fallible(StoreError) {
         let mut out = InterestRows { };
-        for r in self.interest_rows.rows {
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let id = self.interest_order.get(i) or "";
+            i = i + 1;
+            let r = self.interest_rows.get(id) or InterestRow { };
             if interest_live(r, now) && (len(key) == 0 || r.key == key) {
                 if out.rows.count() >= INTEREST_ROWS {
                     out.more = true;
                     return out;
                 }
-                out.rows.push(r) or discard;
+                out.rows.push(self.interest_rows.get(id) or InterestRow { }) or discard;
             }
         }
         return out;
     }
 
     fn interest(id: String, now: Time) -> InterestRow fallible(StoreError) {
-        for r in self.interest_rows.rows {
-            if r.id == id && interest_live(r, now) { return r; }
-        }
-        return InterestRow { };
+        let r = self.interest_rows.get(id) or InterestRow { };
+        return if r.present && interest_live(r, now) { r } else { InterestRow { } };
     }
 
+    @bounded_by(self.interest_rows)
     fn interests_for(
         placement: String,
         model: String,
         now: Time
     ) -> InterestRows fallible(StoreError) {
         let mut out = InterestRows { };
-        for r in self.interest_rows.rows {
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let id = self.interest_order.get(i) or "";
+            i = i + 1;
+            let r = self.interest_rows.get(id) or InterestRow { };
             if interest_live(r, now)
                 && (len(model) == 0 || r.model == model)
                 && names_placement(r.placements, placement)
@@ -3201,44 +3223,39 @@ locus MemoryStore {
                     out.more = true;
                     return out;
                 }
-                out.rows.push(r) or discard;
+                out.rows.push(self.interest_rows.get(id) or InterestRow { }) or discard;
             }
         }
         return out;
     }
 
-    @bounded_by(self.interest_rows)
+    @unbounded
     fn extend_interest(
         id: String,
         key: String,
         at: Time,
         lease_until: Time
     ) -> InterestRow fallible(StoreError) {
-        let mut next = HeldInterests { };
-        let mut out = InterestRow { };
-        for held in self.interest_rows.rows {
-            if held.id == id && held.key == key && interest_live(held, at) {
-                let mut r = held;
-                r.last_at = at;
-                if std::time::unix(lease_until) > std::time::unix(r.lease_until) {
-                    r.lease_until = lease_until;
-                }
-                out = r;
-                next.rows.push(r) or discard;
-            } else {
-                next.rows.push(held) or discard;
-            }
+        let held = self.interest_rows.get(id) or InterestRow { };
+        if !held.present || held.key != key || !interest_live(held, at) { return InterestRow { }; }
+        let mut r = held;
+        r.last_at = at;
+        if std::time::unix(lease_until) > std::time::unix(r.lease_until) {
+            r.lease_until = lease_until;
         }
-        self.interest_rows = next;
-        return out;
+        self.interest_rows.set(r);
+        return r;
     }
 
     @bounded_by(self.interest_rows)
     fn interest_scores(now: Time) -> InterestScores fallible(StoreError) {
         let at = std::time::unix(now);
         let mut out = InterestScores { };
-        for r in self.interest_rows.rows {
-            if !interest_live(r, now) { continue; }
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let r = self.interest_rows.get(self.interest_order.get(i) or "") or InterestRow { };
+            i = i + 1;
+            if std::time::unix(r.lease_until) <= at { continue; }
             let score = interest_score(r.weight, std::time::unix(r.first_at), at);
             let mut it = std::json::array_first(std::str::trim(r.placements));
             while !it.done {
@@ -3251,33 +3268,48 @@ locus MemoryStore {
         return out;
     }
 
-    @bounded_by(self.interest_rows)
+    @unbounded
     fn withdraw_interest(id: String, key: String, now: Time) -> Bool fallible(StoreError) {
-        let mut next = HeldInterests { };
-        let mut gone = false;
-        for held in self.interest_rows.rows {
-            if held.id == id && held.key == key && interest_live(held, now) {
-                gone = true;
-            } else {
-                next.rows.push(held) or discard;
+        let held = self.interest_rows.get(id) or InterestRow { };
+        if !held.present || held.key != key || !interest_live(held, now) { return false; }
+        self.interest_rows.remove(id) or discard;
+        let mut kept = 0;
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let other = self.interest_order.get(i) or "";
+            i = i + 1;
+            if other != id {
+                self.interest_order.set(kept, other) or discard;
+                kept = kept + 1;
             }
         }
-        self.interest_rows = next;
-        return gone;
+        while self.interest_order.len() > kept {
+            self.interest_order.pop() or discard;
+        }
+        return true;
     }
 
-    @bounded_by(self.interest_rows)
+    /// The lapsed gone: each removed from the table, and the order closed
+    /// up in place.
+    @unbounded
     fn sweep_interests(now: Time) -> Int fallible(StoreError) {
-        let mut next = HeldInterests { };
-        let mut n = 0;
-        for held in self.interest_rows.rows {
-            if interest_live(held, now) {
-                next.rows.push(held) or discard;
+        let mut kept = 0;
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let id = self.interest_order.get(i) or "";
+            let r = self.interest_rows.get(id) or InterestRow { };
+            i = i + 1;
+            if interest_live(r, now) {
+                self.interest_order.set(kept, id) or discard;
+                kept = kept + 1;
             } else {
-                n = n + 1;
+                self.interest_rows.remove(id) or discard;
             }
         }
-        self.interest_rows = next;
+        let n = self.interest_order.len() - kept;
+        while self.interest_order.len() > kept {
+            self.interest_order.pop() or discard;
+        }
         return n;
     }
 

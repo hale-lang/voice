@@ -144,3 +144,33 @@ every one of these patterns, so nothing says the pattern means something else.
 `[A-Za-z0-9_]`, `[ \t]`): `v([0-9]+)[.]([0-9]+)` matches `v1.22`. Voice's
 recipe check rewrote each escape that way before matching (`std_pattern`,
 removed with the recipes).
+
+## A local list of records takes a frame of its bound, past a coroutine's stack
+
+**Status (2026-12-11, hale v0.40.0 and v0.41.0):** OPEN, not yet filed.
+A fn whose local holds a `bounded[Row; N]` of records gets a stack frame
+of 24 bytes an element of `N`, though the memory model puts records in
+the arena (spec/memory.md caps a fn's frame arrays at 8 KiB, an eighth of
+a coroutine's stack). A request an exposure's fallback serves runs on a
+cooperative pool's coroutine, whose stack is 64 KiB
+(`LOTUS_CORO_STACK_BYTES`) and has no guard: a frame past it overwrites the
+heap below, and glibc aborts later, wherever it next frees (`free():
+invalid pointer`, `double free or corruption`). macOS ran the same build
+without a fault. Repro, on Linux arm64 under v0.40.0: an `api::serve` with
+an `http::Rest` fallback `cooperative(pool = edge) where async_io`, whose
+handler calls a locus method that builds `let mut next = Held { }` (`Held {
+rows: bounded[Row; 4096] }`) and assigns it to a field: `Front.handle`'s
+prologue moves `sp` by 98,304 bytes (`objdump -d`), and the second request
+segfaults; the same with `bounded[Row; 1024]` (24,784 bytes) serves 50.
+
+**hale 0.40.0.** The memory store's interests (migration 57) were first
+held as one `bounded[InterestRow; 4096]`, rebuilt into a local by each
+write: the api's live checks aborted on Linux right after the first
+`model_not_loaded`.
+
+**Working shape:** no request-path method holds a list of records as large
+as 4096 in a local; the memory store keeps interests in a
+`@form(hashmap)` table by id with their ids in a `@form(vec)` order,
+closed up in place, so no frame holds them (store.hl `InterestTable`).
+`objdump -d` of a Linux build, looking for `sub sp, sp, #N, lsl #12`,
+shows the frames: none of the api's methods passes the base's 24 KiB.

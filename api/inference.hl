@@ -1897,33 +1897,7 @@ locus Inference {
                     );
                 }
             }
-            // a model a dynamic placement runs on demand, whose seat there
-            // would take this request once it runs: its interest kept, and
-            // the caller told when to ask again (interest.hl)
-            if out.serving > 0 {
-                let now = now_seconds();
-                let w = wait_for(
-                    self.store,
-                    seats,
-                    p,
-                    k,
-                    r,
-                    true,
-                    now,
-                ) or fail metering_failed(err);
-                if w.placements.items.count() > 0 {
-                    let row = interest_row_of(
-                        k,
-                        r.model,
-                        w,
-                        1,
-                        metadata_of(r.body),
-                        now,
-                    ) or fail entropy_failed(err.message);
-                    let kept = self.store.renew_interest(row, false) or fail metering_failed(err);
-                    fail model_not_loaded(r.model, kept, w);
-                }
-            }
+            if out.serving > 0 { self.waits(r, seats, p, k) or raise; }
             let why = if out.serving == 0 {
                 "no seat serves model " + r.model
             } else {
@@ -1979,6 +1953,9 @@ locus Inference {
             };
         }
         if out.queue.seats.count() == 0 {
+            // no seat it may go to carries its tools: one a dynamic
+            // placement would run that does is waited for
+            self.waits(r, seats, p, k) or raise;
             fail ApiError {
                 status: 503,
                 kind: "server_error",
@@ -2006,6 +1983,10 @@ locus Inference {
             }
         }
         if pulling.items.count() == 0 && out.items.count() > 0 {
+            // the seats up, none it may be granted to (none carries its
+            // tools, or none pulls): one a dynamic placement would run is
+            // waited for
+            self.waits(r, seats, p, k) or raise;
             fail ApiError {
                 status: 503,
                 kind: "server_error",
@@ -2107,6 +2088,33 @@ locus Inference {
             }
         }
         return out;
+    }
+
+    /// No seat may take `r` now, after whichever of admission's filters
+    /// left none: when a dynamic placement runs its model on demand and its
+    /// seat there would take `r` once it runs (interest.hl `wait_for`), the
+    /// request's interest is kept and it is refused `503 model_not_loaded`,
+    /// told when to ask again; else nothing happens here, and the caller
+    /// refuses it as it would.
+    fn waits(
+        r: InferenceRequest,
+        seats: st::SeatRows,
+        p: st::ProjectRow,
+        k: st::KeyRow
+    ) -> Bool fallible(ApiError) {
+        let now = now_seconds();
+        let w = wait_for(self.store, seats, p, k, r, true, now) or fail metering_failed(err);
+        if w.placements.items.count() == 0 { return false; }
+        let row = interest_row_of(
+            k,
+            r.model,
+            w,
+            1,
+            metadata_of(r.body),
+            now,
+        ) or fail entropy_failed(err.message);
+        let kept = self.store.renew_interest(row, false) or fail metering_failed(err);
+        fail model_not_loaded(r.model, kept, w);
     }
 
     /// True when `s` could take the request: enabled, carrying its data

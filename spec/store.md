@@ -1988,7 +1988,11 @@ A row is one key's interest in one model, and keeps `placements`: the
 ids of the dynamic placements whose seat for that model would admit the
 request (its account, its data class, its endpoint), sorted, so a request
 that named account A is never counted, or consumed, by a placement that
-spends B. The key, the model and that list are unique (`interest_once`):
+spends B. The key, the model and that set are unique (`interest_once`),
+the set by `placements_key`, the sha256 of the list as the api writes it
+(its ids sorted, `["a", "b"]`): an index entry of fixed size, since a list
+of as many ids as voice holds placements would pass the 2,704 bytes a
+B-tree entry may take, and its insert would fail with the interest in it:
 the same key asking again under the same constraints renews its row in
 one statement (`INSERT ... ON CONFLICT DO UPDATE`), keeping its id and when
 it was first asked, taking the newest `metadata` (the caller's own object,
@@ -2010,17 +2014,18 @@ from a page of rows.
 
 ```sql
 create table interest (
-  id          text primary key,
-  model       text not null,           -- the catalog model asked for (one asked by an alias, as what it names)
-  project     text not null,           -- the asking key's project
-  key         text not null,           -- the asking key
-  placements  jsonb not null check (jsonb_typeof(placements) = 'array'),  -- the ids of the dynamic placements whose seat would admit it, in order
-  weight      integer not null default 1 check (weight between 1 and 10),
-  metadata    jsonb not null default '{}',  -- the caller's metadata, untouched
-  first_at    timestamptz not null,    -- when it was first asked
-  last_at     timestamptz not null,    -- when it was last asked or renewed
-  lease_until timestamptz not null     -- live until then (asked, plus twice its Retry-After); lapsed after, never counted, and swept
+  id             text primary key,
+  model          text not null,        -- the catalog model asked for (one asked by an alias, as what it names)
+  project        text not null,        -- the asking key's project
+  key            text not null,        -- the asking key
+  placements     jsonb not null check (jsonb_typeof(placements) = 'array'),  -- the ids of the dynamic placements whose seat would admit it, in order
+  placements_key text not null check (length(placements_key) = 64 and placements_key !~ '[^0-9a-f]'),  -- the sha256, in hex, of that list as the api writes it: the set's identity, of a fixed size however many ids it holds
+  weight         integer not null default 1 check (weight between 1 and 10),
+  metadata       jsonb not null default '{}',  -- the caller's metadata, untouched
+  first_at       timestamptz not null, -- when it was first asked
+  last_at        timestamptz not null, -- when it was last asked or renewed
+  lease_until    timestamptz not null  -- live until then (asked, plus twice its Retry-After); lapsed after, never counted, and swept
 );
-create unique index interest_once on interest (key, model, placements);
+create unique index interest_once on interest (key, model, placements_key);
 create index interest_by_model on interest (model, lease_until);
 ```

@@ -1037,17 +1037,21 @@ reuses its seats.
 
 A request no seat may take now, for a model a dynamic placement lists, is
 answered `503 model_not_loaded` rather than `no_eligible_seat`, and its
-interest kept (api/interest.hl; the design's "Interest"), where `admit`
-would refuse it for want of a seat and after an exhausted account has
-refused it (`spent_refusal`): only when the placement's seat for the model
-would take the request once it runs (`would_take`: `allowed`, the rule
+interest kept (api/interest.hl; the design's "Interest"), wherever
+`admit` is left with no seat it may use (none up it may go to, after an
+exhausted account has refused it, `spent_refusal`; or those up all left out
+by queueing, none carrying the tools it lists or pulling its work:
+`Inference.waits`): only when the placement's seat for the model, still the
+placement's (its config naming the placement and the model, and serving
+it, `seat_at`), would take the request once it runs (`would_take`: `allowed`, the rule
 `admit` holds every seat to, its account not archived, its node not
 revoked and knowing the request's endpoint, its contract the endpoint's,
 and, for a request that lists tools, carrying them, `carries_tools` as
 queueing judges it), and the placement does not run the model now with its
 seat up. Every such placement's id is kept on the interest, sorted
 (`wait_for`, as many as voice holds placements, 256), so the row
-(`interest`, spec/store.md, migration 57) is one per key, model and that
+(`interest`, spec/store.md, migration 57; the set unique by its sha256,
+`placements_key`, so a long one fits the index) is one per key, model and that
 list, renewed in one statement, its id and first asking kept; a request
 naming account A and one naming B hold a row each. The answer's
 `Retry-After` is the least of the placements' tenures over four, at least

@@ -169,6 +169,19 @@ fn steps() {
         !st::load_step(held("up", false, "1970-01-01T00:00:00Z"), "up", at, q8).done,
         "a seat already up loads nothing",
     );
+    // a report of an assignment the node has moved past neither begins
+    // nor ends one: the load in flight is kept as it is
+    let mut late = q8;
+    late.behind = true;
+    let kept = st::load_step(held("starting", true, "2026-12-01T00:09:18Z"), "up", at, late);
+    std::test::assert(
+        !kept.done && kept.loading && std::time::iso8601(kept.since) == "2026-12-01T00:09:18Z",
+        "a late report ends no load",
+    );
+    std::test::assert(
+        !st::load_step(held("up", false, "1970-01-01T00:00:00Z"), "starting", at, late).loading,
+        "nor begins one",
+    );
     // a seat starting with no load on record (from before migration 54, or
     // since its node registered again) keeps none, and is not counted
     let unknown = st::load_step(
@@ -349,7 +362,8 @@ fn main() {
     );
 
     // a load begun on q8_0, the seat given q4_k_m before the node applies
-    // it, and q8_0 reported up: no load of q4_k_m, and none of q8_0 either
+    // it, and q8_0 reported up by the assignment the node still runs: no
+    // load of q4_k_m, and none of q8_0 either
     report(e, token, version, "starting", "its server is loading the model");
     seats.update(
         api::SeatUpdate {
@@ -361,23 +375,36 @@ fn main() {
     ) or {
         std::test::assert(false, "qwen given another variant: " + api::ctl_problem(err).message);
     };
+    let applied = (nodes.get(api::NodeRef { node: "gpu" }) or api::Node {
+        status: api::NodeStatus::down,
+    }).assignment_version;
+    std::test::assert(applied > version, "the change is a new assignment");
     report(e, token, version, "up", "");
     std::test::assert(
         loads_of(e, "gguf-q4_k_m").loads == 0 && loads(e).loads == 2,
         "an up the node reported of what it loaded before is no load of what the seat loads now",
     );
-    // the node loads q4_k_m: its own first load
-    report(e, token, version, "starting", "its server is replaced: it is assigned another");
+    // the node, still on the old assignment, loads q8_0 again: its reports
+    // name that assignment, and begin and end no load
+    report(e, token, version, "starting", "its server is loading the model");
     report(e, token, version, "up", "");
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 0 && loads(e).loads == 2,
+        "reports of an assignment the node has moved past record no load",
+    );
+    std::test::assert_eq_str(qwen_state(e).status, "up", "though its state is kept");
+    // the node applies the new one and loads q4_k_m: its own first load
+    report(e, token, applied, "starting", "its server is replaced: it is assigned another");
+    report(e, token, applied, "up", "");
     std::test::assert_eq_int(
         loads_of(e, "gguf-q4_k_m").loads,
         1,
-        "and the load of what it loads now is its own",
+        "and the load of what it loads now, by the assignment that names it, is its own",
     );
 
     // a load in flight as the node registers again, in the same second:
     // forgotten, and its up records nothing
-    report(e, token, version, "starting", "its server is loading the model");
+    report(e, token, applied, "starting", "its server is loading the model");
     let again = plane(
         e,
         "POST",
@@ -388,16 +415,16 @@ fn main() {
     );
     std::test::assert_eq_int(again.status, 200, "gpu registers again");
     std::test::assert(!qwen_state(e).loading, "a registration forgets the load in flight");
-    report(e, token, version, "starting", "its server is loading the model");
-    report(e, token, version, "up", "");
+    report(e, token, applied, "starting", "its server is loading the model");
+    report(e, token, applied, "up", "");
     std::test::assert_eq_int(
         loads_of(e, "gguf-q4_k_m").loads,
         1,
         "a load in flight as the node registered again is not counted",
     );
     // a load begun after it is
-    report(e, token, version, "starting", "its server is loading the model");
-    report(e, token, version, "up", "");
+    report(e, token, applied, "starting", "its server is loading the model");
+    report(e, token, applied, "up", "");
     std::test::assert_eq_int(
         loads_of(e, "gguf-q4_k_m").loads,
         2,

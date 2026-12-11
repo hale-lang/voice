@@ -5432,7 +5432,8 @@ clock as the node's reports reach it, so to the second; one that
 ends any other way, was in flight as the node registered again (as
 a node does when it starts), or loaded another variant, model or
 runtime than the seat's config names as it goes up, is not
-counted. What a dynamic
+counted, and only the node's reports of its current assignment
+begin or end one. What a dynamic
 placement's estimate of when a model is up is made from. Left out
 until one is measured, and for a seat that is no placement's.
 

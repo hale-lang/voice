@@ -340,7 +340,8 @@ locus NodePlane {
     fn heartbeat(h: Heartbeat, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
         self.store.put_beat(n.id, now_seconds(), h.in_flight) or fail store_failed(err);
-        self.put_states(n.id, h.seats) or raise;
+        // a heartbeat that does not say what it applied is behind
+        self.put_states(n.id, h.seats, h.assignment_version < n.assignment_version) or raise;
         if h.assignment_version >= 0 && h.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
@@ -388,7 +389,7 @@ locus NodePlane {
             now_seconds(),
             (self.store.beat(n.id) or st::Beat { }).in_flight,
         ) or fail store_failed(err);
-        self.put_states(n.id, s.seats) or raise;
+        self.put_states(n.id, s.seats, s.assignment_version < n.assignment_version) or raise;
         if s.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
@@ -475,8 +476,15 @@ locus NodePlane {
     /// status and reason are the ones it holds. A placement's seat's load
     /// is kept with it by the store, against what its config names now
     /// (`st::load_step`): begun as it goes `starting`, recorded as it goes
-    /// `up`, in the one write.
-    fn put_states(node: String, seats: bounded[SeatState; 16]) -> Bool fallible(ApiError) {
+    /// `up`, in the one write. A report of an assignment older than the
+    /// node's current one (`behind`) is written as any other, but neither
+    /// begins nor ends a load: the seat may still run what its config
+    /// named before.
+    fn put_states(
+        node: String,
+        seats: bounded[SeatState; 16],
+        behind: Bool
+    ) -> Bool fallible(ApiError) {
         let at = now_seconds();
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
@@ -496,7 +504,9 @@ locus NodePlane {
                 prefill_rate: st.prefill_rate,
                 since: at,
             };
-            self.store.put_seat_state(row, load_key(configured.config)) or fail store_failed(err);
+            let mut key = load_key(configured.config);
+            key.behind = behind;
+            self.store.put_seat_state(row, key) or fail store_failed(err);
         }
         return true;
     }

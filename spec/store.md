@@ -1797,7 +1797,12 @@ two reports of one `up` at once record it once (the second waits on the
 lock and finds the seat up). It is written only when the seat's config
 names what the load began loading: a seat given another variant while it
 loaded, whose node reports the old one `up` before it applies the change,
-records nothing for either. A node registers as it starts, and its
+records nothing for either. And a load is begun and ended only by a
+report of the node's current assignment: a report naming an older one
+(or none), from a node that has not applied a change yet and may still
+run what the seat's config named before, is written as any other but
+leaves the load in flight as it is and records none, so a load of the
+old variant is never counted for the new. A node registers as it starts, and its
 registration clears every load in flight on its seats in the same
 statement, so a server it may have begun again never reads as one long
 load; a seat starting then, or since before this migration, has no load

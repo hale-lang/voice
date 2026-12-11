@@ -642,6 +642,47 @@ locus PgStore {
         self.commit_with(change) or raise;
     }
 
+    fn revise_placement(
+        row: PlacementRow,
+        revision: Int,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.revise_placement_locked(row, revision, change) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// The revision compared in the update itself: Postgres re-reads a
+    /// row another transaction changed meanwhile before it writes, so of
+    /// two writers that read one revision, one writes and the other finds
+    /// none.
+    fn revise_placement_locked(
+        row: PlacementRow,
+        revision: Int,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError) {
+        revised_at(row.body, revision) or raise;
+        self.begin() or raise;
+        let a = db::Args { };
+        a.add(row.id);
+        a.add(row.body);
+        a.add(to_string(revision));
+        let n = self.step(
+            "UPDATE placement SET body = $2::jsonb WHERE id = $1 AND removed_at IS NULL AND coalesce((body->>'revision')::bigint, 1) = $3::bigint",
+            a,
+        ) or raise;
+        if n == 0 {
+            self.rollback();
+            return false;
+        }
+        self.commit_with(change) or raise;
+        return true;
+    }
+
     // ---- projects
 
     fn project(id: String) -> ProjectRow fallible(StoreError) {

@@ -218,7 +218,7 @@ function Models({ node, fresh }: { node: NodeSummary; fresh: string }) {
               r.placement ? (
                 <>
                   <a href={href('placements', r.placement.id)}>placed as {r.placement.id}</a>
-                  <span className="muted"> · {r.placement.variant} under {r.placement.runtime}{r.part === 'leader' ? `, leading ${r.placement.nodes.filter((n) => n !== node.id).join('')}` : r.part === 'follower' ? `, the other half of ${r.placement.leader}'s` : ''}</span>
+                  <span className="muted"> · {r.form?.variant} under {r.form?.runtime}{r.part === 'leader' ? `, leading ${r.placement.nodes.filter((n) => n !== node.id).join('')}` : r.part === 'follower' ? `, the other half of ${r.placement.leader}'s` : ''}</span>
                 </>
               ) : r.seat ? (
                 <span className="muted">a {r.seat.engine} seat</span>

@@ -448,6 +448,23 @@ change, bumps `node.assignment_version`. The api publishes the node's new
 assignment on `voice.node.<id>.assign`; a node that is offline gets it
 when it registers.
 
+### A placement's revision
+
+A placement's body carries `revision`: 1 as it is made, raised by one on
+every change to it (a dynamic placement's scheduler's, which acts on what
+it read). A change is written only at the revision its writer read, the
+new body at the next, compared in the update itself, so of two writers
+that read one revision one writes and the other changes no row and is
+refused; Postgres re-reads a row another transaction changed before it
+writes it. No column: the body is the placement, and a body from before
+the field is at revision 1.
+
+```sql
+update placement set body = $body
+ where id = $id and removed_at is null
+   and coalesce((body->>'revision')::bigint, 1) = $read;  -- $body's revision is $read + 1
+```
+
 ## The brain's read
 
 Each tick, the brain judges each seat from `seat`, `seat_state`, `node`,
@@ -626,7 +643,8 @@ alter table catalog_model add column recipe text;
 A local model put on nodes (`createPlacement`): the `Placement` the api
 decided, with the variant it chose and each variant's fit, as of the
 hardware the nodes declared when it was made. `model` is kept beside the
-body so a model's placements are found without reading every body. A
+body so a model's placements are found without reading every body; a
+dynamic placement's is empty, its models each in its body (`models`). A
 removed placement keeps its row, so its id is never reused.
 
 ```sql

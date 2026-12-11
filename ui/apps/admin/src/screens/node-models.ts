@@ -14,8 +14,24 @@ export type NodeModel = {
   placement?: Placement;
   /** Across two nodes: this node leads (`leader`), or runs the other half. */
   part?: 'leader' | 'follower';
+  /** The placement's form of the model this seat serves: a pinned one's own, a dynamic one's of that model. */
+  form?: { variant: string; runtime: string };
   download?: Download;
 };
+
+/**
+ * The placement seat `s` is, and its form of the model: a pinned one's by
+ * id; a dynamic one's, its models' seats each its own.
+ */
+function placedAs(s: SeatSummary, here: Placement[]): { p?: Placement; recipe?: string; form?: { variant: string; runtime: string } } {
+  for (const x of here) {
+    const models = (x.models ?? []) as Schemas['PlacementModel'][];
+    const m = models.find((y) => y.seat === s.ref);
+    if (m) return { p: x, recipe: m.recipe, form: { variant: m.variant, runtime: m.runtime } };
+  }
+  const p = here.find((x) => !x.models && x.id === s.id);
+  return p ? { p, recipe: p.recipe, form: { variant: p.variant ?? '', runtime: p.runtime ?? '' } } : {};
+}
 
 /**
  * What node `node` runs and holds, model by model: each seat, the models
@@ -26,7 +42,7 @@ export function nodeModels(node: string, seats: SeatSummary[], placements: Place
   const here = placements.filter((p) => p.nodes.includes(node));
   const out: NodeModel[] = [];
   for (const s of seats) {
-    const p = here.find((x) => x.id === s.id);
+    const { p, recipe, form } = placedAs(s, here);
     const named = s.serves.map((m) => (m.as ? `${m.model} as ${m.as}` : m.model));
     out.push({
       key: `seat ${s.id}`,
@@ -34,7 +50,8 @@ export function nodeModels(node: string, seats: SeatSummary[], placements: Place
       seat: s,
       placement: p,
       part: p && p.nodes.length > 1 ? (p.leader === node ? 'leader' : 'follower') : undefined,
-      download: p ? downloads.find((v) => v.placed === p.id || (v.recipe === p.recipe && v.variant === p.variant)) : undefined,
+      form,
+      download: p && form ? downloads.find((v) => (v.placed === p.id && !p.models) || (v.recipe === recipe && v.variant === form.variant)) : undefined,
     });
   }
   const served = new Set(out.map((r) => r.download).filter(Boolean));

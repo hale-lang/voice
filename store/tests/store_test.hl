@@ -2191,6 +2191,7 @@ fn main() {
     churned(st::MemoryStore { }, "memory");
     recreated(st::MemoryStore { }, "memory");
     bounded_replay();
+    revisions(st::MemoryStore { }, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2283,6 +2284,8 @@ fn main() {
         third: Holder { url: url, dir: dir, name: "third", deletes: true },
     };
     std::process::run("rm\n-rf\n" + dir) or discard;
+    pg.conn.exec("TRUNCATE placement");
+    revisions(pg, "postgres");
 }
 
 // ---- two reports of one node at once, on two connections ------------------
@@ -2415,6 +2418,116 @@ main locus Race {
             "postgres: an unversioned up that waited on a seat's deletion makes no row again",
         );
     }
+}
+
+/// A dynamic placement's body as the api keeps it (api/placements.hl
+/// `placement_json`), at `revision`, its active model `active` ("" for
+/// none).
+fn dynamic_body(revision: Int, active: String) -> String {
+    return "{\"id\": \"flex\", \"kind\": \"dynamic\", \"account\": \"local\", \"nodes\": [\"node-a\"], \"leader\": \"node-a\", \"models\": [{\"model\": \"m-1\", \"recipe\": \"r-1\", \"variant\": \"q4\", \"runtime\": \"rt\", \"chosen_by\": \"coordinator\", \"seat\": \"node-a/flex-1\", \"fit\": [], \"cache_tokens\": 32768, \"reserved_bytes\": 5000000000}, {\"model\": \"m-2\", \"recipe\": \"r-2\", \"variant\": \"q8\", \"runtime\": \"rt\", \"chosen_by\": \"operator\", \"seat\": \"node-a/flex-2\", \"fit\": [], \"cache_tokens\": 32768, \"reserved_bytes\": 9000000000}], \"tenure\": 3600, \"active\": "
+        + (
+            if len(active) > 0 {
+                "{\"model\": \"" + active
+                    + "\", \"since\": \"2026-12-11T10:00:00Z\", \"why\": \"most asked for\"}"
+            } else {
+                "null"
+            }
+        ) + ", \"reserved_bytes\": 9000000000, \"revision\": " + to_string(revision)
+        + ", \"created_at\": \"2026-12-11T09:00:00Z\"}";
+}
+
+/// A placement's body kept as it is given, a dynamic one's models and
+/// active model with it, and changed only at the revision its writer read,
+/// raised by one (`revise_placement`): a stale one, or a removed
+/// placement's, writes nothing; a body not at the next revision is refused.
+fn revisions(s: st::Store, label: String) {
+    let at = t("2026-12-11T09:00:00Z");
+    std::test::assert(
+        s.insert_placement(
+            st::PlacementRow { id: "flex", model: "", body: dynamic_body(1, ""), created_at: at },
+            ch("create", "placements/flex"),
+        ) or false,
+        label + ": a dynamic placement is added",
+    );
+    let kept = s.placement("flex") or st::PlacementRow { };
+    std::test::assert(kept.present && kept.model == "", label + ": with no model of its own");
+    std::test::assert_eq_str(
+        std::json::find_string_field(kept.body, "kind"),
+        "dynamic",
+        label + ": its kind kept",
+    );
+    let second = std::json::array_next(
+        std::json::array_first(std::json::find_field_raw(kept.body, "models")),
+    );
+    std::test::assert(
+        std::json::find_string_field(second.element, "seat") == "node-a/flex-2"
+            && std::json::find_int_field(second.element, "reserved_bytes") == 9000000000,
+        label + ": each model with its seat and what it reserves: " + kept.body,
+    );
+    std::test::assert(
+        std::json::find_field_raw(kept.body, "active") == "null"
+            && st::body_revision(kept.body) == 1,
+        label + ": no model active, at revision 1",
+    );
+    std::test::assert(
+        s.revise_placement(
+            st::PlacementRow { id: "flex", body: dynamic_body(2, "m-2") },
+            1,
+            ch("update", "placements/flex"),
+        ) or false,
+        label + ": a change at the revision read is written",
+    );
+    let changed = s.placement("flex") or st::PlacementRow { };
+    std::test::assert(
+        st::body_revision(changed.body) == 2
+            && std::json::find_string_field(
+                std::json::find_field_raw(changed.body, "active"),
+                "model",
+            ) == "m-2",
+        label + ": its revision raised, its active model kept: " + changed.body,
+    );
+    std::test::assert(
+        !(s.revise_placement(
+            st::PlacementRow { id: "flex", body: dynamic_body(2, "m-1") },
+            1,
+            ch("update", "placements/flex"),
+        ) or true),
+        label + ": one made from a stale read writes nothing",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(
+            std::json::find_field_raw((s.placement("flex") or st::PlacementRow { }).body, "active"),
+            "model",
+        ),
+        "m-2",
+        label + ": the first stands",
+    );
+    let mut why = "";
+    s.revise_placement(
+        st::PlacementRow { id: "flex", body: dynamic_body(2, "m-1") },
+        2,
+        ch("update", "placements/flex"),
+    ) or {
+        why = err.kind;
+        false
+    };
+    std::test::assert_eq_str(
+        why,
+        "invalid",
+        label + ": a body not at the next revision is refused",
+    );
+    s.remove_placement(
+        st::PlacementRow { id: "flex", removed_at: at },
+        ch("delete", "placements/flex"),
+    ) or discard;
+    std::test::assert(
+        !(s.revise_placement(
+            st::PlacementRow { id: "flex", body: dynamic_body(3, "m-1") },
+            2,
+            ch("update", "placements/flex"),
+        ) or true),
+        label + ": nor is a removed placement changed",
+    );
 }
 
 /// A load of `ms` by seat `seat` on node `loader`, its id `id`, as the

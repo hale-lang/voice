@@ -1,20 +1,25 @@
 import { useEffect, useState } from 'react';
-import { Panel, Table, Status, Loading, Unavailable, Missing, Kv, Mono, Form, Field, TextInput, Select, Checkbox, Button, Confirm, when, bytes } from '@hale/components';
-import { useGet, useNodes, useRecipes, type Placement } from '../api/client';
+import { Panel, Table, Status, Loading, Unavailable, Missing, Kv, Mono, Form, Field, TextInput, NumberInput, Select, Checkbox, Button, Confirm, when, bytes } from '@hale/components';
+import { useGet, useNodes, useRecipes, type Placement, type Schemas } from '../api/client';
 import { useWrite } from '../api/mutate';
 import type { ScreenProps } from '../App';
 import { go, href } from '../route';
 import { readout } from '../readout';
 import { NodeMemory } from '../FleetMemory';
-import { placementState, type SeatReport } from './placement-state';
+import { isDynamic, placementSeatRefs, placementState, type SeatReport } from './placement-state';
+import { EMPTY_FORM, MODELS_MAX, TENURE_MINUTES, notReady, pick, placementBody, placementRow, type PlaceForm } from './place-form';
 import { sinceExact } from '../seat-since';
+
+type PlacementModel = Schemas['PlacementModel'];
 
 /**
  * A model put on nodes: voice picks the variant and runtime that fit the
  * nodes' hardware, fetches them, and runs the server as a seat on the
  * leader; across two nodes, a seat on the follower runs the other half.
- * Each placement's seats are shown as their nodes report them: up,
- * starting and how far, or why no seat serves it.
+ * A dynamic placement hands a node several models, a seat on standby each,
+ * and voice's scheduler runs one at a time. Each placement's seats are
+ * shown as their nodes report them: up, starting and how far, on standby,
+ * or why no seat serves it.
  */
 export function Placements({ route, setInspector }: ScreenProps) {
   const selected = route.parts[1];
@@ -43,9 +48,10 @@ export function Placements({ route, setInspector }: ScreenProps) {
           onSelect={(p) => go('placements', p.id)}
           columns={[
             { key: 'id', header: 'Placement', render: (p) => <Mono>{p.id}</Mono> },
-            { key: 'model', header: 'Model', render: (p) => <Mono>{p.model}</Mono> },
+            { key: 'kind', header: 'Kind', render: (p) => p.kind ?? 'pinned' },
+            { key: 'model', header: 'Model', render: (p) => <ModelsCell p={p} /> },
             { key: 'nodes', header: 'Nodes', render: (p) => p.nodes.join(', ') },
-            { key: 'variant', header: 'Variant · runtime', render: (p) => `${p.variant} · ${p.runtime}` },
+            { key: 'variant', header: 'Variant · runtime', render: (p) => placementRow(p).form },
             { key: 'account', header: 'Account', render: (p) => <Mono>{p.account}</Mono> },
             { key: 'seat', header: 'Seat', render: (p) => <Seats p={p} seatAt={seatAt} ready={nodes.isSuccess} /> },
           ]}
@@ -66,9 +72,9 @@ export function Placements({ route, setInspector }: ScreenProps) {
 export function Seats({ p, seatAt, ready = true }: { p: Placement; seatAt: (ref: string) => SeatReport | undefined; ready?: boolean }) {
   if (!ready) return <span className="faint">–</span>;
   const st = placementState(p, seatAt);
-  const tone = st.state === 'up' ? 'quiet' : st.state === 'starting' ? 'wait' : 'fail';
+  const tone = st.state === 'up' || st.state === 'standby' ? 'quiet' : st.state === 'starting' ? 'wait' : 'fail';
   // the exact time each seat's state began, on hover
-  const exact = [p.seat, ...(p.follower_seat ? [p.follower_seat] : [])]
+  const exact = placementSeatRefs(p)
     .map((ref) => seatAt(ref))
     .flatMap((s) => (s?.since ? [`${s.ref} ${sinceExact(s.since)}`] : []))
     .join('; ');
@@ -80,11 +86,36 @@ export function Seats({ p, seatAt, ready = true }: { p: Placement; seatAt: (ref:
   );
 }
 
+/** A placement's model column: its models, and a dynamic one's active model (none until its scheduler starts one). */
+function ModelsCell({ p }: { p: Placement }) {
+  const row = placementRow(p);
+  return (
+    <>
+      <Mono>{row.models.join(', ')}</Mono>
+      {row.dynamic && <span className="muted"> · active: {row.active ? <Mono>{row.active}</Mono> : 'none yet'}</span>}
+    </>
+  );
+}
+
 function PlacementInspector({ placement: p }: { placement: Placement }) {
   const w = useWrite();
   const nodes = useNodes();
   const seatAt = (ref: string) => nodes.data?.data.find((x) => x.id === ref.split('/')[0])?.seats.find((s) => s.ref === ref);
-  const [node, seat] = p.seat.split('/');
+  const seatLink = (ref: string) => { const [node, seat] = ref.split('/'); return <a href={href('nodes', node ?? '', seat ?? '')}><Mono>{ref}</Mono></a>; };
+  const dynamic = isDynamic(p);
+  const models = (p.models ?? []) as PlacementModel[];
+  const pinnedRows = dynamic ? [] : [
+    { k: 'model', v: <a href={href('models', p.model ?? '')}><Mono>{p.model}</Mono></a> },
+    { k: 'recipe', v: <a href={href('recipes', p.recipe ?? '')}><Mono>{p.recipe}</Mono></a> },
+    { k: 'variant', v: <><Mono>{p.variant}</Mono> <span className="muted">· chosen by the {p.chosen_by}</span></> },
+    { k: 'runtime', v: <a href={href('runtimes', p.runtime ?? '')}><Mono>{p.runtime}</Mono></a> },
+  ];
+  const dynamicRows = !dynamic ? [] : [
+    { k: 'kind', v: <>dynamic <span className="muted">· voice's scheduler runs one of its models at a time</span></> },
+    { k: 'active', v: p.active ? <><Mono>{p.active.model}</Mono> <span className="muted">· since {when(p.active.since)}: {p.active.why}</span></> : <span className="faint">none yet: every seat on standby</span> },
+    { k: 'tenure', v: p.tenure ? `${Math.round(p.tenure / 60)} minutes a model` : '–' },
+    ...models.map((m) => ({ k: m.model, v: <><Mono>{m.variant}</Mono> under <a href={href('runtimes', m.runtime)}><Mono>{m.runtime}</Mono></a> <span className="muted">· {bytes(m.held_bytes)} · seat </span>{seatLink(m.seat)}</> })),
+  ];
   return (
     <>
       <h2 style={{ marginBottom: 'var(--space-3)' }}>
@@ -95,24 +126,26 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
       </div>
       <Kv
         rows={[
-          { k: 'model', v: <a href={href('models', p.model)}><Mono>{p.model}</Mono></a> },
-          { k: 'recipe', v: <a href={href('recipes', p.recipe)}><Mono>{p.recipe}</Mono></a> },
-          { k: 'variant', v: <><Mono>{p.variant}</Mono> <span className="muted">· chosen by the {p.chosen_by}</span></> },
-          { k: 'runtime', v: <a href={href('runtimes', p.runtime)}><Mono>{p.runtime}</Mono></a> },
+          ...pinnedRows,
+          ...dynamicRows,
           { k: 'nodes', v: p.nodes.join(', ') },
           { k: 'state', v: <Seats p={p} seatAt={seatAt} ready={nodes.isSuccess} /> },
-          { k: 'seat', v: <a href={href('nodes', node ?? '', seat ?? '')}><Mono>{p.seat}</Mono></a> },
-          ...(p.follower_seat ? [{ k: 'follower', v: <><a href={href('nodes', p.follower_seat.split('/')[0] ?? '', seat ?? '')}><Mono>{p.follower_seat}</Mono></a> <span className="muted">· runs the other half, serves nothing itself</span></> }] : []),
+          ...(p.seat ? [{ k: 'seat', v: seatLink(p.seat) }] : []),
+          ...(p.follower_seat ? [{ k: 'follower', v: <>{seatLink(p.follower_seat)} <span className="muted">· runs the other half, serves nothing itself</span></> }] : []),
           { k: 'account', v: <Mono>{p.account}</Mono> },
-          { k: 'cache', v: p.cache_tokens ? `${p.cache_tokens.toLocaleString()} tokens, shared by the conversations it holds` : <span className="faint">32k, placed before voice sized it</span> },
-          { k: 'holds', v: p.held_bytes ? <>{bytes(p.held_bytes)} of {p.nodes.length > 1 ? `each of ${p.nodes.join(' and ')}'s` : `${p.leader}'s`} memory for models{p.reserved_bytes ? <span className="muted"> · {bytes(p.reserved_bytes)} reserved, the rest its server's</span> : null}</> : '–' },
+          ...(dynamic ? [] : [{ k: 'cache', v: p.cache_tokens ? `${p.cache_tokens.toLocaleString()} tokens, shared by the conversations it holds` : <span className="faint">32k, placed before voice sized it</span> }]),
+          { k: 'holds', v: p.held_bytes ? <>{bytes(p.held_bytes)} of {p.nodes.length > 1 ? `each of ${p.nodes.join(' and ')}'s` : `${p.leader}'s`} memory for models{dynamic ? <span className="muted"> · its largest model's, one running at a time</span> : p.reserved_bytes ? <span className="muted"> · {bytes(p.reserved_bytes)} reserved, the rest its server's</span> : null}</> : '–' },
           { k: 'placed', v: when(p.created_at) },
         ]}
       />
-      <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Fit on {p.nodes.join(' and ')}</h3>
-      <Kv rows={p.fit.map((f) => ({ k: f.variant, v: <span className={f.fits ? undefined : 'muted'}>{f.fits ? `fits, under ${f.runtime}` : f.reason}</span> }))} />
+      {(p.fit ?? []).length > 0 && (
+        <>
+          <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Fit on {p.nodes.join(' and ')}</h3>
+          <Kv rows={(p.fit ?? []).map((f) => ({ k: f.variant, v: <span className={f.fits ? undefined : 'muted'}>{f.fits ? `fits, under ${f.runtime}` : f.reason}</span> }))} />
+        </>
+      )}
       <p style={{ marginTop: 'var(--space-4)' }}>
-        <Confirm label="remove" confirm={p.follower_seat ? 'remove: both its seats stop' : 'remove: its seat stops serving'} onConfirm={async () => { const x = await w.write('delete', '/admin/v1/placements/{placement}', { params: { path: { placement: p.id } } }); if (x) go('placements'); }} />
+        <Confirm label="remove" confirm={dynamic ? `remove: its ${models.length} seats stop` : p.follower_seat ? 'remove: both its seats stop' : 'remove: its seat stops serving'} onConfirm={async () => { const x = await w.write('delete', '/admin/v1/placements/{placement}', { params: { path: { placement: p.id } } }); if (x) go('placements'); }} />
       </p>
       {w.pending && <p className="c-wait">Proposed, pending review: {w.pending}</p>}
       {w.error && <p className="c-fail">{w.error}</p>}
@@ -127,53 +160,81 @@ function PlacementForm() {
   const runtimes = useGet('/admin/v1/runtimes');
   const nodes = useNodes();
   const accounts = useGet('/admin/v1/accounts');
-  const [id, setId] = useState('');
-  const [model, setModel] = useState('');
-  const [on, setOn] = useState<string[]>([]);
-  const [account, setAccount] = useState('');
-  const [variant, setVariant] = useState('');
-  const [runtime, setRuntime] = useState('');
+  const [f, setF] = useState<PlaceForm>(EMPTY_FORM);
+  const set = (x: Partial<PlaceForm>) => setF({ ...f, ...x });
+  // a local catalog model that names a recipe: its weights are what is placed
   const placeable = (catalog.data?.data ?? []).filter((m) => m.recipe);
-  const recipe = recipes.data?.data.find((r) => r.id === placeable.find((m) => m.id === model)?.recipe);
+  const recipe = recipes.data?.data.find((r) => r.id === placeable.find((m) => m.id === f.model)?.recipe);
   const live = (nodes.data?.data ?? []).filter((n) => n.status !== 'revoked');
+  const waiting = notReady(f);
+  const dynamic = f.kind === 'dynamic';
   return (
     <>
       <h2 style={{ marginBottom: 'var(--space-3)' }}>Place a model</h2>
       <Form
         error={w.error}
         onSubmit={async () => {
-          const r = await w.write('post', '/admin/v1/placements', { body: { id, model, nodes: on, account, variant: variant || undefined, runtime: runtime || undefined } });
+          const r = await w.write('post', '/admin/v1/placements', { body: placementBody(f) });
           if (r && 'id' in r) go('placements', r.id);
         }}
         actions={
           <>
-            <Button type="submit" tone="primary" disabled={w.busy || !model || on.length === 0 || !account}>place</Button>
+            <Button type="submit" tone="primary" disabled={w.busy || !!waiting}>place</Button>
             <Button onClick={() => go('placements')}>cancel</Button>
+            {waiting && <span className="faint">{waiting}</span>}
           </>
         }
       >
-        <Field label="id" required help="the seat's name on the node, too">
-          <TextInput mono value={id} onChange={setId} required pattern="^[a-z0-9][a-z0-9-]{0,62}$" placeholder="qwen-on-node-a" />
+        <Field label="kind" help="pinned: one model, always running; dynamic: voice's scheduler runs one of several on a node, by what callers ask for">
+          <Select value={f.kind} onChange={(v) => set({ kind: v === 'dynamic' ? 'dynamic' : 'pinned' })} options={[{ value: 'pinned' }, { value: 'dynamic' }]} />
         </Field>
-        <Field label="model" required help="a catalog model that names a recipe">
-          <Select value={model} onChange={(v) => { setModel(v); setVariant(''); }} options={placeable.map((m) => ({ value: m.id, label: `${m.id} · ${m.recipe}` }))} required empty="" />
+        <Field label="id" required help={dynamic ? 'its seats are named <id>-1, <id>-2, … on the node' : "the seat's name on the node, too"}>
+          <TextInput mono value={f.id} onChange={(v) => set({ id: v })} required pattern={dynamic ? '^[a-z0-9][a-z0-9-]{0,60}$' : '^[a-z0-9][a-z0-9-]{0,62}$'} placeholder={dynamic ? 'models-on-node-a' : 'qwen-on-node-a'} />
         </Field>
-        <Field label="nodes" required help="the first is the leader, which serves; a second, cabled to it with its link checked, takes the other half of a model too large for one">
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
-            {live.map((n) => (
-              <Checkbox key={n.id} checked={on.includes(n.id)} onChange={(c) => setOn(c ? [...on, n.id] : on.filter((x) => x !== n.id))} label={`${n.id}${n.hardware ? '' : ' (no hardware measured)'}`} />
-            ))}
-          </div>
+        {dynamic ? (
+          <>
+            <Field label="models" required help={`catalog models that name a recipe, at most ${MODELS_MAX}: each fitted to the node and fetched, one running at a time`}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
+                {placeable.map((m) => (
+                  <Checkbox key={m.id} checked={f.models.includes(m.id)} onChange={(c) => set({ models: pick(f.models, m.id, c) })} label={`${m.id} · ${m.recipe}`} />
+                ))}
+              </div>
+            </Field>
+            <Field label="node" required help="the node the scheduler runs them on">
+              <Select value={f.node} onChange={(v) => set({ node: v })} options={live.map((n) => ({ value: n.id, label: `${n.id}${n.hardware ? '' : ' (no hardware measured)'}` }))} required empty="" />
+            </Field>
+          </>
+        ) : (
+          <>
+            <Field label="model" required help="a catalog model that names a recipe">
+              <Select value={f.model} onChange={(v) => set({ model: v, variant: '' })} options={placeable.map((m) => ({ value: m.id, label: `${m.id} · ${m.recipe}` }))} required empty="" />
+            </Field>
+            <Field label="nodes" required help="the first is the leader, which serves; a second, cabled to it with its link checked, takes the other half of a model too large for one">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-1)' }}>
+                {live.map((n) => (
+                  <Checkbox key={n.id} checked={f.nodes.includes(n.id)} onChange={(c) => set({ nodes: c ? [...f.nodes, n.id] : f.nodes.filter((x) => x !== n.id) })} label={`${n.id}${n.hardware ? '' : ' (no hardware measured)'}`} />
+                ))}
+              </div>
+            </Field>
+          </>
+        )}
+        <Field label="account" required help={dynamic ? 'what its seats spend' : 'what the seat spends'}>
+          <Select value={f.account} onChange={(v) => set({ account: v })} options={(accounts.data?.data ?? []).filter((a) => a.status === 'active').map((a) => ({ value: a.id, label: `${a.id} · ${a.billing}` }))} required empty="" />
         </Field>
-        <Field label="account" required help="what the seat spends">
-          <Select value={account} onChange={setAccount} options={(accounts.data?.data ?? []).filter((a) => a.status === 'active').map((a) => ({ value: a.id, label: `${a.id} · ${a.billing}` }))} required empty="" />
-        </Field>
-        <Field label="variant" help="empty lets voice pick the one that fits">
-          <Select value={variant} onChange={setVariant} options={(recipe?.variants ?? []).map((v) => ({ value: v.id, label: `${v.id} (${v.format})` }))} empty="voice picks" />
-        </Field>
-        <Field label="runtime" help="empty lets voice pick one the node can run">
-          <Select value={runtime} onChange={setRuntime} options={(runtimes.data?.data ?? []).map((r) => ({ value: r.id }))} empty="voice picks" />
-        </Field>
+        {dynamic ? (
+          <Field label="tenure" help="minutes a model the scheduler starts holds the node before it chooses again: 15 to 1440, an hour unless you say">
+            <NumberInput value={f.tenureMinutes} onChange={(v) => set({ tenureMinutes: v })} min={TENURE_MINUTES.min} max={TENURE_MINUTES.max} step={1} />
+          </Field>
+        ) : (
+          <>
+            <Field label="variant" help="empty lets voice pick the one that fits">
+              <Select value={f.variant} onChange={(v) => set({ variant: v })} options={(recipe?.variants ?? []).map((v) => ({ value: v.id, label: `${v.id} (${v.format})` }))} empty="voice picks" />
+            </Field>
+            <Field label="runtime" help="empty lets voice pick one the node can run">
+              <Select value={f.runtime} onChange={(v) => set({ runtime: v })} options={(runtimes.data?.data ?? []).map((r) => ({ value: r.id }))} empty="voice picks" />
+            </Field>
+          </>
+        )}
       </Form>
     </>
   );

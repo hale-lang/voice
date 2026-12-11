@@ -754,6 +754,26 @@ fn decode_key(body: String) -> String {
         + std::json::find_string_field(body, "variant") + "\n" + placement_nodes_key(body);
 }
 
+/// Placement body `body`'s revision: raised on every change to it
+/// (`revise_placement`), 1 as it is made, and for a body from before
+/// placements kept one.
+fn body_revision(body: String) -> Int {
+    let r = std::json::find_int_field(body, "revision");
+    return if r > 0 { r } else { 1 };
+}
+
+/// A placement's new body (`body`), checked to be at `revision + 1`.
+fn revised_at(body: String, revision: Int) -> Bool fallible(StoreError) {
+    if body_revision(body) != revision + 1 {
+        fail StoreError {
+            kind: "invalid",
+            message: "a placement's changed body is at its revision raised by one, "
+                + to_string(revision + 1) + ", not " + to_string(body_revision(body)),
+        };
+    }
+    return true;
+}
+
 /// Placement body `body`'s nodes in byte order, a tab between.
 fn placement_nodes_key(body: String) -> String {
     let mut it = std::json::array_first(std::json::find_field_raw(body, "nodes"));
@@ -1118,6 +1138,18 @@ interface Store {
     fn insert_placement(row: PlacementRow, change: ChangeRow) -> Bool fallible(StoreError);
     /// Mark the row with `row.id` removed, at `row.removed_at`.
     fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError);
+    /// Write `row.body` over the placement of `row.id`, a change to it: only
+    /// while the row is live and its body still at `revision`
+    /// (`body_revision`), the one its writer read, and the body written at
+    /// `revision + 1`, so every change raises it once and one made from a
+    /// stale read is refused (false, nothing written); compared in the
+    /// write itself, so it holds across api instances. A body not at
+    /// `revision + 1` is refused (`invalid`).
+    fn revise_placement(
+        row: PlacementRow,
+        revision: Int,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError);
 
     fn project(id: String) -> ProjectRow fallible(StoreError);
     fn projects() -> ProjectRows fallible(StoreError);
@@ -1659,6 +1691,21 @@ locus MemoryStore {
         self.append(change);
     }
 
+    @unbounded
+    fn revise_placement(
+        row: PlacementRow,
+        revision: Int,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError) {
+        revised_at(row.body, revision) or raise;
+        let mut r = self.placement_rows.get(row.id) or PlacementRow { };
+        if !r.present || r.removed || body_revision(r.body) != revision { return false; }
+        r.body = row.body;
+        self.placement_rows.set(r);
+        self.append(change);
+        return true;
+    }
+
     // ---- projects
 
     fn project(id: String) -> ProjectRow fallible(StoreError) {
@@ -2063,7 +2110,10 @@ locus MemoryStore {
                 j = j + 1;
                 if p.removed && std::time::unix(p.removed_at) <= since { continue; }
                 if decode_key(p.body) != key { continue; }
+                // a dynamic placement names no seat of its own, as Postgres
+                // matches none to its null
                 let seat = std::json::find_string_field(p.body, "seat");
+                if len(seat) == 0 { continue; }
                 let from = if std::time::unix(p.created_at) > since {
                     std::time::unix(p.created_at)
                 } else {

@@ -98,7 +98,22 @@ fn seat_of(store: st::Store, node: String, id: String) -> st::SeatRow {
     return store.seat(node, id) or st::SeatRow { };
 }
 
+/// Node `node`'s store reported holding wide-1's one file, 60 GB.
+fn holds_wide(store: st::Store, node: String) {
+    store.put_inventory(
+        st::InventoryRow {
+            node: node,
+            blobs: std::str::repeat("e", 64) + " 60000000000\n",
+            files: 1,
+            bytes: 60000000000,
+            reported_at: api::now_seconds(),
+            present: true,
+        },
+    ) or discard;
+}
+
 fn main() {
+    manifests();
     let store = st::MemoryStore { };
     let recipes = api::Recipes {
         store: store,
@@ -300,6 +315,40 @@ fn main() {
         "what the node's other placements still fetch is taken",
     );
 
+    // ---- a variant the node holds whole takes none of its free disk,
+    // chosen by voice or named
+    node(store, "cached", 128000000000, 10000000000, standby);
+    node(store, "cached-2", 128000000000, 10000000000, standby);
+    holds_wide(store, "cached");
+    holds_wide(store, "cached-2");
+    let mut cached = api::PlacementCreate {
+        id: "wide-on-cached",
+        model: "wide-1",
+        account: "local",
+        has_variant: true,
+        variant: "q4",
+    };
+    cached.nodes.push("cached") or discard;
+    std::test::assert_eq_str(
+        refused(placements, cached),
+        "",
+        "a pinned placement of a 60 GB variant held whole fits 10 GB free",
+    );
+    let mut held_flex = dynamic("cached-flex", "cached-2", "wide-1-too\n");
+    held_flex.models.push(
+        api::PlacementModelCreate { model: "wide-1", has_variant: true, variant: "q4" },
+    ) or discard;
+    std::test::assert_eq_str(
+        refused(placements, held_flex),
+        "",
+        "as is a dynamic one of two models sharing it",
+    );
+    std::test::assert_eq_str(
+        refused(placements, dynamic("cached-more", "cached-2", "wide-2\n")),
+        "invalid models: model wide-2: no variant of recipe wide-2 fits node cached-2: q4: fixture-runtime runs gguf on cuda; 12.1 GB of 115.9 GB free for models (12.1 GB held by its other placements); needs 60.0 GB of 10.0 GB free",
+        "one it does not hold is judged by what it fetches",
+    );
+
     // ---- a node that has not registered standby seats
     node(store, "old", 128000000000, 3500000000000, "");
     let old = refused(placements, dynamic("old-flex", "old", "small\nmedium\n"));
@@ -401,5 +450,77 @@ fn main() {
         refused(placements, dynamic("flex", "spark", "small\n")),
         "conflict : placement flex exists; a placement id is never reused",
         "its id is never reused",
+    );
+
+    // ---- removed with only the seats still its own: one the operator
+    // removed and made again, of the same id, for something else, stays
+    seats.remove_read(api::SeatRef { node: "mid", seat: "mid-flex-1" }) or discard;
+    let mut newcomer = api::SeatCreate {
+        node: "mid",
+        id: "mid-flex-1",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse("{}") or std::json::Value::null(),
+    };
+    newcomer.serves.push(st::SeatModel { model: "other" }) or discard;
+    let mut made_again = "";
+    seats.create_read(newcomer) or {
+        made_again = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(made_again, "", "a seat of the freed id, someone else's");
+    placements.remove(api::PlacementRef { placement: "mid-flex" }) or discard;
+    std::test::assert(
+        seat_of(store, "mid", "mid-flex-1").present && !seat_of(store, "mid", "mid-flex-2").present,
+        "removing the placement removes its own seat and leaves the newcomer",
+    );
+}
+
+/// What variant `id` pins: one file of its own, and a file set pinned by a
+/// manifest of sha256 `m` 64 times, listing `payload` bytes.
+fn manifested(id: String, m: String, payload: Int) -> String {
+    return "{\"id\": \"" + id
+        + "\", \"files\": [{\"path\": \"config.json\", \"bytes\": 10, \"sha256\": \""
+        + std::str::repeat("1", 64)
+        + "\"}], \"file_sets\": [{\"name\": \"kit\", \"manifest\": {\"path\": \"kit/MANIFEST\", \"bytes\": 300, \"sha256\": \""
+        + std::str::repeat(m, 64) + "\"}, \"bytes\": " + to_string(payload) + "}]}";
+}
+
+/// A file set pinned by a manifest is fetched whole only once a seat says
+/// so: its manifest held is no set held (the payload is counted apart, by
+/// the manifest, against a node's disk), until a seat on the node has
+/// fetched it (`readied`).
+fn manifests() {
+    let a = manifested("kit-a", "7", 60000000000);
+    let b = manifested("kit-b", "8", 60000000000);
+    // the node holds the shared config and both manifests, and nothing else
+    let stored = std::str::repeat("1", 64) + " 10\n" + std::str::repeat("7", 64) + " 300\n"
+        + std::str::repeat("8", 64) + " 300\n";
+    let held = api::HeldBlobs { };
+    api::hold_blobs(held, stored);
+    let counted = api::HeldBlobs { };
+    let need = api::unheld_bytes(a, held, counted, "\n")
+        + api::unheld_bytes(b, held, counted, "\n");
+    std::test::assert_eq_int(need, 120000000000, "two payloads whose manifests alone are held");
+    std::test::assert(need > 100000000000, "do not fit 100 GB free together");
+    std::test::assert_eq_int(
+        api::disk_now(a, 0, stored, "\n"),
+        60000000000,
+        "one of them is its payload, its manifest held",
+    );
+    std::test::assert_eq_int(
+        api::disk_now(a, 0, stored, "\n" + std::str::repeat("7", 64) + "\n"),
+        0,
+        "and nothing once a seat on the node has fetched its set whole",
+    );
+    std::test::assert_eq_int(
+        api::disk_now(a, 0, "", "\n"),
+        60000000310,
+        "a node holding none of it: every file and the payload",
+    );
+    let twice = api::HeldBlobs { };
+    std::test::assert_eq_int(
+        api::unheld_bytes(a, held, twice, "\n") + api::unheld_bytes(a, held, twice, "\n"),
+        60000000000,
+        "a set two models share is counted once",
     );
 }

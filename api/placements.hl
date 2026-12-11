@@ -42,10 +42,10 @@ type PlacementModelCreate {
 
 /// `PlacementCreate`. With no `variant` the coordinator picks. A pinned
 /// placement names its `model`; a dynamic one its `models`, one node, and
-/// a `tenure` (`TENURE_DEFAULT` when it names none).
+/// a `tenure` (`TENURE_DEFAULT` when it names none). A field that joins goes
+/// last, so the others keep their numbers in the export (Voice.proto).
 type PlacementCreate {
     id: String;
-    kind: PlacementKind = PlacementKind::pinned;
     model: String = "";
     account: String = "";
     nodes: bounded[String; 2];
@@ -53,6 +53,7 @@ type PlacementCreate {
     variant: String = "";
     has_runtime: Bool = false;
     runtime: String = "";
+    kind: PlacementKind = PlacementKind::pinned;
     models: bounded[PlacementModelCreate; 8];
     has_tenure: Bool = false;
     tenure: Int = 0;
@@ -115,29 +116,24 @@ type PlacementActive {
 
 /// `Placement`. A pinned placement's model, recipe, variant, runtime, who
 /// chose them, its seat and its fit are its own; a dynamic one has none of
-/// them but each of its `models`', and its `tenure` and `active` model.
+/// them but each of its `models`', and its `tenure` and `active` model. A
+/// field that joins goes last, so the others keep their numbers in the
+/// export (Voice.proto): the presence of those a dynamic placement leaves
+/// out (`has_model` ...) is said after them all.
 type Placement {
     id: String = "";
-    kind: PlacementKind = PlacementKind::pinned;
-    has_model: Bool = false;
     model: String = "";
     account: String = "";
     nodes: bounded[String; 2];
-    has_recipe: Bool = false;
     recipe: String = "";
-    has_variant: Bool = false;
     variant: String = "";
-    has_runtime: Bool = false;
     runtime: String = "";
-    has_chosen_by: Bool = false;
     chosen_by: PlacementChooser = PlacementChooser::coordinator;
     leader: String = "";
-    has_seat: Bool = false;
     seat: String = "";
     // across two nodes, the seat on its follower
     has_follower_seat: Bool = false;
     follower_seat: String = "";
-    has_fit: Bool = false;
     fit: bounded[VariantFit; 8];
     // the prompt cache its seat keeps, in tokens, and what the placement
     // holds of its node's memory for models: its variant and that cache; a
@@ -152,6 +148,16 @@ type Placement {
     // runs (`footprint`): told, never kept, so it follows the footprint
     has_held_bytes: Bool = false;
     held_bytes: Int = 0;
+    created_at: Time = `1970-01-01T00:00:00Z`;
+    kind: PlacementKind = PlacementKind::pinned;
+    // a pinned placement's own, which a dynamic one leaves out
+    has_model: Bool = false;
+    has_recipe: Bool = false;
+    has_variant: Bool = false;
+    has_runtime: Bool = false;
+    has_chosen_by: Bool = false;
+    has_seat: Bool = false;
+    has_fit: Bool = false;
     // a dynamic placement's: its models, how long one the scheduler starts
     // holds the node, and the one it runs (none until it starts one)
     has_models: Bool = false;
@@ -163,7 +169,6 @@ type Placement {
     // raised on every change to the placement (st::Store
     // `revise_placement`), 1 as it is made
     revision: Int = 1;
-    created_at: Time = `1970-01-01T00:00:00Z`;
 }
 
 type PlacementList { data: bounded[Placement; 256]; }
@@ -730,8 +735,20 @@ locus Placements {
             );
             if len(problem) > 0 { fail bad(problem, "nodes"); }
         }
-        let mut judging = judging_add(Judging { }, leader, hw, held);
-        if parts == 2 { judging = judging_add(judging, follower, hw_f, held_f); }
+        // judged with what each node holds: a variant it holds is not
+        // fetched again, nor counted against its free disk
+        let mut judging = judging_store(
+            judging_add(Judging { }, leader, hw, held),
+            (self.store.inventory(leader) or fail store_down(err)).blobs,
+            self.readied_on(leader) or raise,
+        );
+        if parts == 2 {
+            judging = judging_store(
+                judging_add(judging, follower, hw_f, held_f),
+                (self.store.inventory(follower) or fail store_down(err)).blobs,
+                self.readied_on(follower) or raise,
+            );
+        }
 
         let all = self.runtimes.usable_in_gate() or raise;
         // the model's own contract, which may differ from its recipe's
@@ -813,7 +830,7 @@ locus Placements {
             part.engine = follow.managed;
             part.cluster = cluster_json(1, leader, master, follow_link);
             self.make_seat(part, recipe, all) or {
-                self.seats.remove_read(SeatRef { node: leader, seat: c.id }) or discard;
+                self.seats.remove_placed(SeatRef { node: leader, seat: c.id }, c.id) or discard;
                 fail err;
             };
         }
@@ -916,7 +933,10 @@ locus Placements {
             }
             held = held + (self.held_by(r) or raise);
         }
-        let judging = judging_add(Judging { }, node, hw, held);
+        // judged with what the node holds, as a pinned placement is
+        let stored = (self.store.inventory(node) or fail store_down(err)).blobs;
+        let readied = self.readied_on(node) or raise;
+        let judging = judging_store(judging_add(Judging { }, node, hw, held), stored, readied);
         let all = self.runtimes.usable_in_gate() or raise;
         let mut out = Placement {
             id: c.id,
@@ -979,7 +999,7 @@ locus Placements {
         out.has_reserved_bytes = true;
         out.has_held_bytes = true;
         out.held_bytes = footprint(out.reserved_bytes);
-        let full = self.disk_together(node, hw, out, made, existing) or raise;
+        let full = self.disk_together(node, hw, out, made, existing, stored, readied) or raise;
         if len(full) > 0 { fail bad(full, "models"); }
 
         // the seats, each on standby, in the order of its models; those
@@ -1059,24 +1079,27 @@ locus Placements {
 
     /// Why the models of dynamic placement `p` (their recipes in `made`, in
     /// order) do not fit node `node`'s disk together, "" when they do.
-    /// Every model is fetched: the files none of them the node's store
-    /// holds (`missing_bytes`), each counted once however many variants
-    /// list it, and what readying a variant it does not hold whole makes
-    /// (`disk_need` past its files), must fit the disk it declared free
-    /// (`hw`'s `disk_free_bytes`) less what the downloads under way on it
-    /// will take: the files its other placements (`rows`) name that its
-    /// store does not hold yet. Two uncached 60 GB models on a node with
-    /// 100 GB free are refused, though each would fit alone.
+    /// Every model is fetched: what none of them the node holds
+    /// (`unheld_bytes`, against its store's files `stored` and the file sets
+    /// a seat there fetched whole, `readied`), each file counted once however
+    /// many variants list it, and what readying a variant it does not hold
+    /// whole makes (`disk_need` past its files), must fit the disk it
+    /// declared free (`hw`'s `disk_free_bytes`) less what the downloads under
+    /// way on it will take: what its other placements (`rows`) fetch that it
+    /// does not hold yet. Two uncached 60 GB models on a node with 100 GB
+    /// free are refused, though each would fit alone.
     @unbounded
     fn disk_together(
         node: String,
         hw: String,
         p: Placement,
         made: ModelsMade,
-        rows: st::PlacementRows
+        rows: st::PlacementRows,
+        stored: String,
+        readied: String
     ) -> String fallible(CtlError) {
         let held = HeldBlobs { };
-        hold_blobs(held, (self.store.inventory(node) or fail store_down(err)).blobs);
+        hold_blobs(held, stored);
         let counted = HeldBlobs { };
         let mut under_way = 0;
         for r in rows.rows {
@@ -1086,10 +1109,11 @@ locus Placements {
                 let recipe = self.recipes.get_in_gate(t.recipe) or Recipe { };
                 if len(recipe.id) == 0 { continue; }
                 under_way = under_way
-                    + missing_bytes(
+                    + unheld_bytes(
                         variant_body_of(recipe.variants.text, t.variant),
                         held,
                         counted,
+                        readied,
                     );
             }
         }
@@ -1099,8 +1123,10 @@ locus Placements {
             let recipe = made.recipes.at(i) or Recipe { };
             i = i + 1;
             let v = variant_body_of(recipe.variants.text, pm.variant);
-            need = need + missing_bytes(v, held, counted);
-            if !variant_whole(v, held) { need = need + disk_need(v, 0) - fetched_bytes(v); }
+            need = need + unheld_bytes(v, held, counted, readied);
+            if unheld_bytes(v, held, HeldBlobs { }, readied) > 0 {
+                need = need + disk_need(v, 0) - fetched_bytes(v);
+            }
         }
         let free = std::json::find_int_field(hw, "disk_free_bytes");
         if need <= free - under_way { return ""; }
@@ -1115,6 +1141,30 @@ locus Placements {
                     ""
                 }
             );
+    }
+
+    /// The manifests whose file sets a seat on node `node` has fetched
+    /// whole, a sha256 a line between newlines: each set a seat its node
+    /// reports `up` or `standby` names in its config's variant (a managed
+    /// seat is either only once its node fetched and verified every file it
+    /// names, the files its manifests list among them).
+    @unbounded
+    fn readied_on(node: String) -> String fallible(CtlError) {
+        let states = self.store.seat_states(node) or fail store_down(err);
+        let mut out = "\n";
+        for s in states.rows {
+            if s.status != "up" && s.status != "standby" { continue; }
+            let seat = self.store.seat(node, s.seat) or fail store_down(err);
+            if !seat.present { continue; }
+            let v = std::json::find_field_raw(seat.config, "variant");
+            let mut it = std::json::array_first(std::json::find_field_raw(v, "file_sets"));
+            while !it.done {
+                let m = std::json::find_field_raw(it.element, "manifest");
+                if len(m) > 0 { out = out + std::json::find_string_field(m, "sha256") + "\n"; }
+                it = std::json::array_next(it);
+            }
+        }
+        return out;
     }
 
     /// Node `id`, as a placement may be put on it: there, not revoked, and
@@ -1179,12 +1229,12 @@ locus Placements {
         return true;
     }
 
-    /// The seats placement `p` made, removed.
+    /// The seats placement `p` made, removed, each while it is still its own.
     fn unmake_seats(p: Placement) {
-        self.seats.remove_read(SeatRef { node: p.leader, seat: p.id }) or discard;
+        self.seats.remove_placed(SeatRef { node: p.leader, seat: p.id }, p.id) or discard;
         if p.has_follower_seat {
             let follower = p.nodes.at(1) or "";
-            self.seats.remove_read(SeatRef { node: follower, seat: p.id }) or discard;
+            self.seats.remove_placed(SeatRef { node: follower, seat: p.id }, p.id) or discard;
         }
     }
 
@@ -1195,8 +1245,9 @@ locus Placements {
         let mut i = 0;
         for pm in p.models {
             if i < made {
-                self.seats.remove_read(
+                self.seats.remove_placed(
                     SeatRef { node: p.leader, seat: p.id + "-" + to_string(i + 1) },
+                    p.id,
                 ) or discard;
             }
             i = i + 1;
@@ -1233,14 +1284,16 @@ locus Placements {
 
     fn remove_in_gate(id: String) -> Placement fallible(CtlError) {
         let v = self.get_in_gate(id) or raise;
-        // only the seat it made: a placement from before placements made
-        // seats records none, and a seat of that id is someone else's
+        // only the seats it made, and only while each is still its own (its
+        // config names it: nodes.hl `remove_placed`): a placement from before
+        // placements made seats records none, and a seat of that id made
+        // since its own was removed is someone else's
         if v.seat == v.leader + "/" + v.id {
-            self.seats.remove_read(SeatRef { node: v.leader, seat: v.id }) or discard;
+            self.seats.remove_placed(SeatRef { node: v.leader, seat: v.id }, v.id) or discard;
         }
         let follower = v.nodes.at(1) or "";
         if v.has_follower_seat && v.follower_seat == follower + "/" + v.id {
-            self.seats.remove_read(SeatRef { node: follower, seat: v.id }) or discard;
+            self.seats.remove_placed(SeatRef { node: follower, seat: v.id }, v.id) or discard;
         }
         // a dynamic placement's, one a model, each the one it made
         let mut n = 0;
@@ -1248,7 +1301,7 @@ locus Placements {
             n = n + 1;
             let seat = v.id + "-" + to_string(n);
             if pm.seat == v.leader + "/" + seat {
-                self.seats.remove_read(SeatRef { node: v.leader, seat: seat }) or discard;
+                self.seats.remove_placed(SeatRef { node: v.leader, seat: seat }, v.id) or discard;
             }
         }
         self.store.remove_placement(
@@ -2175,12 +2228,16 @@ type ModelsMade {
 }
 
 /// What variant `v` (as JSON) fetches that a node's store (`held`) does not
-/// hold, each file counted once across calls (`counted`, by sha256, which
-/// this adds to): its own files, and its file sets' (a set pinned by a
-/// manifest by the manifest's sha256, at the bytes it and the set say, as
-/// `fetched_bytes` counts it).
+/// hold, each counted once across calls (`counted`, which this adds to): its
+/// own files and a listed set's, each by its sha256; and for a set pinned by
+/// a manifest, the manifest by its sha256 and, apart, what it lists (the
+/// set's `bytes`), whose files the recipe does not name, so the store's
+/// report cannot say it holds them: counted, by the manifest's sha256, until
+/// a seat on the node has fetched the set whole (`readied`, a sha256 a line,
+/// `readied_on`), however much of it the store holds by then. A manifest
+/// held with its fetch cut off is no set held.
 @unbounded
-fn missing_bytes(v: String, held: HeldBlobs, counted: HeldBlobs) -> Int {
+fn unheld_bytes(v: String, held: HeldBlobs, counted: HeldBlobs, readied: String) -> Int {
     let mut size = 0;
     let mut f = std::json::array_first(std::json::find_field_raw(v, "files"));
     while !f.done {
@@ -2196,13 +2253,16 @@ fn missing_bytes(v: String, held: HeldBlobs, counted: HeldBlobs) -> Int {
     while !it.done {
         let m = std::json::find_field_raw(it.element, "manifest");
         if len(m) > 0 {
-            size = size + not_held(
-                std::json::find_string_field(m, "sha256"),
-                std::json::find_int_field(m, "bytes")
-                    + std::json::find_int_field(it.element, "bytes"),
-                held,
-                counted,
-            );
+            let sha = std::json::find_string_field(m, "sha256");
+            size = size + not_held(sha, std::json::find_int_field(m, "bytes"), held, counted);
+            if !std::str::contains(readied, "\n" + sha + "\n") {
+                size = size + not_held(
+                    "set " + sha,
+                    std::json::find_int_field(it.element, "bytes"),
+                    HeldBlobs { },
+                    counted,
+                );
+            }
         } else {
             let mut g = std::json::array_first(std::json::find_field_raw(it.element, "files"));
             while !g.done {
@@ -2230,6 +2290,29 @@ fn not_held(sha: String, bytes: Int, held: HeldBlobs, counted: HeldBlobs) -> Int
     if len(c.sha) > 0 { return 0; }
     counted.set(HeldBlob { sha: sha, bytes: bytes });
     return bytes;
+}
+
+/// What variant `v` adds to the disk of a node whose store holds what it
+/// last reported (`stored`, `InventoryText.blobs`) and the file sets of
+/// `readied`, as its rank `rank`: what it fetches that is not held there
+/// (`unheld_bytes`) and, unless it holds the variant whole already, what
+/// its prepare step makes there (`disk_need` past its files).
+@unbounded
+fn disk_now(v: String, rank: Int, stored: String, readied: String) -> Int {
+    let held = HeldBlobs { };
+    hold_blobs(held, stored);
+    let fetch = unheld_bytes(v, held, HeldBlobs { }, readied);
+    return if fetch > 0 { fetch + disk_need(v, rank) - fetched_bytes(v) } else { 0 };
+}
+
+/// `j` with what its next node holds (in the order `judging_add` added
+/// them): its store's files as it last reported them (`stored`) and the
+/// file sets a seat there fetched whole (`readied`).
+fn judging_store(j: Judging, stored: String, readied: String) -> Judging {
+    let mut out = j;
+    out.stored.push(stored) or discard;
+    out.readied.push(readied) or discard;
+    return out;
 }
 
 // ---- the fit rules a placement and the arranger share --------------------
@@ -2794,6 +2877,13 @@ type Judging {
     // the disk each has free: what it declared, less what a plan has
     // already put there (arranger.hl)
     disk: bounded[Int; 2];
+    // what each holds, for a placement made now (`with_stores`): its
+    // store's files as it last reported them (`InventoryText.blobs`), and
+    // the manifests whose file sets a seat there fetched whole
+    // (`readied_on`); none for a judgment of the hardware alone, which
+    // counts every variant's every file
+    stored: bounded[String; 2];
+    readied: bounded[String; 2];
 }
 
 /// `j` with node `name` added: its hardware `hw`, and `held` of its memory
@@ -3016,8 +3106,18 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
         memory = if i == 0 { said } else { memory + "; " + said };
         if need > room { short = true; }
         let free = j.disk.at(i) or 0;
-        let size = disk_need(v, i);
-        let on_disk = name + gb(size) + " of " + gb(free) + " free";
+        // what it adds to the disk: all of it, or, judged with what the
+        // node holds (`stored`), what it does not hold yet
+        let whole = disk_need(v, i);
+        let stored = j.stored.at(i) or "";
+        let readied = j.readied.at(i) or "";
+        let size = if len(stored) > 0 || len(readied) > 0 {
+            disk_now(v, i, stored, readied)
+        } else {
+            whole
+        };
+        let on_disk = name + gb(size) + " of " + gb(free) + " free"
+            + (if size < whole { " (" + gb(whole - size) + " of it held already)" } else { "" });
         disk = if i == 0 { on_disk } else { disk + "; " + on_disk };
         if size > free { full = true; }
         i = i + 1;

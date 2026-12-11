@@ -1866,3 +1866,34 @@ alter table seat_state add constraint seat_state_status_check
   check (status in ('starting', 'fetching', 'standby', 'up', 'down', 'disabled', 'paused', 'refused'));
 alter table node_state add column features jsonb;  -- what the node last registered it does beyond its endpoints, of what the api knows (protocol.yaml Registration.features); null for none, as a node from before migration 55
 ```
+
+### Migration 56: a node serves a model once
+
+A node serves a model once: no two live placements place one model on one
+node, a pinned placement's on its leader and its follower alike, a dynamic
+one's each of its models on its node. The api checks it before it places,
+and two api instances placing at once both pass that check, so the store
+holds it: a placement's row claims each of its node's models in the
+transaction that inserts it, the claim's primary key refuses a second, and
+its removal gives them back. Of two transactions claiming one, the second
+waits on the first and finds it taken once it commits. The live placements
+migrated claim what they place.
+
+```sql
+create table placement_claim (
+  node      text not null,
+  model     text not null,
+  placement text not null references placement (id),  -- the live placement that places the model there
+  primary key (node, model)                             -- a node serves a model once
+);
+create index placement_claim_placement on placement_claim (placement);
+insert into placement_claim (node, model, placement)
+  select n.node, p.model, p.id
+    from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node)
+   where p.removed_at is null and p.model <> ''
+  union all
+  select n.node, m->>'model', p.id
+    from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node), jsonb_array_elements(p.body->'models') as m
+   where p.removed_at is null and p.body->>'kind' = 'dynamic'
+  on conflict do nothing;
+```

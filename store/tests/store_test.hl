@@ -2192,6 +2192,8 @@ fn main() {
     recreated(st::MemoryStore { }, "memory");
     bounded_replay();
     revisions(st::MemoryStore { }, "memory");
+    let shared = st::MemoryStore { };
+    claims(shared, shared, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2232,7 +2234,7 @@ fn main() {
         0,
         "postgres: the rollup the trigger kept is a fresh sum of the ledger, hour for hour",
     );
-    pg.conn.exec("TRUNCATE usage, usage_hourly, placement RESTART IDENTITY");
+    pg.conn.exec("TRUNCATE usage, usage_hourly, placement_claim, placement RESTART IDENTITY");
     speeds(pg, "postgres");
     pg.conn.exec("TRUNCATE board, seat_conversation");
     boards(pg, "postgres");
@@ -2243,8 +2245,10 @@ fn main() {
     delayed(pg, "postgres");
     churned(pg, "postgres");
     recreated(pg, "postgres");
-    pg.conn.exec("TRUNCATE placement");
+    pg.conn.exec("TRUNCATE placement_claim, placement");
     revisions(pg, "postgres");
+    pg.conn.exec("TRUNCATE placement_claim, placement");
+    claims(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
 }
 
 /// A dynamic placement's body as the api keeps it (api/placements.hl
@@ -2369,6 +2373,111 @@ fn load_of(seat: String, variant: String, id: Int, ms: Int) -> st::SeatLoadRow {
         runtime: "llama-server-b12977-cuda",
         load_ms: ms,
     };
+}
+
+/// What placing `row` in `s` was refused with, `<kind>: <message>`; "" when
+/// it was placed, "taken" when its id was.
+fn placed(s: st::Store, row: st::PlacementRow) -> String {
+    let mut why = "";
+    let added = s.insert_placement(row, ch("create", "placements/" + row.id)) or {
+        why = err.kind + ": " + err.message;
+        true
+    };
+    return if !added { "taken" } else { why };
+}
+
+/// A node serves a model once, held by the store whichever api instance
+/// places it (`a` and `b`, two stores on one database): a placement claims
+/// each model it places on each of its nodes as it is inserted, a pinned
+/// placement's on its follower too and a dynamic one's every model, and
+/// another claiming one of them is refused, naming who has it, nothing of
+/// it written; a removal gives its claims back.
+fn claims(a: st::Store, b: st::Store, label: String) {
+    let at = t("2026-12-11T09:00:00Z");
+    std::test::assert_eq_str(
+        placed(
+            a,
+            st::PlacementRow {
+                id: "pair",
+                model: "big",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-a\", \"node-b\"]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": a pinned placement across two nodes claims its model on both",
+    );
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "big-on-b",
+                model: "big",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-b\"]}",
+                created_at: at,
+            },
+        ),
+        "claimed: model big is placed on node node-b by pair",
+        label + ": another instance's placement of it on its follower is refused",
+    );
+    std::test::assert(
+        !(b.placement("big-on-b") or st::PlacementRow { }).present,
+        label + ": and not written",
+    );
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "flex",
+                body: "{\"kind\": \"dynamic\", \"nodes\": [\"node-a\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"big\"}]}",
+                created_at: at,
+            },
+        ),
+        "claimed: model big is placed on node node-a by pair",
+        label + ": as is a dynamic placement naming it there among its models",
+    );
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "flex-2",
+                body: "{\"kind\": \"dynamic\", \"nodes\": [\"node-a\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"medium\"}]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": one of other models is placed, its claims none of the refused one's",
+    );
+    std::test::assert_eq_str(
+        placed(
+            a,
+            st::PlacementRow {
+                id: "small-on-a",
+                model: "small",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-a\"]}",
+                created_at: at,
+            },
+        ),
+        "claimed: model small is placed on node node-a by flex-2",
+        label + ": and claims each of its models against the first instance too",
+    );
+    a.remove_placement(
+        st::PlacementRow { id: "pair", removed_at: at },
+        ch("delete", "placements/pair"),
+    ) or discard;
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "big-on-b",
+                model: "big",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-b\"]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": a removal gives its claims back",
+    );
 }
 
 fn load_time(s: st::Store, variant: String) -> st::LoadTime {

@@ -1944,7 +1944,14 @@ own (an accelerator not `unified`), no more than that GPU's
 `memory_bytes` less what they hold. It says why for each variant.
 A variant or runtime the operator names
 is taken only if it fits. Refused when none fits, with each
-variant's reason.
+variant's reason. A variant's files a node's store holds already
+(its last `Inventory`) take none of its free disk, nor does what
+readying a variant it holds whole makes; a file set pinned by a
+manifest counts whole until a seat on the node has fetched it (is
+`up` or `standby`), since what the manifest lists is not named in
+the recipe. A node serves a model once, whichever placement and
+whichever api instance places it: refused `409`, naming the
+placement that has it.
 
 It creates the seat that serves it: `<leader>/<id>`, on the leader's
 managed engine, spending `account`, serving `model`, its config the
@@ -2031,7 +2038,7 @@ Responses:
 
 Authentication: operatorToken
 
-Its seats are removed with it, a dynamic placement's every one. Its id is never reused. A different form or set of nodes is a new placement.
+Its seats are removed with it, a dynamic placement's every one, each only while it is still the placement's (its config names it); a seat of the same id made since for something else stays. Its id is never reused. A different form or set of nodes is a new placement.
 
 Parameters:
 

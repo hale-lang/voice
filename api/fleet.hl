@@ -177,9 +177,13 @@ type SeatState {
     pull: String = "";
     prefill_rate: Int = 0;
     // a managed seat's last load, as its node measured it (protocol.yaml
-    // `SeatLoad`), when it says one
+    // `SeatLoad`), when it says one whole; one it said that is not
+    // (`load_problem` why, `load_raw` as it came) is read past, and the
+    // rest of the report taken
     has_load: Bool = false;
     load: SeatLoad = SeatLoad { };
+    load_problem: String = "";
+    load_raw: String = "";
 }
 
 /// One load of a managed seat's server, as its node measured it
@@ -297,6 +301,10 @@ locus NodePlane {
         link: Link;
         // monotonic ms of this instance's last prune of old conversations
         pruned: Int = 0;
+        // the loads read past as not whole, one a line (`node/seat load`),
+        // each logged once; forgotten past 64
+        read_past: String = "";
+        read_past_count: Int = 0;
     }
 
     /// `registerNode`: the node's capabilities and local controls replace
@@ -508,6 +516,7 @@ locus NodePlane {
                 since: at,
             };
             self.store.put_seat_state(row) or fail store_failed(err);
+            if len(st.load_problem) > 0 { self.read_load_past(node, st); }
             if st.has_load {
                 self.store.put_seat_load(
                     st::SeatLoadRow {
@@ -523,6 +532,24 @@ locus NodePlane {
             }
         }
         return true;
+    }
+
+    /// A seat's load that is not whole, read past: logged the first time
+    /// this instance reads it, as its node says it on every report.
+    @unbounded
+    fn read_load_past(node: String, st: SeatState) {
+        let line = node + "/" + st.id + " " + st.load_raw;
+        if std::str::contains("\n" + self.read_past, "\n" + line + "\n") { return; }
+        if self.read_past_count >= 64 {
+            self.read_past = "";
+            self.read_past_count = 0;
+        }
+        self.read_past = self.read_past + line + "\n";
+        self.read_past_count = self.read_past_count + 1;
+        log_warn(
+            "a seat's load is read past: " + st.load_problem,
+            fields2(std::log::kv("node", node), std::log::kv("seat", st.id)),
+        );
     }
 }
 
@@ -727,9 +754,22 @@ fn seat_state_list(body: String, name: String) -> SeatStateList fallible(ApiErro
             st.prefill_rate = required_amount(e, "prefill_rate") or raise;
             if st.prefill_rate < 1 { fail invalid("a seat's prefill rate is at least 1", name); }
         }
-        if kind_of(e, "load") == "object" {
-            st.has_load = true;
-            st.load = seat_load_of(std::json::find_field_raw(e, "load"), name) or raise;
+        if kind_of(e, "load") != "missing" && kind_of(e, "load") != "null" {
+            let raw = std::str::trim(std::json::find_field_raw(e, "load"));
+            let problem = load_problem(raw);
+            if len(problem) == 0 {
+                st.has_load = true;
+                st.load = SeatLoad {
+                    id: std::json::find_int_field(raw, "id"),
+                    model: std::json::find_string_field(raw, "model"),
+                    variant: std::json::find_string_field(raw, "variant"),
+                    runtime: std::json::find_string_field(raw, "runtime"),
+                    load_ms: std::json::find_int_field(raw, "load_ms"),
+                };
+            } else {
+                st.load_problem = problem;
+                st.load_raw = if len(raw) > 512 { raw[0..512] } else { raw };
+            }
         }
         out.items.push(st) or fail invalid("at most 16 seat states", name);
         it = std::json::array_next(it);
@@ -737,22 +777,27 @@ fn seat_state_list(body: String, name: String) -> SeatStateList fallible(ApiErro
     return out;
 }
 
-/// A seat's last load as its node reported it (protocol.yaml `SeatLoad`):
-/// every field required, its id at least 1, its time at least 0.
-fn seat_load_of(raw: String, name: String) -> SeatLoad fallible(ApiError) {
-    let l = std::str::trim(raw);
-    let out = SeatLoad {
-        id: required_amount(l, "id") or raise,
-        model: required_string(l, "model") or raise,
-        variant: required_string(l, "variant") or raise,
-        runtime: required_string(l, "runtime") or raise,
-        load_ms: required_amount(l, "load_ms") or raise,
-    };
-    if out.id < 1 { fail invalid("a seat's load's id is at least 1", name); }
-    if len(out.model) == 0 || len(out.variant) == 0 || len(out.runtime) == 0 {
-        fail invalid("a seat's load names its model, variant and runtime", name);
+/// Why a seat's load as its node reported it (protocol.yaml `SeatLoad`)
+/// is not whole, "" when it is: an object, its id an integer of at least
+/// 1, its model, variant and runtime named, its time an integer of at
+/// least 0. One that is not is read past, never the report it came in:
+/// the seat's state, and its siblings', are the node's word all the same.
+fn load_problem(raw: String) -> String {
+    if !std::json::valid_object(raw) { return "it is not an object"; }
+    for field in ["id", "load_ms"] {
+        let v = std::str::trim(std::json::find_field_raw(raw, field));
+        if kind_of(raw, field) != "number" || !is_integer(v) {
+            return "its `" + field + "` is not an integer";
+        }
     }
-    return out;
+    if std::json::find_int_field(raw, "id") < 1 { return "its `id` is below 1"; }
+    if std::json::find_int_field(raw, "load_ms") < 0 { return "its `load_ms` is below 0"; }
+    for field in ["model", "variant", "runtime"] {
+        if kind_of(raw, field) != "string" || len(std::json::find_string_field(raw, field)) == 0 {
+            return "it names no " + field;
+        }
+    }
+    return "";
 }
 
 /// How a seat pulls (protocol.yaml `SeatPull`), as JSON the store keeps:

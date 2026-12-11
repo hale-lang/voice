@@ -256,18 +256,42 @@ fn main() {
         "a load reported across a registration is one load",
     );
 
-    // a load the node did not report fully is refused, the report with it
-    let bad = plane(
-        e,
-        "POST",
-        "/node/v1/seats",
-        token,
-        "{\"assignment_version\": " + to_string(applied) + ", \"seats\": "
-            + seats_json("up", "{\"id\": 7, \"model\": \"qwen3-8b\", \"load_ms\": 10}") + "}",
+    // a load that is not whole (its config named no variant) is read past,
+    // never the heartbeat it came in: the seat's state and its sibling's
+    // are taken, and no load is recorded
+    for ever in [0, 1] {
+        let r = plane(
+            e,
+            "POST",
+            "/node/v1/heartbeat",
+            token,
+            "{\"in_flight\": 0, \"assignment_version\": " + to_string(applied)
+                + ", \"seats\": [{\"id\": \"qwen\", \"status\": \"up\", \"in_flight\": "
+                + to_string(ever)
+                + ", \"load\": {\"id\": 1765000000000004, \"model\": \"qwen3-8b\", \"variant\": \"\", \"runtime\": \"llama-server-b12977-cuda\", \"load_ms\": 7000}}, {\"id\": \"static\", \"status\": \"down\", \"reason\": \"its text was taken away\", \"in_flight\": 0}]}",
+        );
+        std::test::assert_eq_int(
+            r.status,
+            204,
+            "a heartbeat with a load not whole is taken: " + r.body,
+        );
+    }
+    let sibling = seat_of(seats, "static");
+    std::test::assert(
+        sibling.status == api::SeatStatus::down && sibling.reason == "its text was taken away",
+        "the sibling's state is recorded",
     );
-    std::test::assert_eq_int(
-        bad.status,
-        400,
-        "a load without its variant and runtime: " + bad.body,
+    std::test::assert_eq_int(seat_of(seats, "qwen").in_flight, 1, "and the seat's own");
+    std::test::assert(
+        (e.store.load_time("gpu", "qwen3-8b", "", "llama-server-b12977-cuda") or st::LoadTime {
+            loads: -1,
+        }).loads == 0,
+        "no load is recorded of it",
     );
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 1 && loads_of(e, "gguf-q8_0").loads == 2,
+        "nor of anything else",
+    );
+    // nor is one that is no object, in the seats' report
+    report(e, token, applied, "up", "\"soon\"");
 }

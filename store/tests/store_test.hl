@@ -2083,6 +2083,7 @@ fn main() {
     conversations_kept();
     loads(st::MemoryStore { }, "memory");
     loads_kept();
+    replayed(st::MemoryStore { }, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2130,6 +2131,7 @@ fn main() {
     conversation_seats(pg, "postgres");
     pg.conn.exec("TRUNCATE seat_load, seat_state, node RESTART IDENTITY CASCADE");
     loads(pg, "postgres");
+    replayed(pg, "postgres");
 }
 
 /// A load of `ms` by seat `seat` on node `loader`, its id `id`, as the
@@ -2244,6 +2246,33 @@ fn loads(s: st::Store, label: String) {
     std::test::assert(
         latest.loads == 5 && latest.median_ms == 60000,
         label + ": of the latest five alone: " + to_string(latest.median_ms),
+    );
+}
+
+/// A seat that keeps serving its first server reports that load on every
+/// report, however many loads its node's other seats make meanwhile: it is
+/// recorded once, never again as the newest once those others have filled
+/// the memory store's history, and the median stays as it was.
+fn replayed(s: st::Store, label: String) {
+    s.put_seat_load(load_of("steady", "gguf-q8_0", 1, 30000)) or discard;
+    let mut i = 0;
+    while i < 260 {
+        s.put_seat_load(load_of("busy", "gguf-q8_0", 100000 + i, 2000 + i)) or discard;
+        i = i + 1;
+    }
+    let before = load_time(s, "gguf-q8_0");
+    s.put_seat_load(load_of("steady", "gguf-q8_0", 1, 30000)) or discard;
+    let after = load_time(s, "gguf-q8_0");
+    // the latest five are busy's last: 2255 to 2259 ms
+    std::test::assert(
+        before.loads == 5 && before.median_ms == 2257,
+        label + ": the latest five: " + to_string(before.median_ms),
+    );
+    std::test::assert(
+        after.loads == 5 && after.median_ms == 2257,
+        label
+            + ": a load reported again after 260 others is not recorded again, the median as it was: "
+            + to_string(after.median_ms),
     );
 }
 

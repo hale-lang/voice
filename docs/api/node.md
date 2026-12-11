@@ -483,7 +483,10 @@ monotonic clock. Fetching the seat's files, and readying its
 inputs, come before and are not part of it. A server that ended
 before `up` loaded nothing and reports none; a pair's follower,
 `up` while its server runs, reports none (its leader's load is the
-model's). The node reports a seat's last load on every report of
+model's), nor does a seat whose config does not name its model,
+variant id and runtime id. A load that is not whole is read past
+by the coordinator, which takes the rest of the report as ever: it
+never refuses a report for its load. The node reports a seat's last load on every report of
 its state, heartbeat and seats' report alike, until a newer one
 replaces it, so one the coordinator did not take is sent again; the
 coordinator records each `id` once (store.md, `seat_load`). Left

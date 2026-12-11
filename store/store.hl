@@ -1272,6 +1272,14 @@ locus InventoryTable { capacity { pool rows of InventoryRow indexed_by node; } }
 @form(hashmap)
 locus SeatStateTable { capacity { pool rows of SeatStateRow indexed_by ref; } }
 
+/// The id of the last load recorded of a seat (`node/seat`).
+type LastLoad { ref: String = ""; id: Int = 0; present: Bool = false; }
+
+/// The memory store's last load of each seat, by `node/seat`: as many as
+/// there are seats, whatever its history of loads keeps.
+@form(hashmap)
+locus LastLoadTable { capacity { pool rows of LastLoad indexed_by ref; } }
+
 /// An account's windows, as JSON.
 type WindowRow { account: String = ""; json: String = ""; present: Bool = false; }
 
@@ -1371,8 +1379,10 @@ locus MemoryStore {
         beat_ns: bounded[Int; 64];
         beat_load: bounded[Int; 64];
         seat_state_rows: SeatStateTable = SeatStateTable { };
-        // seats' loads, oldest first, the last 256
+        // seats' loads, oldest first, the last 256, and the id of each
+        // seat's last, which a load reported again is told by
         seat_load_rows: SeatLoadRows = SeatLoadRows { };
+        last_loads: LastLoadTable = LastLoadTable { };
         // link checks, newest first, the last 64
         link_check_rows: LinkCheckRows = LinkCheckRows { };
         arrangement_rows: ArrangementRows = ArrangementRows { };
@@ -2584,12 +2594,19 @@ locus MemoryStore {
         self.seat_state_rows.set(r);
     }
 
+    /// A node reports a seat's last load alone, again on every report: one
+    /// whose id is the seat's last recorded is that load again, however
+    /// many others the history has let go since, as Postgres's key holds it.
+    @unbounded
     fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
+        let ref = row.node + "/" + row.seat;
+        let last = self.last_loads.get(ref) or LastLoad { };
+        if last.present && last.id == row.id { return; }
+        self.last_loads.set(LastLoad { ref: ref, id: row.id, present: true });
         let mut next = SeatLoadRows { };
         // the oldest goes when it is full
         let mut skip = if self.seat_load_rows.rows.count() >= 256 { 1 } else { 0 };
         for held in self.seat_load_rows.rows {
-            if held.node == row.node && held.seat == row.seat && held.id == row.id { return; }
             if skip > 0 {
                 skip = 0;
             } else {

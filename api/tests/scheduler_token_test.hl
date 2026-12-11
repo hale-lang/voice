@@ -207,7 +207,67 @@ fn written_into_the_vault() {
     std::io::fs::unlink(file) or discard;
 }
 
+/// `voice-api scheduler-token`'s rotation: the token before keeps
+/// admitting until the new one is in the brain's vault. A vault that is
+/// not there, or an entry that cannot be replaced, leaves the one before
+/// in force; one that is written puts the new one in force.
+fn rotated_once_the_brain_has_it() {
+    let store = st::MemoryStore { };
+    let tokens = api::SchedulerTokens { store: store };
+    tokens.issue() or {
+        std::test::assert(false, "a first token: " + api::ctl_message(err));
+        api::SchedulerToken { }
+    };
+    let first = (store.scheduler_token() or st::SchedulerTokenRow { }).digest;
+    std::test::assert(len(first) == 64, "kept as its digest");
+    let file = std::io::fs::mktemp("/tmp/voice-rotation-", "") or "";
+    std::test::assert(len(file) > 0, "a scratch name");
+
+    // no vault there: nothing written anywhere
+    let missing = api::rotate_into_vault(tokens, file + ".none", "scheduler-token");
+    std::test::assert(len(missing) > 0, "a vault that is not there is said");
+    std::test::assert_eq_str(
+        (store.scheduler_token() or st::SchedulerTokenRow { }).digest,
+        first,
+        "and the token before still admits",
+    );
+
+    // an entry that cannot be replaced (a directory in its place): the
+    // token before put back
+    let stuck = file + ".stuck";
+    std::io::fs::mkdir(stuck) or discard;
+    std::io::fs::mkdir(stuck + "/scheduler-token") or discard;
+    let blocked = api::rotate_into_vault(tokens, stuck, "scheduler-token");
+    std::test::assert(len(blocked) > 0, "an entry not replaced is said");
+    std::test::assert_eq_str(
+        (store.scheduler_token() or st::SchedulerTokenRow { }).digest,
+        first,
+        "and the token before admits again",
+    );
+    std::test::assert_eq_int(std::io::fs::list_dir_count(stuck) or 0, 1, "no draft left");
+
+    // written: the new one in force, the one the brain reads
+    let vault = file + ".vault";
+    std::io::fs::mkdir(vault) or discard;
+    std::test::assert_eq_str(
+        api::rotate_into_vault(tokens, vault, "scheduler-token"),
+        "",
+        "rotated",
+    );
+    let written = std::io::fs::read_file(vault + "/scheduler-token") or "";
+    let now_kept = (store.scheduler_token() or st::SchedulerTokenRow { }).digest;
+    std::test::assert(
+        std::str::starts_with(written, "vs-") && now_kept != first
+            && now_kept == api::secret_digest(written),
+        "the token in the vault is the one kept",
+    );
+    std::io::fs::unlink(vault + "/scheduler-token") or discard;
+    std::process::run("rmdir\n" + vault + "\n" + stuck + "/scheduler-token\n" + stuck) or discard;
+    std::io::fs::unlink(file) or discard;
+}
+
 fn main() {
     written_into_the_vault();
+    rotated_once_the_brain_has_it();
     App { };
 }

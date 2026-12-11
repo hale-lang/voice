@@ -163,7 +163,10 @@ runs next.
 of live interest **that names this placement**, each interest counting its
 `weight` times one plus the minutes it has waited, so an old request is
 not starved by a busy newer model. An interest that names several
-placements counts for each; the first to start its model consumes it. With no live interest for any other model, the active model
+placements counts for each; the first to start its model consumes it.
+On a tie the active model stays, when it is one of those tied, so equal
+demand never unloads what runs; else the first of the placement's models
+is chosen. With no live interest for any other model, the active model
 keeps the node for another tenure, or, with none for it either, is left
 as it is (not stopped: nothing wants the memory).
 

@@ -647,8 +647,11 @@ type InterestIds { items: bounded[String; 1024]; }
 /// revision it was decided on, the interests it answers, whether it was
 /// made for demand (a start or a switch, which commits only when it claims
 /// one of them), and when (`now`, which judges an interest live). The
-/// seats it turns, on node `node`: `on` out of standby, `off` back into
-/// it ("" for none), each with its change; `change` the placement's.
+/// seats on node `node`: `seat`, the model's, which must still be there,
+/// this placement's and this model's (its config's `placement` and
+/// `model`), and is taken out of standby where it is on it, with its
+/// change `seat_change`; and `off`, the model it replaces' ("" for none),
+/// put back on standby, with `off_change`. `change` is the placement's.
 type ScheduleWrite {
     placement: PlacementRow = PlacementRow { };
     revision: Int = 0;
@@ -657,20 +660,29 @@ type ScheduleWrite {
     demand: Bool = false;
     now: Time = `1970-01-01T00:00:00Z`;
     node: String = "";
-    on: String = "";
-    on_change: ChangeRow = ChangeRow { };
+    seat: String = "";
+    seat_change: ChangeRow = ChangeRow { };
     off: String = "";
     off_change: ChangeRow = ChangeRow { };
     change: ChangeRow = ChangeRow { };
 }
 
 /// What `schedule_placement` made of a decision: `applied`; `stale`, the
-/// placement removed or no longer at the revision it was decided on; or
-/// `unclaimed`, a decision for demand none of whose interests was still
-/// live, naming this placement and its model. Nothing is written but when
-/// it is `applied`; `claimed` is how many interests it claimed, and
-/// deleted.
-type Scheduled { outcome: String = ""; claimed: Int = 0; }
+/// placement removed or no longer at the revision it was decided on;
+/// `seat`, the model's seat gone, or no longer this placement's and this
+/// model's; or `unclaimed`, a decision for demand none of whose interests
+/// was still live, naming this placement and its model. Nothing is written
+/// but when it is `applied`; `claimed` is how many interests it claimed,
+/// and deleted, and `turned` whether a seat was turned (the node's
+/// assignment raised with it).
+type Scheduled { outcome: String = ""; claimed: Int = 0; turned: Bool = false; }
+
+/// True when seat config `config` is placement `placement`'s seat for model
+/// `model` (`managed_config`'s `placement` and `model`).
+fn seat_of(config: String, placement: String, model: String) -> Bool {
+    return std::json::find_string_field(config, "placement") == placement
+        && std::json::find_string_field(config, "model") == model;
+}
 
 /// True when interest `r` is one decision `w` claims: named by it, live at
 /// `w.now`, in `w.model`, naming `w.placement`.
@@ -1429,7 +1441,9 @@ interface Store {
     ) -> Bool fallible(StoreError);
     /// Apply a dynamic placement's decision (`ScheduleWrite`) in one
     /// write: the body at `w.revision` only, as `revise_placement` writes
-    /// it (`stale` otherwise); the interests `w.interests` names claimed,
+    /// it (`stale` otherwise); the model's seat `w.seat` still there and
+    /// still the placement's and the model's (`seat` otherwise); the
+    /// interests `w.interests` names claimed,
     /// those still live at `w.now` that name the placement and `w.model`,
     /// and deleted, a decision for demand refused when none was
     /// (`unclaimed`), nothing written; then the seats turned
@@ -2087,6 +2101,10 @@ locus MemoryStore {
         if !r.present || r.removed || body_revision(r.body) != w.revision {
             return Scheduled { outcome: "stale" };
         }
+        let target = self.seat_rows.get(w.node + "/" + w.seat) or SeatRow { };
+        if !target.present || !seat_of(target.config, w.placement.id, w.model) {
+            return Scheduled { outcome: "seat" };
+        }
         let mut claimed = 0;
         let mut i = 0;
         while i < self.interest_order.len() {
@@ -2115,10 +2133,15 @@ locus MemoryStore {
         r.body = w.placement.body;
         self.placement_rows.set(r);
         self.append(w.change);
-        let turned_on = self.turn(w.node, w.on, false, w.on_change);
+        let turned_on = std::json::find_bool_field(target.config, "standby")
+            && self.turn(w.node, w.seat, false, w.seat_change);
         let turned_off = self.turn(w.node, w.off, true, w.off_change);
         if turned_on || turned_off { self.bump(w.node); }
-        return Scheduled { outcome: "applied", claimed: claimed };
+        return Scheduled {
+            outcome: "applied",
+            claimed: claimed,
+            turned: turned_on || turned_off,
+        };
     }
 
     /// Seat `id` on `node` set on standby or out of it (`with_standby`),

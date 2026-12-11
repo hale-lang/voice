@@ -47,8 +47,8 @@ fn seat_id_of(seat: String) -> String {
     return if at < 0 { seat } else { seat[(at + 1)..len(seat)] };
 }
 
-/// A seat's turn as a decision makes it (`ScheduleWrite.on`/`off`): its id
-/// and its change, or "" when it needs none (no such seat, or already as
+/// A seat's turn as a decision makes it (`ScheduleWrite.seat`/`off`): its
+/// id and its change, or "" when it needs none (no such seat, or already as
 /// it would be turned).
 type SeatTurn { id: String = ""; change: st::ChangeRow = st::ChangeRow { }; }
 
@@ -77,6 +77,45 @@ fn seat_turn(
     ) or raise;
     c.principal = SCHEDULER_PRINCIPAL;
     return SeatTurn { id: row.id, change: c };
+}
+
+/// The seat of placement `placement` for `model` (`seat`, `<node>/<id>`, on
+/// node `n`), as a decision takes it out of standby: its id and its change
+/// under the scheduler's name, which the store writes only where it is on
+/// standby. Refused when it is gone, or is no longer the placement's seat
+/// for the model (the store checks again in its write).
+fn model_seat(
+    store: st::Store,
+    n: st::NodeRow,
+    seat: String,
+    placement: String,
+    model: String
+) -> SeatTurn fallible(CtlError) {
+    let row = store.seat(n.id, seat_id_of(seat)) or fail store_down(err);
+    if !row.present || !st::seat_of(row.config, placement, model) {
+        fail seat_gone(placement, model);
+    }
+    let before = seat_view(store, row, n) or raise;
+    let mut turned = row;
+    turned.config = st::with_standby(row.config, false);
+    let after = seat_view(store, turned, n) or raise;
+    let mut c = checked_change(
+        "update",
+        seat_target(row),
+        seat_json(before),
+        seat_json(after),
+    ) or raise;
+    c.principal = SCHEDULER_PRINCIPAL;
+    return SeatTurn { id: row.id, change: c };
+}
+
+/// Placement `placement`'s seat for `model` is gone, or someone else's: no
+/// interest is answered by starting it.
+fn seat_gone(placement: String, model: String) -> CtlError {
+    return clash(
+        "placement " + placement + "'s seat for model " + model
+            + " is gone or no longer its own: the model cannot be started there",
+    );
 }
 
 /// A decision made on revision `decided` of placement `id`, which has

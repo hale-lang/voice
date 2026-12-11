@@ -1088,6 +1088,8 @@ model one of its own, refuses a revision it is not at (`409`), and hands
 the store one write (`Store.schedule_placement`; spec/store.md, "A dynamic
 placement's schedule"): in one transaction, the placement's body updated
 only at that revision (which also holds its row until the commit), the
+model's seat read and locked, and the write rolled back (`409`) when it
+is gone or its config no longer names this placement and this model, the
 named interests still live that name this placement and the model
 deleted, a start or switch (a model not the active one) rolled back when
 it deleted none (`409`, nothing changed), then the new model's seat out of
@@ -1110,8 +1112,11 @@ operator's) issues one and answers it once; `voice-api scheduler-token
 [--database URL] [--vault DIR] [--entry NAME]` issues one over the
 database and writes it into vault directory `DIR` (`--vault`, else
 `VOICE_SCHEDULER_VAULT`) as entry `NAME` (`scheduler-token`), a new mode
-600 file renamed over the one before, printing no secret; the one before
-stops admitting at once, on every api instance, since each check of a
+600 file renamed over the one before, printing no secret. It keeps the
+token in force until the new one is in the vault: the new file is written
+beside the entry first, the store takes the new digest only then, and if
+the file cannot be put in the entry's place the digest before is put
+back (`rotate_into_vault`). The one before stops admitting at once, on every api instance, since each check of a
 `vs-` bearer reads the digest kept. The exposure's principal source
 (`AdminBearer`) names its holder `scheduler`, and `AdminRoles` gives it the
 role `scheduler`, which the schedule row alone requires: every other admin

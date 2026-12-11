@@ -14,7 +14,8 @@
 // - with a model active, nothing while its tenure runs: interest that
 //   comes during one changes only the next choice;
 // - at the tenure's end, it switches to the model most asked for; with
-//   none asked for more than the active one, it keeps it for another
+//   none asked for more than the active one (a tie keeps it), it keeps it
+//   for another
 //   tenure, answering what asks for it; with nothing asked at all, it
 //   leaves it as it is (not stopped: nothing wants the memory).
 //
@@ -25,7 +26,9 @@
 // through lib/scheduler_client, which presents the scheduler token from the
 // vault (lib/law: the brain's own code holds no secret). One call a tick at
 // most, bounded well inside the ten seconds Postgres waits on the brain's
-// silent session. A decision applied starts the placement's wait; a refusal
+// silent session, and the next tick's scan begins past the placement it
+// called for (`from_cursor`), so one that keeps failing never holds back
+// the placements after it. A decision applied starts the placement's wait; a refusal
 // (`409`: the placement changed, or the interests went meanwhile) is said,
 // and the placement decided again at the next tick from what is there
 // then; so is an api that did not answer.
@@ -170,6 +173,29 @@ fn dynamic_of(line: String) -> Dynamic {
         out.since = std::time::unix(since);
     }
     return out;
+}
+
+/// The `DYNAMIC_PLACEMENTS` rows (`csv`, one a line, in the order of their
+/// ids) in the order the scan takes them: those past placement `after`
+/// (the one last called for; "" for none), then, round again, the rest.
+@bounded_by(csv)
+fn from_cursor(csv: String, after: String) -> String {
+    let v = std::str::bytes_view(csv);
+    let mut past = "";
+    let mut rest = "";
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let line = std::str::slice(v, start, nl);
+        start = nl + 1;
+        if len(std::str::trim(line)) == 0 { continue; }
+        if std::json::find_string_field(line, "id") > after {
+            past = past + line + "\n";
+        } else {
+            rest = rest + line + "\n";
+        }
+    }
+    return past + rest;
 }
 
 /// When `decided` (`<placement>\t<Unix seconds>`, a line each) last

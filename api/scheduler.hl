@@ -78,13 +78,27 @@ locus SchedulerTokens {
     /// one an operator's request, or the command's run.
     @unbounded
     fn issue() -> SchedulerToken fallible(CtlError) {
+        let token = self.mint() or raise;
+        let before = self.store.scheduler_token() or fail store_down(err);
+        return self.keep(token, before) or raise;
+    }
+
+    /// A new scheduler token, kept nowhere yet. Grafted, refused. Once a
+    /// request or a run, as `issue`.
+    @unbounded
+    fn mint() -> String fallible(CtlError) {
         if len(granted_scheduler_entry()) > 0 {
             fail clash(
                 "the habitat holds the scheduler token (hale.toml [dna.secrets.scheduler-token]): rotate it there",
             );
         }
-        let before = self.store.scheduler_token() or fail store_down(err);
-        let token = SCHEDULER_PREFIX + (random_hex(32) or fail entropy_down(err.message));
+        return SCHEDULER_PREFIX + (random_hex(32) or fail entropy_down(err.message));
+    }
+
+    /// `token` kept as the scheduler token, its digest in place of `before`
+    /// (the one in force), the change written.
+    @unbounded
+    fn keep(token: String, before: st::SchedulerTokenRow) -> SchedulerToken fallible(CtlError) {
         let at = now_seconds();
         self.store.put_scheduler_token(
             st::SchedulerTokenRow { digest: secret_digest(token), issued_at: at },
@@ -96,6 +110,22 @@ locus SchedulerTokens {
             ),
         ) or fail store_down(err);
         return SchedulerToken { token: token, issued_at: at };
+    }
+
+    /// The token `before` in force again, in place of `issued`, which never
+    /// reached the brain: the change written. None before: `issued` stays,
+    /// which no scheduler was holding a token in place of.
+    fn restore(before: st::SchedulerTokenRow, issued: SchedulerToken) fallible(CtlError) {
+        if !before.present { return; }
+        self.store.put_scheduler_token(
+            before,
+            change(
+                "rotate",
+                "scheduler/token",
+                scheduler_token_json(issued.issued_at),
+                scheduler_token_json(before.issued_at),
+            ),
+        ) or fail store_down(err);
     }
 }
 
@@ -137,17 +167,9 @@ fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
         return 2;
     }
     let tokens = SchedulerTokens { store: st::PgStore { url: database } };
-    let issued = tokens.issue() or {
-        log_error("scheduler-token: " + ctl_message(err), "");
-        return 1;
-    };
-    let written = write_vault_entry(vault, entry, issued.token);
-    if len(written) > 0 {
-        log_error(
-            "scheduler-token: issued, and not written: " + written
-                + "; issue another once the vault is writable",
-            std::log::kv("vault", vault),
-        );
+    let failed = rotate_into_vault(tokens, vault, entry);
+    if len(failed) > 0 {
+        log_error("scheduler-token: " + failed, std::log::kv("vault", vault));
         return 1;
     }
     log_info(
@@ -155,6 +177,35 @@ fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
         fields2(std::log::kv("vault", vault), std::log::kv("entry", entry)),
     );
     return 0;
+}
+
+/// Rotate the scheduler token into vault directory `vault` as `entry`, the
+/// one in force kept in force until the new one is where the brain reads
+/// it: the new token written beside the entry first (nothing changed if it
+/// cannot be), then kept in the store (the draft removed if it cannot be),
+/// then put in the entry's place; if that fails, the token before is put
+/// back in force. Why it was not rotated, "" when it was.
+fn rotate_into_vault(tokens: SchedulerTokens, vault: String, entry: String) -> String {
+    let token = tokens.mint() or { return ctl_message(err); };
+    let draft = draft_vault_entry(vault, entry, token);
+    if len(draft.failure) > 0 { return draft.failure + "; the token before is still in force"; }
+    let before = tokens.store.scheduler_token() or {
+        std::io::fs::unlink(draft.path) or discard;
+        return "the token in force could not be read: " + err.message;
+    };
+    let issued = tokens.keep(token, before) or {
+        std::io::fs::unlink(draft.path) or discard;
+        return ctl_message(err) + "; the token before is still in force";
+    };
+    let placed = place_vault_entry(draft.path, vault, entry);
+    if len(placed) > 0 {
+        tokens.restore(before, issued) or {
+            return placed + ", and the token before could not be put back in force ("
+                + ctl_message(err) + "): issue another once the vault is writable";
+        };
+        return placed + "; the token before is in force again";
+    }
+    return "";
 }
 
 /// True when `name` may name a vault entry: a file's name in the vault
@@ -177,15 +228,33 @@ fn vault_entry_name(name: String) -> Bool {
 /// mode 600 beside it, renamed over the entry, so a reader finds the one
 /// before or this one whole. Why it was not, "" when it was.
 fn write_vault_entry(dir: String, entry: String, token: String) -> String {
+    let draft = draft_vault_entry(dir, entry, token);
+    if len(draft.failure) > 0 { return draft.failure; }
+    return place_vault_entry(draft.path, dir, entry);
+}
+
+/// A vault entry's draft: the new file beside the entry, or why there is
+/// none.
+type VaultDraft { path: String = ""; failure: String = ""; }
+
+/// `token` written to a new file of mode 600 beside entry `entry` in
+/// directory `dir`, not yet in its place.
+fn draft_vault_entry(dir: String, entry: String, token: String) -> VaultDraft {
     let draft = std::io::fs::mktemp(dir + "/." + entry + "-", "") or {
-        return "no file could be made in " + dir;
+        return VaultDraft { failure: "no file could be made in " + dir };
     };
     let mut written = true;
     std::io::fs::write_file(draft, token) or { written = false; };
     if !written || mode_of(draft) != 384 {
         std::io::fs::unlink(draft) or discard;
-        return "the entry could not be written privately in " + dir;
+        return VaultDraft { failure: "the entry could not be written privately in " + dir };
     }
+    return VaultDraft { path: draft };
+}
+
+/// Draft `draft` renamed over entry `entry` in directory `dir`; removed if
+/// it cannot be. Why it was not, "" when it was.
+fn place_vault_entry(draft: String, dir: String, entry: String) -> String {
     let mut moved = true;
     std::io::fs::rename(draft, dir + "/" + entry) or { moved = false; };
     if !moved {

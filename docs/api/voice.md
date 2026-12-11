@@ -883,8 +883,9 @@ model its scheduler would choose if it chose now (`next`): of its
 models, the one with the most weight of live interest naming this
 placement, each interest counting its `weight` times one plus the
 minutes it has waited (an interest naming several placements counts
-for each); the first of its models on a tie; with none asked, the
-model it runs (`null` when it runs none). The choice is the one the
+for each); on a tie the model it runs, when it is one of those
+tied, else the first of its models; with none asked, the model it
+runs (`null` when it runs none). The choice is the one the
 scheduler makes (lib/work `next_model`), and a tenure is never cut
 short: `next` is what runs once the tenure ends. An interest
 appears under each placement it names. `queue` and `next` are summed
@@ -2310,7 +2311,7 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. `Hale-Error-Class: not_found`. | `application/json` [AdminNotFound](#schema-adminnotfound) |
-| 409 | The placement is pinned; it changed since the revision the decision names; or, for a start or a switch, no interest it names still asks this placement for the model. Nothing changed: decide again from what is there now. | `application/json` [AdminConflict](#schema-adminconflict) |
+| 409 | The placement is pinned; it changed since the revision the decision names; its seat for the model is gone or no longer its own; or, for a start or a switch, no interest it names still asks this placement for the model. Nothing changed: decide again from what is there now. | `application/json` [AdminConflict](#schema-adminconflict) |
 | 422 | The request is well formed and the handler judged it invalid. The body is the variant `Invalid` with its problem; `Hale-Error-Class: invalid` names the class. | `application/json` [AdminInvalid](#schema-admininvalid) |
 | 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
 

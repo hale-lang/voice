@@ -4005,13 +4005,19 @@ fn reverified(s: st::Store, label: String) {
 
 /// A dynamic placement's seat `id` on node-s, on standby.
 fn standby_seat(s: st::Store, id: String, model: String) {
+    placed_seat(s, "flex", id, model);
+}
+
+/// Placement `placement`'s seat `id` for `model` on node-s, on standby.
+fn placed_seat(s: st::Store, placement: String, id: String, model: String) {
     let mut seat = st::SeatRow {
         node: "node-s",
         id: id,
         engine: "managed",
         account: "sched",
         data_classes: names("internal", ""),
-        config: "{\"placement\": \"flex\", \"model\": \"" + model + "\", \"standby\": true}",
+        config: "{\"placement\": \"" + placement + "\", \"model\": \"" + model
+            + "\", \"standby\": true}",
     };
     seat.serves.items.push(st::SeatModel { model: model }) or discard;
     s.insert_seat(seat, ch("create", "nodes/node-s/seats/" + id)) or discard;
@@ -4058,8 +4064,8 @@ fn decided(
         demand: demand,
         now: past_ten(100),
         node: "node-s",
-        on: on,
-        on_change: on_c,
+        seat: on,
+        seat_change: on_c,
         off: off,
         off_change: off_c,
         change: c,
@@ -4104,6 +4110,7 @@ fn schedules(s: st::Store, label: String) {
     ) or discard;
     standby_seat(s, "flex-1", "m-1");
     standby_seat(s, "flex-2", "m-2");
+    placed_seat(s, "flex-b", "flex-b-2", "m-2");
     for id in ["flex", "flex-b"] {
         s.insert_placement(
             st::PlacementRow {
@@ -4198,7 +4205,7 @@ fn schedules(s: st::Store, label: String) {
 
     // two placements answer one interest: the first claims it
     std::test::assert_eq_str(
-        outcome(s, decided("flex-b", 1, "m-2", claim_ids("oi_c", ""), true, "", "")),
+        outcome(s, decided("flex-b", 1, "m-2", claim_ids("oi_c", ""), true, "flex-b-2", "")),
         "applied",
         label + ": flex-b claims the shared interest",
     );
@@ -4209,15 +4216,40 @@ fn schedules(s: st::Store, label: String) {
     );
     std::test::assert(!on_standby(s, "flex-1"), label + ": and turns no seat");
 
-    // kept: no interest, no seat, no new assignment
+    // a seat gone, or not the placement's and the model's: refused, the
+    // interest and the revision as they were
+    s.renew_interest(asked("oi_d", "k5", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_d", ""), true, "flex-9", "flex-1")),
+        "seat",
+        label + ": a seat that is not there",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_d", ""), true, "flex-b-2", "flex-1")),
+        "seat",
+        label + ": another placement's seat",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_d", ""), true, "flex-1", "flex-1")),
+        "seat",
+        label + ": its seat for another model",
+    );
+    std::test::assert(
+        (s.interest("oi_d", now) or st::InterestRow { }).present
+            && st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 2
+            && !on_standby(s, "flex-1"),
+        label + ": nothing written",
+    );
+
+    // kept: no interest, its seat already out of standby, no new assignment
     let before = assignment(s);
     let kept = s.schedule_placement(
-        decided("flex", 2, "m-1", claim_ids("", ""), false, "", ""),
+        decided("flex", 2, "m-1", claim_ids("", ""), false, "flex-1", ""),
     ) or {
         st::Scheduled { }
     };
     std::test::assert(
-        kept.outcome == "applied" && kept.claimed == 0 && assignment(s) == before
+        kept.outcome == "applied" && kept.claimed == 0 && !kept.turned && assignment(s) == before
             && st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 3,
         label + ": a keep answers nothing and raises the revision alone",
     );

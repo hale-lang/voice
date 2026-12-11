@@ -471,9 +471,11 @@ The scheduler's decision (`POST /admin/v1/placements/{id}/schedule`;
 docs/design/dynamic-placement.md, The scheduler) is one transaction
 (`Store.schedule_placement`): the placement's body written at the revision
 the decision was made on, as above, which also holds the placement's row
-until the commit, so its decisions apply one at a time; then the interests
-the decision names claimed by deleting those still live that name the
-placement and the model. A start or a switch, made for demand, is rolled
+until the commit, so its decisions apply one at a time; then the model's
+seat, read and locked to the commit, which must still be there and still
+name the placement and the model in its config, else the write is rolled
+back; then the interests the decision names claimed by deleting those
+still live that name the placement and the model. A start or a switch, made for demand, is rolled
 back when it deleted none: nothing is written, the revision and the tenure
 stand. Of two placements naming one interest, the second one's delete
 waits on the first's row lock and, once the first commits, finds the row
@@ -488,11 +490,14 @@ active model again) names any interests or none and turns no seat.
 update placement set body = $body
  where id = $id and removed_at is null
    and coalesce((body->>'revision')::bigint, 1) = $read;           -- none: stale, rolled back
+select coalesce((config->>'standby')::boolean, false) from seat
+ where node = $node and id = $seat
+   and config->>'placement' = $id and config->>'model' = $model for update;  -- none: rolled back
 delete from interest
  where id in (select jsonb_array_elements_text($ids))
    and lease_until > $now and model = $model
    and placements @> jsonb_build_array($id);                        -- none, for demand: rolled back
-update seat set config = config - 'standby' where node = $node and id = $on;
+update seat set config = config - 'standby' where node = $node and id = $seat;  -- where on standby
 update seat set config = config || '{"standby": true}' where node = $node and id = $off;
 update node set assignment_version = assignment_version + 1 where id = $node;
 insert into change (at, principal, action, target, before, after) values (..., 'scheduler', 'update', ...);

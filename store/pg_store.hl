@@ -748,6 +748,18 @@ locus PgStore {
             self.rollback();
             return Scheduled { outcome: "stale" };
         }
+        // the model's seat, held to the commit: still there, still the
+        // placement's and the model's, and whether it is on standby
+        let s = db::Args { };
+        s.add(w.node);
+        s.add(w.seat);
+        s.add(w.placement.id);
+        s.add(w.model);
+        let target = self.row(SEAT_SCHEDULED, s) or raise;
+        if len(target) == 0 {
+            self.rollback();
+            return Scheduled { outcome: "seat" };
+        }
         let ids = JsonList { };
         for id in w.interests.items {
             ids.add(jq(id));
@@ -762,11 +774,19 @@ locus PgStore {
             self.rollback();
             return Scheduled { outcome: "unclaimed" };
         }
-        let turned_on = self.turn(w.node, w.on, false, w.on_change) or raise;
+        let turned_on = if std::json::find_bool_field(target, "standby") {
+            self.turn(w.node, w.seat, false, w.seat_change) or raise
+        } else {
+            false
+        };
         let turned_off = self.turn(w.node, w.off, true, w.off_change) or raise;
         if turned_on || turned_off { self.bump(w.node) or raise; }
         self.commit_with(w.change) or raise;
-        return Scheduled { outcome: "applied", claimed: claimed };
+        return Scheduled {
+            outcome: "applied",
+            claimed: claimed,
+            turned: turned_on || turned_off,
+        };
     }
 
     /// Inside the open transaction: seat `id` on `node` set on standby or
@@ -3934,6 +3954,11 @@ const SWEEP_INTERESTS: String = "WITH gone AS (DELETE FROM interest WHERE lease_
 /// decision's claim (`Store.schedule_placement`); the rows affected are
 /// how many it claimed.
 const CLAIM_INTERESTS: String = "DELETE FROM interest WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)) AND lease_until > $2::timestamptz AND model = $3 AND placements @> jsonb_build_array($4::text)";
+
+/// Inside a schedule's transaction: seat `$2` on node `$1`, locked to the
+/// commit, when it is placement `$3`'s seat for model `$4`, and whether it
+/// is on standby; no row when it is gone or someone else's.
+const SEAT_SCHEDULED: String = "SELECT row_to_json(t) FROM (SELECT coalesce((config->>'standby')::boolean, false) AS standby FROM seat WHERE node = $1 AND id = $2 AND config->>'placement' = $3 AND config->>'model' = $4 FOR UPDATE) t";
 
 /// The brain's scheduler's reads (brain/schedule.hl): every dynamic
 /// placement, its id and body (its models, tenure, active model and

@@ -385,15 +385,16 @@ echo "the operator, charged to a project, streamed as its operator key, on the l
 # then (clear_refs), never the process's lifetime peak. What it may add is
 # the copies of the body its path holds at once, and half a body for the
 # rest, so one copy more fails. At the peak (the NATS publish) they are:
-#   4  hale's std::http reading it: the bytes as read, their body slice,
-#      that as text, and the body cut from the text by the parser
-#   2  std::http::build_context(req): the Context holds the request, body
-#      and all, copied in and out (DataPlane.route)
+#   3  hale's std::http reading it (v0.42.1's Rest fallback): the bytes as
+#      read, the body as bytes (Request.body_bytes), and the body as text
 #   1  read_inference: the body, answered into the handler's arena
 #   1  the serve message (serve_message), the body written into it
 #   2  the NATS frame (pond's pub_frame): the frame, and the builder it is
 #      finished from, freed just after
-# 10 in all; streamed, 11: its `stream` member is cut as the serve message
+# DataPlane.route's routing context (std::http::build_context) is built of
+# the request's method and path alone, so it holds no copy: built of the
+# whole request it held four, the text and the bytes copied in and out.
+# 7 in all; streamed, 8: its `stream` member is cut as the serve message
 # is written, from the body as bytes (std has no append of a String's
 # range). The api's own are the serve message and that one; the rest are
 # hale's std and pond's, and the bound comes down as they go.
@@ -421,11 +422,11 @@ case "$big" in *'"kind":"too_large"'*413) echo "a 13 MiB body is refused 413 too
 base=$(reset_peak)
 near=$(curl -s -o "$work/near.out" -w '%{http_code}' -X POST "$api/v1/responses" -H "authorization: Bearer $key" -H 'content-type: application/json' --data-binary @"$work/near.json" || true)
 [ "$near" = "200" ] || { echo "a body just under 12 MiB was answered $near: $(head -c 300 "$work/near.out")"; tail -5 "$work/api.log"; tail -5 "$work/node.log"; exit 1; }
-held "$base" 10 "a body just under 12 MiB, served through a NATS message over the 1 MiB default,"
+held "$base" 7 "a body just under 12 MiB, served through a NATS message over the 1 MiB default,"
 base=$(reset_peak)
 streamed=$(curl -s -o "$work/near-stream.out" -w '%{http_code}' -X POST "$api/v1/responses" -H "authorization: Bearer $key" -H 'content-type: application/json' --data-binary @"$work/near-stream.json" || true)
 [ "$streamed" = "200" ] && grep -q '^event: response.completed' "$work/near-stream.out" || { echo "a streamed body just under 12 MiB was answered $streamed: $(head -c 300 "$work/near-stream.out")"; exit 1; }
-held "$base" 11 "streamed, it is served too, and"
+held "$base" 8 "streamed, it is served too, and"
 
 # one streamed inference held open does not hold the api: an admin read, the
 # node link, the event stream and a cancel all complete promptly beside it

@@ -26,4 +26,22 @@ test('a placement whose seat serves no model by name shows its model', () => {
   const rows = nodeModels('node-a', [seat('p', [])], [placement('p', 'qwen', ['node-a'], 'r', 'v')], []);
   assert.equal(rows[0].model, 'qwen');
   assert.equal(rows[0].part, undefined);
+  assert.deepEqual(rows[0].form, { variant: 'v', runtime: 'rt' });
+});
+
+test("a dynamic placement's seats are each its model's, in that model's form", () => {
+  const flex = {
+    id: 'flex', kind: 'dynamic', nodes: ['node-a'], leader: 'node-a', account: 'local', created_at: '2026-12-11T00:00:00Z', tenure: 3600, active: null,
+    models: [
+      { model: 'small', recipe: 'small-r', variant: 'q4', runtime: 'rt-a', seat: 'node-a/flex-1' },
+      { model: 'medium', recipe: 'medium-r', variant: 'q8', runtime: 'rt-b', seat: 'node-a/flex-2' },
+    ],
+  };
+  const rows = nodeModels('node-a', [seat('flex-1', ['small'], 'standby'), seat('flex-2', ['medium'], 'standby')], [flex], [download('medium-r', 'q8', true, 'flex')]);
+  assert.equal(rows[0].placement?.id, 'flex');
+  assert.deepEqual(rows[0].form, { variant: 'q4', runtime: 'rt-a' });
+  assert.equal(rows[0].download, undefined, 'its variant not on the disk yet');
+  assert.deepEqual(rows[1].form, { variant: 'q8', runtime: 'rt-b' });
+  assert.equal(heldSaid(rows[1].download), 'whole');
+  assert.equal(rows.length, 2, 'nothing held that no seat here serves');
 });

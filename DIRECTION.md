@@ -187,8 +187,12 @@ keep the work stream, as claims `hale.toml` binds to every program.
   separate processes from the start (one api, one [brain](./brain/)), so the
   process model is the real one from the first slice
   ([`compose.yaml`](./compose.yaml)). The brain reads the fleet only from
-  Postgres and hands the api nothing but the board, and the process
-  boundary makes that a fact rather than a convention. Partly enforced by
+  Postgres and hands the api nothing but the board, save one thing: what
+  a dynamic placement runs, which it asks of the api's admin plane as any
+  client asks, under a credential good for that alone
+  ([`dynamic-placement.md`](./docs/design/dynamic-placement.md)). The api
+  stays the one writer of placements and seats, and the process boundary
+  makes that a fact rather than a convention. Partly enforced by
   claim: the brain never writes, reads, claims, grants or consumes a
   request's work (`brain_never_*`,
   [`docs/constitution.md`](./docs/constitution.md)).

@@ -115,9 +115,11 @@ path cannot say:
 
 ### The scheduler
 
-The brain, the one singleton voice has (its advisory lock), decides; the
-api applies. Each tick the brain checks each dynamic placement and decides
-when:
+The brain, the one singleton voice has (its advisory lock), decides, and
+drives the change through the api's admin plane as any client does: the
+api stays the one front and the one writer of placements, seats and what
+nodes are told. Each tick the brain checks each dynamic placement and
+decides when:
 
 - its active model's tenure has ended, or
 - it has no active model and some interest is live, or
@@ -131,13 +133,25 @@ newer model. With no live interest for any other model, the active model
 keeps the node for another tenure, or, with none for it either, is left
 as it is (not stopped: nothing wants the memory).
 
-A decision is a row the brain writes in Postgres (placement, model, the
-interests it answers, why). Any api instance applies it under the
-placements gate, through the code that changes seats: the new model's seat
-leaves standby, the old one returns to it, the answered interests are
-deleted, and the placement's body records the active model and the
-decision. Each applied decision is a `change` on the admin event stream,
-its principal `scheduler`, its `after` the placement with why.
+It reads what it decides from as it reads the fleet today, from Postgres
+(the live interests, the seats and their states, the load times). It acts
+by calling `POST /admin/v1/placements/{id}/schedule` with the model to run
+and the interests that choice answers. The api takes it as any placement
+change, under the placements gate: it checks the placement is dynamic and
+the model one of its own, sets the new model's seat out of standby and
+the old one's back into it in one assignment and tells the node, deletes
+the answered interests, records the active model and why in the
+placement's body, and tells the change on the admin event stream, its
+principal `scheduler`. A call that lost a race (the placement changed
+under it) is refused and the brain decides again at its next tick.
+
+**Its credential.** The brain calls with a scheduler token, which the api
+accepts on that endpoint alone, so a leaked one can only reorder dynamic
+placements. The brain keeps it as it keeps its database password, in the
+vault, handed to the HTTP client and never read by the brain's own code
+(lib/law `brain_holds_no_secret`, which allows a secret inside a driver).
+The api issues it as it issues a node's enrollment token, and the
+operator can rotate it.
 
 ### Load times and the estimate
 
@@ -179,7 +193,8 @@ Each a pull request, in order, each with its part of the contract
 4. The dynamic placement on the api: kind, fit, the memory it holds, its
    seats in standby; the UI form.
 5. Interest: the table, `admit`'s refusal, the sweeper, the endpoints.
-6. The scheduler in the brain, the applier in the api, the events.
+6. The scheduler in the brain, the schedule endpoint and its credential
+   on the api, the events.
 7. The UI's queue and schedule on the dynamic placement.
 
 ## Open questions

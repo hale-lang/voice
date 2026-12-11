@@ -102,8 +102,15 @@ carry, gets today's refusal, not a promise of a wait that ends in it.
 Explicit interest (`POST /v1/open-interest`) is held to the same rule.
 Then:
 
-- **one row per key and model**: a key asking again for the same model
-  renews its interest instead of adding one;
+- **the placements that would serve it**: the row keeps the ids of the
+  dynamic placements whose prospective seat passed that rule for this
+  request (its account, its data class, its endpoint), so a request that
+  named account A is never counted, or consumed, by a placement that
+  spends B;
+- **one row per key, model and that set**: a key asking again for the same
+  model under the same constraints renews its interest instead of adding
+  one; the same key asking for the model on A and then on B, both
+  waiting, holds two rows, each answered only by its own placements;
 - the row keeps the model, the project, the key, the caller's `metadata`
   untouched (wand names its run, task, step, agent, role and turn), when it
   was first asked, and `lease_until`, now plus twice the `Retry-After`, so
@@ -120,8 +127,11 @@ A request for a model no dynamic placement lists is answered as today
 path cannot say:
 
 - `POST /v1/open-interest`: interest ahead of need ("I will need X in ten
-  minutes"): `model`, `weight` (1 to 10, default 1), `metadata`. Answers
-  the interest, its estimate and `check_after`.
+  minutes"): `model`, `weight` (1 to 10, default 1), `metadata`, and the
+  `voice` object a request to the model would carry (`account`,
+  `data_class`), defaulting as a request's do, from which its placements
+  are judged as an implicit interest's are. Answers the interest, its
+  placements, its estimate and `check_after`.
 - `GET /v1/open-interest`: the key's live interests; and
   `GET /admin/v1/open-interest`: every live interest and each dynamic
   placement's schedule, for the policy page.
@@ -144,10 +154,11 @@ Interest during a tenure never switches the model: the tenure's end is a
 prerequisite of every switch, and what came during it only decides what
 runs next.
 
-**The choice**: among the placement's models with live interest, the one
-with the most weight, each interest counting its `weight` times one plus
-the minutes it has waited, so an old request is not starved by a busy
-newer model. With no live interest for any other model, the active model
+**The choice**: among the placement's models, the one with the most weight
+of live interest **that names this placement**, each interest counting its
+`weight` times one plus the minutes it has waited, so an old request is
+not starved by a busy newer model. An interest that names several
+placements counts for each; the first to start its model consumes it. With no live interest for any other model, the active model
 keeps the node for another tenure, or, with none for it either, is left
 as it is (not stopped: nothing wants the memory).
 
@@ -160,7 +171,8 @@ revision it decided on. The api takes it as any placement change: it
 checks the placement is dynamic and the model one of its own, and then,
 in one Postgres transaction, compares the revision (a stale one is
 refused `409`), sets the new model's seat out of standby and the old
-one's back into it, deletes the answered interests, records the active
+one's back into it, deletes the answered interests (those naming this
+placement and model, and no others), records the active
 model and why in the placement's body, raises the revision, writes the
 change and bumps the node's assignment; then it tells the node. The
 comparison is in the transaction, not the api's in-process gate, so it

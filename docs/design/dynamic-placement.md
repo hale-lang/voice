@@ -170,9 +170,13 @@ with the model to run, the interests that choice answers, and the
 revision it decided on. The api takes it as any placement change: it
 checks the placement is dynamic and the model one of its own, and then,
 in one Postgres transaction, compares the revision (a stale one is
-refused `409`), sets the new model's seat out of standby and the old
-one's back into it, deletes the answered interests (those naming this
-placement and model, and no others), records the active
+refused `409`), claims the submitted interests that are still live and
+name this placement and model, and, for a start or switch made for
+demand, commits only if it claimed at least one (none left, withdrawn or
+consumed by another placement meanwhile: refused `409`, the revision and
+the tenure untouched, and the brain chooses again); then it sets the new
+model's seat out of standby and the old
+one's back into it, deletes the interests it claimed, records the active
 model and why in the placement's body, raises the revision, writes the
 change and bumps the node's assignment; then it tells the node. The
 comparison is in the transaction, not the api's in-process gate, so it

@@ -45,13 +45,15 @@ fn caps(managed: Bool, hardware: String, links: String) -> String {
         + (if len(links) > 0 { ", \"links\": [" + links + "]" } else { "" }) + "}";
 }
 
-/// A DGX Spark's hardware: 121 GiB, its GB10 sharing it.
+/// A DGX Spark's hardware: 121 GiB, its GB10 (compute capability 12.1, as
+/// its node reports it) sharing it.
 fn gb10_hw() -> String {
     let memory = 121 * GIB;
     return "{\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": " + to_string(memory)
         + ", \"model_memory_bytes\": " + to_string(node::model_memory("{}", memory))
         + ", \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": "
-        + to_string(memory) + ", \"unified\": true}], \"disk_free_bytes\": 3500000000000}";
+        + to_string(memory)
+        + ", \"unified\": true, \"compute_capability\": \"12.1\"}], \"disk_free_bytes\": 3500000000000}";
 }
 
 fn add_node(store: st::Store, id: String, capabilities: String) {
@@ -184,6 +186,17 @@ fn main() {
         caps(
             true,
             "{\"os\": \"linux\", \"arch\": \"x86_64\", \"memory_bytes\": 64000000000, \"model_memory_bytes\": 60000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA Mystery 9000\", \"memory_bytes\": 48000000000, \"unified\": false}], \"disk_free_bytes\": 500000000000}",
+            "",
+        ),
+    );
+    // a GPU older than any the image runtime is built for: a 32 GB V100
+    // (compute capability 7.0), room enough for an image model's weights
+    add_node(
+        store,
+        "v100-box",
+        caps(
+            true,
+            "{\"os\": \"linux\", \"arch\": \"x86_64\", \"memory_bytes\": 64000000000, \"model_memory_bytes\": 60000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"Tesla V100-SXM2-32GB\", \"memory_bytes\": 34400000000, \"unified\": false, \"compute_capability\": \"7.0\"}], \"disk_free_bytes\": 500000000000}",
             "",
         ),
     );
@@ -373,12 +386,23 @@ fn main() {
     // nor reasoning, and has no speed to estimate
     let zimage = cell(f, "z-image-turbo", "safetensors-bf16", "node-a");
     std::test::assert(
-        zimage.fits && zimage.runtime == "sd-server-1218-cuda" && !zimage.tools && !zimage.reasoning
+        zimage.fits
+            && zimage.runtime == "sd-server-1218-cuda-arm64"
+            && !zimage.tools
+            && !zimage.reasoning
             && zimage.need_bytes == api::footprint(26000000000) && zimage.has_held_bytes
             && zimage.held_bytes == zimage.need_bytes && !zimage.has_speed
             && zimage.has_speed_unknown
             && zimage.speed_unknown == "an image model answers images, not tokens",
         "z-image-turbo fits a Spark under sd-server, holding its figure alone: " + zimage.reason,
+    );
+    // the image runtime is built for the GPUs it names (8.0 to 12.1), and a
+    // V100 is none of them: never offered there, whatever its memory
+    let old_gpu = cell(f, "z-image-turbo", "safetensors-bf16", "v100-box");
+    std::test::assert(
+        !old_gpu.fits && std::str::contains(old_gpu.reason, "no image runtime (sd-server)"),
+        "z-image-turbo is never placed on a V100, which no sd-server build runs on: "
+            + old_gpu.reason,
     );
 
     // ---- downloaded ------------------------------------------------------
@@ -518,7 +542,7 @@ fn main() {
     // ---- paged as listRecipes is ----------------------------------------
     let page = placements.fits(api::RecipeAsk { limit: 2 }) or api::RecipeFits { };
     std::test::assert(
-        page.data.count() == 2 && page.has_next_cursor && page.nodes.count() == 6,
+        page.data.count() == 2 && page.has_next_cursor && page.nodes.count() == 7,
         "a page of two recipes, every node with it",
     );
     let bad = placements.fits(api::RecipeAsk { cursor: "no-such-recipe" }) or {

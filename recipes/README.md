@@ -131,7 +131,7 @@ follows as the next transcription recipe once this path serves.
 
 `z-image-turbo` is hand-made, and the first image recipe: a model that
 answers `POST /v1/images/generations`, which sd-server serves
-(`runtimes/sd-server-1218-cuda.json`), started on the variant's three
+(`runtimes/sd-server-1218-cuda-*.json`), started on the variant's three
 components. Z-Image-Turbo is Tongyi's 6 B parameter S3-DiT with Qwen3-4B as
 its text encoder and FLUX's VAE, drawn in 8 steps at cfg 1.0, Apache 2.0. Its
 one variant is Comfy-Org's repackaging of it, taken for its layout: one

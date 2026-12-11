@@ -16,7 +16,8 @@ URL and sha256. A runtime names no command.
 | `llama-server-b12977-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-v1.1.1` |
 | `llama-server-b12977-vulkan` | gguf | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-vulkan-v1.1.1` |
 | `llama-server-b12977-metal` | gguf | Metal, macOS arm64 | llama.cpp's b12977 build (release v1.1.1) for macOS arm64 |
-| `sd-server-1218-cuda` | safetensors and gguf, image models | CUDA, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-sd-server:cuda-1218`, voice's own image, built by [`sd-server/build.sh`](sd-server/build.sh) |
+| `sd-server-1218-cuda-arm64` | safetensors and gguf, image models | CUDA, linux arm64; compute capability 9.0 or 12.1 | `ghcr.io/hale-lang/voice-sd-server:cuda-1218`, voice's own image, built by [`sd-server/build.sh`](sd-server/build.sh) |
+| `sd-server-1218-cuda-x86-64` | safetensors and gguf, image models | CUDA, linux x86_64; compute capability 8.0, 8.6, 8.9, 9.0 or 12.0 | the same image |
 | `decision-0.3.0-mlx` | mlx, decision models only | Metal, macOS arm64 | voice's own archive, built by [`decision-mlx/build.sh`](decision-mlx/build.sh) |
 | `decision-0.1.2-metal` | gguf, decision models only | Metal, macOS 14+ arm64 | voice's own archive: `voice-decide` and `jev-score-v2`, built by [`decision/build.sh`](decision/build.sh) |
 | `decision-0.1.2-cpu` | gguf, decision models only | CPU, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:cpu-0.1.2` |
@@ -161,9 +162,17 @@ runtime: a pull request that touches it builds both architectures and checks
 the program starts on the image's libraries alone, and, run by hand, it
 publishes `ghcr.io/hale-lang/voice-sd-server:cuda-1218` once, one tag over
 both architectures. Its summary is the manifest-list digest the runtime
-pins: `runtimes/sd-server-1218-cuda.json` pins that tag's, `sd-server` among
-the contract's servers, and the first image recipe
-(`recipes/z-image-turbo.json`) is placed on it and on no other runtime.
+pins. Two runtime files pin that tag's digest, one per architecture, since
+each architecture's build carries machine code for other GPUs and a runtime
+names the GPUs it runs on in one list (`compute_capabilities`):
+`sd-server-1218-cuda-arm64` (9.0 and 12.1: the GH200 and the GB10) and
+`sd-server-1218-cuda-x86-64` (8.0, 8.6, 8.9, 9.0 and 12.0: Ampere, Ada,
+Hopper and the RTX 50 series). A placement offers an image model only on a
+node whose GPU is one of its runtime's, so nothing is compiled at run time
+anywhere it is placed; a B200 (10.0) would run the build's compute_90 PTX,
+compiled by the driver, and is left out until the build carries its code.
+The first image recipe (`recipes/z-image-turbo.json`) is placed on these and
+on no other runtime.
 
 The image is CUDA 12.9, the first toolkit that knows the DGX Spark's GB10
 (sm_121), where voice's decision image and llama.cpp's own CUDA images are

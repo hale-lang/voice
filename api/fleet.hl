@@ -469,12 +469,25 @@ locus NodePlane {
     /// that is not (one deleted while the node still runs it, or an id the
     /// node made up) is refused: no row is kept for it. Each is stamped
     /// with now as its `since`, which the store keeps while the seat's
-    /// status and reason are the ones it holds.
+    /// status and reason are the ones it holds. A placement's seat that
+    /// goes `starting` begins a load, and one that goes `up` from it ends
+    /// it, recorded with its model, variant and runtime (`load_step`).
     fn put_states(node: String, seats: bounded[SeatState; 16]) -> Bool fallible(ApiError) {
         let at = now_seconds();
+        let held = self.store.seat_states(node) or fail store_failed(err);
+        let registered_at = (self.store.fleet(node) or fail store_failed(err)).registered_at;
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
             if !configured.present { continue; }
+            let status = seat_state_name(st.status);
+            let key = load_key(configured.config);
+            let step = load_step(
+                held_state(held, st.id),
+                status,
+                at,
+                registered_at,
+                key.placed,
+            );
             let row = st::SeatStateRow {
                 ref: node + "/" + st.id,
                 node: node,
@@ -489,11 +502,109 @@ locus NodePlane {
                 pull: st.pull,
                 prefill_rate: st.prefill_rate,
                 since: at,
+                loading: step.loading,
+                loading_since: step.since,
             };
             self.store.put_seat_state(row) or fail store_failed(err);
+            if step.done {
+                self.store.put_seat_load(
+                    st::SeatLoadRow {
+                        node: node,
+                        seat: st.id,
+                        model: key.model,
+                        variant: key.variant,
+                        runtime: key.runtime,
+                        started_at: step.since,
+                        up_at: at,
+                        load_ms: step.load_ms,
+                    },
+                ) or fail store_failed(err);
+            }
         }
         return true;
     }
+}
+
+/// What a placement's seat loads (its config, protocol.yaml
+/// `ManagedConfig`): its model, its variant's id and its runtime's id;
+/// `placed` false for any other seat (static, openai-compatible), which
+/// records no load.
+type LoadKey {
+    placed: Bool = false;
+    model: String = "";
+    variant: String = "";
+    runtime: String = "";
+}
+
+fn load_key(config: String) -> LoadKey {
+    if std::json::string_field(config, "placement").kind != "string" { return LoadKey { }; }
+    let model = std::json::find_string_field(config, "model");
+    let variant = std::json::find_string_field(std::json::find_field_raw(config, "variant"), "id");
+    let runtime = std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "id");
+    return LoadKey {
+        placed: len(model) > 0 && len(variant) > 0 && len(runtime) > 0,
+        model: model,
+        variant: variant,
+        runtime: runtime,
+    };
+}
+
+/// Seat `seat`'s state among `rows`; `present` false when none is held.
+@bounded_by(rows)
+fn held_state(rows: st::SeatStateRows, seat: String) -> st::SeatStateRow {
+    for r in rows.rows {
+        if r.seat == seat { return r; }
+    }
+    return st::SeatStateRow { };
+}
+
+/// A report's step in a seat's load: whether its row is written loading
+/// and since when, and whether a load ended (`done`, `load_ms` long, begun
+/// at `since`).
+type LoadStep {
+    loading: Bool = false;
+    since: Time = `1970-01-01T00:00:00Z`;
+    done: Bool = false;
+    load_ms: Int = 0;
+}
+
+/// What a report of `status` at `at` does to the load of a seat whose row
+/// is `held`, on a node that last registered at `registered_at`. A load
+/// begins as the seat goes `starting` from any other status (its fetch is
+/// not part of it: `fetching` comes first) and runs while it stays
+/// `starting`, whatever its reason says, its start handed back as the row
+/// holds it; a seat held `starting` with no start (since before migration
+/// 54) stays without one. It ends as the seat goes `up` from `starting`,
+/// and is measured when it began after the node last registered: one that
+/// ran across the node's going away may have been begun again, and is not
+/// counted. Any other status ends it unmeasured. A seat that is not a
+/// placement's (`placed` false) measures nothing.
+fn load_step(
+    held: st::SeatStateRow,
+    status: String,
+    at: Time,
+    registered_at: Time,
+    placed: Bool
+) -> LoadStep {
+    if !placed { return LoadStep { }; }
+    let starting = held.present && held.status == "starting";
+    if status == "starting" {
+        if starting { return LoadStep { loading: held.loading, since: held.loading_since }; }
+        return LoadStep { loading: true, since: at };
+    }
+    if status == "up"
+        && starting
+        && held.loading
+        && std::time::nanos(held.loading_since) >= std::time::nanos(registered_at)
+    {
+        let ms = (std::time::nanos(at) - std::time::nanos(held.loading_since)) / 1000000;
+        return LoadStep {
+            since: held.loading_since,
+            done: true,
+            load_ms: if ms > 0 { ms } else { 0 },
+        };
+    }
+    return LoadStep { };
 }
 
 fn is_seat_status(s: String) -> Bool {

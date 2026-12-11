@@ -1771,3 +1771,49 @@ sends no list, has none on record (null), which is read as `responses` and
 ```sql
 alter table node_state add column endpoints jsonb;  -- the Serve.endpoints the node last registered as known (protocol.yaml Registration.endpoints); null for one registered before migration 53, which knows responses and decision
 ```
+
+### Migration 54: how long a seat takes to load
+
+Dynamic placement's step 2 (docs/design/dynamic-placement.md, Load times
+and the estimate): the api records each load of a placement's seat, so
+the scheduler can say when a model it starts will be up, and later which
+to keep. A load begins as the seat goes `starting` from any other status
+(its fetch, `fetching`, comes before and is not part of it) and ends as it
+goes `up` from `starting`; going any other way (`down`, `fetching`) ends it
+unmeasured. The seat's state keeps when its load began, `loading_since`:
+written by the api with the report that took the seat `starting`, and
+kept while it stays `starting`, its reason changed or not (its prepare
+step, a leader waiting for its follower, a server begun again), so it is
+not `since`, which a changed reason stamps anew. A row starting before
+this migration has none, and its load is not measured. As the seat goes
+`up`, the api writes the load to `seat_load` with what its config names:
+the model, the variant's id (distinct within the model's recipe, so the
+model is part of the key) and the runtime's id. A load that began before
+its node last registered is not written: a node registers as it starts,
+and a server it may have begun again since would read as one long load.
+Both times are the api's clock, as `since` is, so a load is measured to
+the second. A seat that is not a placement's (static, openai-compatible)
+records none. Two reports of the same `up` read at once write one row:
+the key is the seat and its load's start.
+
+A seat's load time is the median of the latest five loads of its model's
+variant under its runtime on its node, by any seat there, and the admin
+plane shows it with the seat (`SeatView.load_ms` and `loads`). Rows are
+kept: a load takes minutes, and their history is what residency will be
+decided from.
+
+```sql
+alter table seat_state add column loading_since timestamptz;  -- when the seat's load began: the report that took it starting from any other status; kept while it starts, null in any other status
+create table seat_load (
+  node       text not null references node,
+  seat       text not null,
+  model      text not null,          -- its config's model (ManagedConfig.model)
+  variant    text not null,          -- its config's variant.id, distinct within the model's recipe
+  runtime    text not null,          -- its config's runtime.id
+  started_at timestamptz not null,   -- the seat's loading_since
+  up_at      timestamptz not null,   -- the report that took it up
+  load_ms    bigint not null check (load_ms >= 0),
+  primary key (node, seat, started_at)
+);
+create index seat_load_recent on seat_load (node, model, variant, runtime, up_at desc);
+```

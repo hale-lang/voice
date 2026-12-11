@@ -1,0 +1,363 @@
+// How long a placement's seat takes to load (docs/design/dynamic-placement.md,
+// Load times and the estimate): from its going `starting` to its going `up`,
+// as its node reports it, recorded per node, model, variant and runtime, and
+// shown with the seat as the median of the latest loads. A fetch is not part
+// of a load, a changed reason does not begin it again, a seat that goes down
+// records none, and a seat that is no placement's measures nothing.
+import ".." as api;
+import "../../store" as st;
+
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}, {\"id\": \"static\", \"kind\": \"static\", \"models\": null, \"config_schema\": {\"type\": \"object\", \"required\": [\"text\"]}}]}";
+const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
+
+/// Placement qwen's seat's config: qwen3-8b's gguf-q8_0 under llama-server.
+const QWEN: String = "{\"placement\": \"qwen\", \"model\": \"qwen3-8b\", \"contract\": \"generative\", \"cache_tokens\": 65536, \"reserved_bytes\": 12000000000, \"variant\": {\"id\": \"gguf-q8_0\", \"format\": \"gguf\", \"quantization\": \"q8_0\", \"memory_bytes\": 9000000000}, \"runtime\": {\"id\": \"llama-server-b12977-cuda\", \"server\": \"llama-server\"}}";
+
+fn t(text: String) -> Time {
+    return std::time::parse_time(text) or `1970-01-01T00:00:00Z`;
+}
+
+/// A seat's state as the store would hold it.
+fn held(status: String, loading: Bool, since: String) -> st::SeatStateRow {
+    return st::SeatStateRow {
+        present: true,
+        status: status,
+        loading: loading,
+        loading_since: t(since),
+    };
+}
+
+fn plane(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    token: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + token,
+            body: body,
+        },
+    );
+}
+
+/// Node gpu reports its seats: qwen in `status` with `reason`, and the
+/// static seat up.
+fn report(e: api::DataPlane, token: String, version: Int, status: String, reason: String) {
+    let r = plane(
+        e,
+        "POST",
+        "/node/v1/seats",
+        token,
+        "{\"assignment_version\": " + to_string(version)
+            + ", \"seats\": [{\"id\": \"qwen\", \"status\": \"" + status + "\", \"reason\": \""
+            + reason
+            + "\", \"in_flight\": 0}, {\"id\": \"static\", \"status\": \"up\", \"in_flight\": 0}]}",
+    );
+    std::test::assert_eq_int(r.status, 204, "qwen " + status + ": " + r.body);
+}
+
+fn loads(e: api::DataPlane) -> st::LoadTime {
+    return e.store.load_time("gpu", "qwen3-8b", "gguf-q8_0", "llama-server-b12977-cuda")
+    or st::LoadTime { loads: -1 };
+}
+
+/// Seat qwen's state, as the store holds it.
+fn qwen_state(e: api::DataPlane) -> st::SeatStateRow {
+    let rows = e.store.seat_states("gpu") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == "qwen" { return r; }
+    }
+    return st::SeatStateRow { };
+}
+
+fn seat_of(seats: api::Seats, id: String) -> api::SeatView {
+    return seats.get(api::SeatRef { node: "gpu", seat: id }) or api::SeatView {
+        status: api::SeatStatus::down
+    };
+}
+
+/// The steps alone, at the times given.
+fn steps() {
+    let at = t("2026-12-01T00:10:00Z");
+    let registered = t("2026-12-01T00:00:00Z");
+    // a load begins as the seat goes starting from anything else: a new
+    // seat, its fetch done, or up again
+    for from in ["", "fetching", "up", "down"] {
+        let h = if len(from) == 0 {
+            st::SeatStateRow { }
+        } else {
+            held(from, false, "1970-01-01T00:00:00Z")
+        };
+        let s = api::load_step(h, "starting", at, registered, true);
+        std::test::assert(
+            s.loading && std::time::iso8601(s.since) == "2026-12-01T00:10:00Z" && !s.done,
+            "a load begins as a seat goes starting from "
+                + (if len(from) == 0 { "no state" } else { from }),
+        );
+    }
+    // it runs while the seat stays starting, whatever its reason
+    let running = api::load_step(
+        held("starting", true, "2026-12-01T00:09:18Z"),
+        "starting",
+        at,
+        registered,
+        true,
+    );
+    std::test::assert(
+        running.loading && std::time::iso8601(running.since) == "2026-12-01T00:09:18Z",
+        "a seat still starting keeps when its load began",
+    );
+    // and ends as it goes up: 42 s
+    let up = api::load_step(
+        held("starting", true, "2026-12-01T00:09:18Z"),
+        "up",
+        at,
+        registered,
+        true,
+    );
+    std::test::assert(
+        up.done && up.load_ms == 42000 && !up.loading
+            && std::time::iso8601(up.since) == "2026-12-01T00:09:18Z",
+        "a load ends as the seat goes up, measured: " + to_string(up.load_ms),
+    );
+    // any other way, unmeasured
+    for to in ["down", "fetching", "disabled", "paused", "refused"] {
+        let s = api::load_step(
+            held("starting", true, "2026-12-01T00:09:18Z"),
+            to,
+            at,
+            registered,
+            true,
+        );
+        std::test::assert(
+            !s.done && !s.loading,
+            "a seat going " + to + " ends its load unmeasured",
+        );
+    }
+    // up again from up is no load
+    std::test::assert(
+        !api::load_step(held("up", false, "1970-01-01T00:00:00Z"), "up", at, registered, true).done,
+        "a seat already up loads nothing",
+    );
+    // a load begun before the node last registered is not counted
+    std::test::assert(
+        !api::load_step(
+            held("starting", true, "2026-11-30T23:59:00Z"),
+            "up",
+            at,
+            registered,
+            true,
+        ).done,
+        "a load across the node's registration is not counted",
+    );
+    // a seat starting with no start on record (from before migration 54)
+    // keeps none, and its load is not counted
+    let unknown = api::load_step(
+        held("starting", false, "1970-01-01T00:00:00Z"),
+        "starting",
+        at,
+        registered,
+        true,
+    );
+    std::test::assert(!unknown.loading, "a start never recorded stays unrecorded");
+    std::test::assert(
+        !api::load_step(
+            held("starting", false, "1970-01-01T00:00:00Z"),
+            "up",
+            at,
+            registered,
+            true,
+        ).done,
+        "and its load is not counted",
+    );
+    // a seat that is no placement's measures nothing
+    let unplaced = api::load_step(st::SeatStateRow { }, "starting", at, registered, false);
+    std::test::assert(!unplaced.loading, "a seat that is no placement's begins no load");
+    std::test::assert(
+        !api::load_step(
+            held("starting", true, "2026-12-01T00:09:18Z"),
+            "up",
+            at,
+            registered,
+            false,
+        ).done,
+        "nor ends one",
+    );
+    // what a placement's seat loads, from its config
+    let k = api::load_key(QWEN);
+    std::test::assert(
+        k.placed && k.model == "qwen3-8b" && k.variant == "gguf-q8_0"
+            && k.runtime == "llama-server-b12977-cuda",
+        "a placement's seat loads its model's variant under its runtime",
+    );
+    std::test::assert(
+        !api::load_key("{\"text\": \"hello\"}").placed,
+        "a static seat loads nothing",
+    );
+    std::test::assert(
+        !api::load_key("{\"base_url\": \"http://127.0.0.1:8000/v1\", \"model\": \"m\"}").placed,
+        "nor does an openai-compatible one",
+    );
+}
+
+fn main() {
+    steps();
+
+    let e = api::DataPlane { };
+    let catalog = api::Catalog { store: e.store };
+    let accounts = api::Accounts { store: e.store };
+    let nodes = api::Nodes { store: e.store, link: e.link };
+    let seats = api::Seats { store: e.store, link: e.link };
+    accounts.create(api::AccountCreate { id: "local", name: "Local" }) or discard;
+    catalog.create(api::CatalogModelCreate { id: "qwen3-8b" }) or discard;
+    let made = nodes.create(api::NodeCreate { id: "gpu" }) or api::Node {
+        status: api::NodeStatus::pending
+    };
+    let token = made.enrollment_token;
+    let mut qwen = api::SeatCreate {
+        node: "gpu",
+        id: "qwen",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse(QWEN) or std::json::Value::null(),
+    };
+    qwen.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(qwen) or {
+        std::test::assert(false, "placement qwen's seat: " + api::ctl_problem(err).message);
+    };
+    let mut fixed = api::SeatCreate {
+        node: "gpu",
+        id: "static",
+        engine: "static",
+        account: "local",
+        config: std::json::Value::parse("{\"text\": \"hello\"}") or std::json::Value::null(),
+    };
+    fixed.serves.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    seats.create(fixed) or discard;
+    let reg = plane(
+        e,
+        "POST",
+        "/node/v1/register",
+        token,
+        "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
+            + LOCAL + "}",
+    );
+    std::test::assert_eq_int(reg.status, 200, "gpu registers: " + reg.body);
+    let version = std::json::find_int_field(
+        std::json::find_field_raw(reg.body, "assignment"),
+        "version",
+    );
+
+    // never loaded: no load time on the seat
+    report(e, token, version, "fetching", "fetching its files");
+    let fresh = seat_of(seats, "qwen");
+    std::test::assert(
+        !fresh.has_load_ms && !fresh.has_loads,
+        "a seat never loaded has no load time",
+    );
+    std::test::assert(
+        !std::str::contains(api::SeatView::api_encode(fresh), "load_ms"),
+        "left out on the wire: " + api::SeatView::api_encode(fresh),
+    );
+
+    // fetching is not loading: the load begins at starting
+    std::time::sleep(1100ms);
+    report(e, token, version, "starting", "its server is loading the model");
+    let began = qwen_state(e);
+    std::test::assert(began.seat == "qwen" && began.loading, "a seat starting is loading");
+    // a changed reason does not begin it again
+    std::time::sleep(1100ms);
+    report(e, token, version, "starting", "its server answers its first checks");
+    let still = qwen_state(e);
+    std::test::assert(
+        std::time::unix(still.loading_since) == std::time::unix(began.loading_since)
+            && std::time::unix(still.since) > std::time::unix(began.since),
+        "a changed reason stamps since anew, and keeps when the load began",
+    );
+    std::time::sleep(1100ms);
+    report(e, token, version, "up", "");
+    let one = loads(e);
+    std::test::assert(
+        one.loads == 1 && one.median_ms >= 2000 && one.median_ms <= 4000,
+        "going up records one load, from starting alone: " + to_string(one.median_ms),
+    );
+    std::test::assert(
+        !qwen_state(e).loading,
+        "a seat up is loading no more",
+    );
+    // the seat shows it, and its node's list
+    let shown = seat_of(seats, "qwen");
+    std::test::assert(
+        shown.has_load_ms && shown.load_ms == one.median_ms && shown.has_loads && shown.loads == 1,
+        "the seat shows its load time",
+    );
+    std::test::assert(
+        std::str::contains(
+            api::SeatView::api_encode(shown),
+            "\"load_ms\":" + to_string(one.median_ms),
+        ),
+        "on the wire: " + api::SeatView::api_encode(shown),
+    );
+    let node = nodes.get(api::NodeRef { node: "gpu" }) or api::Node {
+        status: api::NodeStatus::down,
+    };
+    let mut listed = false;
+    for s in node.seats {
+        if s.id == "qwen" && s.has_load_ms && s.load_ms == one.median_ms && s.loads == 1 {
+            listed = true;
+        }
+    }
+    std::test::assert(listed, "and so does its node");
+    let unplaced = seat_of(seats, "static");
+    std::test::assert(!unplaced.has_load_ms, "a seat that is no placement's has no load time");
+    // repeated up: no second load
+    report(e, token, version, "up", "");
+    std::test::assert_eq_int(loads(e).loads, 1, "a seat staying up loads nothing more");
+
+    // starting, then down: nothing recorded
+    report(e, token, version, "starting", "its server ended: started again");
+    report(e, token, version, "down", "its server ended");
+    std::test::assert_eq_int(loads(e).loads, 1, "a load that ends down is not recorded");
+
+    // a second load, by the heartbeat: appended
+    report(e, token, version, "starting", "its server is loading the model");
+    std::time::sleep(1100ms);
+    let beat = plane(
+        e,
+        "POST",
+        "/node/v1/heartbeat",
+        token,
+        "{\"in_flight\": 0, \"assignment_version\": " + to_string(version)
+            + ", \"seats\": [{\"id\": \"qwen\", \"status\": \"up\", \"in_flight\": 0}]}",
+    );
+    std::test::assert_eq_int(beat.status, 204, "a heartbeat: " + beat.body);
+    let two = loads(e);
+    std::test::assert(
+        two.loads == 2 && two.median_ms >= (one.median_ms + 1000) / 2,
+        "a second load is appended, the median of both: " + to_string(two.median_ms),
+    );
+
+    // a load the node registered again during is not counted
+    report(e, token, version, "starting", "its server is loading the model");
+    std::time::sleep(1100ms);
+    let again = plane(
+        e,
+        "POST",
+        "/node/v1/register",
+        token,
+        "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
+            + LOCAL + "}",
+    );
+    std::test::assert_eq_int(again.status, 200, "gpu registers again");
+    report(e, token, version, "starting", "its server is loading the model");
+    report(e, token, version, "up", "");
+    std::test::assert_eq_int(
+        loads(e).loads,
+        2,
+        "a load the node registered again during is not counted",
+    );
+}

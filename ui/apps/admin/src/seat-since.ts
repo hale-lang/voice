@@ -29,3 +29,16 @@ export function withLasted(state: string, since: string | null | undefined, now 
 export function sinceExact(since: string | null | undefined): string | undefined {
   return since ? `since ${when(since)}` : undefined;
 }
+
+/**
+ * How long a placed seat takes to load (its `load_ms`, the median of its
+ * latest loads, and `loads`, how many): "1 m 24 s · median of 3 loads",
+ * "42 s · 1 load". Null when it was never measured.
+ */
+export function loadTime(ms: number | null | undefined, loads: number | null | undefined): string | null {
+  if (ms == null || !loads) return null;
+  const s = Math.round(ms / 1000);
+  const m = Math.floor(s / 60);
+  const took = s < 60 ? `${s} s` : m < 60 ? (s % 60 ? `${m} m ${s % 60} s` : `${m} m`) : `${Math.floor(m / 60)} h ${m % 60} m`;
+  return loads === 1 ? `${took} · 1 load` : `${took} · median of ${loads} loads`;
+}

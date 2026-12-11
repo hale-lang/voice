@@ -558,6 +558,36 @@ fn exercise(s: st::Store, label: String) {
         "2026-10-17T12:05:00Z",
         label + ": and so does a status change",
     );
+    // when its load began, kept with its state; none in another status
+    s.put_seat_state(
+        st::SeatStateRow {
+            ref: "laptop/static",
+            node: "laptop",
+            seat: "static",
+            status: "starting",
+            reason: "its server is loading the model",
+            since: t("2026-10-17T12:05:30Z"),
+            loading: true,
+            loading_since: t("2026-10-17T12:05:30Z"),
+        },
+    ) or discard;
+    let loading = state_of(s);
+    std::test::assert(
+        loading.loading
+            && std::time::iso8601(loading.loading_since) == "2026-10-17T12:05:30Z",
+        label + ": a seat starting keeps when its load began: "
+            + std::time::iso8601(loading.loading_since),
+    );
+    s.put_seat_state(
+        st::SeatStateRow {
+            ref: "laptop/static",
+            node: "laptop",
+            seat: "static",
+            status: "up",
+            since: t("2026-10-17T12:05:45Z"),
+        },
+    ) or discard;
+    std::test::assert(!state_of(s).loading, label + ": and none once it is up");
     // how the seat pulls and its prefill rate (protocol 3): kept, and kept
     // by a report that does not say them
     s.put_seat_state(
@@ -2081,6 +2111,8 @@ fn main() {
     boards(st::MemoryStore { }, "memory");
     conversation_seats(st::MemoryStore { }, "memory");
     conversations_kept();
+    loads(st::MemoryStore { }, "memory");
+    loads_kept();
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2126,6 +2158,136 @@ fn main() {
     pg.conn.exec("TRUNCATE board, seat_conversation");
     boards(pg, "postgres");
     conversation_seats(pg, "postgres");
+    pg.conn.exec("TRUNCATE seat_load, seat_state, node RESTART IDENTITY CASCADE");
+    loads(pg, "postgres");
+}
+
+/// A load of `ms` by seat `seat` on node `loader`, begun at minute `minute`.
+fn load_of(seat: String, variant: String, minute: Int, ms: Int) -> st::SeatLoadRow {
+    let started = std::time::time_from_unix(std::time::unix(`2026-12-01T00:00:00Z`) + minute * 60);
+    return st::SeatLoadRow {
+        node: "loader",
+        seat: seat,
+        model: "qwen3-8b",
+        variant: variant,
+        runtime: "llama-server-b12977-cuda",
+        started_at: started,
+        up_at: std::time::time_from_unix(std::time::unix(started) + ms / 1000),
+        load_ms: ms,
+    };
+}
+
+fn load_time(s: st::Store, variant: String) -> st::LoadTime {
+    return s.load_time("loader", "qwen3-8b", variant, "llama-server-b12977-cuda")
+    or st::LoadTime { loads: -1 };
+}
+
+/// The loads recorded, read back as the median of the latest five of a
+/// variant under a runtime on a node.
+fn loads(s: st::Store, label: String) {
+    s.insert_node(
+        st::NodeRow {
+            id: "loader",
+            name: "loader",
+            token_digest: "ab01",
+            created_at: `2026-12-01T00:00:00Z`,
+        },
+        ch("create", "nodes/loader"),
+    )
+    or discard;
+    let none = load_time(s, "gguf-q8_0");
+    std::test::assert(
+        none.loads == 0 && none.median_ms == 0,
+        label + ": nothing measured: no loads",
+    );
+    s.put_seat_load(load_of("qwen", "gguf-q8_0", 1, 40000)) or {
+        std::test::assert(false, label + ": a load is recorded: " + err.message);
+    };
+    let one = load_time(s, "gguf-q8_0");
+    std::test::assert(
+        one.loads == 1 && one.median_ms == 40000,
+        label + ": one load is its own median: " + to_string(one.median_ms),
+    );
+    // the same load told twice (two reports of its `up` at once): one row
+    s.put_seat_load(load_of("qwen", "gguf-q8_0", 1, 40000)) or discard;
+    std::test::assert_eq_int(
+        load_time(s, "gguf-q8_0").loads,
+        1,
+        label + ": a load recorded again is one load",
+    );
+    // two: the mean of the middle two, rounded half up
+    s.put_seat_load(load_of("qwen", "gguf-q8_0", 10, 45001)) or discard;
+    std::test::assert_eq_int(
+        load_time(s, "gguf-q8_0").median_ms,
+        42501,
+        label + ": of two, their mean",
+    );
+    // another variant, another runtime and another node are their own
+    s.put_seat_load(load_of("qwen", "gguf-q4_k_m", 20, 9000)) or discard;
+    let mut other_runtime = load_of("qwen", "gguf-q8_0", 21, 1000);
+    other_runtime.runtime = "vllm-26.09";
+    s.put_seat_load(other_runtime) or discard;
+    s.insert_node(
+        st::NodeRow {
+            id: "elsewhere",
+            name: "elsewhere",
+            token_digest: "ab02",
+            created_at: `2026-12-01T00:00:00Z`,
+        },
+        ch("create", "nodes/elsewhere"),
+    )
+    or discard;
+    let mut other_node = load_of("qwen", "gguf-q8_0", 22, 1000);
+    other_node.node = "elsewhere";
+    s.put_seat_load(other_node) or discard;
+    let two = load_time(s, "gguf-q8_0");
+    std::test::assert(
+        two.loads == 2 && two.median_ms == 42501,
+        label + ": a variant's loads are its own under its runtime on its node",
+    );
+    std::test::assert_eq_int(
+        load_time(s, "gguf-q4_k_m").median_ms,
+        9000,
+        label + ": the other variant's",
+    );
+    // any seat on the node counts, and only the latest five
+    s.put_seat_load(load_of("qwen-b", "gguf-q8_0", 30, 50000)) or discard;
+    s.put_seat_load(load_of("qwen", "gguf-q8_0", 40, 30000)) or discard;
+    s.put_seat_load(load_of("qwen", "gguf-q8_0", 50, 60000)) or discard;
+    let five = load_time(s, "gguf-q8_0");
+    std::test::assert(
+        five.loads == 5 && five.median_ms == 45001,
+        label + ": the median of five, from any seat: " + to_string(five.median_ms),
+    );
+    s.put_seat_load(load_of("qwen", "gguf-q8_0", 60, 70000)) or discard;
+    s.put_seat_load(load_of("qwen", "gguf-q8_0", 70, 80000)) or discard;
+    let latest = load_time(s, "gguf-q8_0");
+    // 50000, 30000, 60000, 70000, 80000: 40000 and 45001 have gone
+    std::test::assert(
+        latest.loads == 5 && latest.median_ms == 60000,
+        label + ": of the latest five alone: " + to_string(latest.median_ms),
+    );
+}
+
+/// The memory store keeps the last 256 loads, the oldest going first.
+fn loads_kept() {
+    let s = st::MemoryStore { };
+    let mut i = 0;
+    while i < 260 {
+        s.put_seat_load(load_of("qwen", if i < 4 { "old" } else { "gguf-q8_0" }, i, 1000 + i))
+        or discard;
+        i = i + 1;
+    }
+    std::test::assert_eq_int(
+        load_time(s, "old").loads,
+        0,
+        "memory: the oldest loads go past 256",
+    );
+    std::test::assert_eq_int(
+        load_time(s, "gguf-q8_0").median_ms,
+        1257,
+        "memory: and the latest are kept",
+    );
 }
 
 /// A request seat `seat` served at `when`: `output` tokens, its first at

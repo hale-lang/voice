@@ -409,6 +409,65 @@ type SeatStateRow {
     // time of the report a row is put with, and kept by `put_seat_state`
     // while a report repeats the status and reason the row holds
     since: Time = `1970-01-01T00:00:00Z`;
+    // when its load began (`loading`): written by the api as the seat goes
+    // `starting` from any other status, and handed back unchanged while it
+    // stays `starting`, whatever its reason; false in any other status
+    loading: Bool = false;
+    loading_since: Time = `1970-01-01T00:00:00Z`;
+}
+
+/// How many of the latest loads a load time is the median of.
+const RECENT_LOADS: Int = 5;
+
+/// A `seat_load` row: one load of a managed seat, from its going
+/// `starting` to its `up`, on its node, of its model's variant under its
+/// runtime (its config's `model`, `variant.id` and `runtime.id`).
+type SeatLoadRow {
+    node: String = "";
+    seat: String = "";
+    model: String = "";
+    variant: String = "";
+    runtime: String = "";
+    started_at: Time = `1970-01-01T00:00:00Z`;
+    up_at: Time = `1970-01-01T00:00:00Z`;
+    load_ms: Int = 0;
+}
+
+/// The memory store's loads, oldest first, the last 256.
+type SeatLoadRows { rows: bounded[SeatLoadRow; 256]; }
+
+/// How long a model's variant takes to load under a runtime on a node:
+/// the median of its latest loads there (at most `RECENT_LOADS`), and how
+/// many that is; `loads` 0 when it was never measured.
+type LoadTime { loads: Int = 0; median_ms: Int = 0; }
+
+/// Load times in milliseconds, in order: `RECENT_LOADS` of them at most.
+type Millis { items: bounded[Int; 8]; }
+
+/// The median of `rows`' `load_ms` (the first 8 at most), the mean of the
+/// middle two rounded half up for an even count, as Postgres's
+/// `percentile_cont(0.5)` rounded as a numeric; 0 for none.
+@bounded_by(rows)
+fn median_load(rows: SeatLoadRows) -> Int {
+    let mut ms = Millis { };
+    for r in rows.rows {
+        // kept in order as it is filled
+        let mut sorted = Millis { };
+        let mut placed = false;
+        for m in ms.items {
+            if !placed && r.load_ms < m {
+                sorted.items.push(r.load_ms) or discard;
+                placed = true;
+            }
+            sorted.items.push(m) or discard;
+        }
+        if !placed { sorted.items.push(r.load_ms) or discard; }
+        ms = sorted;
+    }
+    let n = ms.items.count();
+    if n == 0 { return 0; }
+    if n % 2 == 1 { return ms.items.at(n / 2) or 0; }
+    return ((ms.items.at(n / 2 - 1) or 0) + (ms.items.at(n / 2) or 0) + 1) / 2;
 }
 
 /// Which changes, newest first: under `target` (all when ""), in
@@ -1162,6 +1221,18 @@ interface Store {
     fn seat_states(node: String) -> SeatStateRows fallible(StoreError);
     /// Replace one seat's state; a store writes it only when it changed.
     fn put_seat_state(row: SeatStateRow) fallible(StoreError);
+    /// Record a load. One the store holds already (the same node, seat and
+    /// `started_at`: two reports of one seat's `up` read at once) is kept
+    /// as it was.
+    fn put_seat_load(row: SeatLoadRow) fallible(StoreError);
+    /// How long `model`'s `variant` takes to load under `runtime` on
+    /// `node`, from its latest loads there.
+    fn load_time(
+        node: String,
+        model: String,
+        variant: String,
+        runtime: String
+    ) -> LoadTime fallible(StoreError);
     /// What the node's store holds, as it last reported; `present` false
     /// until it does.
     fn inventory(node: String) -> InventoryRow fallible(StoreError);
@@ -1304,6 +1375,8 @@ locus MemoryStore {
         beat_ns: bounded[Int; 64];
         beat_load: bounded[Int; 64];
         seat_state_rows: SeatStateTable = SeatStateTable { };
+        // seats' loads, oldest first, the last 256
+        seat_load_rows: SeatLoadRows = SeatLoadRows { };
         // link checks, newest first, the last 64
         link_check_rows: LinkCheckRows = LinkCheckRows { };
         arrangement_rows: ArrangementRows = ArrangementRows { };
@@ -2502,6 +2575,8 @@ locus MemoryStore {
             && cur.context == row.context
             && (len(row.pull) == 0 || cur.pull == row.pull)
             && (row.prefill_rate <= 0 || cur.prefill_rate == row.prefill_rate)
+            && cur.loading == row.loading
+            && std::time::unix(cur.loading_since) == std::time::unix(row.loading_since)
         {
             return;
         }
@@ -2513,6 +2588,46 @@ locus MemoryStore {
             r.since = cur.since;
         }
         self.seat_state_rows.set(r);
+    }
+
+    fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
+        let mut next = SeatLoadRows { };
+        // the oldest goes when it is full
+        let mut skip = if self.seat_load_rows.rows.count() >= 256 { 1 } else { 0 };
+        for held in self.seat_load_rows.rows {
+            if held.node == row.node
+                && held.seat == row.seat
+                && std::time::unix(held.started_at) == std::time::unix(row.started_at)
+            {
+                return;
+            }
+            if skip > 0 {
+                skip = 0;
+            } else {
+                next.rows.push(held) or discard;
+            }
+        }
+        next.rows.push(row) or discard;
+        self.seat_load_rows = next;
+    }
+
+    fn load_time(
+        node: String,
+        model: String,
+        variant: String,
+        runtime: String
+    ) -> LoadTime fallible(StoreError) {
+        // the latest first, at most RECENT_LOADS of them
+        let mut recent = SeatLoadRows { };
+        let mut i = self.seat_load_rows.rows.count() - 1;
+        while i >= 0 && recent.rows.count() < RECENT_LOADS {
+            let r = self.seat_load_rows.rows.at(i) or SeatLoadRow { };
+            if r.node == node && r.model == model && r.variant == variant && r.runtime == runtime {
+                recent.rows.push(r) or discard;
+            }
+            i = i - 1;
+        }
+        return LoadTime { loads: recent.rows.count(), median_ms: median_load(recent) };
     }
 
     fn put_flight(row: FlightRow) fallible(StoreError) {

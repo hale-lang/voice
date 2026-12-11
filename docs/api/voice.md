@@ -5417,6 +5417,36 @@ Type: object
 | `context_length` | integer |  | The context, in tokens, a placement's seat's model is made for (its config's `context_length`), when its recipe says. | ≥ 1 |
 | `pull` | [SeatPulls](#schema-seatpulls) |  |  |  |
 | `prefill_rate` | [SeatPrefillRate](#schema-seatprefillrate) |  |  |  |
+| `load_ms` | [SeatLoadMs](#schema-seatloadms) |  |  |  |
+| `loads` | [SeatLoads](#schema-seatloads) |  |  |  |
+
+<a id="schema-seatloadms"></a>
+
+### SeatLoadMs
+
+How long a placement's seat takes to load, in milliseconds: the
+median of the latest loads (at most 5) of its model's variant under
+its runtime on its node, by any seat. A load runs from the seat's
+going `starting` (its files fetched) to its going `up`, by the api's
+clock as the node's reports reach it, so to the second; one that
+ends any other way, or began before the node last registered (as
+a node does when it starts), is not counted. What a dynamic
+placement's estimate of when a model is up is made from. Left out
+until one is measured, and for a seat that is no placement's.
+
+Type: integer
+
+Notes: ≥ 0
+
+<a id="schema-seatloads"></a>
+
+### SeatLoads
+
+How many loads `load_ms` is the median of. Left out with it.
+
+Type: integer
+
+Notes: ≥ 1; ≤ 5
 
 <a id="schema-seatpulls"></a>
 
@@ -5483,6 +5513,8 @@ Type: [Seat](#schema-seat) & object
 | `since` | string (date-time) |  | When the seat's state, its `status` and `reason`, began: the time of the node's report that changed either. A report that repeats them keeps it. Left out while the seat is `pending` or `offline`. |  |
 | `pull` | [SeatPulls](#schema-seatpulls) |  |  |  |
 | `prefill_rate` | [SeatPrefillRate](#schema-seatprefillrate) |  |  |  |
+| `load_ms` | [SeatLoadMs](#schema-seatloadms) |  |  |  |
+| `loads` | [SeatLoads](#schema-seatloads) |  |  |  |
 
 <a id="schema-hub"></a>
 

@@ -195,7 +195,9 @@ operator can rotate it.
 ### Load times and the estimate
 
 The api records each seat's load: from its `standby` (or a new seat's
-`starting`) to `up`, per node, variant and runtime, in `seat_load`. A
+`starting`) to `up`, per node, model variant and runtime (a variant's
+id is its recipe's own, so the model is part of the key), in `seat_load`
+(migration 54); its fetch is not part of it. A
 caller's estimate is when the model would be up: the end of the active
 model's tenure (or now, if the node is idle or keeping a model nobody
 wants), plus its median measured load time on that node, or, never

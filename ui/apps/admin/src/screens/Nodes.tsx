@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Panel, Table, Status, Loading, Unavailable, Missing, Contained, Kv, Mono, Form, Field, TextInput, NumberInput, Select, ListInput, Checkbox, Button, Confirm, Secret, SchemaForm, ago, bytes, type JsonObject, type JsonSchema } from '@hale/components';
 import { useGet, useNodes, type Node, type NodeSummary, type SeatSummary, type SeatView, type Schemas } from '../api/client';
-import { sinceExact, withLasted } from '../seat-since';
+import { loadTime, sinceExact, withLasted } from '../seat-since';
 import { capacityOf } from '../api/fleet-reads';
 import { useHubState } from '../api/hub';
 import { useWrite } from '../api/mutate';
@@ -683,6 +683,7 @@ function SeatInspector({ node, seat }: { node: Node; seat: SeatView }) {
           { k: 'data classes', v: (seat.data_classes ?? ['internal']).join(', ') },
           { k: 'assigned', v: seat.enabled === false ? 'disabled' : `enabled · ${seat.concurrency ?? 1} at once` },
           { k: 'context', v: seat.context ? <ContextWindow served={seat.context} native={nativeOf(seat)} /> : nativeOf(seat) ? <span className="faint">not said yet; made for {nativeOf(seat)!.toLocaleString()}</span> : '–' },
+          ...(seat.load_ms != null ? [{ k: 'loads in', v: loadTime(seat.load_ms, seat.loads) }] : []),
           { k: 'in flight', v: seat.in_flight },
           { k: 'config', v: <Value v={seat.config ?? {}} /> },
         ]}

@@ -484,6 +484,51 @@ fn median_load(rows: SeatLoadRows) -> Int {
     return ((ms.items.at(n / 2 - 1) or 0) + (ms.items.at(n / 2) or 0) + 1) / 2;
 }
 
+/// An `interest` row (migration 57; docs/design/dynamic-placement.md,
+/// "Interest"): a key's want of a model that a dynamic placement lists and
+/// does not run now, and the dynamic placements that would serve it, the
+/// JSON list of their ids in order (`placements`, one row per key, model
+/// and that list). `metadata` is the caller's object, untouched. It is live
+/// until `lease_until`, and lapsed, never counted, after.
+type InterestRow {
+    id: String = "";
+    model: String = "";
+    project: String = "";
+    key: String = "";
+    placements: String = "[]";
+    weight: Int = 1;
+    metadata: String = "{}";
+    first_at: Time = `1970-01-01T00:00:00Z`;
+    last_at: Time = `1970-01-01T00:00:00Z`;
+    lease_until: Time = `1970-01-01T00:00:00Z`;
+    present: Bool = false;
+}
+
+/// Live interests, first asked first: at most 1024, `more` when there are
+/// others past them.
+type InterestRows { rows: bounded[InterestRow; 1024]; more: Bool = false; }
+
+/// The most interests one read answers, and the memory store holds.
+const INTEREST_ROWS: Int = 1024;
+
+/// True when interest `r` is live at `now`: its lease not past.
+fn interest_live(r: InterestRow, now: Time) -> Bool {
+    return std::time::unix(r.lease_until) > std::time::unix(now);
+}
+
+/// True when `placements`, an interest's JSON list of ids, names
+/// `placement`, as Postgres's `placements @> jsonb_build_array(id)` judges.
+fn names_placement(placements: String, placement: String) -> Bool {
+    let mut it = std::json::array_first(std::str::trim(placements));
+    while !it.done {
+        if std::json::string_field("{\"p\": " + it.element + "}", "p").text == placement {
+            return true;
+        }
+        it = std::json::array_next(it);
+    }
+    return false;
+}
+
 /// Which changes, newest first: under `target` (all when ""), in
 /// [from, to] where set, at most `limit`, older than `cursor` (a change id)
 /// when set.
@@ -1382,6 +1427,37 @@ interface Store {
         variant: String,
         runtime: String
     ) -> LoadTime fallible(StoreError);
+    /// Record interest `row`, asked at `row.last_at`, or renew the one of
+    /// the same key, model and placements: one live then keeps its id, its
+    /// `first_at` and, unless `weighted`, its weight, and takes `row`'s
+    /// project, metadata, `last_at` and the later of the two leases; one
+    /// lapsed then is replaced by `row` whole, asked anew. The row as it
+    /// stands. Lapsed rows are never counted, swept or not.
+    fn renew_interest(row: InterestRow, weighted: Bool) -> InterestRow fallible(StoreError);
+    /// The interests live at `now`: `key`'s, or every key's when "".
+    fn interests(key: String, now: Time) -> InterestRows fallible(StoreError);
+    /// Interest `id`, live at `now`; `present` false when it is not.
+    fn interest(id: String, now: Time) -> InterestRow fallible(StoreError);
+    /// The interests live at `now` that name dynamic placement `placement`,
+    /// in `model` ("" for any): what its scheduler weighs.
+    fn interests_for(
+        placement: String,
+        model: String,
+        now: Time
+    ) -> InterestRows fallible(StoreError);
+    /// Renew interest `id`, `key`'s and live at `at`: asked at `at`, its
+    /// lease the later of its own and `lease_until`. The row as it stands;
+    /// `present` false when there is no such interest.
+    fn extend_interest(
+        id: String,
+        key: String,
+        at: Time,
+        lease_until: Time
+    ) -> InterestRow fallible(StoreError);
+    /// Withdraw interest `id`, `key`'s and live at `now`; true when it was.
+    fn withdraw_interest(id: String, key: String, now: Time) -> Bool fallible(StoreError);
+    /// Delete the interests lapsed at `now`; how many.
+    fn sweep_interests(now: Time) -> Int fallible(StoreError);
     /// What the node's store holds, as it last reported; `present` false
     /// until it does.
     fn inventory(node: String) -> InventoryRow fallible(StoreError);
@@ -1581,6 +1657,8 @@ locus MemoryStore {
         board_at: Time = `1970-01-01T00:00:00Z`;
         // each conversation's seat, oldest first
         conversation_rows: SeatConversationRows = SeatConversationRows { };
+        // interests, first asked first: the lapsed swept by each write
+        interest_rows: InterestRows = InterestRows { };
     }
 
     fn kind() -> String { return "memory"; }
@@ -2959,6 +3037,137 @@ locus MemoryStore {
             i = i - 1;
         }
         return LoadTime { loads: recent.rows.count(), median_ms: median_load(recent) };
+    }
+
+    // ---- interest
+
+    @bounded_by(self.interest_rows)
+    fn renew_interest(row: InterestRow, weighted: Bool) -> InterestRow fallible(StoreError) {
+        // the lapsed go first, as Postgres's sweeper takes them, so a row
+        // lapsed is asked anew
+        self.sweep_interests(row.last_at) or raise;
+        let mut next = InterestRows { };
+        let mut out = InterestRow { };
+        for held in self.interest_rows.rows {
+            if held.key == row.key && held.model == row.model && held.placements == row.placements {
+                let mut r = held;
+                if weighted { r.weight = row.weight; }
+                r.project = row.project;
+                r.metadata = row.metadata;
+                r.last_at = row.last_at;
+                if std::time::unix(row.lease_until) > std::time::unix(r.lease_until) {
+                    r.lease_until = row.lease_until;
+                }
+                out = r;
+                next.rows.push(r) or discard;
+            } else {
+                next.rows.push(held) or discard;
+            }
+        }
+        if !out.present {
+            if next.rows.count() >= INTEREST_ROWS {
+                fail StoreError {
+                    kind: "full",
+                    message: "the memory store holds at most 1024 interests",
+                };
+            }
+            out = row;
+            out.first_at = row.last_at;
+            out.present = true;
+            next.rows.push(out) or discard;
+        }
+        self.interest_rows = next;
+        return out;
+    }
+
+    fn interests(key: String, now: Time) -> InterestRows fallible(StoreError) {
+        let mut out = InterestRows { };
+        for r in self.interest_rows.rows {
+            if interest_live(r, now) && (len(key) == 0 || r.key == key) {
+                out.rows.push(r) or discard;
+            }
+        }
+        return out;
+    }
+
+    fn interest(id: String, now: Time) -> InterestRow fallible(StoreError) {
+        for r in self.interest_rows.rows {
+            if r.id == id && interest_live(r, now) { return r; }
+        }
+        return InterestRow { };
+    }
+
+    fn interests_for(
+        placement: String,
+        model: String,
+        now: Time
+    ) -> InterestRows fallible(StoreError) {
+        let mut out = InterestRows { };
+        for r in self.interest_rows.rows {
+            if interest_live(r, now)
+                && (len(model) == 0 || r.model == model)
+                && names_placement(r.placements, placement)
+            {
+                out.rows.push(r) or discard;
+            }
+        }
+        return out;
+    }
+
+    @bounded_by(self.interest_rows)
+    fn extend_interest(
+        id: String,
+        key: String,
+        at: Time,
+        lease_until: Time
+    ) -> InterestRow fallible(StoreError) {
+        let mut next = InterestRows { };
+        let mut out = InterestRow { };
+        for held in self.interest_rows.rows {
+            if held.id == id && held.key == key && interest_live(held, at) {
+                let mut r = held;
+                r.last_at = at;
+                if std::time::unix(lease_until) > std::time::unix(r.lease_until) {
+                    r.lease_until = lease_until;
+                }
+                out = r;
+                next.rows.push(r) or discard;
+            } else {
+                next.rows.push(held) or discard;
+            }
+        }
+        self.interest_rows = next;
+        return out;
+    }
+
+    @bounded_by(self.interest_rows)
+    fn withdraw_interest(id: String, key: String, now: Time) -> Bool fallible(StoreError) {
+        let mut next = InterestRows { };
+        let mut gone = false;
+        for held in self.interest_rows.rows {
+            if held.id == id && held.key == key && interest_live(held, now) {
+                gone = true;
+            } else {
+                next.rows.push(held) or discard;
+            }
+        }
+        self.interest_rows = next;
+        return gone;
+    }
+
+    @bounded_by(self.interest_rows)
+    fn sweep_interests(now: Time) -> Int fallible(StoreError) {
+        let mut next = InterestRows { };
+        let mut n = 0;
+        for held in self.interest_rows.rows {
+            if interest_live(held, now) {
+                next.rows.push(held) or discard;
+            } else {
+                n = n + 1;
+            }
+        }
+        self.interest_rows = next;
+        return n;
     }
 
     fn put_flight(row: FlightRow) fallible(StoreError) {

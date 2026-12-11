@@ -1035,6 +1035,38 @@ marks it `dynamic`, a plan always keeps it (its memory taken, its models
 beside every add on its node) and never keeps it for a want, removes it or
 reuses its seats.
 
+A request no seat may take now, for a model a dynamic placement lists, is
+answered `503 model_not_loaded` rather than `no_eligible_seat`, and its
+interest kept (api/interest.hl; the design's "Interest"), where `admit`
+would refuse it for want of a seat and after an exhausted account has
+refused it (`spent_refusal`): only when the placement's seat for the model
+would take the request once it runs (`would_take`: `allowed`, the rule
+`admit` holds every seat to, its account not archived, its node not
+revoked and knowing the request's endpoint, its contract the endpoint's),
+and the placement does not run the model now with its seat up. Every such
+placement's id is kept on the interest, sorted (`wait_for`), so the row
+(`interest`, spec/store.md, migration 57) is one per key, model and that
+list, renewed in one statement, its id and first asking kept; a request
+naming account A and one naming B hold a row each. The answer's
+`Retry-After` is the least of the placements' tenures over four, at least
+300 s, the lease twice that from the asking; the error's `voice` names the
+interest, those seconds and the estimate: from when the model's load
+begins (when it was made active, if it is the active one loading; else the
+active model's tenure end; else now) plus its median measured load time on
+that node (`Store.load_time`), or its seat's variant read at 1 GB/s,
+never before now, the earliest of the placements. The caller's `metadata`
+is kept as it came. A key's request limits bound how many it leaves; none
+caps them. `/v1/open-interest` asks the same ahead of need, with a weight
+(1 to 10; a request's renewal keeps it), lists a key's own, renews and
+withdraws one (the owner's alone; another key's is `404`); a model no
+placement lists for it is `409`. `GET /admin/v1/open-interest` reads every
+live interest at once (so the data plane serves it, beside the board: no
+page bounds it, and a row's answer crosses a 64 KiB frame) and groups them
+by dynamic placement, with each one's active model, tenure left, each
+model's weighed interest and what it would run next (lib/work
+`next_model`, which the brain's scheduler takes as its own). Reads never
+count a lapsed interest; the brain deletes them once a minute.
+
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an
 openai-compatible seat whose upstream draws images, or a managed seat
@@ -1188,6 +1220,10 @@ Each second the one that works:
   requests in flight are settled as `abandoned`, their reservations
   released, and the instance is marked reclaimed (spec/store.md,
   "Reclaim"); an instance whose reclaim fails is left for the next tick;
+- once a minute, deletes the interests whose lease has lapsed (spec/store.md,
+  migration 57; `sweep_interests`): every read of them leaves the lapsed
+  out, so this only keeps the table to the live ones, and a sweep that
+  fails is said and left for the next;
 - in one transaction, writes each node's `up` or `down` from its heartbeat
   and the board (`board`, spec/store.md, "The board"; internal.yaml
   `Board`), its version from Postgres's clock and never below the one

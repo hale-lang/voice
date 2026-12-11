@@ -1,0 +1,630 @@
+// Interest (docs/design/dynamic-placement.md, "Interest"): a request for a
+// model a dynamic placement runs on demand, and does not run now, is
+// answered `503 model_not_loaded` with `Retry-After` (its tenure over four,
+// at least 5 minutes; the least of several placements') and its interest
+// kept, with its id and when the model is expected up in the error's
+// `voice`, only where that placement's seat would take the request: an
+// account the project may not spend, or a data class the seat does not
+// carry, is refused `no_eligible_seat` as before. One row per key, model
+// and the placements that would serve it, renewed; the caller's metadata
+// kept. The estimate is the active model's tenure end, or now, plus the
+// model's measured load time there, or its weights at 1 GB/s. The caller
+// plane's `/v1/open-interest` asks ahead, lists a key's own, renews and
+// withdraws them, the owner's alone; a lapsed interest is never listed or
+// counted; the admin plane shows each dynamic placement's interests and
+// what it would run next (lib/work `next_model`).
+import ".." as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+/// A node that keeps seats on standby, 128 GB for models and ample disk.
+fn node(store: st::Store, id: String) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": "
+                + GB10 + ", \"disk_free_bytes\": 3500000000000}}",
+            features: "[\"standby\"]",
+            present: true,
+        },
+    ) or discard;
+}
+
+/// Recipe and catalog model `id`: one GGUF variant `q4` of one file of
+/// `bytes`, taking `memory` to run.
+fn model(
+    recipes: api::Recipes,
+    catalog: api::Catalog,
+    id: String,
+    c: String,
+    bytes: Int,
+    memory: Int
+) {
+    let text = "[{\"id\": \"q4\", \"format\": \"gguf\", \"quantization\": \"q4_k_m\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \""
+        + id + ".gguf\", \"bytes\": " + to_string(bytes) + ", \"sha256\": \""
+        + std::str::repeat(c, 64)
+        + "\"}], \"memory_bytes\": " + to_string(memory) + "}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(api::CatalogModelCreate { id: id, has_recipe: true, recipe: id }) or discard;
+}
+
+/// A dynamic placement `id` of `models` (a model a line) on `node`,
+/// spending `account`, for `tenure` seconds (0: the default).
+fn dynamic(
+    id: String,
+    node: String,
+    account: String,
+    models: String,
+    tenure: Int
+) -> api::PlacementCreate {
+    let mut c = api::PlacementCreate {
+        id: id,
+        kind: api::PlacementKind::dynamic,
+        account: account,
+        has_tenure: tenure > 0,
+        tenure: tenure,
+    };
+    c.nodes.push(node) or discard;
+    let mut rest = models;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        c.models.push(api::PlacementModelCreate { model: rest[0..nl] }) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return c;
+}
+
+fn project(projects: api::Projects, id: String, accounts: String, classes: String) {
+    let mut p = api::ProjectCreate { id: id, name: id, has_accounts: true };
+    let mut rest = accounts;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        p.accounts.push(rest[0..nl]) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    rest = classes;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        p.data_classes.push(rest[0..nl]) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    projects.create(p) or {
+        std::test::assert(false, "project " + id);
+        return;
+    };
+}
+
+fn key_of(keys: api::Keys, project: String, name: String) -> api::Key {
+    let made = keys.create(api::KeyCreate { project: project, name: name }) or {
+        api::Key { status: api::KeyStatus::revoked }
+    };
+    std::test::assert(made.has_secret, "a key for " + project);
+    return made;
+}
+
+fn call(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    secret: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + secret,
+            body: body,
+        },
+    );
+}
+
+fn ask(e: api::DataPlane, secret: String, model: String, extra: String) -> std::http::Response {
+    return call(
+        e,
+        "POST",
+        "/v1/responses",
+        secret,
+        "{\"model\": \"" + model + "\", \"input\": \"hi\"" + extra + "}",
+    );
+}
+
+/// The `Retry-After` an answer carries, "" for none.
+fn retry_of(r: std::http::Response) -> String {
+    let at = std::str::index_of(r.headers, "Retry-After: ");
+    if at < 0 { return ""; }
+    let rest = r.headers[(at + len("Retry-After: "))..len(r.headers)];
+    let end = std::str::index_of(rest, "\r\n");
+    return if end < 0 { rest } else { rest[0..end] };
+}
+
+fn code_of(r: std::http::Response) -> String {
+    return std::json::find_string_field(std::json::find_field_raw(r.body, "error"), "code");
+}
+
+fn voice_of(r: std::http::Response) -> String {
+    return std::json::find_field_raw(std::json::find_field_raw(r.body, "error"), "voice");
+}
+
+/// The seconds from now to the ISO time `iso`.
+fn from_now(iso: String) -> Int {
+    let t = std::time::parse_time(iso) or `1970-01-01T00:00:00Z`;
+    return std::time::unix(t) - std::time::unix(api::now_seconds());
+}
+
+fn near(got: Int, want: Int, what: String) {
+    std::test::assert(
+        got >= want - 2 && got <= want + 2,
+        what + ": " + to_string(got) + " not about " + to_string(want),
+    );
+}
+
+fn live(store: st::Store, key: String) -> st::InterestRows {
+    return store.interests(key, api::now_seconds()) or st::InterestRows { };
+}
+
+fn main() {
+    let e = api::DataPlane { };
+    let store = e.store;
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seats = api::Seats { store: store, link: e.link };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+    };
+    let accounts = api::Accounts { store: store };
+    accounts.create(api::AccountCreate { id: "local", name: "Local" }) or discard;
+    accounts.create(api::AccountCreate { id: "other", name: "Other" }) or discard;
+    accounts.create(api::AccountCreate { id: "third", name: "Third" }) or discard;
+    // small: 4 GB of weights, 4 s at 1 GB/s; medium: 18 GB
+    model(recipes, catalog, "small", "a", 4000000000, 6000000000);
+    model(recipes, catalog, "medium", "b", 18000000000, 20000000000);
+    // a model in the catalog no placement lists
+    catalog.create(api::CatalogModelCreate { id: "echo-1" }) or discard;
+    node(store, "node-a");
+    node(store, "node-b");
+    // flex spends local for an hour's tenure (Retry-After 900); flex-b,
+    // on another node, spends other for 20 minutes (300, the least)
+    let flex = placements.create(dynamic("flex", "node-a", "local", "small\nmedium\n", 0)) or {
+        api::Placement { }
+    };
+    std::test::assert_eq_str(flex.id, "flex", "flex placed");
+    let flex_b = placements.create(dynamic("flex-b", "node-b", "other", "small\n", 1200)) or {
+        api::Placement { }
+    };
+    std::test::assert_eq_str(flex_b.id, "flex-b", "flex-b placed");
+
+    let projects = api::Projects { store: store };
+    let keys = api::Keys { store: store };
+    project(projects, "work", "local\nother\n", "internal\ncustomer\n");
+    project(projects, "narrow", "third\n", "internal\n");
+    let work_key = key_of(keys, "work", "k");
+    let other_key = key_of(keys, "work", "k2");
+    let narrow = key_of(keys, "narrow", "k");
+
+    // ---- refused as before where no placement's seat would take it
+    let plain = ask(e, narrow.secret, "small", "");
+    std::test::assert_eq_int(plain.status, 503, "a project that may not spend local nor other");
+    std::test::assert_eq_str(code_of(plain), "no_eligible_seat", plain.body);
+    std::test::assert(len(retry_of(plain)) == 0, "no wait");
+    let classed = ask(e, work_key.secret, "small", ", \"voice\": {\"data_class\": \"customer\"}");
+    std::test::assert_eq_str(code_of(classed), "no_eligible_seat", "a data class no seat carries");
+    let unplaced = ask(e, work_key.secret, "echo-1", "");
+    std::test::assert_eq_str(code_of(unplaced), "no_eligible_seat", "a model no placement lists");
+    std::test::assert_eq_int(
+        (live(store, "")).rows.count(),
+        0,
+        "none of them leaves interest",
+    );
+
+    // ---- a model on demand: 503 model_not_loaded, its interest kept
+    let first = ask(
+        e,
+        work_key.secret,
+        "small",
+        ", \"metadata\": {\"run\": \"r1\", \"turn\": 3}",
+    );
+    std::test::assert_eq_int(first.status, 503, "not loaded: " + first.body);
+    std::test::assert_eq_str(code_of(first), "model_not_loaded", first.body);
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(first.body, "error"), "type"),
+        "server_error",
+        "a server error",
+    );
+    // both placements would serve it: the least Retry-After, flex-b's
+    std::test::assert_eq_str(
+        retry_of(first),
+        "300",
+        "Retry-After is the least tenure over four, at least 300: " + first.headers,
+    );
+    let v = voice_of(first);
+    let interest = std::json::find_string_field(v, "interest");
+    std::test::assert(std::str::starts_with(interest, "oi_"), "its interest's id: " + v);
+    std::test::assert_eq_int(std::json::find_int_field(v, "retry_after"), 300, "said in voice too");
+    // neither runs anything: now, plus small's weights at 1 GB/s (4 s)
+    near(from_now(std::json::find_string_field(v, "estimate")), 4, "estimated from its bytes");
+    let rows = live(store, work_key.id);
+    std::test::assert_eq_int(rows.rows.count(), 1, "one interest");
+    let row = rows.rows.at(0) or st::InterestRow { };
+    std::test::assert(
+        row.id == interest && row.model == "small" && row.project == "work" && row.weight == 1
+            && row.placements == "[\"flex\", \"flex-b\"]",
+        "of the model, the key's project, weight 1, both placements: " + row.placements,
+    );
+    std::test::assert_eq_str(row.metadata, "{\"run\": \"r1\", \"turn\": 3}", "its metadata kept");
+    near(
+        std::time::unix(row.lease_until) - std::time::unix(row.last_at),
+        600,
+        "leased twice its Retry-After",
+    );
+
+    // renewed: the same key, model and constraints, one row, the same id
+    let again = ask(e, work_key.secret, "small", ", \"metadata\": {\"run\": \"r1\", \"turn\": 4}");
+    std::test::assert_eq_str(
+        std::json::find_string_field(voice_of(again), "interest"),
+        interest,
+        "renewed",
+    );
+    let renewed = live(store, work_key.id);
+    let kept = renewed.rows.at(0) or st::InterestRow { };
+    std::test::assert(
+        renewed.rows.count() == 1
+            && std::time::unix(kept.lease_until) >= std::time::unix(row.lease_until)
+            && std::time::unix(kept.first_at) == std::time::unix(row.first_at),
+        "one row, its lease kept or extended, first asked as before",
+    );
+    std::test::assert_eq_str(
+        kept.metadata,
+        "{\"run\": \"r1\", \"turn\": 4}",
+        "the newest metadata",
+    );
+    // chat completions too, the same interest
+    let chat = call(
+        e,
+        "POST",
+        "/v1/chat/completions",
+        work_key.secret,
+        "{\"model\": \"small\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}",
+    );
+    std::test::assert_eq_str(
+        code_of(chat),
+        "model_not_loaded",
+        "on chat completions: " + chat.body,
+    );
+    std::test::assert_eq_int(live(store, work_key.id).rows.count(), 1, "the same interest");
+
+    // the same key on account local, then other: two rows, each its own
+    let on_a = ask(e, work_key.secret, "small", ", \"voice\": {\"account\": \"local\"}");
+    std::test::assert_eq_str(
+        retry_of(on_a),
+        "900",
+        "flex alone: an hour over four",
+    );
+    let on_b = ask(e, work_key.secret, "small", ", \"voice\": {\"account\": \"other\"}");
+    std::test::assert_eq_str(retry_of(on_b), "300", "flex-b alone");
+    let three = live(store, work_key.id);
+    std::test::assert_eq_int(three.rows.count(), 3, "a row each for no account, local and other");
+    let a_row = three.rows.at(1) or st::InterestRow { };
+    let b_row = three.rows.at(2) or st::InterestRow { };
+    std::test::assert(
+        a_row.placements == "[\"flex\"]" && b_row.placements == "[\"flex-b\"]",
+        "each answered only by its own placements",
+    );
+
+    // ---- the estimate: a measured load, and an active model's tenure
+    let small_runtime = (flex.models.at(0) or api::PlacementModel { }).runtime;
+    // its node measured one load of small there, 120 s
+    store.put_seat_load(
+        st::SeatLoadRow {
+            node: "node-a",
+            seat: "flex-1",
+            id: 1,
+            model: "small",
+            variant: "q4",
+            runtime: small_runtime,
+            load_ms: 120000,
+            recorded_at: std::time::time_from_unix(std::time::unix(api::now_seconds()) - 3600),
+        },
+    ) or discard;
+    let measured = ask(e, work_key.secret, "small", ", \"voice\": {\"account\": \"local\"}");
+    near(
+        from_now(std::json::find_string_field(voice_of(measured), "estimate")),
+        120,
+        "its median measured load, 120 s, not its bytes",
+    );
+    // medium made active ten minutes ago: small waits for its hour
+    let held = store.placement("flex") or st::PlacementRow { };
+    let mut p = api::placement_of(held) or api::Placement { };
+    p.has_active = true;
+    p.active = api::PlacementActive {
+        model: "medium",
+        since: std::time::time_from_unix(std::time::unix(api::now_seconds()) - 600),
+        why: "most asked for",
+    };
+    p.revision = 2;
+    std::test::assert(
+        store.revise_placement(
+            st::PlacementRow { id: "flex", body: api::placement_json(p) },
+            1,
+            api::change("update", "placements/flex", "", "{}"),
+        ) or false,
+        "medium active",
+    );
+    let behind = ask(e, work_key.secret, "small", ", \"voice\": {\"account\": \"local\"}");
+    near(
+        from_now(std::json::find_string_field(voice_of(behind), "estimate")),
+        3000 + 120,
+        "the active model's tenure end, plus small's load",
+    );
+    // and medium, active and not up yet: since it began, plus its bytes
+    let loading = ask(e, work_key.secret, "medium", ", \"voice\": {\"account\": \"local\"}");
+    std::test::assert_eq_str(code_of(loading), "model_not_loaded", "active, its seat not up");
+    near(
+        from_now(std::json::find_string_field(voice_of(loading), "estimate")),
+        0,
+        "18 s of weights, begun ten minutes ago: now",
+    );
+
+    // ---- explicit: POST, GET, PUT and DELETE, the owner's alone
+    let mut wrong = call(
+        e,
+        "POST",
+        "/v1/open-interest",
+        other_key.secret,
+        "{\"model\": \"small\", \"weight\": 11}",
+    );
+    std::test::assert_eq_int(wrong.status, 400, "a weight past 10");
+    wrong = call(e, "POST", "/v1/open-interest", other_key.secret, "{\"model\": \"echo-1\"}");
+    std::test::assert_eq_int(
+        wrong.status,
+        409,
+        "a model no dynamic placement lists: " + wrong.body,
+    );
+    std::test::assert_eq_str(code_of(wrong), "conflict", wrong.body);
+    wrong = call(
+        e,
+        "POST",
+        "/v1/open-interest",
+        other_key.secret,
+        "{\"model\": \"small\", \"voice\": {\"data_class\": \"customer\"}}",
+    );
+    std::test::assert_eq_int(wrong.status, 409, "a data class no seat carries");
+    wrong = call(
+        e,
+        "POST",
+        "/v1/open-interest",
+        other_key.secret,
+        "{\"model\": \"small\", \"voice\": {\"account\": \"third\"}}",
+    );
+    std::test::assert_eq_str(
+        code_of(wrong),
+        "account_not_permitted",
+        "an account it may not spend",
+    );
+    std::test::assert_eq_int(wrong.status, 403, "refused as a request is");
+    let opened = call(
+        e,
+        "POST",
+        "/v1/open-interest",
+        other_key.secret,
+        "{\"model\": \"small\", \"weight\": 5, \"metadata\": {\"task\": \"t9\"}}",
+    );
+    std::test::assert_eq_int(opened.status, 200, "interest ahead of need: " + opened.body);
+    let oid = std::json::find_string_field(opened.body, "id");
+    std::test::assert(
+        std::json::find_int_field(opened.body, "weight") == 5
+            && std::json::find_int_field(opened.body, "retry_after") == 300
+            && std::str::contains(opened.body, "\"placements\": [\"flex\", \"flex-b\"]")
+            && std::str::contains(opened.body, "\"metadata\": {\"task\": \"t9\"}")
+            && len(std::json::find_string_field(opened.body, "estimate")) > 0
+            && len(std::json::find_string_field(opened.body, "check_after")) > 0,
+        "its weight, placements, metadata, estimate and when to check: " + opened.body,
+    );
+    near(
+        from_now(std::json::find_string_field(opened.body, "check_after")),
+        300,
+        "check after its Retry-After",
+    );
+    // a request of the same key renews it, keeping the weight it asked
+    ask(e, other_key.secret, "small", "");
+    let weighted = live(store, other_key.id);
+    std::test::assert(
+        weighted.rows.count() == 1 && (weighted.rows.at(0) or st::InterestRow { }).weight == 5
+            && (weighted.rows.at(0) or st::InterestRow { }).id == oid,
+        "a request renews it and keeps its weight",
+    );
+    let mine = call(e, "GET", "/v1/open-interest", other_key.secret, "");
+    std::test::assert_eq_int(mine.status, 200, mine.body);
+    std::test::assert(
+        std::str::contains(mine.body, oid) && !std::str::contains(mine.body, interest),
+        "a key lists its own: " + mine.body,
+    );
+    let theirs = call(e, "PUT", "/v1/open-interest/" + oid, work_key.secret, "");
+    std::test::assert_eq_int(theirs.status, 404, "another key's is not found to renew");
+    let renewal = call(e, "PUT", "/v1/open-interest/" + oid, other_key.secret, "");
+    std::test::assert_eq_int(renewal.status, 200, "the owner renews it: " + renewal.body);
+    near(
+        from_now(std::json::find_string_field(renewal.body, "lease_until")),
+        600,
+        "leased twice its Retry-After from now",
+    );
+    let gone = call(e, "DELETE", "/v1/open-interest/" + oid, work_key.secret, "");
+    std::test::assert_eq_int(gone.status, 404, "nor withdrawn by another key");
+    let withdrawn = call(e, "DELETE", "/v1/open-interest/" + oid, other_key.secret, "");
+    std::test::assert_eq_int(withdrawn.status, 204, "the owner withdraws it");
+    std::test::assert_eq_int(live(store, other_key.id).rows.count(), 0, "gone");
+    std::test::assert_eq_int(
+        call(e, "PUT", "/v1/open-interest/" + oid, other_key.secret, "").status,
+        404,
+        "and renews nothing",
+    );
+
+    // ---- lapsed: never listed, never counted, swept
+    let past = std::time::unix(api::now_seconds()) - 4000;
+    store.renew_interest(
+        st::InterestRow {
+            id: "oi_lapsed",
+            model: "medium",
+            project: "work",
+            key: other_key.id,
+            placements: "[\"flex\"]",
+            weight: 10,
+            last_at: std::time::time_from_unix(past),
+            lease_until: std::time::time_from_unix(past + 600),
+        },
+        true,
+    ) or discard;
+    std::test::assert_eq_int(
+        live(store, other_key.id).rows.count(),
+        0,
+        "a lapsed one is not listed",
+    );
+    std::test::assert(
+        !std::str::contains(
+            call(e, "GET", "/v1/open-interest", other_key.secret, "").body,
+            "oi_lapsed",
+        ),
+        "nor on the caller plane",
+    );
+
+    // ---- the admin plane: each dynamic placement, its interests and next
+    let admin = "Authorization: Bearer " + (store.operator_token("va-test") or "");
+    let board = e.handle(
+        std::http::Request { method: "GET", path: "/admin/v1/open-interest", headers: admin },
+    );
+    std::test::assert_eq_int(board.status, 200, board.body);
+    let mut groups = std::json::array_first(std::json::find_field_raw(board.body, "data"));
+    let flex_view = groups.element;
+    groups = std::json::array_next(groups);
+    let flex_b_view = groups.element;
+    std::test::assert(
+        std::json::find_string_field(flex_view, "placement") == "flex"
+            && std::json::find_string_field(flex_view, "active") == "medium"
+            && std::json::find_string_field(flex_view, "next") == "small"
+            && std::json::find_int_field(flex_view, "tenure_left") > 2990
+            && !std::str::contains(flex_view, "oi_lapsed"),
+        "flex runs medium, about 50 minutes left, small next, the lapsed not counted: " + flex_view,
+    );
+    std::test::assert(
+        std::json::find_string_field(flex_b_view, "placement") == "flex-b"
+            && std::json::find_string_field(flex_b_view, "next") == "small"
+            && std::str::contains(flex_b_view, interest)
+            && std::str::contains(flex_b_view, b_row.id)
+            && !std::str::contains(flex_b_view, a_row.id),
+        "flex-b counts the interests naming it alone: " + flex_b_view,
+    );
+    let refused = e.handle(
+        std::http::Request {
+            method: "GET",
+            path: "/admin/v1/open-interest",
+            headers: "Authorization: Bearer " + work_key.secret,
+        },
+    );
+    std::test::assert(refused.status == 401 || refused.status == 403, "the operator's alone");
+
+    // the sweep deletes what has lapsed, and only that
+    std::test::assert_eq_int(
+        store.sweep_interests(api::now_seconds()) or - 1,
+        1,
+        "the lapsed one swept",
+    );
+    std::test::assert_eq_int(live(store, "").rows.count(), 4, "the live ones kept");
+
+    choices();
+}
+
+/// The scheduler's choice (lib/work `next_model`): weight times one plus
+/// the minutes waited, of the interests naming the placement alone; the
+/// first model on a tie; the active one kept with none asked.
+fn choices() {
+    let now = 1000000;
+    let mut models = work::ModelIds { };
+    models.items.push("a") or discard;
+    models.items.push("b") or discard;
+    models.items.push("c") or discard;
+    let none = work::Asks { };
+    let kept = work::next_model("p", models, "b", none, now);
+    std::test::assert(kept.model == "b" && !kept.asked, "nothing asked: the active kept");
+    std::test::assert_eq_str(
+        work::next_model("p", models, "", none, now).model,
+        "",
+        "nothing asked, nothing running: none",
+    );
+    let mut asks = work::Asks { };
+    // a: weight 1, just now (60); b: weight 2, just now (120)
+    asks.items.push(work::Asked { model: "a", placements: "[\"p\"]", first_at: now }) or discard;
+    asks.items.push(
+        work::Asked { model: "b", placements: "[\"p\"]", weight: 2, first_at: now },
+    ) or discard;
+    std::test::assert_eq_str(
+        work::next_model("p", models, "", asks, now).model,
+        "b",
+        "the heavier",
+    );
+    // a waited two minutes: 1 × (1 + 2) = 3 minutes' worth, past b's 2
+    asks.items.push(
+        work::Asked { model: "a", placements: "[\"p\", \"q\"]", first_at: now - 120 },
+    ) or discard;
+    let waited = work::next_model("p", models, "b", asks, now);
+    std::test::assert(
+        waited.model == "a" && waited.asked && waited.score == 60 + 180,
+        "the one that waited: " + to_string(waited.score),
+    );
+    // a heavy interest naming another placement alone counts nothing here
+    asks.items.push(
+        work::Asked { model: "c", placements: "[\"q\"]", weight: 10, first_at: now - 600 },
+    ) or discard;
+    std::test::assert_eq_str(
+        work::next_model("p", models, "b", asks, now).model,
+        "a",
+        "only those naming it",
+    );
+    std::test::assert_eq_str(
+        work::next_model("q", models, "b", asks, now).model,
+        "c",
+        "and there it counts",
+    );
+    // a tie: the first of the placement's models
+    let mut tie = work::Asks { };
+    tie.items.push(work::Asked { model: "c", placements: "[\"p\"]", first_at: now }) or discard;
+    tie.items.push(work::Asked { model: "b", placements: "[\"p\"]", first_at: now }) or discard;
+    std::test::assert_eq_str(
+        work::next_model("p", models, "", tie, now).model,
+        "b",
+        "the first on a tie",
+    );
+    std::test::assert_eq_int(
+        work::ask_score(work::Asked { weight: 3, first_at: now + 50 }, now),
+        180,
+        "an interest from a clock ahead has waited nothing",
+    );
+}

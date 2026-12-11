@@ -379,13 +379,16 @@ Type: object
 | `error` | object | yes |  |  |
 | `error.message` | string | yes |  |  |
 | `error.type` | string, one of `invalid_request`, `not_found`, `too_many_requests`, `server_error`, `model_error`, `authentication_error`, `permission_error` | yes | The standard's types, plus `authentication_error` and `permission_error` for the admin plane and key checks. |  |
-| `error.code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable` | yes |  |  |
+| `error.code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable`, `model_not_loaded` | yes |  |  |
 | `error.param` | string \| null |  |  |  |
-| `error.voice` | object |  |  |  |
+| `error.voice` | object |  | Voice's own about the error. For `model_not_loaded`, `interest`, `retry_after` and `estimate` are always set: `{"error": {"message": "...", "type": "server_error", "code": "model_not_loaded", "param": null, "voice": {"interest": "oi_...", "retry_after": 900, "estimate": "2026-12-11T10:20:00Z"}}}`, the answer's `Retry-After` header the same seconds. |  |
 | `error.voice.request_id` | string |  |  |  |
 | `error.voice.limit` | [Limit](#schema-limit) |  | The limit that refused the request, for `rate_limited`. |  |
 | `error.voice.budget` | [Budget](#schema-budget) |  | The budget that refused the request, for `budget_exhausted`. |  |
 | `error.voice.attempts` | array of [Attempt](#schema-attempt) |  |  |  |
+| `error.voice.interest` | string |  | For `model_not_loaded`: the id of the interest voice keeps for the request (`OpenInterest.id`), the same id for every request of the key in the model under the same constraints while it is live. The caller's own to renew (`PUT /v1/open-interest/{interest}`) or withdraw. |  |
+| `error.voice.retry_after` | integer |  | For `model_not_loaded`: the seconds to wait before asking again, as the `Retry-After` header says: the tenure of the dynamic placement that would serve the request over four, at least 300 (the least of several). Asking again within twice this keeps the interest live. | ≥ 300 |
+| `error.voice.estimate` | string (date-time) |  | For `model_not_loaded`: when the model is expected up, advice and not a promise. From when its load begins: when the placement made it active, if it runs it and its seat is not up yet; else the end of the tenure of the model it runs (now, when it runs none or that tenure has ended); plus the model's median measured load time on that node, or, never measured, its weights read at 1 GB/s; never before now; the earliest of several placements. |  |
 
 <a id="schema-localcontrols"></a>
 

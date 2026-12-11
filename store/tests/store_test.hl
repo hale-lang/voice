@@ -2260,6 +2260,7 @@ fn main() {
     revisions(st::MemoryStore { }, "memory");
     let shared = st::MemoryStore { };
     claims(shared, shared, "memory");
+    interests(st::MemoryStore { }, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2358,6 +2359,8 @@ fn main() {
     pg.conn.exec("TRUNCATE placement_claim, placement");
     claims(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
     shared_before(pg);
+    pg.conn.exec("TRUNCATE placement_claim, placement, interest");
+    interests(pg, "postgres");
 }
 
 /// Migration 56 over placements two api instances placed at once before
@@ -2539,6 +2542,192 @@ main locus Race {
             "postgres: an unversioned up that waited on a seat's deletion makes no row again",
         );
     }
+}
+
+/// Interest asked by `key` in `model`, of `placements`, at `at` seconds
+/// past ten, leased `lease` seconds.
+fn asked(
+    id: String,
+    key: String,
+    model: String,
+    placements: String,
+    weight: Int,
+    at: Int,
+    lease: Int,
+    metadata: String
+) -> st::InterestRow {
+    let when = std::time::unix(t("2026-12-11T10:00:00Z")) + at;
+    return st::InterestRow {
+        id: id,
+        model: model,
+        project: "work",
+        key: key,
+        placements: placements,
+        weight: weight,
+        metadata: metadata,
+        last_at: std::time::time_from_unix(when),
+        lease_until: std::time::time_from_unix(when + lease),
+    };
+}
+
+/// `at` seconds past ten.
+fn past_ten(at: Int) -> Time {
+    return std::time::time_from_unix(std::time::unix(t("2026-12-11T10:00:00Z")) + at);
+}
+
+fn ids_of(rows: st::InterestRows) -> String {
+    let mut out = "";
+    for r in rows.rows {
+        out = out + r.id + " ";
+    }
+    return out;
+}
+
+/// One row per key, model and placements, renewed in place: its id, when
+/// it was first asked and (unless the renewal is weighted) its weight
+/// kept, the newest metadata and the later lease taken; a row lapsed is
+/// replaced whole. Lapsed rows are never read, a key renews and withdraws
+/// its own alone, and the sweep deletes the lapsed alone.
+fn interests(s: st::Store, label: String) {
+    let flex = "[\"flex\", \"flex-b\"]";
+    let first = s.renew_interest(
+        asked("oi_1", "k1", "small", flex, 5, 0, 600, "{\"run\": \"r1\"}"),
+        true,
+    ) or st::InterestRow { };
+    std::test::assert(
+        first.present && first.id == "oi_1" && first.weight == 5
+            && std::time::unix(first.first_at) == std::time::unix(past_ten(0)),
+        label + ": an interest recorded, first asked as it is asked",
+    );
+    let again = s.renew_interest(
+        asked("oi_ignored", "k1", "small", flex, 1, 100, 600, "{\"run\": \"r1\", \"turn\": 2}"),
+        false,
+    ) or st::InterestRow { };
+    std::test::assert(
+        again.id == "oi_1" && again.weight == 5
+            && std::time::unix(again.first_at) == std::time::unix(past_ten(0))
+            && std::time::unix(again.last_at) == std::time::unix(past_ten(100))
+            && std::time::unix(again.lease_until) == std::time::unix(past_ten(700)),
+        label + ": renewed in place, its weight kept, its lease extended: " + again.id + " "
+            + std::time::iso8601(again.lease_until),
+    );
+    std::test::assert(
+        std::json::find_int_field(again.metadata, "turn") == 2
+            && std::json::find_string_field(again.metadata, "run") == "r1",
+        label + ": the newest metadata: " + again.metadata,
+    );
+    let shorter = s.renew_interest(
+        asked("oi_ignored", "k1", "small", flex, 2, 200, 60, "{}"),
+        true,
+    ) or st::InterestRow { };
+    std::test::assert(
+        shorter.id == "oi_1" && shorter.weight == 2
+            && std::time::unix(shorter.lease_until) == std::time::unix(past_ten(700)),
+        label + ": a weighted renewal sets the weight, and a shorter lease keeps the later",
+    );
+    s.renew_interest(
+        asked("oi_2", "k1", "small", "[\"flex\"]", 1, 210, 600, "{}"),
+        false,
+    ) or discard;
+    s.renew_interest(
+        asked("oi_3", "k2", "medium", "[\"flex-b\"]", 1, 220, 600, "{}"),
+        false,
+    ) or discard;
+    s.renew_interest(
+        asked("oi_4", "k2", "small", "[\"flex\"]", 1, 230, 60, "{}"),
+        false,
+    ) or discard;
+    let now = past_ten(240);
+    std::test::assert_eq_str(
+        ids_of(s.interests("k1", now) or st::InterestRows { }),
+        "oi_1 oi_2 ",
+        label + ": a key's, first asked first, one per placements",
+    );
+    std::test::assert_eq_str(
+        ids_of(s.interests("", now) or st::InterestRows { }),
+        "oi_1 oi_2 oi_3 oi_4 ",
+        label + ": every key's",
+    );
+    std::test::assert_eq_str(
+        ids_of(s.interests_for("flex", "small", now) or st::InterestRows { }),
+        "oi_1 oi_2 oi_4 ",
+        label + ": a placement's, of a model",
+    );
+    std::test::assert_eq_str(
+        ids_of(s.interests_for("flex-b", "", now) or st::InterestRows { }),
+        "oi_1 oi_3 ",
+        label + ": a placement's, of any model",
+    );
+    let read = s.interest("oi_3", now) or st::InterestRow { };
+    std::test::assert(
+        read.present && read.key == "k2" && read.placements == "[\"flex-b\"]"
+            && read.metadata == "{}",
+        label + ": one read back whole: " + read.placements,
+    );
+    // past oi_4's lease: never read, though not swept
+    let later = past_ten(300);
+    std::test::assert(
+        !(s.interest("oi_4", later) or st::InterestRow { present: true }).present,
+        label + ": a lapsed interest is not read",
+    );
+    std::test::assert_eq_str(
+        ids_of(s.interests_for("flex", "small", later) or st::InterestRows { }),
+        "oi_1 oi_2 ",
+        label + ": nor counted",
+    );
+    // renewed and withdrawn by its own key alone
+    std::test::assert(
+        !(
+            s.extend_interest(
+                "oi_3",
+                "k1",
+                later,
+                past_ten(2000),
+            ) or st::InterestRow { present: true }
+        ).present,
+        label + ": another key's is not renewed",
+    );
+    let extended = s.extend_interest("oi_3", "k2", later, past_ten(2000)) or st::InterestRow { };
+    std::test::assert(
+        extended.present && std::time::unix(extended.lease_until) == std::time::unix(past_ten(2000))
+            && std::time::unix(extended.last_at) == std::time::unix(later),
+        label + ": its own is",
+    );
+    std::test::assert(
+        !(s.withdraw_interest("oi_3", "k1", later) or true),
+        label + ": another key's is not withdrawn",
+    );
+    std::test::assert(s.withdraw_interest("oi_3", "k2", later) or false, label + ": its own is");
+    std::test::assert(
+        !(s.withdraw_interest("oi_3", "k2", later) or true),
+        label + ": once",
+    );
+    // a lapsed row asked again is asked anew
+    let anew = s.renew_interest(
+        asked("oi_5", "k2", "small", "[\"flex\"]", 3, 400, 600, "{}"),
+        false,
+    ) or st::InterestRow { };
+    std::test::assert(
+        anew.id == "oi_5" && anew.weight == 3
+            && std::time::unix(anew.first_at) == std::time::unix(past_ten(400)),
+        label + ": a lapsed interest asked again is new: " + anew.id,
+    );
+    // the sweep: what lapsed by then, and only that
+    std::test::assert_eq_int(
+        s.sweep_interests(past_ten(900)) or - 1,
+        2,
+        label + ": oi_1 and oi_2 lapsed by then",
+    );
+    std::test::assert_eq_str(
+        ids_of(s.interests("", past_ten(900)) or st::InterestRows { }),
+        "oi_5 ",
+        label + ": the live one kept",
+    );
+    std::test::assert_eq_int(
+        s.sweep_interests(past_ten(900)) or - 1,
+        0,
+        label + ": and swept once",
+    );
 }
 
 /// A dynamic placement's body as the api keeps it (api/placements.hl

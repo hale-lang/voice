@@ -78,14 +78,7 @@ const FEATURES: String = "standby";
 /// JSON list as the store keeps it, `node_state.features`; "" or `null` for
 /// a node from before the field, which does none of them) does `feature`.
 fn has_feature(declared: String, feature: String) -> Bool {
-    let d = std::str::trim(declared);
-    if len(d) == 0 || d == "null" { return false; }
-    let mut it = std::json::array_first(d);
-    while !it.done {
-        if std::str::trim(it.element) == "\"" + feature + "\"" { return true; }
-        it = std::json::array_next(it);
-    }
-    return false;
+    return lists(declared, feature);
 }
 
 /// True when a managed seat's `config` (protocol.yaml `ManagedConfig`) says
@@ -739,6 +732,100 @@ fn is_digit(b: Int) -> Bool {
 fn mantissa_digit(v: std::str::ByteView, int_at: Int, int_n: Int, frac_at: Int, k: Int) -> Int {
     let at = if k < int_n { int_at + k } else { frac_at + k - int_n };
     return std::str::byte_at(v, at) - 48;
+}
+
+/// The contract of the seats that answer a ticket of `endpoint`
+/// (`Serve.endpoint`): `responses` a generative model's, `decision`,
+/// `transcription` and `image` their own; "" for an endpoint voice does not
+/// know.
+fn endpoint_contract(endpoint: String) -> String {
+    if endpoint == "responses" { return "generative"; }
+    if endpoint == "decision" || endpoint == "transcription" || endpoint == "image" {
+        return endpoint;
+    }
+    return "";
+}
+
+// ---- a dynamic placement's next model (docs/design/dynamic-placement.md) ---
+//
+// The scheduler's choice, as the api shows it on the policy page (`GET
+// /admin/v1/open-interest`) and the brain makes it: a pure function of a
+// placement's models, the model it runs and the live interests, so the two
+// never disagree.
+
+/// One live interest, as the choice counts it: its model, the dynamic
+/// placements that would serve it (the JSON list of their ids the store
+/// keeps, `interest.placements`), its weight (1 to 10) and when it was
+/// first asked (Unix seconds).
+type Asked {
+    model: String = "";
+    placements: String = "[]";
+    weight: Int = 1;
+    first_at: Int = 0;
+}
+
+/// Live interests, as many as one read of them answers.
+type Asks { items: bounded[Asked; 1024]; }
+
+/// A dynamic placement's models, in its order (at most 8).
+type ModelIds { items: bounded[String; 8]; }
+
+/// What a dynamic placement would run next (`next_model`): the model, ""
+/// for none; its score, the weight of its interest in sixtieths
+/// (`ask_score`); and whether interest chose it (false when the model it
+/// runs is kept for want of any).
+type NextModel {
+    model: String = "";
+    score: Int = 0;
+    asked: Bool = false;
+}
+
+/// True when `list`, a JSON list of strings (`["a", "b"]`; "" or `null`
+/// for none), holds `name`.
+fn lists(list: String, name: String) -> Bool {
+    let d = std::str::trim(list);
+    if len(d) == 0 || d == "null" { return false; }
+    let mut it = std::json::array_first(d);
+    while !it.done {
+        if std::str::trim(it.element) == "\"" + name + "\"" { return true; }
+        it = std::json::array_next(it);
+    }
+    return false;
+}
+
+/// What interest `a` counts at `now` (Unix seconds): its weight times one
+/// plus the minutes it has waited, in sixtieths of that, so a second's wait
+/// counts and the sum stays whole: `weight × (60 + seconds waited)`. An
+/// interest from the future (a clock behind) has waited nothing.
+fn ask_score(a: Asked, now: Int) -> Int {
+    let waited = if now > a.first_at { now - a.first_at } else { 0 };
+    return a.weight * (60 + waited);
+}
+
+/// The model dynamic placement `placement` would run next, of its `models`
+/// (in its order), running `active` ("" for none), by the live interests
+/// `asks` at `now` (Unix seconds): the model with the most score of the
+/// interests that name this placement and that model (an interest naming
+/// several placements counts for each), the first of the placement's models
+/// on a tie. With no such interest for any model, `active` is kept (none
+/// when none runs).
+@bounded_by(asks)
+fn next_model(
+    placement: String,
+    models: ModelIds,
+    active: String,
+    asks: Asks,
+    now: Int
+) -> NextModel {
+    let mut best = NextModel { model: active };
+    for m in models.items {
+        let mut score = 0;
+        for a in asks.items {
+            if a.model == m && lists(a.placements, placement) { score = score + ask_score(a, now); }
+        }
+        if score > best.score { best = NextModel { model: m, score: score, asked: true }; }
+    }
+    return best;
 }
 
 // ---- messages -------------------------------------------------------------

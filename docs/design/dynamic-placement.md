@@ -114,11 +114,14 @@ Then:
 - the row keeps the model, the project, the key, the caller's `metadata`
   untouched (wand names its run, task, step, agent, role and turn), when it
   was first asked, and `lease_until`, now plus twice the `Retry-After`, so
-  a caller retrying on schedule keeps it live; a sweeper deletes the
-  lapsed;
+  a caller retrying on schedule keeps it live; no read counts a lapsed
+  one, and the brain, the one singleton, deletes them once a minute in its
+  tick;
 - the answer is `503 model_not_loaded` with `Retry-After`, and in the
   standard error body the interest's id and the estimate (below), so a
-  caller that reads the body can show it.
+  caller that reads the body can show it: `error.voice` is
+  `{"interest": "oi_...", "retry_after": 900, "estimate":
+  "2026-12-11T10:20:00Z"}` (openapi.yaml `ErrorResponse`).
 
 A request for a model no dynamic placement lists is answered as today
 (`503 no_eligible_seat`, no `Retry-After`): no wait would bring it.
@@ -131,7 +134,9 @@ path cannot say:
   `voice` object a request to the model would carry (`account`,
   `data_class`), defaulting as a request's do, from which its placements
   are judged as an implicit interest's are. Answers the interest, its
-  placements, its estimate and `check_after`.
+  placements, its estimate and `check_after`; a model no dynamic placement
+  lists for such a request is `409 conflict` (the model is there and the
+  request well made; no wait would bring it).
 - `GET /v1/open-interest`: the key's live interests; and
   `GET /admin/v1/open-interest`: every live interest and each dynamic
   placement's schedule, for the policy page.

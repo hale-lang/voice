@@ -1,0 +1,565 @@
+// Interest (docs/design/dynamic-placement.md, "Interest"): a caller's want
+// of a model that a dynamic placement lists and does not run now.
+//
+// A request for such a model (`admit`, inference.hl), where it would be
+// refused for want of a seat, is answered `503 model_not_loaded` with a
+// `Retry-After` instead, and its interest kept (store.md, migration 57):
+// when a dynamic placement lists the model and its seat for it would take
+// this request once it runs. The seat is judged by the rules `admit`
+// applies to any seat (`allowed`: enabled, carrying the request's data
+// class, spending an account the key may spend, the one it names if it
+// names one), its account not archived, its node not revoked and knowing
+// the request's endpoint, and its contract the endpoint's: so a key whose
+// project may not spend the placement's account, or a data class the seat
+// would not carry, is refused as before (`no_eligible_seat`), never
+// promised a wait that ends in the same refusal. The interest keeps the
+// ids of every dynamic placement that passed, and is renewed per key,
+// model and that list.
+//
+// The caller plane says what the implicit path cannot (`/v1/open-interest`:
+// interest ahead of need, a key's own, renewed, withdrawn), and the admin
+// plane shows every live one by dynamic placement, with what each would
+// run next (lib/work `next_model`, the scheduler's own choice).
+
+/// The least `Retry-After` of a model not loaded, in seconds: 5 minutes.
+const RETRY_LEAST: Int = 300;
+
+/// A load never measured is its weights read at this many bytes a
+/// millisecond (1 GB/s).
+const LOAD_BYTES_PER_MS: Int = 1000000;
+
+/// What one dynamic placement would make a caller of its model wait: the
+/// `Retry-After` (its tenure over four, at least `RETRY_LEAST`), when the
+/// model would be up there (`estimate`, Unix seconds), and whether it runs
+/// it now, its seat up (`running`).
+type PlacementWait {
+    retry_after: Int = 0;
+    estimate: Int = 0;
+    running: Bool = false;
+}
+
+/// What a caller of a model waits for (`wait_for`): the dynamic placements
+/// that would serve it, in order; the least `Retry-After` among them and
+/// the earliest estimate (Unix seconds). No placements: no wait would
+/// bring it.
+type Wait {
+    placements: st::Names = st::Names { };
+    retry_after: Int = 0;
+    estimate: Int = 0;
+}
+
+/// The wait for `r`'s model, for key `k` of project `p`, of the dynamic
+/// placements whose seat for it (of `seats`) would take `r` once it runs.
+/// `implicit`, a request's: a placement running the model now, its seat up,
+/// is no wait (the request is refused for another reason). An explicit
+/// interest counts it: it keeps the model for another tenure.
+@bounded_by(seats)
+fn wait_for(
+    store: st::Store,
+    seats: st::SeatRows,
+    p: st::ProjectRow,
+    k: st::KeyRow,
+    r: InferenceRequest,
+    implicit: Bool,
+    now: Time
+) -> Wait fallible(st::StoreError) {
+    let rows = store.placements() or raise;
+    let mut out = Wait { };
+    for row in rows.rows {
+        if row.removed || !dynamic_body(row.body) { continue; }
+        let theirs = placed_models(row);
+        for t in theirs.items {
+            if t.model == r.model {
+                let s = seat_at(seats, t.seat);
+                if s.present && (would_take(store, s, p, k, r) or raise) {
+                    let w = placement_wait(store, row, t, s, now) or raise;
+                    if !(implicit && w.running) { out = waited(out, row.id, w); }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// One dynamic placement's wait for one of its models (`waits_now`).
+type PlacedWait {
+    placement: String = "";
+    model: String = "";
+    wait: PlacementWait = PlacementWait { };
+}
+
+/// Every dynamic placement's wait for each of its models, as one listing
+/// reads them.
+type PlacedWaits { items: bounded[PlacedWait; 2048]; }
+
+/// Each live dynamic placement's wait at `now` for each of its models whose
+/// seat is there: read once for a listing, so each interest listed costs
+/// no read of its own.
+fn waits_now(store: st::Store, now: Time) -> PlacedWaits fallible(st::StoreError) {
+    let seats = store.seats() or raise;
+    let rows = store.placements() or raise;
+    let mut out = PlacedWaits { };
+    for row in rows.rows {
+        if row.removed || !dynamic_body(row.body) { continue; }
+        let theirs = placed_models(row);
+        for t in theirs.items {
+            let s = seat_at(seats, t.seat);
+            if s.present {
+                out.items.push(PlacedWait {
+                    placement: row.id,
+                    model: t.model,
+                    wait: placement_wait(store, row, t, s, now) or raise,
+                }) or discard;
+            }
+        }
+    }
+    return out;
+}
+
+/// The wait for model `model` of the dynamic placements `ids` names (an
+/// interest's, as judged when it was asked), of `waits`: those still placed
+/// and listing it; none when none is.
+@bounded_by(ids)
+fn wait_in(waits: PlacedWaits, ids: String, model: String) -> Wait {
+    let mut out = Wait { };
+    let mut it = std::json::array_first(std::str::trim(ids));
+    while !it.done {
+        let id = std::json::string_field("{\"p\": " + it.element + "}", "p").text;
+        it = std::json::array_next(it);
+        for pw in waits.items {
+            if pw.placement == id && pw.model == model { out = waited(out, id, pw.wait); }
+        }
+    }
+    return out;
+}
+
+/// `w` with dynamic placement `id`'s wait `pw`: its id in order, the
+/// least `Retry-After`, the earliest estimate.
+fn waited(w: Wait, id: String, pw: PlacementWait) -> Wait {
+    let mut out = Wait { };
+    let mut placed = false;
+    for n in w.placements.items {
+        if !placed && id < n {
+            out.placements.items.push(id) or discard;
+            placed = true;
+        }
+        out.placements.items.push(n) or discard;
+    }
+    if !placed { out.placements.items.push(id) or discard; }
+    let first = w.placements.items.count() == 0;
+    out.retry_after = if first || pw.retry_after < w.retry_after {
+        pw.retry_after
+    } else {
+        w.retry_after
+    };
+    out.estimate = if first || pw.estimate < w.estimate { pw.estimate } else { w.estimate };
+    return out;
+}
+
+/// The seat whose ref is `ref` (`<node>/<seat>`), of `seats`; `present`
+/// false when none is.
+@bounded_by(seats)
+fn seat_at(seats: st::SeatRows, ref: String) -> st::SeatRow {
+    for s in seats.rows {
+        if s.ref == ref { return s; }
+    }
+    return st::SeatRow { };
+}
+
+/// True when seat `s`, once it runs, would take `r` for key `k` of project
+/// `p`: as `admit` judges a seat (`allowed`), its account not archived, its
+/// node not revoked and knowing `r`'s endpoint (lib/work `knows_endpoint`),
+/// and the contract it serves the one that endpoint asks.
+fn would_take(
+    store: st::Store,
+    s: st::SeatRow,
+    p: st::ProjectRow,
+    k: st::KeyRow,
+    r: InferenceRequest
+) -> Bool fallible(st::StoreError) {
+    if !allowed(s, p, k, r) { return false; }
+    if work::seat_contract(s.config) != work::endpoint_contract(r.seat_endpoint) { return false; }
+    let a = store.account(s.account) or raise;
+    if !a.present || a.archived { return false; }
+    let n = store.node(s.node) or raise;
+    if !n.present || n.revoked { return false; }
+    let f = store.fleet(s.node) or raise;
+    return work::knows_endpoint(f.endpoints, r.seat_endpoint);
+}
+
+/// What dynamic placement `row` makes a caller of its model `t` (served by
+/// seat `s`) wait at `now`. `Retry-After` is its tenure over four, at least
+/// `RETRY_LEAST`. The model is up: now, when it runs it and its seat is up;
+/// when its load is done, when it runs it and is loading it (since it was
+/// made active); else at the end of the active model's tenure (now, when
+/// that is past or none runs) plus its load (`load_ms`).
+fn placement_wait(
+    store: st::Store,
+    row: st::PlacementRow,
+    t: PlacedModel,
+    s: st::SeatRow,
+    now: Time
+) -> PlacementWait fallible(st::StoreError) {
+    let tenure = std::json::find_int_field(row.body, "tenure");
+    let held = if tenure > 0 { tenure } else { TENURE_DEFAULT };
+    let quarter = held / 4;
+    let mut out = PlacementWait {
+        retry_after: if quarter > RETRY_LEAST { quarter } else { RETRY_LEAST },
+    };
+    let at = std::time::unix(now);
+    let active = std::str::trim(std::json::find_field_raw(row.body, "active"));
+    let running = if std::json::valid_object(active) {
+        std::json::find_string_field(active, "model")
+    } else {
+        ""
+    };
+    let since = if len(running) > 0 {
+        std::time::unix(
+            std::time::parse_time(std::json::find_string_field(active, "since")) or now,
+        )
+    } else {
+        at
+    };
+    if running == t.model && (seat_ready(store, s) or raise) {
+        out.running = true;
+        out.estimate = at;
+        return out;
+    }
+    let ms = load_ms(store, s, t) or raise;
+    let load = (ms + 999) / 1000;
+    let start = if running == t.model {
+        since
+    } else if len(running) > 0 && since + held > at {
+        since + held
+    } else {
+        at
+    };
+    out.estimate = if start + load > at { start + load } else { at };
+    return out;
+}
+
+/// How long model `t` takes to load on seat `s`'s node, in milliseconds:
+/// the median of its latest measured loads there (`Store.load_time`), or,
+/// never measured, its weights (its seat's variant, every file it fetches)
+/// read at 1 GB/s.
+fn load_ms(store: st::Store, s: st::SeatRow, t: PlacedModel) -> Int fallible(st::StoreError) {
+    let measured = store.load_time(s.node, t.model, t.variant, t.runtime) or raise;
+    if measured.loads > 0 { return measured.median_ms; }
+    return fetched_bytes(std::json::find_field_raw(s.config, "variant")) / LOAD_BYTES_PER_MS;
+}
+
+/// The interest of key `k` in `model` that `w` would answer, asked at
+/// `now`: weight `weight`, the caller's `metadata`, leased for twice its
+/// `Retry-After`; its id fresh (kept only when it is new).
+fn interest_row_of(
+    k: st::KeyRow,
+    model: String,
+    w: Wait,
+    weight: Int,
+    metadata: String,
+    now: Time
+) -> st::InterestRow fallible(EntropyError) {
+    return st::InterestRow {
+        id: "oi_" + (random_hex(12) or raise),
+        model: model,
+        project: k.project,
+        key: k.id,
+        placements: st::jnames(w.placements.items),
+        weight: weight,
+        metadata: metadata,
+        first_at: now,
+        last_at: now,
+        lease_until: std::time::time_from_unix(std::time::unix(now) + 2 * w.retry_after),
+    };
+}
+
+/// A request body's `metadata`, the caller's object untouched; `{}` when it
+/// names none.
+fn metadata_of(body: String) -> String {
+    let meta = std::str::trim(std::json::find_field_raw(body, "metadata"));
+    return if std::json::valid_object(meta) { meta } else { "{}" };
+}
+
+/// The refusal of a request for `model`, which a dynamic placement runs on
+/// demand and does not run now: `503 model_not_loaded`, its `Retry-After`
+/// the wait's, and in the error's `voice` the interest kept (`row`), the
+/// seconds to wait and when the model is expected up.
+fn model_not_loaded(model: String, row: st::InterestRow, w: Wait) -> ApiError {
+    let estimate = std::time::time_from_unix(w.estimate);
+    let v = ErrorVoice {
+        has_interest: true,
+        interest: row.id,
+        retry_after: w.retry_after,
+        estimate: estimate,
+    };
+    return ApiError {
+        status: 503,
+        kind: "server_error",
+        code: ErrorCode::model_not_loaded,
+        message: "model " + model + " is not loaded now: it runs on demand ("
+            + names_text(w.placements.items) + "), and this request's interest in it is kept as "
+            + row.id + "; it is expected up at " + std::time::iso8601(estimate)
+            + ": ask again after " + to_string(w.retry_after) + " s",
+        has_voice: true,
+        voice: v,
+        retry_after: w.retry_after,
+    };
+}
+
+/// The caller plane's `OpenInterest`: interest `row` with its wait `w` at
+/// `now`. `check_after` is when it was last asked plus its `Retry-After`;
+/// `estimate` is `null` once no placement it names lists its model.
+fn open_interest_json(row: st::InterestRow, w: Wait) -> String {
+    let some = w.placements.items.count() > 0;
+    let retry = if some { w.retry_after } else { RETRY_LEAST };
+    return "{\"id\": " + jq(row.id) + ", \"model\": " + jq(row.model) + ", \"project\": "
+        + jq(row.project) + ", \"key\": " + jq(row.key) + ", \"placements\": " + row.placements
+        + ", \"weight\": " + to_string(row.weight) + ", \"metadata\": " + row.metadata
+        + ", \"first_at\": " + jtime(row.first_at) + ", \"last_at\": " + jtime(row.last_at)
+        + ", \"lease_until\": " + jtime(row.lease_until) + ", \"retry_after\": "
+        + to_string(retry) + ", \"estimate\": "
+        + (if some { jtime(std::time::time_from_unix(w.estimate)) } else { "null" })
+        + ", \"check_after\": "
+        + jtime(std::time::time_from_unix(std::time::unix(row.last_at) + retry)) + "}";
+}
+
+/// The weights `OpenInterestCreate` may name, least and most.
+const WEIGHT_MOST: Int = 10;
+
+/// `OpenInterestCreate`, read: the request it stands for (its `model`, its
+/// `voice.account` and `voice.data_class`, defaulting as a request's do),
+/// its weight and its metadata.
+type InterestAsk {
+    request: InferenceRequest = InferenceRequest { };
+    weight: Int = 1;
+    metadata: String = "{}";
+}
+
+/// `OpenInterestCreate` from `raw`, or a 400.
+fn read_interest_ask(raw: String) -> InterestAsk fallible(ApiError) {
+    let body = std::str::trim(raw);
+    object_body(body) or raise;
+    let model = required_string(body, "model") or raise;
+    let weight = count_or(body, "weight", 1) or raise;
+    if weight > WEIGHT_MOST { fail invalid("`weight` is 1 to 10", "weight"); }
+    let meta_kind = kind_of(body, "metadata");
+    if meta_kind != "missing" && meta_kind != "null" && meta_kind != "object" {
+        fail invalid("`metadata` is an object", "metadata");
+    }
+    let voice_kind = kind_of(body, "voice");
+    if voice_kind != "missing" && voice_kind != "null" && voice_kind != "object" {
+        fail invalid("`voice` is an object", "voice");
+    }
+    let voice = std::json::find_field_raw(body, "voice");
+    let has_voice = voice_kind == "object";
+    return InterestAsk {
+        request: InferenceRequest {
+            has_model: true,
+            model: model,
+            account: if has_voice { nullable_string(voice, "account") or raise } else { "" },
+            data_class: if has_voice {
+                string_or(voice, "data_class", "internal") or raise
+            } else {
+                "internal"
+            },
+        },
+        weight: weight,
+        metadata: metadata_of(body),
+    };
+}
+
+/// The interests of the caller plane (`/v1/open-interest`) and the admin
+/// plane's view of them all (`GET /admin/v1/open-interest`).
+locus Interests {
+    params { store: st::Store; }
+
+    /// `createOpenInterest`: interest in `a`'s model ahead of need, for
+    /// the caller `ctx` names, judged as a request to the model would be
+    /// (`admissible`, then `wait_for`), recorded or renewed with its weight.
+    /// A model no dynamic placement lists for such a request is refused
+    /// `409 conflict`: the model is there and the request well made, but
+    /// no wait would bring it.
+    fn open(a: InterestAsk, ctx: std::api::Context) -> String fallible(ApiError) {
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { fail invalid_key(); }
+        let p = as_in_force(
+            self.store,
+            self.store.project(k.project) or fail metering_failed(err),
+        ) or fail metering_failed(err);
+        let mut r = a.request;
+        let target = alias_target(self.store, p, r.model) or fail metering_failed(err);
+        if len(target) > 0 {
+            r.alias = r.model;
+            r.model = target;
+        }
+        admissible(self.store, p, k, r) or raise;
+        let m = self.store.model(r.model) or fail metering_failed(err);
+        let contract = contract_of(m.contract);
+        r.seat_endpoint = if contract == "generative" { "responses" } else { contract };
+        r.endpoint = if contract == "generative" { "responses" } else { contract };
+        let seats = self.store.seats() or fail metering_failed(err);
+        let now = now_seconds();
+        let w = wait_for(self.store, seats, p, k, r, false, now) or fail metering_failed(err);
+        if w.placements.items.count() == 0 {
+            fail conflict(
+                "no dynamic placement runs model " + r.model
+                    + " on demand for this request (its account and data class): interest in it would never be met",
+            );
+        }
+        let row = interest_row_of(
+            k,
+            r.model,
+            w,
+            a.weight,
+            a.metadata,
+            now,
+        ) or fail entropy_failed(err.message);
+        let kept = self.store.renew_interest(row, true) or fail metering_failed(err);
+        return open_interest_json(kept, w);
+    }
+
+    /// `listOpenInterest`: the caller's live interests, first asked first.
+    fn list(ctx: std::api::Context) -> String fallible(ApiError) {
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { fail invalid_key(); }
+        let now = now_seconds();
+        let rows = self.store.interests(k.id, now) or fail metering_failed(err);
+        let waits = waits_now(self.store, now) or fail metering_failed(err);
+        let out = st::JsonList { };
+        for row in rows.rows {
+            out.add(open_interest_json(row, wait_in(waits, row.placements, row.model)));
+        }
+        return "{\"object\": \"list\", \"data\": [" + out.text() + "]}";
+    }
+
+    /// `renewOpenInterest`: interest `id` of the caller's, live, asked
+    /// again now: its lease twice its `Retry-After` from now. Another key's,
+    /// or one lapsed, is not found.
+    fn renew(id: String, ctx: std::api::Context) -> String fallible(ApiError) {
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { fail invalid_key(); }
+        let now = now_seconds();
+        let held = self.store.interest(id, now) or fail metering_failed(err);
+        if !held.present || held.key != k.id { fail not_found("no open interest " + id); }
+        let waits = waits_now(self.store, now) or fail metering_failed(err);
+        let w = wait_in(waits, held.placements, held.model);
+        let retry = if w.placements.items.count() > 0 { w.retry_after } else { RETRY_LEAST };
+        let kept = self.store.extend_interest(
+            id,
+            k.id,
+            now,
+            std::time::time_from_unix(std::time::unix(now) + 2 * retry),
+        ) or fail metering_failed(err);
+        if !kept.present { fail not_found("no open interest " + id); }
+        return open_interest_json(kept, w);
+    }
+
+    /// `withdrawOpenInterest`: interest `id` of the caller's, live, gone.
+    fn withdraw(id: String, ctx: std::api::Context) -> Bool fallible(ApiError) {
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { fail invalid_key(); }
+        let gone = self.store.withdraw_interest(
+            id,
+            k.id,
+            now_seconds(),
+        ) or fail metering_failed(err);
+        if !gone { fail not_found("no open interest " + id); }
+        return true;
+    }
+
+    /// `listInterestSchedules`: every dynamic placement with the live
+    /// interests that name it, its active model, its tenure left and what
+    /// it would run next (lib/work `next_model`), each of its models'
+    /// interest weighed (`queue`). `more` when there were more live
+    /// interests than one read answers.
+    fn schedules() -> String fallible(ApiError) {
+        let now = now_seconds();
+        let at = std::time::unix(now);
+        let rows = self.store.placements() or fail store_failed(err);
+        let all = self.store.interests("", now) or fail store_failed(err);
+        let waits = waits_now(self.store, now) or fail store_failed(err);
+        let asks = asks_of(all);
+        let out = st::JsonList { };
+        for row in rows.rows {
+            if row.removed || !dynamic_body(row.body) { continue; }
+            out.add(schedule_json(row, all, asks, waits, at));
+        }
+        return "{\"data\": [" + out.text() + "], \"more\": " + jbool(all.more) + "}";
+    }
+}
+
+/// Interests as the choice counts them (lib/work `Asked`).
+@bounded_by(rows)
+fn asks_of(rows: st::InterestRows) -> work::Asks {
+    let mut out = work::Asks { };
+    for r in rows.rows {
+        out.items.push(work::Asked {
+            model: r.model,
+            placements: r.placements,
+            weight: r.weight,
+            first_at: std::time::unix(r.first_at),
+        }) or discard;
+    }
+    return out;
+}
+
+/// Dynamic placement `row`'s schedule (`InterestSchedule`) at `at` (Unix
+/// seconds): of `all`, the live interests that name it.
+fn schedule_json(
+    row: st::PlacementRow,
+    all: st::InterestRows,
+    asks: work::Asks,
+    waits: PlacedWaits,
+    at: Int
+) -> String {
+    let b = row.body;
+    let tenure = std::json::find_int_field(b, "tenure");
+    let active = std::str::trim(std::json::find_field_raw(b, "active"));
+    let running = if std::json::valid_object(active) {
+        std::json::find_string_field(active, "model")
+    } else {
+        ""
+    };
+    let since = std::time::unix(
+        std::time::parse_time(std::json::find_string_field(active, "since")) or row.created_at,
+    );
+    let left = if len(running) > 0 && since + tenure > at { since + tenure - at } else { 0 };
+    let theirs = placed_models(row);
+    let mut models = work::ModelIds { };
+    let ids = st::JsonList { };
+    for t in theirs.items {
+        models.items.push(t.model) or discard;
+        ids.add(jq(t.model));
+    }
+    let next = work::next_model(row.id, models, running, asks, at);
+    let queue = st::JsonList { };
+    for m in models.items {
+        let mut n = 0;
+        let mut score = 0;
+        for a in asks.items {
+            if a.model == m && work::lists(a.placements, row.id) {
+                n = n + 1;
+                score = score + work::ask_score(a, at);
+            }
+        }
+        queue.add(
+            "{\"model\": " + jq(m) + ", \"interests\": " + to_string(n) + ", \"score\": "
+                + to_string(score) + "}",
+        );
+    }
+    let listed = st::JsonList { };
+    for r in all.rows {
+        if st::names_placement(r.placements, row.id) {
+            listed.add(open_interest_json(r, wait_in(waits, r.placements, r.model)));
+        }
+    }
+    return "{\"placement\": " + jq(row.id) + ", \"node\": "
+        + jq(std::json::find_string_field(b, "leader")) + ", \"account\": "
+        + jq(std::json::find_string_field(b, "account")) + ", \"models\": [" + ids.text() + "]"
+        + ", \"active\": " + (if len(running) > 0 { jq(running) } else { "null" })
+        + ", \"active_since\": "
+        + (if len(running) > 0 { jtime(std::time::time_from_unix(since)) } else { "null" })
+        + ", \"tenure\": " + to_string(tenure) + ", \"tenure_left\": " + to_string(left)
+        + ", \"next\": " + (if len(next.model) > 0 { jq(next.model) } else { "null" })
+        + ", \"queue\": [" + queue.text() + "], \"interests\": [" + listed.text() + "]}";
+}

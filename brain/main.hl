@@ -78,6 +78,9 @@ main locus Brain {
         // this brain's session, which holds the lock (`LEADER_READ`)
         leader_pid: Int = 0;
         leader_start: Int = 0;
+        // when this brain last swept lapsed interests (Unix seconds; 0 for
+        // never), which it does each `SWEEP_EVERY_S`
+        swept_at: Int = 0;
         // keeps the work stream and its consumers, on its own thread with
         // its own connection, from the queues each tick hands it (work.hl)
         keeper: WorkKeeper = WorkKeeper { };
@@ -192,6 +195,20 @@ main locus Brain {
         }
         if reclaimed > 0 {
             log_info("reclaimed dead api instances", std::log::kv("count", to_string(reclaimed)));
+        }
+        // lapsed interests, once a minute: no read counts them, so this
+        // only keeps their table to the live ones
+        let at = std::time::unix(std::time::current());
+        if at - self.swept_at >= SWEEP_EVERY_S {
+            self.swept_at = at;
+            let swept = sweep_interests(self.conn, std::time::time_from_unix(at));
+            if swept < 0 {
+                self.drop("the connection, sweeping interests");
+                return;
+            }
+            if swept > 0 {
+                log_info("swept lapsed interests", std::log::kv("count", to_string(swept)));
+            }
         }
         let w = write_tick(
             self.conn,
@@ -544,6 +561,26 @@ fn reclaim_one(conn: pq::PgConn, instance: String) -> Int {
     let done = conn.commit();
     if !done.ok { return if done.err.kind == "io" { -1 } else { 0 }; }
     return 1;
+}
+
+/// How often the working brain sweeps lapsed interests, in seconds.
+const SWEEP_EVERY_S: Int = 60;
+
+/// Delete the interests lapsed at `now` (store.md, migration 57): the
+/// number deleted, or -1 when the connection is lost. Any other failure
+/// (a store before migration 57) is said and left for the next sweep. The
+/// brain is voice's one singleton, so one sweep runs at a time; every read
+/// of interests leaves the lapsed out, so nothing waits on it.
+fn sweep_interests(conn: pq::PgConn, now: Time) -> Int {
+    let a = db::Args { };
+    a.add(std::time::iso8601(now));
+    let r = conn.query_params(st::SWEEP_INTERESTS, a);
+    if !r.ok {
+        if r.err.kind == "io" { return -1; }
+        log_warn("sweeping lapsed interests", std::log::kv("detail", r.err.detail));
+        return 0;
+    }
+    return std::json::find_int_field(std::str::trim(r.csv), "n");
 }
 
 /// The reclaim transaction, a statement at a time, for the instance `$1`.

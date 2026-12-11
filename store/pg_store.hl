@@ -2709,6 +2709,151 @@ locus PgStore {
         };
     }
 
+    // ---- interest
+
+    fn renew_interest(row: InterestRow, weighted: Bool) -> InterestRow fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.renew_interest_locked(row, weighted) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// One statement: the row's key, model and placements are unique
+    /// (`interest_once`), so of two renewals at once one inserts and the
+    /// other renews what it inserted.
+    fn renew_interest_locked(row: InterestRow, weighted: Bool) -> InterestRow fallible(StoreError) {
+        let a = db::Args { };
+        a.add(row.id);
+        a.add(row.model);
+        a.add(row.project);
+        a.add(row.key);
+        a.add(row.placements);
+        a.add(to_string(row.weight));
+        a.add(row.metadata);
+        a.add(std::time::iso8601(row.last_at));
+        a.add(std::time::iso8601(row.lease_until));
+        a.add(if weighted { "true" } else { "false" });
+        let line = self.row(RENEW_INTEREST, a) or raise;
+        if len(line) == 0 { fail StoreError { message: "an interest renewed answered no row" }; }
+        return interest_row(line);
+    }
+
+    fn interests(key: String, now: Time) -> InterestRows fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(key);
+        a.add(std::time::iso8601(now));
+        a.add(to_string(INTEREST_ROWS + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT " + INTEREST_COLUMNS
+                + " FROM interest WHERE lease_until > $2::timestamptz AND ($1 = '' OR key = $1) ORDER BY first_at, id LIMIT $3::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return interest_rows_of(all);
+    }
+
+    fn interest(id: String, now: Time) -> InterestRow fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(id);
+        a.add(std::time::iso8601(now));
+        let line = self.row(
+            "SELECT row_to_json(t) FROM (SELECT " + INTEREST_COLUMNS
+                + " FROM interest WHERE id = $1 AND lease_until > $2::timestamptz) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        if len(line) == 0 { return InterestRow { }; }
+        return interest_row(line);
+    }
+
+    fn interests_for(
+        placement: String,
+        model: String,
+        now: Time
+    ) -> InterestRows fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(placement);
+        a.add(model);
+        a.add(std::time::iso8601(now));
+        a.add(to_string(INTEREST_ROWS + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT " + INTEREST_COLUMNS
+                + " FROM interest WHERE lease_until > $3::timestamptz AND ($2 = '' OR model = $2) AND placements @> jsonb_build_array($1::text) ORDER BY first_at, id LIMIT $4::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return interest_rows_of(all);
+    }
+
+    fn extend_interest(
+        id: String,
+        key: String,
+        at: Time,
+        lease_until: Time
+    ) -> InterestRow fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(id);
+        a.add(key);
+        a.add(std::time::iso8601(at));
+        a.add(std::time::iso8601(lease_until));
+        let line = self.row(
+            "WITH w AS (UPDATE interest SET last_at = $3::timestamptz, lease_until = greatest(lease_until, $4::timestamptz) WHERE id = $1 AND key = $2 AND lease_until > $3::timestamptz RETURNING "
+                + INTEREST_COLUMNS + ") SELECT row_to_json(w) FROM w",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        if len(line) == 0 { return InterestRow { }; }
+        return interest_row(line);
+    }
+
+    fn withdraw_interest(id: String, key: String, now: Time) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(id);
+        a.add(key);
+        a.add(std::time::iso8601(now));
+        let line = self.row(
+            "WITH gone AS (DELETE FROM interest WHERE id = $1 AND key = $2 AND lease_until > $3::timestamptz RETURNING 1) SELECT row_to_json(t) FROM (SELECT count(*) AS n FROM gone) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return std::json::find_int_field(line, "n") > 0;
+    }
+
+    fn sweep_interests(now: Time) -> Int fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(std::time::iso8601(now));
+        let line = self.row(SWEEP_INTERESTS, a) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return std::json::find_int_field(line, "n");
+    }
+
     fn put_flight(row: FlightRow) fallible(StoreError) {
         self.lock.enter();
         self.put_flight_locked(row) or {
@@ -3606,6 +3751,58 @@ fn key_row(j: String) -> KeyRow {
         internal: std::json::find_bool_field(j, "internal"),
         present: true
     };
+}
+
+/// An interest's columns, as its row reads.
+const INTEREST_COLUMNS: String = "id, model, project, key, placements, weight, metadata, first_at, last_at, lease_until";
+
+/// An interest recorded, or renewed (`Store.renew_interest`): `$10` says
+/// whether a live row takes the new weight. A row lapsed at the asking
+/// (`$8`), not swept yet, is replaced whole: a new id, asked anew.
+const RENEW_INTEREST: String = "WITH w AS (INSERT INTO interest AS i (id, model, project, key, placements, weight, metadata, first_at, last_at, lease_until) VALUES ($1, $2, $3, $4, $5::jsonb, $6::int, $7::jsonb, $8::timestamptz, $8::timestamptz, $9::timestamptz) ON CONFLICT (key, model, placements) DO UPDATE SET id = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.id ELSE i.id END, first_at = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.first_at ELSE i.first_at END, weight = CASE WHEN i.lease_until <= excluded.last_at OR $10::boolean THEN excluded.weight ELSE i.weight END, project = excluded.project, metadata = excluded.metadata, last_at = excluded.last_at, lease_until = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.lease_until ELSE greatest(i.lease_until, excluded.lease_until) END RETURNING i.id, i.model, i.project, i.key, i.placements, i.weight, i.metadata, i.first_at, i.last_at, i.lease_until) SELECT row_to_json(w) FROM w";
+
+/// The interests lapsed at `$1` deleted, and how many (`n`): the store's
+/// `sweep_interests`, and the brain's sweep each minute (brain/main.hl).
+const SWEEP_INTERESTS: String = "WITH gone AS (DELETE FROM interest WHERE lease_until <= $1::timestamptz RETURNING 1) SELECT row_to_json(t) FROM (SELECT count(*) AS n FROM gone) t";
+
+/// An `interest` row as Postgres answers it (`row_to_json`).
+fn interest_row(j: String) -> InterestRow {
+    let placements = std::str::trim(std::json::find_field_raw(j, "placements"));
+    let metadata = std::str::trim(std::json::find_field_raw(j, "metadata"));
+    return InterestRow {
+        id: pg_text(j, "id"),
+        model: pg_text(j, "model"),
+        project: pg_text(j, "project"),
+        key: pg_text(j, "key"),
+        placements: if len(placements) > 0 { placements } else { "[]" },
+        weight: std::json::find_int_field(j, "weight"),
+        metadata: if std::json::valid_object(metadata) { metadata } else { "{}" },
+        first_at: pg_time(pg_text(j, "first_at")),
+        last_at: pg_time(pg_text(j, "last_at")),
+        lease_until: pg_time(pg_text(j, "lease_until")),
+        present: true
+    };
+}
+
+/// Interests, a row a line (`row_to_json`): the first `INTEREST_ROWS`, and
+/// `more` when there was one past them.
+@bounded_by(all)
+fn interest_rows_of(all: String) -> InterestRows {
+    let mut out = InterestRows { };
+    let v = std::str::bytes_view(all);
+    let mut start = 0;
+    while start < v.n {
+        let nl = line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) == 0 { continue; }
+        if out.rows.count() >= INTEREST_ROWS {
+            out.more = true;
+            return out;
+        }
+        out.rows.push(interest_row(line)) or discard;
+    }
+    return out;
 }
 
 fn peek_row(j: String) -> PeekRow {

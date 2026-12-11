@@ -41,7 +41,8 @@ leave, not inferred from refusals.
   is set aside is stopped as a placement is removed today, and a caller
   still working simply asks again, is refused, and leaves interest for the
   next choice. With nothing else asked for, the scheduler may keep the
-  model it has.
+  model it has. A tenure is never cut short: interest that comes during
+  one changes only the next choice.
 - **`Retry-After` is the tenure over four, at least 5 minutes** (15 min for
   the default hour).
 - **Never in git.** Interests and the scheduler's decisions live in
@@ -66,6 +67,12 @@ The node's memory it holds is the **largest** of its models' footprints,
 since one runs at a time: a pinned placement made after it cannot take
 that memory, and it cannot be made where that memory is not free.
 
+Disk is checked for all of them together, since every model is fetched:
+the distinct files the node does not hold yet, across every model's
+variant, must fit the node's free disk less what downloads already under
+way on it will take. Two uncached 60 GB models on a node with 100 GB free
+are refused, though each would pass alone.
+
 Each model gets a seat, as a placement's model does, whose config says
 `standby: true` (protocol.yaml `ManagedConfig`). The placement's body keeps
 which model is **active**, since when, and the decision that made it so.
@@ -85,8 +92,15 @@ placement only to a node that registered it knows standby
 ### Interest
 
 Recorded in `admit` (`api/inference.hl`), at the refusal for want of a
-seat, when a dynamic placement lists the model and that model is not the
-active one, or is the active one but its seat is not up yet. Then:
+seat, when a dynamic placement lists the model, that model is not the
+active one (or is, but its seat is not up yet), **and the placement's
+seat for it would admit this request once running**: the same account,
+data-class and endpoint (contract) rules `admit` applies to a seat
+(`eligible`), applied to the prospective seat. A key whose project may
+not spend the placement's account, or a data class the seat would not
+carry, gets today's refusal, not a promise of a wait that ends in it.
+Explicit interest (`POST /v1/open-interest`) is held to the same rule.
+Then:
 
 - **one row per key and model**: a key asking again for the same model
   renews its interest instead of adding one;
@@ -122,9 +136,13 @@ nodes are told. Each tick the brain checks each dynamic placement and
 decides when:
 
 - its active model's tenure has ended, or
-- it has no active model and some interest is live, or
-- interest is live for it and it has not decided in the last 30 s (so a
-  new interest is answered within half a minute, never more often).
+- it has no active model and some interest is live (checked at most every
+  30 s, so an idle node is started within half a minute of the first
+  interest).
+
+Interest during a tenure never switches the model: the tenure's end is a
+prerequisite of every switch, and what came during it only decides what
+runs next.
 
 **The choice**: among the placement's models with live interest, the one
 with the most weight, each interest counting its `weight` times one plus
@@ -134,16 +152,21 @@ keeps the node for another tenure, or, with none for it either, is left
 as it is (not stopped: nothing wants the memory).
 
 It reads what it decides from as it reads the fleet today, from Postgres
-(the live interests, the seats and their states, the load times). It acts
-by calling `POST /admin/v1/placements/{id}/schedule` with the model to run
-and the interests that choice answers. The api takes it as any placement
-change, under the placements gate: it checks the placement is dynamic and
-the model one of its own, sets the new model's seat out of standby and
-the old one's back into it in one assignment and tells the node, deletes
-the answered interests, records the active model and why in the
-placement's body, and tells the change on the admin event stream, its
-principal `scheduler`. A call that lost a race (the placement changed
-under it) is refused and the brain decides again at its next tick.
+(the live interests, the seats and their states, the load times, and the
+placement with its **revision**, a number every change to the placement
+raises). It acts by calling `POST /admin/v1/placements/{id}/schedule`
+with the model to run, the interests that choice answers, and the
+revision it decided on. The api takes it as any placement change: it
+checks the placement is dynamic and the model one of its own, and then,
+in one Postgres transaction, compares the revision (a stale one is
+refused `409`), sets the new model's seat out of standby and the old
+one's back into it, deletes the answered interests, records the active
+model and why in the placement's body, raises the revision, writes the
+change and bumps the node's assignment; then it tells the node. The
+comparison is in the transaction, not the api's in-process gate, so it
+holds across api instances, and a brain that retries after a lost answer
+gets `409` for a decision already applied. On a `409` the brain decides
+again at its next tick.
 
 **Its credential.** The brain calls with a scheduler token, which the api
 accepts on that endpoint alone, so a leaked one can only reorder dynamic

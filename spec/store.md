@@ -1887,6 +1887,14 @@ migrates again. Claiming one and skipping the other would leave a live
 placement that claims nothing, whose model a removal of the other frees
 while it still runs.
 
+A seat's state keeps the assignment the report it came in answered
+(`SeatStates.assignment_version`, and a heartbeat's): its status is of that
+assignment's config. What a seat on a node is known to have fetched and
+readied, which a placement's disk is judged by, is read only from a status
+of the node's assignment now, which carries every seat's config, so a
+report of an older one, a heartbeat that was on its way, vouches for none
+of a config changed since.
+
 ```sql
 create table placement_claim (
   node      text not null,
@@ -1920,4 +1928,5 @@ end';
 insert into placement_claim (node, model, placement)
   select node, model, id from placement_live_claim;
 drop view placement_live_claim;
+alter table seat_state add column assignment_version bigint;  -- the assignment its last report answered, what its status is of (protocol.yaml SeatStates.assignment_version); null for a report that names none
 ```

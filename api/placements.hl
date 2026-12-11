@@ -1159,20 +1159,24 @@ locus Placements {
     /// reports `up` or `standby` (a managed seat is either only once its
     /// node fetched and verified every file it names, its manifests' among
     /// them, and readied what its variant's prepare step makes), and only
-    /// while that report answers the node's assignment now (its
-    /// `applied_version` at the node's `assignment_version`): a seat's config
-    /// changed since names files its node has not said it holds, so nothing
-    /// is known of it until the node answers the assignment that carries
-    /// it, as a seat's view reads its state (nodes.hl `seat_view`).
+    /// when that status came in a report of the node's assignment now (the
+    /// seat's state's `assignment_version` at the node's
+    /// `assignment_version`), which carries the seat's config: a seat's
+    /// config changed since names files its node has not said it holds,
+    /// and a report of an older assignment (a heartbeat on its way, or the
+    /// node's last before) speaks of an older config, whatever the node has
+    /// answered since. A change to another seat on the node holds this one's
+    /// back too until the node answers it, which it does as it applies it:
+    /// a seat's state does not say which assignment its config came in.
     @unbounded
     fn readied_on(node: String) -> String fallible(CtlError) {
         let n = self.store.node(node) or fail store_down(err);
-        let f = self.store.fleet(node) or fail store_down(err);
-        if !n.present || !f.present || f.applied_version < n.assignment_version { return "\n"; }
+        if !n.present { return "\n"; }
         let states = self.store.seat_states(node) or fail store_down(err);
         let mut out = "\n";
         for s in states.rows {
             if s.status != "up" && s.status != "standby" { continue; }
+            if s.assignment_version < n.assignment_version { continue; }
             let seat = self.store.seat(node, s.seat) or fail store_down(err);
             if !seat.present { continue; }
             let v = std::json::find_field_raw(seat.config, "variant");
@@ -2414,52 +2418,15 @@ fn readying_bytes(v: String, runtime: String, rank: Int, readied: String) -> Int
     return made;
 }
 
-/// What a seat's readied inputs are made from, as a key: the prepare step,
-/// the runtime's image and engine archive, every file of the variant and
-/// of its sets (a manifest's for a set it pins), every file the step makes
-/// as the variant pins it, and the rank, read field by field, so a
-/// variant's or runtime's JSON however written keys alike. Two seats with
-/// the same key read the same inputs (node/tensorfold.hl
-/// `prepared_identity`, which keys where the node keeps them).
+/// What a seat's readied inputs are made from, as a key: lib/work
+/// `prepared_key` of variant `v`, runtime `runtime`'s artifact and the
+/// rank, the one the node keeps them under (node/tensorfold.hl
+/// `prepared_dir`), every file by its name and digest among it. Two seats
+/// with the same key read the same inputs; a file renamed, kept whole, is
+/// read by the node from inputs of their own.
 @unbounded
 fn prepared_key(v: String, runtime: String, rank: Int) -> String {
-    let artifact = std::json::find_field_raw(runtime, "artifact");
-    let mut text = "prepare " + std::json::find_string_field(v, "prepare") + "\nimage "
-        + std::json::find_string_field(artifact, "image") + "@"
-        + std::json::find_string_field(artifact, "digest") + "\nengine "
-        + std::json::find_string_field(std::json::find_field_raw(artifact, "archive"), "sha256")
-        + "\n";
-    let mut f = std::json::array_first(std::json::find_field_raw(v, "files"));
-    while !f.done {
-        text = text + "file " + std::json::find_string_field(f.element, "sha256") + "\n";
-        f = std::json::array_next(f);
-    }
-    let mut s = std::json::array_first(std::json::find_field_raw(v, "file_sets"));
-    while !s.done {
-        let m = std::json::find_field_raw(s.element, "manifest");
-        if len(m) > 0 {
-            text = text + "set " + std::json::find_string_field(m, "sha256") + "\n";
-        } else {
-            let mut g = std::json::array_first(std::json::find_field_raw(s.element, "files"));
-            while !g.done {
-                text = text + "file " + std::json::find_string_field(g.element, "sha256") + "\n";
-                g = std::json::array_next(g);
-            }
-        }
-        s = std::json::array_next(s);
-    }
-    let mut p = std::json::array_first(std::json::find_field_raw(v, "prepared"));
-    while !p.done {
-        let ranked = len(std::json::find_field_raw(p.element, "rank")) > 0;
-        text = text + "makes " + std::json::find_string_field(p.element, "path") + " "
-            + to_string(std::json::find_int_field(p.element, "bytes")) + " "
-            + std::json::find_string_field(p.element, "sha256") + " "
-            + (if ranked { to_string(std::json::find_int_field(p.element, "rank")) } else { "-" })
-            + "\n";
-        p = std::json::array_next(p);
-    }
-    text = text + "rank " + to_string(rank) + "\n";
-    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(text)));
+    return work::prepared_key(v, std::json::find_field_raw(runtime, "artifact"), rank);
 }
 
 /// `j` with what its next node holds (in the order `judging_add` added

@@ -30,3 +30,4 @@ end';
 insert into placement_claim (node, model, placement)
   select node, model, id from placement_live_claim;
 drop view placement_live_claim;
+alter table seat_state add column assignment_version bigint;  -- the assignment its last report answered, what its status is of (protocol.yaml SeatStates.assignment_version); null for a report that names none

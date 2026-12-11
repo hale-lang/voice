@@ -147,6 +147,14 @@ const transcriptionForm = () => {
   return form;
 };
 
+// a transcription that is not a form is refused, saying what to send (asked
+// here, while the key is live: the deletes below revoke it and archive its project)
+{
+  const r = await fetch(base + '/v1/audio/transcriptions', { method: 'POST', body: JSON.stringify({ model: 'live-whisper' }), headers: { 'content-type': 'application/json', ...auth } }); n++;
+  const b = await r.json().catch(() => null);
+  if (r.status !== 400 || b?.error?.code !== 'invalid_request' || !b?.error?.message?.includes('multipart/form-data')) fail('a transcription as JSON', `${r.status} ${JSON.stringify(b)}`);
+}
+
 // the query an operation needs to be answered at all
 const queries = { summarizeUsage: '?group_by=project,account', getUsageTotals: '?group_by=project,key&from=2026-11-01T00:00:00Z' };
 
@@ -256,12 +264,6 @@ for (const [p, m, op] of [...calls, ...last]) {
 const nf = await fetch(base + '/nope'); n++;
 const nfb = await nf.json().catch(() => null);
 if (nf.status !== 404 || nfb?.error?.code !== 'not_found') fail('unknown route', `${nf.status} ${JSON.stringify(nfb)}`);
-// a transcription that is not a form is refused, saying what to send
-{
-  const r = await fetch(base + '/v1/audio/transcriptions', { method: 'POST', body: JSON.stringify({ model: 'live-whisper' }), headers: { 'content-type': 'application/json', ...auth } }); n++;
-  const b = await r.json().catch(() => null);
-  if (r.status !== 400 || b?.error?.code !== 'invalid_request' || !b?.error?.message?.includes('multipart/form-data')) fail('a transcription as JSON', `${r.status} ${JSON.stringify(b)}`);
-}
 // a caller-plane read without a key is refused in the contract's envelope
 const anon = await fetch(base + '/v1/models'); n++;
 const anonb = await anon.json().catch(() => null);

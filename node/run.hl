@@ -87,8 +87,15 @@ topic RunWanted { payload: RunJob; }
 /// line: the runner stops their servers at once, whatever their fetches do.
 /// `wanted`, what each is assigned, a line each: the seat, a tab, its
 /// config's `wanted_key`: a fetch of anything else, begun before, starts
-/// nothing.
-type ManagedSeats { ids: String = ""; standby: String = ""; wanted: String = ""; }
+/// nothing. `generation`, the session's count of the assignments it handed
+/// on: all the runner says after it took this one carries it, so the
+/// session tells its word of a server from before an assignment apart.
+type ManagedSeats {
+    ids: String = "";
+    standby: String = "";
+    wanted: String = "";
+    generation: Int = 0;
+}
 
 topic ManagedAssigned { payload: ManagedSeats; }
 
@@ -189,8 +196,9 @@ const LOOP_WINDOW_NS: Int = 1800000000000;
 /// assignments come.
 const STANDBY_REASON: String = "fetched and ready: its server starts when it is taken off standby";
 
-/// What a seat put on standby says as its server is stopped, before its
-/// fetch is done (`Runner.on_assigned`; session.hl `reported`).
+/// What a seat put on standby says as its server is stopped, its inputs the
+/// same and verified, before the runner says it fetched and ready (session.hl
+/// `stood_by`, `reported`).
 const STANDBY_STOPPED: String = "on standby: its server is stopped";
 
 /// The label a node's containers carry, its id the value.
@@ -217,6 +225,9 @@ locus Runner {
         // what each is assigned, a line each: the seat, a tab, its config's
         // `wanted_key`; a config with another is no longer wanted
         wanted: String = "";
+        // the session's assignment it last took (`ManagedSeats.generation`),
+        // which all it says carries
+        generation: Int = 0;
         // the memory the GPU gives a server (hardware.hl), 0 for none
         gpu_memory: Int = 0;
         // the memory the node gives models (hardware.hl `model_memory`):
@@ -332,18 +343,20 @@ locus Runner {
     }
 
     /// The assignment's managed seats: the server of any other is stopped,
-    /// and so is that of a seat on standby, at once: its fetch of what it
-    /// is assigned now may take long, or fail, and its server would hold
-    /// its memory meanwhile. A seat on standby that had a server, a start
-    /// waiting or a restart waiting says so (`STANDBY_STOPPED`); its fetch
-    /// goes on, and says how far.
+    /// and so is that of a seat on standby, at once, with its start or
+    /// restart waiting: its fetch of what it is assigned now may take long,
+    /// or fail, and its server would hold its memory meanwhile. The stop
+    /// says nothing of the seat: the session, which handed on the
+    /// assignment, has the seat `standby` once its inputs are verified, or
+    /// as its fetch says until then (session.hl `carried`); the runner says
+    /// `standby` once the fetch of what it is assigned is done (`stand_by`).
     @unbounded
     fn on_assigned(m: ManagedSeats) {
         self.assigned = m.ids;
         self.standing = m.standby;
         self.wanted = m.wanted;
+        self.generation = m.generation;
         self.heard = true;
-        let mut put_by = "";
         // seats waiting to start that the assignment no longer holds, or
         // puts on standby
         let mut queue = "";
@@ -354,11 +367,7 @@ locus Runner {
             let line = std::str::slice(qv, at_, nl);
             at_ = nl + 1;
             let tab = std::str::index_of(line, "\t");
-            if tab <= 0 { continue; }
-            let seat = line[0..tab];
-            if self.stands(seat) {
-                put_by = put_by + seat + "\n";
-            } else if self.holds(seat) {
+            if tab > 0 && self.holds(line[0..tab]) && !self.stands(line[0..tab]) {
                 queue = queue + line + "\n";
             }
         }
@@ -370,7 +379,6 @@ locus Runner {
         while i < self.restarts.items.count() {
             let w = self.restarts.items.at(i) or Restart { };
             i = i + 1;
-            if self.stands(w.seat) { put_by = put_by + w.seat + "\n"; }
             if !self.holds(w.seat) || self.stands(w.seat) { continue; }
             if kept < i - 1 { self.restarts.items.set(kept, w) or discard; }
             kept = kept + 1;
@@ -382,23 +390,9 @@ locus Runner {
                 next.items.push(r) or discard;
             } else {
                 self.stop(r);
-                if self.stands(r.seat) { put_by = put_by + r.seat + "\n"; }
             }
         }
         self.runs = next;
-        // each seat put on standby here says so, once
-        let pv = std::str::bytes_view(put_by);
-        let mut told = "";
-        let mut at = 0;
-        while at < pv.n {
-            let nl = line_end(pv, at);
-            let seat = std::str::slice(pv, at, nl);
-            at = nl + 1;
-            if len(seat) > 0 && !std::str::contains("\n" + told, "\n" + seat + "\n") {
-                told = told + seat + "\n";
-                self.tell(seat, "standby", STANDBY_STOPPED, "");
-            }
-        }
     }
 
     /// True when the assignment puts managed seat `seat` on standby.
@@ -1058,6 +1052,7 @@ locus Runner {
             context: r.context,
             load: r.load,
             by_runner: true,
+            generation: self.generation,
         };
     }
 
@@ -1068,6 +1063,7 @@ locus Runner {
             reason: reason,
             endpoint: endpoint,
             by_runner: true,
+            generation: self.generation,
         };
     }
 }
@@ -1967,8 +1963,22 @@ fn serving_identity(config: String) -> String {
 /// before, is of one no longer wanted.
 @unbounded
 fn wanted_key(config: String) -> String {
-    let what = serving_identity(config)
-        + (if work::seat_standby(config) { "standby\n" } else { "" });
+    return digest_of(
+        serving_identity(config) + (if work::seat_standby(config) { "standby\n" } else { "" }),
+    );
+}
+
+/// What a managed seat's `config` has fetched and verified, as one key:
+/// what its server serves (`serving_identity`), which its weights, its
+/// runtime and what is readied from them all are; `standby` is no part of
+/// it. What the fetcher says of a fetch carries it (`FetchState.inputs`).
+@unbounded
+fn input_key(config: String) -> String {
+    return digest_of(serving_identity(config));
+}
+
+/// `what`'s sha256, in hex.
+fn digest_of(what: String) -> String {
     return std::hex::encode(std::crypto::sha256(std::bytes::from_string(what)));
 }
 

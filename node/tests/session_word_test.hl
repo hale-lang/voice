@@ -1,0 +1,321 @@
+// What the session reports of a managed seat as its assignment changes
+// under the fetcher's and the runner's word (session.hl, "what the session
+// keeps, and of what"): every word says what produced it, the fetcher's the
+// inputs it fetched (run.hl `input_key`), the runner's the session's
+// assignment it had taken (`ManagedSeats.generation`), and the session
+// keeps it only for what produced it. A real session, its assignments and
+// the word on its seats handed it on the bus as the plane, the fetcher and
+// the runner hand them; what it reports read as the plane reads it
+// (`SeatsApplied`).
+//
+// Each transition, on a seat of its own: a variant started and then put on
+// standby on other weights (finding: `standby` before its weights were
+// fetched); a server's late `up` while its seat is on standby, the seat then
+// taken off it on the same variant (finding: the old server's `up` taken
+// for the new); a variant put on standby and back, each word in either
+// order; an assignment that changes nothing a server serves; a variant
+// replaced by another while both run a server; a fetch of one variant
+// finishing after the seat moved to another; a seat removed and added
+// again; a seat a local control holds and releases.
+import ".." as node;
+
+const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
+
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}]}";
+
+fn sha(s: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(s)));
+}
+
+/// A placed seat's config, valid to the node (fetch.hl `managed_problem`),
+/// on variant `variant` (its one file's bytes `variant` too), standby as
+/// given ("" for no field), its placement `placement`.
+fn cfg(variant: String, standby: String, placement: String) -> String {
+    return "{\"placement\": \"" + placement
+        + "\", \"model\": \"m\", \"variant\": {\"id\": \"" + variant
+        + "\", \"source\": {\"repo\": \"org/model\", \"revision\": \"" + REVISION
+        + "\"}, \"files\": [{\"path\": \"w.gguf\", \"bytes\": 7, \"sha256\": \"" + sha(variant)
+        + "\"}]}, \"runtime\": {\"id\": \"rt\", \"server\": \"llama-server\", \"artifact\": {\"kind\": \"archive\", \"url\": \"https://example.invalid/rt.tar.gz\", \"sha256\": \""
+        + sha("rt") + "\", \"bytes\": 2}}"
+        + (if len(standby) > 0 { ", \"standby\": " + standby } else { "" }) + "}";
+}
+
+fn a(variant: String) -> String { return cfg(variant, "", "p"); }
+
+fn on_standby(variant: String) -> String { return cfg(variant, "true", "p"); }
+
+/// The seats `lines` ("seat\tconfig" a line) as an assignment of `version`.
+@unbounded
+fn assignment(version: Int, lines: String) -> String {
+    let mut seats = "";
+    let it = std::iter::Lines { };
+    let mut from = 0;
+    while from >= 0 {
+        let line = it.line_at(lines, from);
+        from = it.next_idx(lines, from);
+        let tab = std::str::index_of(line, "\t");
+        if tab < 0 { continue; }
+        if len(seats) > 0 { seats = seats + ", "; }
+        seats = seats + "{\"id\": \"" + line[0..tab]
+            + "\", \"engine\": \"managed\", \"account\": \"x\", \"serves\": [{\"model\": \"m\"}], \"config\": "
+            + line[(tab + 1)..len(line)] + "}";
+    }
+    return "{\"version\": " + to_string(version) + ", \"seats\": [" + seats + "]}";
+}
+
+/// `lines` with seat `seat` assigned `config` ("" removes it).
+@unbounded
+fn with_seat(lines: String, seat: String, config: String) -> String {
+    let mut out = "";
+    let it = std::iter::Lines { };
+    let mut from = 0;
+    while from >= 0 {
+        let line = it.line_at(lines, from);
+        from = it.next_idx(lines, from);
+        if len(line) > 0 && !std::str::starts_with(line, seat + "\t") { out = out + line + "\n"; }
+    }
+    return if len(config) > 0 { out + seat + "\t" + config + "\n" } else { out };
+}
+
+/// The plane, the fetcher and the runner, as far as the session hears them;
+/// what it reports, each report written to `file`.
+locus Around {
+    params { file: String = ""; }
+    bus {
+        publish node::AssignmentRead;
+        publish node::LocalApplied;
+        publish node::FetchUpdated;
+        subscribe node::SeatsApplied as on_applied;
+    }
+    fn assign(text: String) {
+        node::AssignmentRead <- node::AssignmentText { assignment: text };
+    }
+    fn local(text: String) {
+        node::LocalApplied <- node::LocalText { local: text };
+    }
+    fn say(f: node::FetchState) {
+        node::FetchUpdated <- f;
+    }
+    fn on_applied(s: node::AppliedSeats) {
+        std::io::fs::write_file(self.file, s.states) or discard;
+    }
+}
+
+main locus App {
+    params {
+        session: node::Session = node::Session { };
+        around: Around = Around { };
+        data: String = "";
+        // the seats assigned, "seat\tconfig" a line; the assignment's
+        // version, and the session's generation (an assignment or a local
+        // control taken)
+        lines: String = "";
+        version: Int = 0;
+        generation: Int = 0;
+    }
+    placement {
+        session: pinned;
+    }
+
+    @unbounded
+    fn put(seat: String, config: String) {
+        self.lines = with_seat(self.lines, seat, config);
+        self.version = self.version + 1;
+        self.generation = self.generation + 1;
+        self.around.assign(assignment(self.version, self.lines));
+        std::time::sleep(300ms);
+    }
+
+    /// The runner's word on `seat`, said after it took the current
+    /// assignment, or, `late`, the one before.
+    fn runner(seat: String, status: String, endpoint: String, late: Bool) {
+        self.around.say(
+            node::FetchState {
+                seat: seat,
+                status: status,
+                reason: "",
+                endpoint: endpoint,
+                key: if len(endpoint) > 0 { "k" } else { "" },
+                by_runner: true,
+                generation: if late { self.generation - 1 } else { self.generation },
+            },
+        );
+        std::time::sleep(300ms);
+    }
+
+    /// The fetcher's word on `seat`, of a fetch of `config`.
+    fn fetcher(seat: String, config: String, status: String, done: Int, total: Int) {
+        self.around.say(
+            node::FetchState {
+                seat: seat,
+                status: status,
+                done: done,
+                total: total,
+                inputs: node::input_key(config),
+            },
+        );
+        std::time::sleep(300ms);
+    }
+
+    /// What the session last reported of `seat`: its status.
+    @unbounded
+    fn status(seat: String) -> String {
+        let states = std::io::fs::read_file(self.data + "/applied") or "";
+        let mut it = std::json::array_first(states);
+        while !it.done {
+            if std::json::find_string_field(it.element, "id") == seat {
+                return std::json::find_string_field(it.element, "status");
+            }
+            it = std::json::array_next(it);
+        }
+        return "";
+    }
+
+    fn expect(seat: String, status: String, what: String) {
+        std::test::assert_eq_str(self.status(seat), status, seat + ": " + what);
+    }
+
+    run() {
+        std::time::sleep(300ms);
+
+        // 1. variant v started; then on standby on variant w, other weights,
+        // before anything of w is fetched: fetching, never standby, until
+        // w is fetched and the runner says it ready
+        self.put("s1", a("v"));
+        self.runner("s1", "up", "http://127.0.0.1:47101/v1", false);
+        self.expect("s1", "up", "v started");
+        self.put("s1", on_standby("w"));
+        self.expect(
+            "s1",
+            "fetching",
+            "standby on other weights is not standby until they are fetched",
+        );
+        self.fetcher("s1", on_standby("w"), "fetching", 3, 7);
+        self.expect("s1", "fetching", "fetching w");
+        self.fetcher("s1", on_standby("v"), "fetching", 7, 7);
+        self.expect("s1", "fetching", "v's fetch says nothing of w");
+        self.runner("s1", "standby", "", false);
+        self.expect("s1", "standby", "w fetched, and the runner says it ready");
+
+        // 2. variant v up; on standby on v; the old server's `up`, said
+        // before the runner took that assignment, comes late; then off
+        // standby on v: never up until the runner says its new server is
+        self.put("s2", a("v"));
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", false);
+        self.expect("s2", "up", "v started");
+        self.put("s2", on_standby("v"));
+        self.expect("s2", "standby", "on standby on the same weights: standby at once");
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true);
+        self.expect("s2", "standby", "a late up of the old server is dropped");
+        self.put("s2", a("v"));
+        std::test::assert(
+            self.status("s2") != "up",
+            "s2: off standby, not up on the old server's word: " + self.status("s2"),
+        );
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true);
+        std::test::assert(
+            self.status("s2") != "up",
+            "s2: nor on any word from before: " + self.status("s2"),
+        );
+        self.runner("s2", "starting", "", false);
+        self.expect("s2", "starting", "its new server starting");
+        self.runner("s2", "up", "http://127.0.0.1:47112/v1", false);
+        self.expect("s2", "up", "and up on its own word");
+
+        // 3. v on standby and back, the fetcher's and the runner's word in
+        // either order
+        self.put("s3", a("v"));
+        self.runner("s3", "up", "http://127.0.0.1:47103/v1", false);
+        self.put("s3", on_standby("v"));
+        self.fetcher("s3", on_standby("v"), "fetching", 7, 7);
+        self.expect("s3", "standby", "its weights held: standby");
+        self.runner("s3", "standby", "", false);
+        self.expect("s3", "standby", "the runner says it ready");
+        self.put("s3", a("v"));
+        std::test::assert(
+            self.status("s3") != "up",
+            "s3: off standby, not up: " + self.status("s3"),
+        );
+        self.fetcher("s3", a("v"), "fetching", 7, 7);
+        self.expect("s3", "fetching", "off standby, its weights held");
+        self.runner("s3", "starting", "", false);
+        self.expect("s3", "starting", "its server starting");
+        self.runner("s3", "up", "http://127.0.0.1:47113/v1", false);
+        self.expect("s3", "up", "up");
+        self.put("s3", on_standby("v"));
+        self.runner("s3", "standby", "", false);
+        self.fetcher("s3", on_standby("v"), "fetching", 7, 7);
+        self.expect("s3", "standby", "the runner's word before the fetcher's: standby");
+
+        // 4. an assignment that changes nothing its server serves (another
+        // placement id): the server's word stands
+        self.put("s4", a("v"));
+        self.runner("s4", "up", "http://127.0.0.1:47104/v1", false);
+        self.put("s4", cfg("v", "", "renamed"));
+        self.expect("s4", "up", "the same server, assigned again, stays up");
+        self.runner("s4", "up", "http://127.0.0.1:47104/v1", true);
+        self.expect("s4", "up", "its word from before still of it");
+
+        // 5. variant v replaced by w, both running a server: v serves while
+        // w is fetched, then w's server replaces it; v's word from before
+        // the change is dropped, its word after it (it ended) taken
+        self.put("s5", a("v"));
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", false);
+        self.put("s5", a("w"));
+        self.expect("s5", "up", "v serves while w is fetched");
+        self.fetcher("s5", a("w"), "fetching", 3, 7);
+        self.expect("s5", "up", "still, while w's bytes come");
+        self.runner("s5", "starting", "", false);
+        self.expect("s5", "starting", "w's server replaces v's");
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", true);
+        self.expect("s5", "starting", "v's up from before is dropped");
+        self.runner("s5", "up", "http://127.0.0.1:47115/v1", false);
+        self.expect("s5", "up", "w up");
+
+        // 6. a fetch of v under way; the seat moved to w: v's word, coming
+        // late, says nothing of w
+        self.put("s6", on_standby("v"));
+        self.fetcher("s6", on_standby("v"), "fetching", 3, 7);
+        self.put("s6", a("w"));
+        self.expect("s6", "fetching", "w waits to be fetched");
+        self.fetcher("s6", on_standby("v"), "down", 3, 7);
+        self.expect("s6", "fetching", "v's failure says nothing of w");
+        self.runner("s6", "standby", "", true);
+        self.expect("s6", "fetching", "nor the runner's word of v");
+
+        // 7. removed and added again: nothing of before is kept
+        self.put("s7", a("v"));
+        self.runner("s7", "up", "http://127.0.0.1:47107/v1", false);
+        self.put("s7", "");
+        self.expect("s7", "", "removed");
+        self.put("s7", a("v"));
+        self.expect("s7", "fetching", "added again: fetched before it is anything else");
+        self.runner("s7", "up", "http://127.0.0.1:47107/v1", true);
+        self.expect("s7", "fetching", "the old server's word dropped");
+
+        // 8. held by a local control and released: fetched and started anew
+        self.put("s8", a("v"));
+        self.runner("s8", "up", "http://127.0.0.1:47108/v1", false);
+        self.generation = self.generation + 1;
+        self.around.local("{\"paused\": false, \"paused_seats\": [\"s8\"], \"reason\": null}");
+        std::time::sleep(300ms);
+        self.expect("s8", "paused", "held");
+        self.generation = self.generation + 1;
+        self.around.local("{\"paused\": false, \"paused_seats\": [], \"reason\": null}");
+        std::time::sleep(300ms);
+        self.expect("s8", "fetching", "released: fetched before it is anything else");
+        self.runner("s8", "up", "http://127.0.0.1:47108/v1", true);
+        self.expect("s8", "fetching", "the server stopped as it was held says nothing");
+    }
+}
+
+fn main() {
+    let data = "/tmp/voice-session-word-test-" + to_string(std::process::pid());
+    std::io::fs::mkdir(data) or discard;
+    App {
+        session: node::Session { id: "laptop", data: data, capabilities: CAPS },
+        around: Around { file: data + "/applied" },
+        data: data,
+    };
+    node::run_out("rm\n-rf\n" + data);
+}

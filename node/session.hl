@@ -47,6 +47,9 @@ locus Session {
         local: String = "";
         // each managed seat's fetch as the fetcher last told it (fetch.hl)
         fetches: FetchStates = FetchStates { };
+        // the assignments taken so far, each the runner is handed
+        // (`ManagedSeats.generation`)
+        generation: Int = 0;
         subscribed: Bool = false;
         // the requests being served, one a line: the slot, its seat and its
         // request id, tab-separated (serve.hl)
@@ -153,12 +156,8 @@ locus Session {
     @unbounded
     fn on_local(l: LocalText) {
         self.local = l.local;
-        self.seats = apply_assignment(self.assignment, self.capabilities, self.local);
-        self.pulls.configure(self.client, self.seats, self.assignment, self.capabilities);
         // a managed seat the controls released is fetched now
-        self.schedule();
-        self.overlay();
-        self.applied();
+        self.take(self.assignment);
     }
 
     fn on_plane(p: PlaneState) {
@@ -210,11 +209,26 @@ locus Session {
         LinkChecksAssigned <- LinkCheckJobs {
             jobs: std::str::trim(std::json::find_field_raw(assignment, "link_checks")),
         };
-        self.seats = apply_assignment(assignment, self.capabilities, self.local);
+        self.take(assignment);
+    }
+
+    /// The assignment applied within the local controls, as the session's
+    /// next generation: each seat's `since` carried while what it asks of
+    /// the runner is the same (`with_since`), the fetches and the runner's
+    /// word kept only for what each seat is assigned now (`adopted`), the
+    /// runner and the fetcher told, and the seats' states reported.
+    @unbounded
+    fn take(assignment: String) {
+        let g = self.generation + 1;
+        let next = with_since(
+            apply_assignment(assignment, self.capabilities, self.local),
+            self.seats,
+            g,
+        );
+        self.fetches = adopted(self.fetches, self.seats, next, self.capabilities);
+        self.generation = g;
+        self.seats = next;
         self.pulls.configure(self.client, self.seats, assignment, self.capabilities);
-        // the fetches kept are the assignment's seats' alone, and one it
-        // puts on standby keeps nothing of its server (`adopted`)
-        self.fetches = adopted(self.fetches, self.seats, self.capabilities);
         self.schedule();
         self.overlay();
         self.applied();
@@ -238,7 +252,12 @@ locus Session {
                 wanted = wanted + s.id + "\t" + wanted_key(s.config) + "\n";
             }
         }
-        ManagedAssigned <- ManagedSeats { ids: managed, standby: standby, wanted: wanted };
+        ManagedAssigned <- ManagedSeats {
+            ids: managed,
+            standby: standby,
+            wanted: wanted,
+            generation: self.generation,
+        };
         for s in self.seats.items {
             if s.managed { FetchWanted <- FetchJob { seat: s.id, config: s.config }; }
         }
@@ -259,9 +278,12 @@ locus Session {
     /// (FRICTION.md: a bounded field is never assigned whole).
     @bounded_by(self.fetches)
     fn on_fetch(f: FetchState) {
-        // word of a seat the assignment no longer holds is dropped
+        // word of a seat the assignment no longer holds is dropped, and so is
+        // word of what it was assigned before (`fresh`)
         if !self.assigned(f.seat) { return; }
-        let standby = work::seat_standby(seat_of(self.seats, f.seat).config);
+        let seat = seat_of(self.seats, f.seat);
+        if !fresh(f, seat) { return; }
+        let standby = work::seat_standby(seat.config);
         let mut next = FetchStates { };
         let mut found = false;
         for held in self.fetches.items {
@@ -608,32 +630,106 @@ fn with_load(f: FetchState, held: FetchState) -> FetchState {
     return out;
 }
 
-/// The managed seats' fetches (`fetches`) as an assignment applied
-/// (`seats`, within `capabilities`) keeps them: its managed seats' alone,
-/// and each it puts on standby `stood_by`.
+// ---- what the session keeps, and of what ---------------------------------
+//
+// The session keeps each managed seat's last word from the fetcher and the
+// runner by the seat's id, and the seat's assignment changes under it. So
+// every word says what produced it, and is kept only for what produced it:
+// the fetcher's, the inputs it fetched (run.hl `input_key`); the runner's,
+// the session's assignment it had taken (`ManagedSeats.generation`), and a
+// seat's `since` is the first assignment that asked of the runner what the
+// seat asks now (`with_since`). Word of anything else is dropped as it
+// comes (`fresh`), and what an assignment keeps of the word held before it
+// is only what holds for what it assigns (`adopted`, `carried`).
+
+/// `seats`, as an assignment applied in the session's generation `g`, each
+/// managed seat saying what it asks of the runner (run.hl `wanted_key`; ""
+/// for a seat the node does not fetch or run, a local control's among
+/// them) and since when: the generation it last changed in, or, unchanged
+/// since `before` (the seats as the generation before had them), as it was.
+@bounded_by(seats)
+fn with_since(seats: NodeSeats, before: NodeSeats, g: Int) -> NodeSeats {
+    let mut out = NodeSeats { version: seats.version };
+    for s in seats.items {
+        let mut next = s;
+        next.wanted = if s.managed { wanted_key(s.config) } else { "" };
+        let prev = seat_of(before, s.id);
+        next.since = if len(prev.id) > 0 && len(next.wanted) > 0 && prev.wanted == next.wanted {
+            prev.since
+        } else {
+            g
+        };
+        out.items.push(next) or discard;
+    }
+    return out;
+}
+
+/// True when `f` is word of what seat `s` is assigned now: the fetcher's,
+/// of the inputs its config names (a fetch of another, begun before, says
+/// nothing of these); the runner's, said after it took the assignment
+/// since which the seat asks what it asks now (a server's word from before,
+/// its `up` among it, is of another). Neither is of a seat the node does
+/// not fetch or run.
+fn fresh(f: FetchState, s: NodeSeat) -> Bool {
+    if !s.managed { return false; }
+    if f.by_runner { return f.generation >= s.since; }
+    return f.inputs == input_key(s.config);
+}
+
+/// The managed seats' word (`fetches`) as an assignment applied (`next`,
+/// within `capabilities`) keeps it, beside the seats as they were
+/// (`before`): its managed seats' alone, each `carried`.
 @bounded_by(fetches)
-fn adopted(fetches: FetchStates, seats: NodeSeats, capabilities: String) -> FetchStates {
+fn adopted(
+    fetches: FetchStates,
+    before: NodeSeats,
+    next: NodeSeats,
+    capabilities: String
+) -> FetchStates {
     let mut kept = FetchStates { };
     for f in fetches.items {
-        let s = seat_of(seats, f.seat);
+        let s = seat_of(next, f.seat);
         if len(s.id) > 0 && engine_kind(capabilities, s.engine) == "managed" {
-            kept.items.push(if work::seat_standby(s.config) { stood_by(f) } else { f }) or discard;
+            kept.items.push(carried(f, seat_of(before, f.seat), s)) or discard;
         }
     }
     return kept;
 }
 
-/// A seat's state as kept once an assignment puts it on standby: the
-/// runner stops its server as the assignment comes (run.hl
-/// `Runner.on_assigned`), so what the runner said of that server, `up` or
-/// `starting`, its endpoint, key and context, is no longer so, though its
-/// word of the stop may come only after a later assignment. That later
-/// assignment, taking the seat off standby, must hear a fresh `up` of the
-/// server it starts before the seat is served or pulls: until then the
-/// seat is `standby`. The fetcher's word (fetching, down) and the seat's
-/// last load are kept.
+/// What a seat's word `f`, held as it was assigned `prev`, says once it is
+/// assigned `s`:
+/// - the same asked of the runner (`NodeSeat.wanted`): `f`;
+/// - the same inputs, put on standby: `stood_by`, its inputs verified and
+///   its server stopped as the assignment comes (run.hl `on_assigned`);
+/// - the same inputs, taken off standby: `f`, the fetcher's word of them
+///   or the runner's `standby`, until the runner starts it and says so;
+/// - other inputs, both assignments running a server, and the old one
+///   `up`: `f`, the old server serving while the new is fetched
+///   (`merged_fetch`), as the runner keeps it until the new one replaces it;
+/// - else (other inputs, a seat new to the node, or one a local control
+///   held): `waiting`, nothing of it carried but its last load, until the
+///   fetcher verifies what it is assigned now.
+fn carried(f: FetchState, prev: NodeSeat, s: NodeSeat) -> FetchState {
+    if len(prev.id) > 0 && len(s.wanted) > 0 && prev.wanted == s.wanted { return f; }
+    let both = len(prev.id) > 0 && prev.managed && s.managed;
+    if both && input_key(prev.config) == input_key(s.config) {
+        return if work::seat_standby(s.config) { stood_by(f) } else { f };
+    }
+    if both && !work::seat_standby(prev.config) && !work::seat_standby(s.config) && f.by_runner
+        && f.status == "up"
+    {
+        return f;
+    }
+    return waiting(f);
+}
+
+/// A seat's word once its server is stopped for standby, its inputs the
+/// same: the runner's word of the server (up, starting, down) is no longer
+/// so, and the seat is `standby`, its endpoint, key and context gone; the
+/// fetcher's word (fetching, down) of those inputs stands. Its last load is
+/// kept.
 fn stood_by(f: FetchState) -> FetchState {
-    if !f.by_runner || (f.status != "up" && f.status != "starting") { return f; }
+    if !f.by_runner { return f; }
     let mut out = f;
     out.status = "standby";
     out.reason = STANDBY_STOPPED;
@@ -641,6 +737,19 @@ fn stood_by(f: FetchState) -> FetchState {
     out.key = "";
     out.context = 0;
     return out;
+}
+
+/// A seat's word once it is assigned what nothing held says anything of:
+/// waiting to fetch, as an assignment applied says it (assignment.hl
+/// `apply_assignment`), with only its last load, which is the api's to
+/// record once whatever the seat is assigned.
+fn waiting(f: FetchState) -> FetchState {
+    return FetchState {
+        seat: f.seat,
+        status: "fetching",
+        reason: "waiting to fetch",
+        load: f.load,
+    };
 }
 
 /// Managed seat `s`, as assigned, as the fetcher's and the runner's word on

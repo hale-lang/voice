@@ -857,12 +857,27 @@ config with another key (`wants`): a slow fetch of variant A, outstanding
 while the seat goes on standby and comes off it on variant B, finishes
 and starts nothing, and B starts once its own fetch is done. From then the session reports it `standby`, never the
 `up` its server said (`reported`), or its fetch while one goes on, never
-kept `up` (`fetch_kept`); and the session keeps nothing of its server
-past that assignment (`adopted`, `stood_by`: the `up`, endpoint and key
-the runner said are dropped there, not only masked), so one that takes
-the seat off standby again, even before the runner's word of the stop
-came, has it `standby` until the runner says its new server is `up`, and
-it is neither served nor pulls on the old one's endpoint meanwhile. It
+kept `up` (`fetch_kept`). The session keeps each seat's last word from
+the fetcher and the runner by the seat's id while its assignment changes
+under it, so every word says what produced it and is kept only for that:
+the fetcher's carries the inputs it fetched (`FetchState.inputs`, run.hl
+`input_key`), and is taken only while the seat is assigned those inputs;
+the runner's carries the session's assignment it had taken
+(`FetchState.generation`, `ManagedSeats.generation`), and is taken only
+when said after the assignment since which the seat asks of the runner
+what it asks now (`NodeSeat.since`, `fresh`): an old server's `up`,
+coming late, is dropped. What an assignment keeps of the word held before
+it is what holds for what it assigns (`adopted`, `carried`): all of it
+when the seat asks the same; on standby on the same inputs, `standby`,
+its inputs verified and its server stopped (`stood_by`); off standby on
+the same inputs, the fetcher's word or the runner's `standby` until the
+runner starts it; on other inputs while both assignments run a server,
+the old server's `up` while the new is fetched, as the runner keeps it;
+else (other inputs, a seat new to the node or a local control's)
+`fetching`, nothing kept but its last load, until the fetcher verifies
+what it is assigned now. So a seat moved to standby on other weights is
+`fetching`, never `standby`, until they are fetched, and one taken off
+standby is `up` only on its new server's word. It
 keeps the last load it reported (`SeatState.load`) through all of it, as
 any report does; one taken off standby is started by the
 runner as any seat, so its server's start to `up` is one load, of the

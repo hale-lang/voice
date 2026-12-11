@@ -2066,8 +2066,38 @@ locus PgStore {
         a.add(if row.draining { "true" } else { "false" });
         if row.protocol > 0 { a.add(to_string(row.protocol)); } else { a.add_null(); }
         if len(row.endpoints) > 0 { a.add(row.endpoints); } else { a.add_null(); }
+        self.write(PUT_FLEET, a) or raise;
+    }
+
+    fn register(row: FleetRow) fallible(StoreError) {
+        self.lock.enter();
+        self.register_locked(row) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+    }
+
+    fn register_locked(row: FleetRow) fallible(StoreError) {
+        let a = db::Args { };
+        a.add(row.node);
+        a.add(row.version);
+        a.add(row.capabilities);
+        a.add(row.local);
+        a.add(std::time::iso8601(row.registered_at));
+        if row.applied_version >= 0 {
+            a.add(to_string(row.applied_version));
+        } else {
+            a.add_null();
+        }
+        a.add(if row.draining { "true" } else { "false" });
+        if row.protocol > 0 { a.add(to_string(row.protocol)); } else { a.add_null(); }
+        if len(row.endpoints) > 0 { a.add(row.endpoints); } else { a.add_null(); }
+        // one statement, so the registration and the loads it forgets are
+        // one write
         self.write(
-            "INSERT INTO node_state (node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::timestamptz, $6::int, $7::boolean, $8::int, $9::jsonb) ON CONFLICT (node) DO UPDATE SET version = excluded.version, capabilities = excluded.capabilities, local = excluded.local, registered_at = excluded.registered_at, applied_version = excluded.applied_version, draining = excluded.draining, protocol = excluded.protocol, endpoints = excluded.endpoints",
+            "WITH f AS (" + PUT_FLEET
+                + " RETURNING node) UPDATE seat_state SET loading_since = NULL, load_model = NULL, load_variant = NULL, load_runtime = NULL WHERE node IN (SELECT node FROM f) AND loading_since IS NOT NULL",
             a,
         ) or raise;
     }
@@ -2426,7 +2456,7 @@ locus PgStore {
         let a = db::Args { };
         a.add(node);
         let all = self.rows(
-            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, loading_since FROM seat_state WHERE node = $1 ORDER BY seat) t",
+            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, loading_since, load_model, load_variant, load_runtime FROM seat_state WHERE node = $1 ORDER BY seat) t",
             a,
         ) or raise;
         let mut out = SeatStateRows { };
@@ -2458,22 +2488,67 @@ locus PgStore {
                 present: true,
                 since: pg_time(pg_text(line, "since")),
                 loading: len(pg_text(line, "loading_since")) > 0,
-                loading_since: pg_time(pg_text(line, "loading_since"))
+                loading_since: pg_time(pg_text(line, "loading_since")),
+                loading_key: loading_key_of(line)
             }) or discard;
         }
         return out;
     }
 
-    fn put_seat_state(row: SeatStateRow) fallible(StoreError) {
+    fn put_seat_state(row: SeatStateRow, key: LoadKey) fallible(StoreError) {
         self.lock.enter();
-        self.put_seat_state_locked(row) or {
+        self.put_seat_state_locked(row, key) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn put_seat_state_locked(row: SeatStateRow) fallible(StoreError) {
+    /// One transaction: the row as it is (locked), the load the report
+    /// ends, and the row it leaves (`load_step`).
+    fn put_seat_state_locked(row: SeatStateRow, key: LoadKey) fallible(StoreError) {
+        self.begin() or raise;
+        let k = db::Args { };
+        k.add(row.node);
+        k.add(row.seat);
+        let found = self.conn.query_params(
+            "SELECT row_to_json(t) FROM (SELECT status, loading_since, load_model, load_variant, load_runtime FROM seat_state WHERE node = $1 AND seat = $2 FOR UPDATE) t",
+            k,
+        );
+        if !found.ok {
+            self.rollback();
+            fail StoreError { message: found.err.kind + ": " + found.err.detail };
+        }
+        let line = std::str::trim(found.csv);
+        let held = if len(line) == 0 {
+            SeatStateRow { }
+        } else {
+            SeatStateRow {
+                present: true,
+                status: pg_text(line, "status"),
+                loading: len(pg_text(line, "loading_since")) > 0,
+                loading_since: pg_time(pg_text(line, "loading_since")),
+                loading_key: loading_key_of(line),
+            }
+        };
+        let step = load_step(held, row.status, row.since, key);
+        if step.done {
+            let l = db::Args { };
+            l.add(row.node);
+            l.add(row.seat);
+            l.add(step.key.model);
+            l.add(step.key.variant);
+            l.add(step.key.runtime);
+            l.add(std::time::iso8601(step.since));
+            l.add(std::time::iso8601(row.since));
+            l.add(to_string(step.load_ms));
+            // the row read above is locked: a report of the same `up` at
+            // once waits for this one, and finds the seat up
+            self.step(
+                "INSERT INTO seat_load (node, seat, model, variant, runtime, started_at, up_at, load_ms) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz, $8::bigint)",
+                l,
+            ) or raise;
+        }
         let a = db::Args { };
         a.add(row.node);
         a.add(row.seat);
@@ -2486,42 +2561,29 @@ locus PgStore {
         a.add(std::time::iso8601(row.since));
         if len(row.pull) > 0 { a.add(row.pull); } else { a.add_null(); }
         if row.prefill_rate > 0 { a.add(to_string(row.prefill_rate)); } else { a.add_null(); }
-        if row.loading { a.add(std::time::iso8601(row.loading_since)); } else { a.add_null(); }
+        if step.loading {
+            a.add(std::time::iso8601(step.since));
+            a.add(step.key.model);
+            a.add(step.key.variant);
+            a.add(step.key.runtime);
+        } else {
+            a.add_null();
+            a.add_null();
+            a.add_null();
+            a.add_null();
+        }
         // `since` is the report's time when the status or the reason
         // changes, and kept while a report repeats them; a report without
-        // the seat's pulls or prefill rate keeps the row's; `loading_since`
-        // is as the api wrote it
-        self.write(
-            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, loading_since) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int, $12::timestamptz) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), loading_since = excluded.loading_since",
+        // the seat's pulls or prefill rate keeps the row's
+        self.step(
+            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, loading_since, load_model, load_variant, load_runtime) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int, $12::timestamptz, $13, $14, $15) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), loading_since = excluded.loading_since, load_model = excluded.load_model, load_variant = excluded.load_variant, load_runtime = excluded.load_runtime",
             a,
         ) or raise;
-    }
-
-    fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
-        self.lock.enter();
-        self.put_seat_load_locked(row) or {
-            self.lock.leave();
-            fail err;
-        };
-        self.lock.leave();
-    }
-
-    fn put_seat_load_locked(row: SeatLoadRow) fallible(StoreError) {
-        let a = db::Args { };
-        a.add(row.node);
-        a.add(row.seat);
-        a.add(row.model);
-        a.add(row.variant);
-        a.add(row.runtime);
-        a.add(std::time::iso8601(row.started_at));
-        a.add(std::time::iso8601(row.up_at));
-        a.add(to_string(row.load_ms));
-        // a load recorded already, by a report of the same `up` read at
-        // once, is kept as it was
-        self.write(
-            "INSERT INTO seat_load (node, seat, model, variant, runtime, started_at, up_at, load_ms) VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz, $8::bigint) ON CONFLICT (node, seat, started_at) DO NOTHING",
-            a,
-        ) or raise;
+        let st = self.conn.commit();
+        if !st.ok {
+            self.conn.rollback();
+            fail StoreError { message: "commit: " + st.err.detail };
+        }
     }
 
     fn load_time(
@@ -2552,7 +2614,7 @@ locus PgStore {
         a.add(runtime);
         a.add(to_string(RECENT_LOADS));
         let line = self.row(
-            "SELECT row_to_json(t) FROM (SELECT count(*) AS loads, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY load_ms))::numeric)::bigint AS median_ms FROM (SELECT load_ms FROM seat_load WHERE node = $1 AND model = $2 AND variant = $3 AND runtime = $4 ORDER BY up_at DESC, started_at DESC LIMIT $5::int) r) t",
+            "SELECT row_to_json(t) FROM (SELECT count(*) AS loads, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY load_ms))::numeric)::bigint AS median_ms FROM (SELECT load_ms FROM seat_load WHERE node = $1 AND model = $2 AND variant = $3 AND runtime = $4 ORDER BY up_at DESC, id DESC LIMIT $5::int) r) t",
             a,
         ) or raise;
         return LoadTime {
@@ -2843,6 +2905,20 @@ locus PgStore {
 }
 
 // ---- rows and their columns ----------------------------------------------
+
+/// A node's state, replaced (`put_fleet`, `register`).
+const PUT_FLEET: String = "INSERT INTO node_state (node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::timestamptz, $6::int, $7::boolean, $8::int, $9::jsonb) ON CONFLICT (node) DO UPDATE SET version = excluded.version, capabilities = excluded.capabilities, local = excluded.local, registered_at = excluded.registered_at, applied_version = excluded.applied_version, draining = excluded.draining, protocol = excluded.protocol, endpoints = excluded.endpoints";
+
+/// What a seat state's load in flight loads, from its row's JSON.
+fn loading_key_of(line: String) -> LoadKey {
+    let model = pg_text(line, "load_model");
+    return LoadKey {
+        placed: len(model) > 0,
+        model: model,
+        variant: pg_text(line, "load_variant"),
+        runtime: pg_text(line, "load_runtime"),
+    };
+}
 
 /// A DSN's parts; `problem` says what is wrong with it, "" when nothing is.
 /// `vault` names the `std::secret` vault entry that holds the password,

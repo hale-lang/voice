@@ -5429,8 +5429,10 @@ median of the latest loads (at most 5) of its model's variant under
 its runtime on its node, by any seat. A load runs from the seat's
 going `starting` (its files fetched) to its going `up`, by the api's
 clock as the node's reports reach it, so to the second; one that
-ends any other way, or began before the node last registered (as
-a node does when it starts), is not counted. What a dynamic
+ends any other way, was in flight as the node registered again (as
+a node does when it starts), or loaded another variant, model or
+runtime than the seat's config names as it goes up, is not
+counted. What a dynamic
 placement's estimate of when a model is up is made from. Left out
 until one is measured, and for a seat that is no placement's.
 

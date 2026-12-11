@@ -409,11 +409,78 @@ type SeatStateRow {
     // time of the report a row is put with, and kept by `put_seat_state`
     // while a report repeats the status and reason the row holds
     since: Time = `1970-01-01T00:00:00Z`;
-    // when its load began (`loading`): written by the api as the seat goes
-    // `starting` from any other status, and handed back unchanged while it
-    // stays `starting`, whatever its reason; false in any other status
+    // the load in flight (`loading`): when it began and what it loads, as
+    // `put_seat_state` keeps them (`load_step`); false in any other status
+    // than `starting`, and once its node registers again
     loading: Bool = false;
     loading_since: Time = `1970-01-01T00:00:00Z`;
+    loading_key: LoadKey = LoadKey { };
+}
+
+/// What a placement's seat loads, as its config names it (protocol.yaml
+/// `ManagedConfig`): its model, its variant's id and its runtime's id.
+/// `placed` false for any other seat (static, openai-compatible), which
+/// measures no load.
+type LoadKey {
+    placed: Bool = false;
+    model: String = "";
+    variant: String = "";
+    runtime: String = "";
+}
+
+fn same_key(a: LoadKey, b: LoadKey) -> Bool {
+    return a.placed == b.placed && a.model == b.model && a.variant == b.variant
+        && a.runtime == b.runtime;
+}
+
+/// A report's step in a seat's load: whether its row is written loading,
+/// since when and of what, and whether a load ended (`done`, `load_ms`
+/// long, begun at `since`, of `key`).
+type LoadStep {
+    loading: Bool = false;
+    since: Time = `1970-01-01T00:00:00Z`;
+    key: LoadKey = LoadKey { };
+    done: Bool = false;
+    load_ms: Int = 0;
+}
+
+/// What a report of `status` at `at` does to the load of a seat whose row
+/// is `held` and which loads `key` now. A load begins as the seat goes
+/// `starting` from any other status (its fetch is not part of it:
+/// `fetching` comes first), with what it loads then, and runs while the
+/// seat stays `starting`, whatever its reason says, its start and what it
+/// loads kept as the row holds them; a seat held `starting` with no load
+/// on record (since before migration 54, or since its node registered
+/// again: a node registers as it starts, and a server it may have begun
+/// again would read as one long load) stays without one. It ends measured
+/// as the seat goes `up` from `starting` loading what it loaded then; one
+/// whose seat was given another model, variant or runtime meanwhile (an
+/// `up` the node reported of what it was loading before it applied the
+/// change) is not counted. Any other status ends it unmeasured. A seat
+/// that is not a placement's measures nothing.
+fn load_step(held: SeatStateRow, status: String, at: Time, key: LoadKey) -> LoadStep {
+    if !key.placed { return LoadStep { }; }
+    let starting = held.present && held.status == "starting";
+    if status == "starting" {
+        if starting {
+            return LoadStep {
+                loading: held.loading,
+                since: held.loading_since,
+                key: held.loading_key,
+            };
+        }
+        return LoadStep { loading: true, since: at, key: key };
+    }
+    if status == "up" && starting && held.loading && same_key(held.loading_key, key) {
+        let ms = (std::time::nanos(at) - std::time::nanos(held.loading_since)) / 1000000;
+        return LoadStep {
+            since: held.loading_since,
+            key: held.loading_key,
+            done: true,
+            load_ms: if ms > 0 { ms } else { 0 },
+        };
+    }
+    return LoadStep { };
 }
 
 /// How many of the latest loads a load time is the median of.
@@ -1213,18 +1280,24 @@ interface Store {
     fn fleet(node: String) -> FleetRow fallible(StoreError);
     /// Replace it: a registration, or what the node reported since.
     fn put_fleet(row: FleetRow) fallible(StoreError);
+    /// Replace it as the node registers, and forget every load in flight
+    /// on its seats in the same write (`load_step`).
+    fn register(row: FleetRow) fallible(StoreError);
     /// The node's last sign of life.
     fn beat(node: String) -> Beat fallible(StoreError);
     /// A sign of life now, with its load. Written on every heartbeat, so
     /// it keeps no text of its own.
     fn put_beat(node: String, when: Time, in_flight: Int) fallible(StoreError);
     fn seat_states(node: String) -> SeatStateRows fallible(StoreError);
-    /// Replace one seat's state; a store writes it only when it changed.
-    fn put_seat_state(row: SeatStateRow) fallible(StoreError);
-    /// Record a load. One the store holds already (the same node, seat and
-    /// `started_at`: two reports of one seat's `up` read at once) is kept
-    /// as it was.
-    fn put_seat_load(row: SeatLoadRow) fallible(StoreError);
+    /// Replace one seat's state, reported at `row.since`, of a seat that
+    /// loads `key` now; a store writes it only when it changed. Its load
+    /// is the store's to keep (`load_step`, which `row`'s own `loading`
+    /// fields do not override): the state the report finds, the load it
+    /// ends and the state it leaves are one write, so a report retried
+    /// after a write that failed finds the load still in flight, and two
+    /// reports of one `up` at once record it once (the second finds the
+    /// seat up).
+    fn put_seat_state(row: SeatStateRow, key: LoadKey) fallible(StoreError);
     /// How long `model`'s `variant` takes to load under `runtime` on
     /// `node`, from its latest loads there.
     fn load_time(
@@ -2383,6 +2456,24 @@ locus MemoryStore {
         self.fleet_rows.set(r);
     }
 
+    @unbounded
+    fn register(row: FleetRow) fallible(StoreError) {
+        self.put_fleet(row) or raise;
+        let mut i = 0;
+        while i < self.seat_order.len() {
+            let ref = self.seat_order.get(i) or "";
+            let st = self.seat_state_rows.get(ref) or SeatStateRow { };
+            if st.present && st.node == row.node && st.loading {
+                let mut r = st;
+                r.loading = false;
+                r.loading_since = `1970-01-01T00:00:00Z`;
+                r.loading_key = LoadKey { };
+                self.seat_state_rows.set(r);
+            }
+            i = i + 1;
+        }
+    }
+
     fn inventory(node: String) -> InventoryRow fallible(StoreError) {
         return self.inventory_rows.get(node) or InventoryRow { };
     }
@@ -2563,8 +2654,23 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn put_seat_state(row: SeatStateRow) fallible(StoreError) {
+    fn put_seat_state(row: SeatStateRow, key: LoadKey) fallible(StoreError) {
         let cur = self.seat_state_rows.get(row.ref) or SeatStateRow { };
+        let step = load_step(cur, row.status, row.since, key);
+        if step.done {
+            self.add_load(
+                SeatLoadRow {
+                    node: row.node,
+                    seat: row.seat,
+                    model: step.key.model,
+                    variant: step.key.variant,
+                    runtime: step.key.runtime,
+                    started_at: step.since,
+                    up_at: row.since,
+                    load_ms: step.load_ms,
+                },
+            );
+        }
         if cur.present
             && cur.status == row.status
             && cur.reason == row.reason
@@ -2575,13 +2681,17 @@ locus MemoryStore {
             && cur.context == row.context
             && (len(row.pull) == 0 || cur.pull == row.pull)
             && (row.prefill_rate <= 0 || cur.prefill_rate == row.prefill_rate)
-            && cur.loading == row.loading
-            && std::time::unix(cur.loading_since) == std::time::unix(row.loading_since)
+            && cur.loading == step.loading
+            && std::time::unix(cur.loading_since) == std::time::unix(step.since)
+            && same_key(cur.loading_key, step.key)
         {
             return;
         }
         let mut r = row;
         r.present = true;
+        r.loading = step.loading;
+        r.loading_since = step.since;
+        r.loading_key = step.key;
         if len(r.pull) == 0 { r.pull = cur.pull; }
         if r.prefill_rate <= 0 { r.prefill_rate = cur.prefill_rate; }
         if cur.present && cur.status == row.status && cur.reason == row.reason {
@@ -2590,17 +2700,12 @@ locus MemoryStore {
         self.seat_state_rows.set(r);
     }
 
-    fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
+    /// A load kept, the oldest going past 256.
+    fn add_load(row: SeatLoadRow) {
         let mut next = SeatLoadRows { };
         // the oldest goes when it is full
         let mut skip = if self.seat_load_rows.rows.count() >= 256 { 1 } else { 0 };
         for held in self.seat_load_rows.rows {
-            if held.node == row.node
-                && held.seat == row.seat
-                && std::time::unix(held.started_at) == std::time::unix(row.started_at)
-            {
-                return;
-            }
             if skip > 0 {
                 skip = 0;
             } else {

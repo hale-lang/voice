@@ -3,7 +3,9 @@
 // as its node reports it, recorded per node, model, variant and runtime, and
 // shown with the seat as the median of the latest loads. A fetch is not part
 // of a load, a changed reason does not begin it again, a seat that goes down
-// records none, and a seat that is no placement's measures nothing.
+// records none, and a seat that is no placement's measures nothing. A load
+// is counted only for what it began loading, and one in flight as its node
+// registers again is forgotten.
 import ".." as api;
 import "../../store" as st;
 
@@ -17,13 +19,30 @@ fn t(text: String) -> Time {
     return std::time::parse_time(text) or `1970-01-01T00:00:00Z`;
 }
 
-/// A seat's state as the store would hold it.
+/// Placement qwen's config with its variant `variant`.
+fn qwen_config(variant: String) -> String {
+    return std::str::replace(QWEN, "gguf-q8_0", variant);
+}
+
+/// What a seat of placement qwen loads: qwen3-8b's `variant` under
+/// llama-server.
+fn qwen(variant: String) -> st::LoadKey {
+    return st::LoadKey {
+        placed: true,
+        model: "qwen3-8b",
+        variant: variant,
+        runtime: "llama-server-b12977-cuda",
+    };
+}
+
+/// A seat's state as the store would hold it, loading q8_0 when `loading`.
 fn held(status: String, loading: Bool, since: String) -> st::SeatStateRow {
     return st::SeatStateRow {
         present: true,
         status: status,
         loading: loading,
         loading_since: t(since),
+        loading_key: if loading { qwen("gguf-q8_0") } else { st::LoadKey { } },
     };
 }
 
@@ -60,8 +79,10 @@ fn report(e: api::DataPlane, token: String, version: Int, status: String, reason
     std::test::assert_eq_int(r.status, 204, "qwen " + status + ": " + r.body);
 }
 
-fn loads(e: api::DataPlane) -> st::LoadTime {
-    return e.store.load_time("gpu", "qwen3-8b", "gguf-q8_0", "llama-server-b12977-cuda")
+fn loads(e: api::DataPlane) -> st::LoadTime { return loads_of(e, "gguf-q8_0"); }
+
+fn loads_of(e: api::DataPlane, variant: String) -> st::LoadTime {
+    return e.store.load_time("gpu", "qwen3-8b", variant, "llama-server-b12977-cuda")
     or st::LoadTime { loads: -1 };
 }
 
@@ -80,59 +101,64 @@ fn seat_of(seats: api::Seats, id: String) -> api::SeatView {
     };
 }
 
-/// The steps alone, at the times given.
+/// The steps alone, at the times given (`st::load_step`).
 fn steps() {
     let at = t("2026-12-01T00:10:00Z");
-    let registered = t("2026-12-01T00:00:00Z");
+    let q8 = qwen("gguf-q8_0");
     // a load begins as the seat goes starting from anything else: a new
-    // seat, its fetch done, or up again
+    // seat, its fetch done, or up again, with what it loads
     for from in ["", "fetching", "up", "down"] {
         let h = if len(from) == 0 {
             st::SeatStateRow { }
         } else {
             held(from, false, "1970-01-01T00:00:00Z")
         };
-        let s = api::load_step(h, "starting", at, registered, true);
+        let s = st::load_step(h, "starting", at, q8);
         std::test::assert(
-            s.loading && std::time::iso8601(s.since) == "2026-12-01T00:10:00Z" && !s.done,
+            s.loading && std::time::iso8601(s.since) == "2026-12-01T00:10:00Z" && !s.done
+                && s.key.variant == "gguf-q8_0",
             "a load begins as a seat goes starting from "
                 + (if len(from) == 0 { "no state" } else { from }),
         );
     }
     // it runs while the seat stays starting, whatever its reason
-    let running = api::load_step(
-        held("starting", true, "2026-12-01T00:09:18Z"),
-        "starting",
-        at,
-        registered,
-        true,
-    );
+    let running = st::load_step(held("starting", true, "2026-12-01T00:09:18Z"), "starting", at, q8);
     std::test::assert(
         running.loading && std::time::iso8601(running.since) == "2026-12-01T00:09:18Z",
         "a seat still starting keeps when its load began",
     );
-    // and ends as it goes up: 42 s
-    let up = api::load_step(
+    // and what it began loading, though its config names another now
+    let moved = st::load_step(
         held("starting", true, "2026-12-01T00:09:18Z"),
-        "up",
+        "starting",
         at,
-        registered,
-        true,
+        qwen("gguf-q4_k_m"),
     );
     std::test::assert(
+        moved.loading && moved.key.variant == "gguf-q8_0",
+        "a seat still starting keeps what its load began loading",
+    );
+    // and ends as it goes up: 42 s
+    let up = st::load_step(held("starting", true, "2026-12-01T00:09:18Z"), "up", at, q8);
+    std::test::assert(
         up.done && up.load_ms == 42000 && !up.loading
-            && std::time::iso8601(up.since) == "2026-12-01T00:09:18Z",
+            && std::time::iso8601(up.since) == "2026-12-01T00:09:18Z"
+            && up.key.variant == "gguf-q8_0",
         "a load ends as the seat goes up, measured: " + to_string(up.load_ms),
+    );
+    // but not when the seat was given another variant meanwhile
+    std::test::assert(
+        !st::load_step(
+            held("starting", true, "2026-12-01T00:09:18Z"),
+            "up",
+            at,
+            qwen("gguf-q4_k_m"),
+        ).done,
+        "an up of what the seat loaded before its change is no load of what it loads now",
     );
     // any other way, unmeasured
     for to in ["down", "fetching", "disabled", "paused", "refused"] {
-        let s = api::load_step(
-            held("starting", true, "2026-12-01T00:09:18Z"),
-            to,
-            at,
-            registered,
-            true,
-        );
+        let s = st::load_step(held("starting", true, "2026-12-01T00:09:18Z"), to, at, q8);
         std::test::assert(
             !s.done && !s.loading,
             "a seat going " + to + " ends its load unmeasured",
@@ -140,50 +166,31 @@ fn steps() {
     }
     // up again from up is no load
     std::test::assert(
-        !api::load_step(held("up", false, "1970-01-01T00:00:00Z"), "up", at, registered, true).done,
+        !st::load_step(held("up", false, "1970-01-01T00:00:00Z"), "up", at, q8).done,
         "a seat already up loads nothing",
     );
-    // a load begun before the node last registered is not counted
-    std::test::assert(
-        !api::load_step(
-            held("starting", true, "2026-11-30T23:59:00Z"),
-            "up",
-            at,
-            registered,
-            true,
-        ).done,
-        "a load across the node's registration is not counted",
-    );
-    // a seat starting with no start on record (from before migration 54)
-    // keeps none, and its load is not counted
-    let unknown = api::load_step(
+    // a seat starting with no load on record (from before migration 54, or
+    // since its node registered again) keeps none, and is not counted
+    let unknown = st::load_step(
         held("starting", false, "1970-01-01T00:00:00Z"),
         "starting",
         at,
-        registered,
-        true,
+        q8,
     );
     std::test::assert(!unknown.loading, "a start never recorded stays unrecorded");
     std::test::assert(
-        !api::load_step(
-            held("starting", false, "1970-01-01T00:00:00Z"),
-            "up",
-            at,
-            registered,
-            true,
-        ).done,
+        !st::load_step(held("starting", false, "1970-01-01T00:00:00Z"), "up", at, q8).done,
         "and its load is not counted",
     );
     // a seat that is no placement's measures nothing
-    let unplaced = api::load_step(st::SeatStateRow { }, "starting", at, registered, false);
+    let unplaced = st::load_step(st::SeatStateRow { }, "starting", at, st::LoadKey { });
     std::test::assert(!unplaced.loading, "a seat that is no placement's begins no load");
     std::test::assert(
-        !api::load_step(
+        !st::load_step(
             held("starting", true, "2026-12-01T00:09:18Z"),
             "up",
             at,
-            registered,
-            false,
+            st::LoadKey { },
         ).done,
         "nor ends one",
     );
@@ -341,9 +348,36 @@ fn main() {
         "a second load is appended, the median of both: " + to_string(two.median_ms),
     );
 
-    // a load the node registered again during is not counted
+    // a load begun on q8_0, the seat given q4_k_m before the node applies
+    // it, and q8_0 reported up: no load of q4_k_m, and none of q8_0 either
     report(e, token, version, "starting", "its server is loading the model");
-    std::time::sleep(1100ms);
+    seats.update(
+        api::SeatUpdate {
+            node: "gpu",
+            seat: "qwen",
+            has_config: true,
+            config: std::json::Value::parse(qwen_config("gguf-q4_k_m")) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "qwen given another variant: " + api::ctl_problem(err).message);
+    };
+    report(e, token, version, "up", "");
+    std::test::assert(
+        loads_of(e, "gguf-q4_k_m").loads == 0 && loads(e).loads == 2,
+        "an up the node reported of what it loaded before is no load of what the seat loads now",
+    );
+    // the node loads q4_k_m: its own first load
+    report(e, token, version, "starting", "its server is replaced: it is assigned another");
+    report(e, token, version, "up", "");
+    std::test::assert_eq_int(
+        loads_of(e, "gguf-q4_k_m").loads,
+        1,
+        "and the load of what it loads now is its own",
+    );
+
+    // a load in flight as the node registers again, in the same second:
+    // forgotten, and its up records nothing
+    report(e, token, version, "starting", "its server is loading the model");
     let again = plane(
         e,
         "POST",
@@ -353,11 +387,20 @@ fn main() {
             + LOCAL + "}",
     );
     std::test::assert_eq_int(again.status, 200, "gpu registers again");
+    std::test::assert(!qwen_state(e).loading, "a registration forgets the load in flight");
     report(e, token, version, "starting", "its server is loading the model");
     report(e, token, version, "up", "");
     std::test::assert_eq_int(
-        loads(e).loads,
+        loads_of(e, "gguf-q4_k_m").loads,
+        1,
+        "a load in flight as the node registered again is not counted",
+    );
+    // a load begun after it is
+    report(e, token, version, "starting", "its server is loading the model");
+    report(e, token, version, "up", "");
+    std::test::assert_eq_int(
+        loads_of(e, "gguf-q4_k_m").loads,
         2,
-        "a load the node registered again during is not counted",
+        "a load begun after the registration is",
     );
 }

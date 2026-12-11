@@ -1780,21 +1780,30 @@ the scheduler can say when a model it starts will be up, and later which
 to keep. A load begins as the seat goes `starting` from any other status
 (its fetch, `fetching`, comes before and is not part of it) and ends as it
 goes `up` from `starting`; going any other way (`down`, `fetching`) ends it
-unmeasured. The seat's state keeps when its load began, `loading_since`:
-written by the api with the report that took the seat `starting`, and
-kept while it stays `starting`, its reason changed or not (its prepare
-step, a leader waiting for its follower, a server begun again), so it is
-not `since`, which a changed reason stamps anew. A row starting before
-this migration has none, and its load is not measured. As the seat goes
-`up`, the api writes the load to `seat_load` with what its config names:
-the model, the variant's id (distinct within the model's recipe, so the
-model is part of the key) and the runtime's id. A load that began before
-its node last registered is not written: a node registers as it starts,
-and a server it may have begun again since would read as one long load.
-Both times are the api's clock, as `since` is, so a load is measured to
-the second. A seat that is not a placement's (static, openai-compatible)
-records none. Two reports of the same `up` read at once write one row:
-the key is the seat and its load's start.
+unmeasured. The seat's state keeps the load in flight: when it began,
+`loading_since`, and what it loads, as the seat's config named it then:
+the model, the variant's id (distinct only within the model's recipe, so
+the model is part of the key) and the runtime's id. They are written with
+the report that took the seat `starting`, and kept while it stays
+`starting`, its reason changed or not (its prepare step, a leader waiting
+for its follower, a server begun again), so `loading_since` is not
+`since`, which a changed reason stamps anew.
+
+As the seat goes `up`, the load is written to `seat_load`, in the
+transaction that writes the seat's state: the row is read and locked, the
+load inserted and the state advanced together, so a report retried after
+a write that failed finds the load still in flight and records it, and
+two reports of one `up` at once record it once (the second waits on the
+lock and finds the seat up). It is written only when the seat's config
+names what the load began loading: a seat given another variant while it
+loaded, whose node reports the old one `up` before it applies the change,
+records nothing for either. A node registers as it starts, and its
+registration clears every load in flight on its seats in the same
+statement, so a server it may have begun again never reads as one long
+load; a seat starting then, or since before this migration, has no load
+on record and records none until it starts again. Both times are the
+api's clock, as `since` is, so a load is measured to the second. A seat
+that is not a placement's (static, openai-compatible) records none.
 
 A seat's load time is the median of the latest five loads of its model's
 variant under its runtime on its node, by any seat there, and the admin
@@ -1803,17 +1812,18 @@ kept: a load takes minutes, and their history is what residency will be
 decided from.
 
 ```sql
-alter table seat_state add column loading_since timestamptz;  -- when the seat's load began: the report that took it starting from any other status; kept while it starts, null in any other status
+alter table seat_state add column loading_since timestamptz;  -- when the seat's load began: the report that took it starting from any other status; kept while it starts, null in any other status and once its node registers again
+alter table seat_state add column load_model text, add column load_variant text, add column load_runtime text;  -- what that load loads, as the seat's config named it then (model, variant.id, runtime.id); null with loading_since
 create table seat_load (
+  id         bigint generated always as identity primary key,
   node       text not null references node,
   seat       text not null,
   model      text not null,          -- its config's model (ManagedConfig.model)
   variant    text not null,          -- its config's variant.id, distinct within the model's recipe
   runtime    text not null,          -- its config's runtime.id
   started_at timestamptz not null,   -- the seat's loading_since
-  up_at      timestamptz not null,   -- the report that took it up
-  load_ms    bigint not null check (load_ms >= 0),
-  primary key (node, seat, started_at)
+  up_at      timestamptz not null,   -- the report that took it up, in the transaction that wrote this row
+  load_ms    bigint not null check (load_ms >= 0)
 );
 create index seat_load_recent on seat_load (node, model, variant, runtime, up_at desc);
 ```

@@ -5,7 +5,7 @@ Proposed. What `hale check` proves of voice's programs, as
 over each program's closed world: the architectural invariants that [DIRECTION.md](../DIRECTION.md),
 [internals.md](./internals.md) and
 [queue-routing.md](./design/queue-routing.md) state in prose, as far as
-hale v0.39.0 could say them. (Voice pins v0.40.0 since; it fixes
+hale v0.39.0 could say them. (Voice pins v0.42.0 now; v0.40.0 fixed
 hale #2255 and #2256, below, so the node's `adopt` in source is a
 follow-up.) A claim compiles to nothing; one
 that a change breaks fails the check with the path that breaks it.

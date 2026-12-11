@@ -413,11 +413,11 @@ type SeatStateRow {
     // time of the report a row is put with, and kept by `put_seat_state`
     // while a report repeats the status and reason the row holds
     since: Time = `1970-01-01T00:00:00Z`;
-    // the assignment the report it came in answered (`SeatStates` and
-    // `Heartbeat.assignment_version`): what the status is of, the config of
-    // that assignment; 0 for a report that names none (a node from before),
-    // or a row from before migration 56
-    assignment_version: Int = 0;
+    // the inputs its node last said it has verified for it (protocol.yaml
+    // `SeatState.verified`, lib/work `inputs_key` of the config they are
+    // of), whatever its status says: "" for none, a node from before that
+    // says none, or a row from before migration 56
+    verified: String = "";
 }
 
 /// How many of the latest loads a load time is the median of.
@@ -1317,8 +1317,10 @@ interface Store {
     /// left, but one that would take a seat to a ready status (`up`,
     /// `standby`, `ready_status`) it does not already hold is passed over,
     /// a seat being made ready only by a report of the assignment it
-    /// applied. True when taken; false when superseded, or the node has not
-    /// registered.
+    /// applied; and the inputs it says a seat has verified (`verified`) are
+    /// kept only when they are those the seat holds, cleared otherwise, so
+    /// it never says new ones. True when taken; false when superseded, or
+    /// the node has not registered.
     fn put_seat_report(
         node: String,
         version: Int,
@@ -2749,11 +2751,15 @@ locus MemoryStore {
             self.fleet_rows.set(f);
         }
         for r in rows.rows {
+            let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
             if version < 0 && ready_status(r.status) {
-                let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
                 if !cur.present || cur.status != r.status { continue; }
             }
-            self.put_seat_state(r) or raise;
+            // nor does it say inputs verified other than those the seat
+            // holds: it keeps or clears them
+            let mut taken = r;
+            if version < 0 && taken.verified != cur.verified { taken.verified = ""; }
+            self.put_seat_state(taken) or raise;
         }
         return true;
     }
@@ -2771,7 +2777,7 @@ locus MemoryStore {
             && cur.context == row.context
             && (len(row.pull) == 0 || cur.pull == row.pull)
             && (row.prefill_rate <= 0 || cur.prefill_rate == row.prefill_rate)
-            && cur.assignment_version == row.assignment_version
+            && cur.verified == row.verified
         {
             return;
         }

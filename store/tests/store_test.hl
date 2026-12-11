@@ -19,6 +19,31 @@ fn report_of(status: String) -> st::SeatStateRows {
     return out;
 }
 
+/// A report of laptop/static on standby, its inputs `key` verified.
+fn verified_report(key: String) -> st::SeatStateRows {
+    let mut out = st::SeatStateRows { };
+    out.rows.push(
+        st::SeatStateRow {
+            ref: "laptop/static",
+            node: "laptop",
+            seat: "static",
+            status: "standby",
+            reason: "fetched and ready",
+            verified: key,
+        },
+    ) or discard;
+    return out;
+}
+
+/// The inputs laptop/static's node says it verified, as the store holds them.
+fn verified_of(s: st::Store) -> String {
+    let rows = s.seat_states("laptop") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == "static" { return r.verified; }
+    }
+    return "";
+}
+
 /// laptop/static's status, as the store holds it.
 fn status_of(s: st::Store) -> String {
     let rows = s.seat_states("laptop") or st::SeatStateRows { };
@@ -589,9 +614,9 @@ fn exercise(s: st::Store, label: String) {
         !(s.put_seat_report("nowhere", 9, report_of("up")) or true),
         label + ": a node not registered takes none",
     );
-    // the assignment the report answered, kept with it, the last report's
-    // whatever it repeats or which came first (migration 56)
-    for v in [7, 6, 0] {
+    // the inputs its node says it verified, kept with it, the last report's
+    // whatever its status repeats, none when it says none (migration 56)
+    for key in [std::str::repeat("a", 64), std::str::repeat("b", 64), ""] {
         s.put_seat_state(
             st::SeatStateRow {
                 ref: "laptop/static",
@@ -599,19 +624,36 @@ fn exercise(s: st::Store, label: String) {
                 seat: "static",
                 status: "standby",
                 reason: "fetched and ready",
-                assignment_version: v,
+                verified: key,
             },
         ) or discard;
-        std::test::assert_eq_int(
+        std::test::assert_eq_str(
             (
                 (
                     s.seat_states("laptop") or st::SeatStateRows { }
                 ).rows.at(0) or st::SeatStateRow { }
-            ).assignment_version,
-            v,
-            label + ": a report answering assignment " + to_string(v) + ", the status the same",
+            ).verified,
+            key,
+            label + ": a report saying verified " + (if len(key) > 0 { key[0..1] } else { "none" })
+                + ", the status the same",
         );
     }
+    // a report naming no assignment version keeps or clears the inputs a
+    // seat has verified, and never says new ones
+    let now_applied = (s.fleet("laptop") or st::FleetRow { }).applied_version;
+    let c = std::str::repeat("c", 64);
+    s.put_seat_report("laptop", -1, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), "", label + ": no version, no new inputs verified");
+    s.put_seat_report("laptop", now_applied, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), c, label + ": a report of its version says them");
+    s.put_seat_report("laptop", -1, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), c, label + ": no version, the same kept");
+    s.put_seat_report("laptop", -1, verified_report(std::str::repeat("d", 64))) or discard;
+    std::test::assert_eq_str(
+        verified_of(s),
+        "",
+        label + ": no version, others cleared, not taken",
+    );
     // `since`: the time of the report that changed the seat's status or
     // its reason, kept while reports repeat them
     s.put_seat_state(
@@ -2285,7 +2327,7 @@ fn shared_before(pg: st::PgStore) {
     std::test::assert(len(sql) > 0, "postgres: migration 56 is read from " + at);
     pg.conn.exec("TRUNCATE placement_claim, placement");
     pg.conn.exec("DROP TABLE placement_claim");
-    pg.conn.exec("ALTER TABLE seat_state DROP COLUMN assignment_version");
+    pg.conn.exec("ALTER TABLE seat_state DROP COLUMN verified");
     pg.conn.exec(
         "INSERT INTO placement (id, model, body) VALUES ('one', 'big', '{\"nodes\": [\"node-a\"]}'), ('two', 'big', '{\"kind\": \"pinned\", \"nodes\": [\"node-a\", \"node-b\"]}'), ('flex', '', '{\"kind\": \"dynamic\", \"nodes\": [\"node-b\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"big\"}]}'), ('gone', 'big', '{\"nodes\": [\"node-a\"]}')",
     );
@@ -2304,7 +2346,7 @@ fn shared_before(pg: st::PgStore) {
     );
     std::test::assert(
         !pg.conn.exec("SELECT 1 FROM placement_claim").ok
-            && !pg.conn.exec("SELECT assignment_version FROM seat_state").ok,
+            && !pg.conn.exec("SELECT verified FROM seat_state").ok,
         "postgres: and changes nothing",
     );
     pg.conn.exec("UPDATE placement SET removed_at = now() WHERE id = 'two'");

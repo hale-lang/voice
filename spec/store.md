@@ -1887,13 +1887,16 @@ migrates again. Claiming one and skipping the other would leave a live
 placement that claims nothing, whose model a removal of the other frees
 while it still runs.
 
-A seat's state keeps the assignment the report it came in answered
-(`SeatStates.assignment_version`, and a heartbeat's): its status is of that
-assignment's config. What a seat on a node is known to have fetched and
-readied, which a placement's disk is judged by, is read only from a status
-of the node's assignment now, which carries every seat's config, so a
-report of an older one, a heartbeat that was on its way, vouches for none
-of a config changed since.
+A seat's state keeps the inputs its node last said it has verified for the
+seat (`SeatState.verified`: lib/work `inputs_key` of the config they are
+of), apart from its status. What a seat on a node is known to have fetched
+and readied, which a placement's disk is judged by, is read from it alone,
+and only when it is the key of the seat's config now: a seat `up` on the
+server of a config it was re-placed from has verified the old inputs, not
+the new; a node that says none verified, as one from before, vouches for
+nothing. A report naming no assignment version, which makes no seat ready,
+keeps or clears the inputs a seat has said it verified and never names new
+ones.
 
 ```sql
 create table placement_claim (
@@ -1928,5 +1931,5 @@ end';
 insert into placement_claim (node, model, placement)
   select node, model, id from placement_live_claim;
 drop view placement_live_claim;
-alter table seat_state add column assignment_version bigint;  -- the assignment its last report answered, what its status is of (protocol.yaml SeatStates.assignment_version); null for a report that names none
+alter table seat_state add column verified text;  -- the inputs its node last said it has verified for the seat (protocol.yaml SeatState.verified, lib/work inputs_key of their config), whatever its status; null for none
 ```

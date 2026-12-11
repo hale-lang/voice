@@ -2501,7 +2501,7 @@ locus PgStore {
         let a = db::Args { };
         a.add(node);
         let all = self.rows(
-            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, assignment_version FROM seat_state WHERE node = $1 ORDER BY seat) t",
+            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, verified FROM seat_state WHERE node = $1 ORDER BY seat) t",
             a,
         ) or raise;
         let mut out = SeatStateRows { };
@@ -2532,7 +2532,7 @@ locus PgStore {
                 prefill_rate: std::json::find_int_field(line, "prefill_rate"),
                 present: true,
                 since: pg_time(pg_text(line, "since")),
-                assignment_version: std::json::find_int_field(line, "assignment_version")
+                verified: pg_text(line, "verified")
             }) or discard;
         }
         return out;
@@ -2560,17 +2560,13 @@ locus PgStore {
         a.add(std::time::iso8601(row.since));
         if len(row.pull) > 0 { a.add(row.pull); } else { a.add_null(); }
         if row.prefill_rate > 0 { a.add(to_string(row.prefill_rate)); } else { a.add_null(); }
-        if row.assignment_version > 0 {
-            a.add(to_string(row.assignment_version));
-        } else {
-            a.add_null();
-        }
+        if len(row.verified) > 0 { a.add(row.verified); } else { a.add_null(); }
         // `since` is the report's time when the status or the reason
         // changes, and kept while a report repeats them; a report without
-        // the seat's pulls or prefill rate keeps the row's; the assignment
-        // it answered is always the report's, what its status is of
+        // the seat's pulls or prefill rate keeps the row's; the inputs it
+        // says are verified are always the report's, none when it says none
         self.write(
-            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, assignment_version) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int, $12::bigint) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, assignment_version = excluded.assignment_version, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate)",
+            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, verified) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int, $12) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, verified = excluded.verified, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate)",
             a,
         ) or raise;
     }
@@ -2615,14 +2611,8 @@ locus PgStore {
                     + ", \"since\": " + jq(std::time::iso8601(row.since)) + ", \"pull\": "
                     + (if len(row.pull) > 0 { row.pull } else { "null" }) + ", \"prefill_rate\": "
                     + (if row.prefill_rate > 0 { to_string(row.prefill_rate) } else { "null" })
-                    + ", \"assignment_version\": "
-                    + (
-                        if row.assignment_version > 0 {
-                            to_string(row.assignment_version)
-                        } else {
-                            "null"
-                        }
-                    )
+                    + ", \"verified\": "
+                    + (if len(row.verified) > 0 { jq(row.verified) } else { "null" })
                     + "}",
             );
         }
@@ -2986,8 +2976,10 @@ locus PgStore {
 /// status and reason are the ones it holds, a report without its pulls or
 /// prefill rate keeps the row's, as `put_seat_state` writes. A report that
 /// names no version takes no seat to a ready status (`up`, `standby`) it
-/// does not already hold (store.hl `ready_status`).
-const PUT_SEAT_REPORT: String = "WITH ok AS (UPDATE node_state SET applied_version = CASE WHEN $2::int < 0 THEN applied_version ELSE greatest(coalesce(applied_version, -1), $2::int) END WHERE node = $1 AND ($2::int < 0 OR coalesce(applied_version, -1) <= $2::int) RETURNING node), w AS (INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, assignment_version) SELECT ok.node, r.seat, r.status, r.reason, r.in_flight, now(), r.done_bytes, r.total_bytes, r.context, r.since, r.pull, r.prefill_rate, r.assignment_version FROM ok CROSS JOIN jsonb_to_recordset($3::jsonb) AS r(seat text, status text, reason text, in_flight int, done_bytes bigint, total_bytes bigint, context int, since timestamptz, pull jsonb, prefill_rate int, assignment_version bigint) WHERE $2::int >= 0 OR r.status NOT IN ('up', 'standby') OR EXISTS (SELECT 1 FROM seat_state c WHERE c.node = ok.node AND c.seat = r.seat AND c.status = r.status) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), assignment_version = excluded.assignment_version RETURNING 1) SELECT row_to_json(t) FROM (SELECT EXISTS (SELECT 1 FROM ok) AS taken, (SELECT count(*) FROM w) AS written) t";
+/// does not already hold (store.hl `ready_status`), nor says inputs
+/// verified (`verified`) other than those it holds: it keeps or clears
+/// them, never names new ones.
+const PUT_SEAT_REPORT: String = "WITH ok AS (UPDATE node_state SET applied_version = CASE WHEN $2::int < 0 THEN applied_version ELSE greatest(coalesce(applied_version, -1), $2::int) END WHERE node = $1 AND ($2::int < 0 OR coalesce(applied_version, -1) <= $2::int) RETURNING node), w AS (INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, verified) SELECT ok.node, r.seat, r.status, r.reason, r.in_flight, now(), r.done_bytes, r.total_bytes, r.context, r.since, r.pull, r.prefill_rate, CASE WHEN $2::int >= 0 OR r.verified IS NOT DISTINCT FROM (SELECT c.verified FROM seat_state c WHERE c.node = ok.node AND c.seat = r.seat) THEN r.verified END FROM ok CROSS JOIN jsonb_to_recordset($3::jsonb) AS r(seat text, status text, reason text, in_flight int, done_bytes bigint, total_bytes bigint, context int, since timestamptz, pull jsonb, prefill_rate int, verified text) WHERE $2::int >= 0 OR r.status NOT IN ('up', 'standby') OR EXISTS (SELECT 1 FROM seat_state c WHERE c.node = ok.node AND c.seat = r.seat AND c.status = r.status) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), verified = excluded.verified RETURNING 1) SELECT row_to_json(t) FROM (SELECT EXISTS (SELECT 1 FROM ok) AS taken, (SELECT count(*) FROM w) AS written) t";
 
 /// A DSN's parts; `problem` says what is wrong with it, "" when nothing is.
 /// `vault` names the `std::secret` vault entry that holds the password,

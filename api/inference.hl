@@ -237,8 +237,8 @@ locus Inference {
         // the image and transcription requests this instance is serving
         // now, at most `MEDIA_IN_FLIGHT` (`image`)
         media_in_flight: Int = 0;
-        // how long a media seat may take to each message (`MEDIA_FIRST`):
-        // to its first output, and an image seat to each image after
+        // how long a media seat may take to its first output, and an image
+        // seat to each image after (`MEDIA_FIRST`): no `alive` renews it
         media_first: Duration = MEDIA_FIRST;
     }
     bus { publish UsageToTell; }
@@ -324,11 +324,11 @@ locus Inference {
     /// it sends meanwhile (link.hl `read_over`'s cutoff): the request's
     /// `voice.deadline`, exactly as much of it as is left (nothing rounded:
     /// a deadline already passed is a cutoff already passed), and none when
-    /// the caller set none. The per-message waits are apart from it
-    /// (`media_first`): an engine answers only when an image or the
-    /// transcript is done and sends no `alive` meanwhile, so each image may
-    /// take that long, however many there are, unless a deadline says
-    /// otherwise.
+    /// the caller set none. The per-image span is apart from it
+    /// (`media_first`, link.hl `read_over`'s `each`): an engine answers only
+    /// when an image or the transcript is done, so each image may take that
+    /// long, however many there are, unless a deadline says otherwise; only
+    /// an image renews it, never a seat's `alive`.
     fn media_wait(r: InferenceRequest) -> MediaWait {
         let mut out = MediaWait { };
         if len(r.deadline) > 0 {
@@ -648,9 +648,10 @@ locus Inference {
             self.flying(request_id, k, r, c);
             // a media seat answers only when an image or the transcript is
             // done, and an image seat is as quiet again between images: it
-            // has `media_first` to each, renewed as any seat's wait is, and
-            // the caller's deadline, when there is one, ends the wait
-            // whatever it sends meanwhile
+            // has `media_first` to each, from the grant and then from each
+            // image that comes, which no `alive` renews; the caller's
+            // deadline, when there is one, ends the wait whatever it sends
+            // meanwhile. A text seat has neither (`each` and `cutoff` 0)
             let image = r.seat_endpoint == "image";
             let media = image || r.seat_endpoint == "transcription";
             let mw = if media { self.media_wait(r) } else { MediaWait { } };
@@ -665,6 +666,7 @@ locus Inference {
                 first,
                 idle,
                 mw.cutoff,
+                if media { self.media_first } else { 0s },
             );
             self.landed(request_id);
             let ms = (std::time::monotonic_ns() - t0) / 1000000;
@@ -2290,12 +2292,14 @@ fn allowed(s: st::SeatRow, p: st::ProjectRow, k: st::KeyRow, r: InferenceRequest
 const SLOT_WAIT: Duration = 60s;
 
 /// How long a seat granted an image or transcription request may take to
-/// its first output, and an image seat to each image after, renewed on
-/// each message as any seat's wait is (`Inference.media_first`): the engine
-/// answers only when the image or the transcript is done, and sends no
-/// `alive` meanwhile, so the text seats' first-output span
-/// (`--seat-first-s`) would fail a slow drawing. The caller's
-/// `voice.deadline` alone bounds the whole (`Inference.media_wait`).
+/// its first output, and an image seat to each image after
+/// (`Inference.media_first`): the engine answers only when the image or the
+/// transcript is done, so the text seats' first-output span
+/// (`--seat-first-s`) would fail a slow drawing. The span runs from the
+/// grant and from each image that comes, and nothing else renews it: a seat
+/// that keeps saying it is `alive` and draws nothing is waited on no longer
+/// (link.hl `read_over`). The caller's `voice.deadline` alone bounds the
+/// whole (`Inference.media_wait`).
 const MEDIA_FIRST: Duration = 600s;
 
 /// The most image and transcription requests one api instance serves at
@@ -2452,7 +2456,9 @@ fn served(
         currency: if m.priced { m.price.currency } else { "USD" },
         wall_ms: wall_ms,
         queue_ms: queue_ms,
-        has_engine_timing: (output > 0 || o.images > 0) && o.engine_ms >= o.first_output_ms,
+        // an image answer cut short by its span had no result, so no timing
+        has_engine_timing: (output > 0 || (o.images > 0 && o.engine_ms > 0))
+            && o.engine_ms >= o.first_output_ms,
         first_output_ms: o.first_output_ms,
         engine_ms: o.engine_ms,
         decision: o.decision

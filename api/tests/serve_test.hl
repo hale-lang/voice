@@ -46,11 +46,14 @@ locus Nodes {
         // an image seat sends this many of the images asked (-1: all),
         // never the index `image_skip` (-1: none skipped), each image
         // `image_late_ms` after it is asked for (0: at once), its result
-        // claiming them all; a node named `drawing` says it is at work on
-        // an image every wait, and never sends one
+        // claiming them all, or, with `image_stall`, no result: it says it
+        // is at work every wait after its last image; a node named
+        // `drawing` says it is at work on an image every wait, and never
+        // sends one
         image_sent: Int = -1;
         image_skip: Int = -1;
         image_late_ms: Int = 0;
+        image_stall: Bool = false;
         drawing: String = "";
         // when set, every seat answers as an openai-compatible one whose
         // upstream streamed this SSE (a tool call in fragments)
@@ -155,9 +158,10 @@ locus Nodes {
             return Scripted {
                 tally: self.tally,
                 script: script,
-                result: result,
+                result: if self.image_stall { "" } else { result },
                 hold: hold,
                 late_ms: self.image_late_ms,
+                then_alive: self.image_stall,
                 ended: false,
             };
         }
@@ -249,6 +253,8 @@ locus Scripted {
         // event comes after it, whatever the wait asked (as a result read
         // off the wire after the caller's deadline does)
         late_ms: Int = 0;
+        // once its events are read, `alive` every wait and no result
+        then_alive: Bool = false;
     }
     /// The script's next event, then its result.
     @unbounded
@@ -281,6 +287,10 @@ locus Scripted {
             if !std::str::starts_with(line, "pause ") && len(line) > 0 {
                 return api::LinkMsg { kind: "event", json: line };
             }
+        }
+        if self.then_alive {
+            std::time::sleep(wait);
+            return api::LinkMsg { kind: "alive" };
         }
         if !self.ended && len(self.result) > 0 {
             self.ended = true;
@@ -1723,6 +1733,81 @@ fn images(e: api::DataPlane, key: String, nodes: Nodes) {
         !(e.inference.media_wait(api::InferenceRequest { })).by_deadline
             && (e.inference.media_wait(api::InferenceRequest { })).cutoff == 0,
         "a request with no deadline has no cutoff",
+    );
+
+    // no deadline, a seat that says it is at work every second and draws
+    // nothing: its keep-alives renew no image's span, and it has sent no
+    // output when the span passes, the first-output failure
+    e.inference.media_first = 1s;
+    nodes.drawing = "studio";
+    let t_idle = std::time::monotonic_ns();
+    let idle = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\"}",
+    );
+    let idle_ms = (std::time::monotonic_ns() - t_idle) / 1000000;
+    nodes.drawing = "";
+    expect(idle, 502, "a seat alive every second that draws nothing");
+    let idle_error = std::json::find_field_raw(idle.body, "error");
+    std::test::assert(
+        std::json::find_string_field(idle_error, "code") == "upstream_failed"
+            && std::str::contains(
+                std::json::find_string_field(idle_error, "message"),
+                "no output within the first-output span",
+            ),
+        "upstream_failed, no output in time: " + idle_error,
+    );
+    std::test::assert(
+        idle_ms >= 900 && idle_ms < 2500,
+        "at the image's span, not after its keep-alives: " + to_string(idle_ms) + " ms",
+    );
+
+    // image 0 at 0.8 s, then only keep-alives: the second image's span runs
+    // from the first, and when it passes the one image is the answer,
+    // incomplete, priced for one
+    nodes.image_sent = 1;
+    nodes.image_late_ms = 800;
+    nodes.image_stall = true;
+    let t_stall = std::time::monotonic_ns();
+    let stall = ask(
+        e,
+        "/v1/images/generations",
+        key,
+        "{\"model\": \"painter-1\", \"prompt\": \"a cat\", \"n\": 2}",
+    );
+    let stall_ms = (std::time::monotonic_ns() - t_stall) / 1000000;
+    nodes.image_sent = -1;
+    nodes.image_stall = false;
+    expect(stall, 200, "one image of two, the second's span passed");
+    let stall_data = std::json::find_field_raw(stall.body, "data");
+    std::test::assert(
+        std::json::array_next(std::json::array_first(stall_data)).done
+            && std::str::contains(stall_data, IMAGE_B64 + "0"),
+        "the one image that came: " + stall_data,
+    );
+    std::test::assert(
+        stall_ms >= 1600 && stall_ms < 3000,
+        "a span after image 0, not after its keep-alives: " + to_string(stall_ms) + " ms",
+    );
+    let stall_voice = std::json::find_field_raw(stall.body, "voice");
+    std::test::assert_eq_int(
+        std::json::find_int_field(stall_voice, "price_micros"),
+        40000,
+        "priced for the one image",
+    );
+    std::test::assert(
+        !std::str::contains(std::json::find_field_raw(stall_voice, "timing"), "engine_ms"),
+        "no engine timing, no result having come: " + stall_voice,
+    );
+    let stall_row = usage.get(
+        api::UsageRef { request_id: std::json::find_string_field(stall_voice, "request_id") },
+    ) or api::UsageRecord { };
+    std::test::assert(
+        stall_row.status == "incomplete" && stall_row.images == 1
+            && stall_row.price_micros == 40000,
+        "recorded incomplete, one image, its price: " + stall_row.status,
     );
     e.inference.media_first = api::MEDIA_FIRST;
 

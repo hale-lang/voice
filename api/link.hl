@@ -119,16 +119,28 @@ type LinkMsg { kind: String = "none"; json: String = ""; }
 /// nothing is taken, not even a result already read: the caller's
 /// `voice.deadline` (inference.hl `media_wait`), which a seat that keeps
 /// saying it is alive must not stretch, and which a result that lands
-/// after it does not beat. Each read is bound to what is left.
+/// after it does not beat.
+///
+/// `each`, when not 0, is a media seat's span to each image (inference.hl
+/// `media_first`): the current image's expiry, set at the grant and renewed
+/// only when an image comes (`image.answer`), never by `alive` or any other
+/// message, so a seat that says it is at work and draws nothing is waited
+/// on no longer than its span. When it passes with no image, the seat sent
+/// no output in time (`unfinished`); with images already come, those are
+/// the answer, `incomplete`. A text seat passes 0: no expiry, every bound
+/// as it was. Each read is bound to the earliest of these left.
 fn read_over(
     offer: Offer,
     accepted: ServeOutcome,
     first: Duration,
     idle: Duration,
-    cutoff: Int
+    cutoff: Int,
+    each: Duration
 ) -> ServeOutcome {
     let mut out = accepted;
-    let mut deadline = cut_at(std::time::monotonic_ns() + first / 1ns, cutoff);
+    let span = each / 1ns;
+    let mut expiry = if span > 0 { std::time::monotonic_ns() + span } else { 0 };
+    let mut deadline = cut_at(cut_at(std::time::monotonic_ns() + first / 1ns, cutoff), expiry);
     let mut done = false;
     while !done && std::time::monotonic_ns() < deadline {
         let left = deadline - std::time::monotonic_ns();
@@ -136,7 +148,10 @@ fn read_over(
         // the deadline passed while the read ran: whatever came is not taken
         if cutoff > 0 && std::time::monotonic_ns() >= cutoff { break; }
         if m.kind == "event" {
+            let had = out.images;
             out = take_event(out, m.json);
+            // an image came: the next has its span from now
+            if span > 0 && out.images > had { expiry = std::time::monotonic_ns() + span; }
         } else if m.kind == "result" {
             out = take_result(out, m.json);
             done = true;
@@ -145,10 +160,19 @@ fn read_over(
         }
         if m.kind == "event" || m.kind == "result" || m.kind == "alive" {
             deadline = cut_at(
-                std::time::monotonic_ns() + (if out.output { idle } else { first }) / 1ns,
-                cutoff,
+                cut_at(
+                    std::time::monotonic_ns() + (if out.output { idle } else { first }) / 1ns,
+                    cutoff,
+                ),
+                expiry,
             );
         }
+    }
+    // the next image's span passed with images come: what came is answered
+    if !done && span > 0 && out.images > 0 && std::time::monotonic_ns() >= expiry
+        && (cutoff == 0 || std::time::monotonic_ns() < cutoff)
+    {
+        out.outcome = "incomplete";
     }
     offer.finish();
     return out;

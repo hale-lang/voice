@@ -246,7 +246,12 @@ slow model, or an engine that answers at the end), then 30 s between events
 (`--seat-idle-s`); a seat granted an image request is instead waited for up
 to the request's deadline, at most ten minutes, to each image
 (`MEDIA_FIRST`, inference.hl): its engine answers only when an image is
-done, and sends no `alive` meanwhile. A message is an event or the node's `alive`
+done. That span is the current image's expiry (link.hl `read_over`'s
+`each`), set at the grant and renewed only when an image comes, never by
+the node's `alive` (which it sends while the engine draws): a seat that
+says it is at work and draws nothing fails the attempt when the span
+passes, as a seat with no output in time does, and one that drew some
+answers with those, `incomplete`. A message is an event or the node's `alive`
 (protocol.yaml): the node reads an upstream's SSE itself
 (`std::http::BodyReader`, framed in node/compat.hl), and bytes that are no
 event (an engine's keep-alive comment, as TensorFold sends every 15 s while

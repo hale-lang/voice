@@ -13,7 +13,8 @@
 //   template, so no thinking), greedy and a few tokens long, must come back
 //   as text with no raw byte-level piece and no replacement character.
 //
-// Per server:
+// Per server, for a seat that serves text (its config's contract, lib/work
+// `seat_contract`, `generative`):
 // - llama-server: `/tokenize` and `/detokenize` (`content`), then
 //   `/v1/completions`;
 // - vLLM: `/tokenize` and `/detokenize` (`prompt`), then `/v1/completions`;
@@ -23,6 +24,20 @@
 // - the decision server (voice-decide, and the MLX build's launcher)
 //   generates no text and offers no tokenizer: it answers one yes-or-no
 //   question, which must come back answered.
+//
+// Per contract, for a seat that answers no text, whose server has no
+// tokenizer to round-trip and completes nothing:
+// - `image` (sd-server): one small image of a fixed prompt
+//   (`/v1/images/generations`), which must come back as a PNG of the size
+//   asked for, as its header says. sd-server answers its health as soon
+//   as it listens and loads its weights on its first job, so this image
+//   is what says the seat serves, and may take minutes (`SMOKE_IMAGE_MS`);
+// - `transcription` (vLLM): a quarter second of silence, a WAV made here
+//   (`silence_wav`), posted as a transcription (`/v1/audio/transcriptions`,
+//   multipart), which must come back as JSON with a `text`, whatever it
+//   says: a model that hears silence may write nothing, or a word.
+// Both are probed a step at a time from the runner's look (`SmokeProbe`),
+// so a server that takes minutes to answer holds up no other seat's.
 //
 // A seat that fails is taken down, its server stopped, with why: never up.
 // Every call is bounded, the whole of it (`std::http::Client`, no retry).
@@ -42,12 +57,42 @@ const SMOKE_TOKENS: Int = 4;
 const SMOKE_TOKENIZE_MS: Int = 5000;
 const SMOKE_GENERATE_MS: Int = 30000;
 
+/// How long an image seat's first image may take: sd-server loads its
+/// weights (some 21 GB of them) on its first job, before it draws.
+const SMOKE_IMAGE_MS: Int = 300000;
+
+/// How long a transcription seat's first transcription may take: the model
+/// is loaded, and the audio is a quarter second.
+const SMOKE_TRANSCRIBE_MS: Int = 60000;
+
+/// The image a seat draws: small and square, of a prompt any model draws.
+const SMOKE_IMAGE_PROMPT: String = "a red square";
+const SMOKE_IMAGE_SIDE: Int = 256;
+
 /// Why a seat's server, which answers its health check, is not to be up:
 /// "" when its first answers are right. `port` is its port on loopback,
-/// `key` the key it answers to and `model` the name it serves as.
+/// `key` the key it answers to, `model` the name it serves as and
+/// `contract` what its requests are (lib/work `seat_contract`). The whole
+/// check, in one call; the runner probes an image or transcription seat a
+/// step at a time instead (`SmokeProbe`, `stepped`), and this runs that
+/// probe to its end.
 @unbounded
-fn smoke_problem(server: String, port: Int, key: String, model: String) -> String {
+fn smoke_problem(
+    server: String,
+    port: Int,
+    key: String,
+    model: String,
+    contract: String
+) -> String {
     let base = "http://127.0.0.1:" + to_string(port);
+    if stepped(contract) {
+        let probe = SmokeProbe { };
+        probe.begin("probed", contract, port, key, model);
+        while true {
+            let v = probe.step();
+            if v.done { return v.problem; }
+        }
+    }
     if server == "decision" {
         let wrong = decision_problem(base, key);
         return if len(wrong) > 0 { "its first decision is wrong: " + wrong } else { "" };
@@ -155,6 +200,440 @@ fn decision_problem(base: String, key: String) -> String {
     return "";
 }
 
+// ---- a probe, a step at a time ---------------------------------------------
+//
+// An image seat's first image may take minutes (its server loads its
+// weights for it), and a transcription up to a minute. The runner looks at
+// every server twice a second, so neither is waited for in one call: the
+// request is a `SmokeProbe`, held by the runner for one seat at a time and
+// advanced a bounded step (`SMOKE_STEP_MS`) each look, as the node's
+// request path steps a media request (compat.hl `EngineRun`): a deferred
+// `std::http::BodyReader`, opened a window at a time until the answer's
+// head arrives, then read a window at a time until it ends. Between steps
+// the runner sees a server that ended and starts it again, whatever the
+// probed seat's server is doing. The reader is a locus, which a `Run` (a
+// copied value) cannot hold, so the runner holds one probe: a seat whose
+// turn it is not waits, starting, for the probe.
+
+/// True when a seat of `contract` is checked by a probe advanced in steps
+/// (`SmokeProbe`), not by a call made whole.
+fn stepped(contract: String) -> Bool {
+    return contract == "image" || contract == "transcription";
+}
+
+/// How long one step of a probe waits for the server before the runner's
+/// look goes on to its other servers.
+const SMOKE_STEP_MS: Int = 1000;
+
+/// The most a probe reads of an answer: a 256 by 256 PNG as base64 is
+/// some hundreds of kilobytes.
+const SMOKE_BODY_MAX: Int = 4194304;
+
+/// What a probe says of its seat: `done` once the server answered or the
+/// budget is spent, then `problem`, "" when the answer was right.
+type Verdict {
+    done: Bool = false;
+    problem: String = "";
+}
+
+/// One seat's first request to its server, advanced a step at a time:
+/// begun (`begin`) with the request its contract calls for, stepped
+/// (`step`) until the server's answer is read whole or the contract's
+/// budget is spent, then judged (`image_judgment`,
+/// `transcription_judgment`). `seat` names the seat probed, "" between
+/// seats.
+locus SmokeProbe {
+    params {
+        seat: String = "";
+        contract: String = "";
+        // the route asked, named in a problem
+        route: String = "";
+        // the contract's budget (ms), and when the probe began (monotonic ns)
+        budget: Int = 0;
+        began: Int = 0;
+        // the exchange, opened by the steps (`opened` once its head has
+        // arrived); between seats a reader that is no exchange (deferred,
+        // so nothing of it is on the wire)
+        opened: Bool = false;
+        rd: std::http::BodyReader = std::http::BodyReader {
+            req: std::http::ClientRequest {
+                method: "GET",
+                url: std::http::parse_url("http://127.0.0.1:1/") or std::http::Url { },
+                body: b"",
+            },
+            deferred: true,
+        };
+        // the answer's body so far
+        rx: std::bytes::BytesBuilder = std::bytes::BytesBuilder { initial_cap: 65536 };
+    }
+
+    /// The probe of `seat`'s server on loopback at `port`, serving `model`
+    /// as `contract` says, begun: its request, the one the request path
+    /// sends (compat.hl `image_request`, `transcription_form`), is written
+    /// as the first step opens the exchange, under the budget from now.
+    @unbounded
+    fn begin(seat: String, contract: String, port: Int, key: String, model: String) {
+        let base = "http://127.0.0.1:" + to_string(port);
+        self.seat = seat;
+        self.contract = contract;
+        self.began = std::time::monotonic_ns();
+        self.opened = false;
+        self.rx.clear();
+        let image = contract == "image";
+        self.route = if image { "/v1/images/generations" } else { "/v1/audio/transcriptions" };
+        self.budget = if image { SMOKE_IMAGE_MS } else { SMOKE_TRANSCRIBE_MS };
+        let content_type = if image {
+            "application/json"
+        } else {
+            "multipart/form-data; boundary=" + SMOKE_BOUNDARY
+        };
+        let auth = engine_auth(key);
+        // nothing is on the wire until the first step opens the exchange,
+        // under the budget from now
+        self.rd = std::http::BodyReader {
+            req: std::http::ClientRequest {
+                method: "POST",
+                url: std::http::parse_url(base + self.route) or std::http::Url { },
+                headers: "Content-Type: " + content_type
+                    + (if len(auth) > 0 { "\r\n" + auth } else { "" }),
+                body: if image {
+                    std::bytes::from_string(
+                        image_request(
+                            ImageAsk { prompt: SMOKE_IMAGE_PROMPT, size: image_size() },
+                            0,
+                            model,
+                            true,
+                        ),
+                    )
+                } else {
+                    transcription_form(silence(), model, SMOKE_BOUNDARY)
+                },
+            },
+            timeout_ms: self.budget,
+            deferred: true,
+        };
+    }
+
+    /// The probe let go, free for the next seat: its seat answered, or its
+    /// budget is spent, or its server ended or was stopped. Its reader is
+    /// left as it is, never read again, and dissolved (its connection
+    /// closed) when the next probe begins: a reader built here would stay
+    /// in the runner's region for the node's life, one for every probe.
+    fn drop() {
+        self.seat = "";
+        self.opened = false;
+        self.rx.clear();
+    }
+
+    /// One step, at most `SMOKE_STEP_MS` long: the exchange opened, or the
+    /// answer read on, as far as it has come. Not `done` while the server
+    /// is still answering and the budget lasts.
+    @unbounded
+    fn step() -> Verdict {
+        let from = std::time::monotonic_ns();
+        if !self.opened {
+            let opened = self.rd.open_within(SMOKE_STEP_MS) or {
+                return self.ended(self.unanswered(err.kind));
+            };
+            if !opened { return self.pending(); }
+            self.opened = true;
+        }
+        // what has arrived, within what is left of this step's window
+        let mut left = SMOKE_STEP_MS - (std::time::monotonic_ns() - from) / 1000000;
+        while left > 0 {
+            let piece = self.rd.chunk_within(left) or {
+                if err.kind == "idle" { return self.pending(); }
+                if err.kind == "end" { return self.ended(self.judged()); }
+                return self.ended(self.unanswered(err.kind));
+            };
+            self.rx.append(piece);
+            if self.rx.len() > SMOKE_BODY_MAX {
+                return self.ended(
+                    self.prefix() + self.route + " answered over " + to_string(SMOKE_BODY_MAX)
+                        + " bytes",
+                );
+            }
+            left = SMOKE_STEP_MS - (std::time::monotonic_ns() - from) / 1000000;
+        }
+        return self.pending();
+    }
+
+    /// Not answered yet: nothing while the budget lasts, else done, the
+    /// server having taken too long.
+    fn pending() -> Verdict {
+        if std::time::monotonic_ns() - self.began > self.budget * 1000000 {
+            return self.ended(self.unanswered("recv_failed"));
+        }
+        return Verdict { };
+    }
+
+    /// Done, with `problem`; the probe is free for the next seat.
+    fn ended(problem: String) -> Verdict {
+        self.drop();
+        return Verdict { done: true, problem: problem };
+    }
+
+    /// The answer, read whole, judged by the contract.
+    fn judged() -> String {
+        let body = std::str::from_bytes(self.rx.snapshot() or b"");
+        if self.contract == "image" { return image_judgment(self.rd.status, body); }
+        return transcription_judgment(self.rd.status, body);
+    }
+
+    /// Why no answer came, from the exchange's failure `kind`: the budget
+    /// spent, or the server gone from the exchange before it.
+    fn unanswered(kind: String) -> String {
+        if kind == "connect_failed" { return self.prefix() + self.route + " could not be reached"; }
+        if kind == "recv_failed" {
+            if std::time::monotonic_ns() - self.began >= self.budget * 1000000 {
+                return self.prefix() + self.route + " did not answer within "
+                    + to_string(self.budget / 1000) + " s";
+            }
+            return self.prefix() + self.route + " closed the exchange before it answered";
+        }
+        return self.prefix() + self.route + " answered no HTTP (" + kind + ")";
+    }
+
+    /// How a problem of the probed seat's begins.
+    fn prefix() -> String {
+        return if self.contract == "image" {
+            "it made no image: "
+        } else {
+            "it transcribed nothing: "
+        };
+    }
+}
+
+/// The size asked for, as the API writes it: `256x256`.
+fn image_size() -> String {
+    return to_string(SMOKE_IMAGE_SIDE) + "x" + to_string(SMOKE_IMAGE_SIDE);
+}
+
+/// Why an image seat's answer (`status`, `body`) is no image, "" when it
+/// is one: 200 with `data[0].b64_json`, which must decode to a PNG of the
+/// size asked for, as its header says (`png_width`, `png_height`), and
+/// whole (`png_problem`): a server that answers a PNG of another size, or
+/// bytes that only begin as a PNG does, did not draw what it was asked.
+@unbounded
+fn image_judgment(status: Int, body: String) -> String {
+    if status != 200 {
+        return "it made no image: /v1/images/generations " + answered_with(status, body);
+    }
+    let first = std::json::array_first(std::json::find_field_raw(body, "data"));
+    if first.done { return "it made no image: /v1/images/generations answered no data"; }
+    let image = std::json::string_field(first.element, "b64_json");
+    if image.kind != "string" || len(image.text) == 0 {
+        return "it made no image: /v1/images/generations answered no b64_json";
+    }
+    let png = std::text::base64::decode(image.text);
+    let width = png_width(png);
+    let height = png_height(png);
+    if width == SMOKE_IMAGE_SIDE && height == SMOKE_IMAGE_SIDE {
+        let whole = png_problem(png);
+        if len(whole) == 0 { return ""; }
+        return "its first image is not a " + to_string(SMOKE_IMAGE_SIDE) + "×"
+            + to_string(SMOKE_IMAGE_SIDE) + " PNG: " + whole;
+    }
+    return "its first image is not a " + to_string(SMOKE_IMAGE_SIDE) + "×"
+        + to_string(SMOKE_IMAGE_SIDE) + " PNG"
+        + (
+            if width > 0 {
+                ": it is " + to_string(width) + "×" + to_string(height)
+            } else {
+                ": it is no PNG, or one cut short"
+            }
+        );
+}
+
+/// What a PNG's header takes: its signature (8 bytes) and its IHDR chunk,
+/// whole (its length, its type, its 13 bytes of data and its CRC, 25).
+const PNG_HEADER_BYTES: Int = 33;
+
+/// A PNG's width, as its header says; -1 when `b` is no PNG: its
+/// eight-byte signature (`89 50 4E 47 0D 0A 1A 0A`), then its first chunk,
+/// `IHDR`, 13 bytes long, whose first two words are the width and the
+/// height, each big-endian.
+fn png_width(b: Bytes) -> Int {
+    return png_word(b, 16);
+}
+
+/// A PNG's height (`png_width`); -1 when `b` is no PNG.
+fn png_height(b: Bytes) -> Int {
+    return png_word(b, 20);
+}
+
+/// The big-endian word at `at` of a PNG's header, -1 when `b` does not
+/// begin as a PNG does, through its IHDR chunk's length and type, or is
+/// cut short of the end of that chunk (`PNG_HEADER_BYTES`).
+fn png_word(b: Bytes, at: Int) -> Int {
+    if len(b) < PNG_HEADER_BYTES { return -1; }
+    let mut i = 0;
+    for want in [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82] {
+        if (std::bytes::at(b, i) or - 1) != want { return -1; }
+        i = i + 1;
+    }
+    let mut n = 0;
+    let mut k = 0;
+    while k < 4 {
+        n = n * 256 + (std::bytes::at(b, at + k) or 0);
+        k = k + 1;
+    }
+    return n;
+}
+
+/// The most chunks `png_problem` walks: a PNG of 256 by 256 as sd-server
+/// writes one has a handful.
+const PNG_CHUNKS_MAX: Int = 4096;
+
+/// Why `b`, a PNG whose header says the size asked for, is not one whole
+/// (its structure, as a decoder would read it), "" when it is: after its
+/// signature, chunks each of a length, a type, its data and a CRC-32 over
+/// the type and the data that holds; IHDR first; IDAT data whose bytes,
+/// taken together across its chunks, open a zlib stream (RFC 1950:
+/// deflate, its header's check holding); IEND last, empty, and nothing
+/// after it. A header alone,
+/// an image cut short, or one whose bytes were changed in flight fails.
+/// It does not inflate the pixels (hale has no inflater), so a PNG whole in
+/// its structure with the wrong pixels passes; its size and its being whole
+/// are what a server that drew nothing cannot fake by accident.
+@bounded_by(b)
+fn png_problem(b: Bytes) -> String {
+    let n = len(b);
+    let mut at = 8;
+    let mut chunks = 0;
+    let mut idat = false;
+    // the zlib header's two bytes, the first of the IDAT chunks' data taken
+    // together: a writer may split the stream anywhere, its header too
+    let mut head = 0;
+    let mut cmf = 0;
+    let mut flg = 0;
+    while chunks < PNG_CHUNKS_MAX {
+        if at == n {
+            return if idat { "it ends without its IEND chunk" } else { "it holds no image data" };
+        }
+        if at + 12 > n { return "it is cut short in a chunk's head"; }
+        let size = png_u32(b, at);
+        if size < 0 || at + 12 + size > n { return "it is cut short in a chunk"; }
+        let kind = std::str::from_bytes(std::bytes::slice(b, at + 4, at + 8));
+        if png_crc(b, at + 4, at + 8 + size) != png_u32(b, at + 8 + size) {
+            return "its " + kind + " chunk's CRC does not hold";
+        }
+        if chunks == 0 && kind != "IHDR" { return "its first chunk is not IHDR"; }
+        if kind == "IDAT" && size > 0 {
+            let mut k = 0;
+            while head < 2 && k < size {
+                let byte = std::bytes::at(b, at + 8 + k) or 0;
+                if head == 0 { cmf = byte; } else { flg = byte; }
+                head = head + 1;
+                k = k + 1;
+            }
+            idat = true;
+        }
+        if kind == "IEND" {
+            if !idat { return "it holds no image data"; }
+            if head < 2 || (cmf & 15) != 8 || (cmf * 256 + flg) % 31 != 0 {
+                return "its image data is no zlib stream";
+            }
+            if size != 0 { return "its IEND chunk is not empty"; }
+            if at + 12 != n { return "it goes on past its IEND chunk"; }
+            return "";
+        }
+        at = at + 12 + size;
+        chunks = chunks + 1;
+    }
+    return "it holds more than " + to_string(PNG_CHUNKS_MAX) + " chunks";
+}
+
+/// The big-endian unsigned word at `at` of `b`, -1 past its end.
+fn png_u32(b: Bytes, at: Int) -> Int {
+    if at < 0 || at + 4 > len(b) { return -1; }
+    let mut n = 0;
+    let mut k = 0;
+    while k < 4 {
+        n = n * 256 + (std::bytes::at(b, at + k) or 0);
+        k = k + 1;
+    }
+    return n;
+}
+
+/// The CRC-32 (ISO 3309, as PNG's chunks carry it) of `b` from `from` to
+/// `to`: reflected, polynomial 0xEDB88320, a byte at a time and a bit at a
+/// time, which is plenty for the image a smoke check asks for.
+@bounded_by(b)
+fn png_crc(b: Bytes, from: Int, to: Int) -> Int {
+    let mut crc = 4294967295;
+    let mut i = from;
+    while i < to {
+        crc = crc ^ (std::bytes::at(b, i) or 0);
+        let mut k = 0;
+        while k < 8 {
+            crc = if (crc & 1) == 1 { (crc >> 1) ^ 3988292384 } else { crc >> 1 };
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return crc ^ 4294967295;
+}
+
+/// Why a transcription seat's answer (`status`, `body`) is no
+/// transcription, "" when it is one: 200 with a JSON object with a `text`,
+/// of any content.
+fn transcription_judgment(status: Int, body: String) -> String {
+    if status != 200 {
+        return "it transcribed nothing: /v1/audio/transcriptions " + answered_with(status, body);
+    }
+    if std::json::string_field(body, "text").kind != "string" {
+        return "it transcribed nothing: /v1/audio/transcriptions answered no text: "
+            + clip_utf8(body, 200);
+    }
+    return "";
+}
+
+/// What a server answered that is not its answer: its status and the
+/// start of its body.
+fn answered_with(status: Int, body: String) -> String {
+    return "answered " + to_string(status) + ": " + clip_utf8(body, 200);
+}
+
+/// The boundary between the parts of a transcription's form: a string no
+/// part holds (the audio is zeros, the rest fixed text).
+const SMOKE_BOUNDARY: String = "voice-smoke-7f3a9c1e";
+
+/// A quarter second of silence as a WAV: a 44-byte RIFF/WAVE header for
+/// 16 kHz mono PCM16 and `SILENCE_BYTES` of zero samples.
+const SILENCE_RATE: Int = 16000;
+const SILENCE_BYTES: Int = 8000;
+
+/// `silence_wav` as a transcription's audio, a WAV named `silence.wav`.
+fn silence() -> TranscriptionAsk {
+    return TranscriptionAsk { audio: silence_wav(), name: "silence.wav", media: "audio/wav" };
+}
+
+fn silence_wav() -> Bytes {
+    let b = std::bytes::BytesBuilder { initial_cap: 44 + SILENCE_BYTES };
+    b.append_str("RIFF");
+    b.append_u32_le(36 + SILENCE_BYTES);
+    b.append_str("WAVE");
+    b.append_str("fmt ");
+    b.append_u32_le(16);
+    // PCM, one channel, its rate, its byte rate (two bytes a sample), a
+    // sample's two bytes, sixteen bits
+    b.append_u16_le(1);
+    b.append_u16_le(1);
+    b.append_u32_le(SILENCE_RATE);
+    b.append_u32_le(SILENCE_RATE * 2);
+    b.append_u16_le(2);
+    b.append_u16_le(16);
+    b.append_str("data");
+    b.append_u32_le(SILENCE_BYTES);
+    let mut i = 0;
+    while i < SILENCE_BYTES {
+        b.append_u8(0);
+        i = i + 1;
+    }
+    return b.snapshot() or b"";
+}
+
 /// What a call answered that is not its answer: its status and the start
 /// of its body, or that it did not answer in `ms`.
 fn answered(r: std::http::ClientResponse, ms: Int) -> String {
@@ -163,10 +642,25 @@ fn answered(r: std::http::ClientResponse, ms: Int) -> String {
         + clip_utf8(std::str::from_bytes(r.body), 200);
 }
 
-/// A POST of `body` to `url` on a seat's server, presenting its `key`,
+/// A POST of JSON `body` to `url` on a seat's server, presenting its `key`,
 /// bounded at `ms` the whole of it and never tried twice; status 0 when it
 /// did not answer in that time.
 fn smoke_post(url: String, key: String, body: String, ms: Int) -> std::http::ClientResponse {
+    return smoke_post_raw(url, key, "application/json", std::bytes::from_string(body), ms);
+}
+
+/// A POST of `body`, of `content_type`, to `url` on a seat's server,
+/// presenting its `key`, bounded at `ms` the whole of it and never tried
+/// twice; status 0 when it did not answer in that time. A 5xx is the
+/// server's answer, handed back as it came: the client gives up on one as
+/// an attempt it would try again, and hands it over as its error.
+fn smoke_post_raw(
+    url: String,
+    key: String,
+    content_type: String,
+    body: Bytes,
+    ms: Int
+) -> std::http::ClientResponse {
     let parsed = std::http::parse_url(url) or {
         return std::http::ClientResponse { status: 0, body: b"" };
     };
@@ -176,11 +670,13 @@ fn smoke_post(url: String, key: String, body: String, ms: Int) -> std::http::Cli
         std::http::ClientRequest {
             method: "POST",
             url: parsed,
-            headers: "Content-Type: application/json"
+            headers: "Content-Type: " + content_type
                 + (if len(auth) > 0 { "\r\n" + auth } else { "" }),
-            body: std::bytes::from_string(body),
+            body: body,
         },
-    ) or std::http::ClientResponse { status: 0, body: b"" };
+    ) or {
+        return std::http::ClientResponse { status: err.status, body: err.body };
+    };
 }
 
 /// `s` cut to at most `n` bytes, at a character's start.

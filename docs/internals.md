@@ -624,7 +624,13 @@ server reads (llama-server's `LLAMA_API_KEY`, vLLM's `VLLM_API_KEY`,
 TensorFold's `TENSORFOLD_API_KEY`, voice-decide's `VOICE_DECIDE_API_KEY`;
 a container is handed it by name, `docker run -e NAME`), never on a
 command line or in a log; the node presents it as a bearer on every call
-it makes to the server. Each server leaves its health check open; vLLM
+it makes to the server. sd-server reads no environment: its key is written
+to a file of the seat's own, `run/<seat>.key` under the node's data, made
+empty and closed to others (0600) before the key is written into it, and
+mounted read-only into the container at `/run/key`
+(`--api-key-file`); the file goes when the server is stopped, when it ends
+on its own (a start again draws a fresh key), and when a node starts after
+one that stopped left it. Each server leaves its health check open; vLLM
 checks the key on its `/v1` routes alone, so its other routes stay open on
 loopback; and a decision runtime built before voice-decide (and the MLX
 build's launcher) read the key ignores it, until the runtime is built
@@ -645,7 +651,58 @@ which must come back answered. Each call is bounded (5 s for a tokenizer's,
 30 s for a generation's). A server that fails is stopped and its seat
 `down` with why ("its tokenizer does not round-trip: …", "its first
 generation is garbled: …"); one that passes is `up`, and the session
-serves it through the openai-compatible path to that port. A variant may
+serves it through the openai-compatible path to that port.
+
+A seat is started and checked by its contract (`ManagedConfig.contract`),
+which the runner reads from the config and keeps on the run. A text
+seat's is the above, and once it answers it is asked for the context it
+took (llama-server's `/props`, vLLM's and TensorFold's `/v1/models`); a
+seat that answers no text has no context, and is never asked. An image
+seat runs sd-server (stable-diffusion.cpp's server, voice's own image,
+`runtimes/sd-server`) on its variant's components, each a file the variant
+lays out: `--diffusion-model <models>/<diffusion> --llm
+<models>/<text_encoder> --vae <models>/<vae> --listen-ip --listen-port
+--api-key-file /run/key --max-pending-jobs <concurrency, 1> --diffusion-fa
+--vae-tiling`; a variant that names no such component is refused ("its
+variant names no vae component"). sd-server answers `/v1/models` as soon
+as it listens and loads its weights on its first job, so its health says
+nothing of the model: the smoke check is its readiness. It is asked for
+one small image of a fixed prompt (`POST /v1/images/generations`, 256 by
+256, PNG, the request an image request's run sends), bounded at five
+minutes (the first job loads some 21 GB), and the `b64_json` that comes
+back must decode to a PNG of that size, as its header says: the
+eight-byte signature, then the IHDR chunk, whole (33 bytes in all), its
+width and height big-endian at bytes 16 and 20 ("its first image is not a
+256×256 PNG: it is 1×1", or "…: it is no PNG, or one cut short"; "it made
+no image: …" with the status and what the server said). Neither an image's nor a transcription's first request is waited for in
+one call: the runner looks at every server twice a second, and a look
+held for minutes would leave a server that ended meanwhile neither seen
+nor started again. The request is a probe (smoke.hl `SmokeProbe`), a
+deferred `std::http::BodyReader` the runner advances a bounded step (1 s)
+each look, as a media request's run is stepped (compat.hl `EngineRun`):
+opened a window at a time until the answer's head arrives, then read a
+window at a time until it ends, or the contract's budget is spent. The
+reader is a locus, which a run (a copied value) cannot hold, so the runner
+holds one probe: a second seat that needs one waits its turn, starting,
+while its health is still checked each look. A text or decision seat's
+checks stay single calls of seconds. A transcription seat runs vLLM (the
+runtime a text seat runs), started for audio: `vllm serve <dir> --host
+--port --served-model-name --max-num-seqs <concurrency, 8>
+--gpu-memory-utilization <share> [--load-format <load>]` and none of a text
+model's context flags (no `--max-model-len auto`, no
+`--enable-prompt-tokens-details`, no cache dtype, reasoning or tool
+parser, which its recipe names none of), with
+`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=64` and
+`VLLM_MAX_AUDIO_DECODE_DURATION_S=1800` in its environment: the api admits
+an audio file of at most 10 MiB on its transcription endpoint, and the
+engine must take at least that (vLLM's own defaults, 25 MiB and 448 s,
+would refuse audio the api admitted). Its smoke check posts a quarter
+second of silence, a WAV the node builds (a 44-byte RIFF/WAVE header for
+16 kHz mono PCM16 and 8000 zero bytes), as a multipart transcription
+(`POST /v1/audio/transcriptions`, the form a transcription request is sent
+as: `model`, `response_format` `verbose_json`, `file`), through the same
+probe, bounded at 60 s, and a JSON object with a `text` must come back,
+whatever it says ("it transcribed nothing: …"). A variant may
 say the class its tokenizer is loaded as (`tokenizer_class`), for a model
 whose tokenizer_config.json names one the runtime loads wrong: the node
 lays that file out as the pinned one with that member changed, a file of
@@ -1471,7 +1528,10 @@ The node's capabilities file, written by its operator, and its local
 controls. Everything else about what it runs comes from the coordinator, so
 it needs no database. Beside them, what the node fetched (`blobs/`, by
 sha256, with a `.part` and its `.ranges` for a file still being fetched), the
-archives it unpacked (`runtimes/<sha256>`), a TensorFold seat's file sets
+archives it unpacked (`runtimes/<sha256>`), each running server's log and,
+for an archive's process, its pid file (`run/<seat>.log`, `run/<seat>.pid`),
+an sd-server seat's key file (`run/<seat>.key`, 0600, mounted read-only
+into its container and gone when its server is), a TensorFold seat's file sets
 laid out (`sets/<seat>/`) and the inputs its rank readied
 (`prepared/<key>/`, about 93 GB, kept for the next seat that would make
 the same), and what its servers keep between starts: a vLLM seat's compiled

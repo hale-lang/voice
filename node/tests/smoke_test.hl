@@ -1,15 +1,34 @@
 // A seat is up only once its server's first answers are right (smoke.hl):
-// its tokenizer gives a fixed text back as it was, and a tiny completion is
-// plain text. Stub servers here answer as llama-server, vLLM (and
-// TensorFold, which answers as vLLM does) and the decision server do, each
-// with a key, some right and some wrong: a broken detokenize, a completion
-// in raw byte-level pieces, a decision with no answer. Then a runner looks
-// at two seats starting, one served right and one with a broken
-// detokenize: the first goes up, the second down with why, its server
-// stopped.
+// a text seat's tokenizer gives a fixed text back as it was and a tiny
+// completion is plain text; an image seat's first image is a PNG; a
+// transcription seat's first transcription answers. Stub servers here
+// answer as llama-server, vLLM (and TensorFold, which answers as vLLM
+// does), the decision server, sd-server and vLLM serving a transcription
+// model do, each with a key, some right and some wrong: a broken
+// detokenize, a completion in raw byte-level pieces, a decision with no
+// answer, an image that is no PNG, a server that fails its job. Then a
+// runner looks at two seats starting, one served right and one with a
+// broken detokenize: the first goes up, the second down with why, its
+// server stopped.
 import ".." as node;
 
 const TEXT: String = "Hello world,\nsecond line: café";
+
+/// A PNG of 256 by 256 as sd-server draws one (8-bit RGB, all black: one
+/// IDAT of 256 rows, each a filter byte of 0 and 768 zero bytes, deflated;
+/// 270 bytes), its first 32 bytes (its signature and its IHDR, one byte
+/// short of the chunk's CRC's end), a PNG of one pixel, and the start of a
+/// JPEG, each as base64.
+const PNG: String = "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAA1UlEQVR42u3BMQEAAADCoPVP7WULoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAGwEtAAGey8LtAAAAAElFTkSuQmCC";
+/// The same image with its IDAT data split after its first byte, the zlib
+/// header across two chunks, as a writer may split it: still a whole PNG.
+const PNG_SPLIT: String = "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAAAUlEQVR4duaE5gAAANRJREFU2u3BMQEAAADCoPVP7WULoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAGwEtAAFWG3TtAAAAAElFTkSuQmCC";
+/// The same image with its zlib header's first byte changed and its CRC
+/// written again: whole in its chunks, its data no zlib stream.
+const PNG_BADZ: String = "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAA1UlEQVR52u3BMQEAAADCoPVP7WULoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAGwEtAAEJaiSfAAAAAElFTkSuQmCC";
+const CUT: String = "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8=";
+const TINY: String = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYGAAAAAEAAHI6uv5AAAAAElFTkSuQmCC";
+const JPEG: String = "/9j/4AAQSkZJRgABAQ==";
 
 fn answer(s: std::io::tcp::Stream, status: String, body: String) {
     s.send(
@@ -18,40 +37,100 @@ fn answer(s: std::io::tcp::Stream, status: String, body: String) {
     ) or discard;
 }
 
-/// The request's head and body, whole.
-fn read_request(s: std::io::tcp::Stream) -> String {
-    let mut req = s.recv(65536) or "";
-    let he = std::str::index_of(req, "\r\n\r\n");
+/// Where `needle` first is in `b` from `from`, -1 for nowhere.
+fn find_in(b: Bytes, needle: String, from: Int) -> Int {
+    let nv = std::str::bytes_view(needle);
+    let mut i = from;
+    while i + nv.n <= len(b) {
+        let mut k = 0;
+        while k < nv.n && (std::bytes::at(b, i + k) or - 1) == std::str::byte_at(nv, k) {
+            k = k + 1;
+        }
+        if k == nv.n { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// The request's head and body, whole, as bytes: a transcription's body
+/// is audio, which holds zero bytes a String would end at.
+fn read_request(s: std::io::tcp::Stream) -> Bytes {
+    let mut req = s.recv_bytes(65536) or b"";
+    let he = find_in(req, "\r\n\r\n", 0);
     if he < 0 { return req; }
-    let lowered = std::str::lower(req[0..he]);
+    let lowered = std::str::lower(std::str::from_bytes(std::bytes::slice(req, 0, he)));
     let at = std::str::index_of(lowered, "content-length:");
     if at < 0 { return req; }
     let rest = lowered[(at + 15)..len(lowered)];
     let end = std::str::index_of(rest, "\r\n");
     let want = std::str::parse_int(std::str::trim(if end < 0 { rest } else { rest[0..end] })) or 0;
     while len(req) < he + 4 + want {
-        let more = s.recv(65536) or "";
+        let more = s.recv_bytes(65536) or b"";
         if len(more) == 0 { break; }
-        req = req + more;
+        req = std::bytes::concat(req, more);
     }
     return req;
+}
+
+/// Why a transcription's form (`body`, its boundary from the request's
+/// `content_type`) is not the one the node sends, "" when it is: its parts
+/// apart by the boundary it names, closed by it; `model` and
+/// `response_format` (verbose_json) as text; `file` a WAV named silence.wav.
+fn form_problem(content_type: String, body: Bytes) -> String {
+    let marker = "multipart/form-data; boundary=";
+    if !std::str::starts_with(content_type, marker) { return "not a form: " + content_type; }
+    let boundary = content_type[len(marker)..len(content_type)];
+    if len(boundary) == 0 || std::str::contains(boundary, " ") { return "no boundary"; }
+    let close = "\r\n--" + boundary + "--\r\n";
+    if find_in(body, "--" + boundary + "\r\n", 0) != 0 {
+        return "it does not open with its boundary";
+    }
+    if find_in(body, close, 0) != len(body) - len(close) { return "it does not close with it"; }
+    if find_in(body, "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n--", 0) < 0 {
+        return "no model part";
+    }
+    if find_in(
+        body,
+        "\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n--",
+        0,
+    )
+        < 0
+    {
+        return "no response_format part saying verbose_json";
+    }
+    if find_in(
+        body,
+        "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"silence.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF",
+        0,
+    ) < 0 {
+        return "no file part holding a WAV";
+    }
+    return "";
 }
 
 /// A server as the key a request presents says, `<key>.<mode>`: `llama`
 /// (llama-server's tokenizer fields, a SentencePiece start), `vllm`,
 /// `broken` (its detokenize loses spaces and newlines), `garbled` (its
 /// completion in raw byte-level pieces), `notok` (no tokenizer routes),
-/// `decision`, `undecided` (an answer without one). Its health is open;
-/// every other route needs a key of `key`'s.
-fn engine_conn(s: std::io::tcp::Stream, key: String) {
-    let req = read_request(s);
+/// `decision`, `undecided` (an answer without one), `sd` (sd-server, an
+/// image as a 256 by 256 PNG), `held` (the same, answered only once the
+/// file `hold` is there: a server loading its weights for minutes),
+/// `tiny` (a PNG of one pixel), `cut` (a PNG cut short in its header),
+/// `blank` (an image that is no PNG), `whisper` (vLLM serving a
+/// transcription model, which checks the form it is sent), `deaf` (a
+/// server that fails its job). Its health is open; every other route
+/// needs a key of `key`'s.
+fn engine_conn(s: std::io::tcp::Stream, key: String, hold: String) {
+    let raw = read_request(s);
+    let he = find_in(raw, "\r\n\r\n", 0);
+    let req = std::str::from_bytes(if he < 0 { raw } else { std::bytes::slice(raw, 0, he) });
     if std::str::starts_with(req, "GET /health") {
         answer(s, "200 OK", "{\"status\":\"ok\"}");
         return;
     }
-    let he = std::str::index_of(req, "\r\n\r\n");
-    let head = std::str::lower(if he < 0 { req } else { req[0..he] }) + "\r\n";
-    let body = if he < 0 { "" } else { req[(he + 4)..len(req)] };
+    let head = std::str::lower(req) + "\r\n";
+    let body_bytes = if he < 0 { b"" } else { std::bytes::slice(raw, he + 4, len(raw)) };
+    let body = std::str::from_bytes(body_bytes);
     let at = std::str::index_of(head, "\r\nauthorization: bearer " + key + ".");
     if at < 0 {
         answer(s, "401 Unauthorized", "{\"error\":{\"message\":\"Invalid API Key\"}}");
@@ -60,6 +139,60 @@ fn engine_conn(s: std::io::tcp::Stream, key: String) {
     let rest = head[(at + 24 + len(key) + 1)..len(head)];
     let mode = rest[0..std::str::index_of(rest, "\r\n")];
     let llama = mode == "llama";
+    if std::str::starts_with(req, "GET /v1/models ") {
+        answer(s, "200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"m\"}]}");
+        return;
+    }
+    if std::str::starts_with(req, "POST /v1/images/generations ") {
+        if mode == "deaf" {
+            answer(s, "500 Internal Server Error", "{\"error\":\"the job failed\"}");
+            return;
+        }
+        if std::json::find_int_field(body, "n") != 1
+            || std::json::find_string_field(body, "size") != "256x256"
+            || std::json::find_string_field(body, "output_format") != "png"
+            || len(std::json::find_string_field(body, "prompt")) == 0
+        {
+            answer(s, "400 Bad Request", "{\"error\":\"unexpected\"}");
+            return;
+        }
+        if mode == "held" {
+            // the weights loading: nothing answered until the test lets go,
+            // at most thirty seconds
+            let mut waited = 0;
+            while waited < 300 && !std::io::fs::file_exists(hold) {
+                std::time::sleep(100ms);
+                waited = waited + 1;
+            }
+        }
+        let image = if mode == "blank" {
+            JPEG
+        } else if mode == "tiny" {
+            TINY
+        } else if mode == "cut" {
+            CUT
+        } else {
+            PNG
+        };
+        answer(s, "200 OK", "{\"created\":1,\"data\":[{\"b64_json\":\"" + image + "\"}]}");
+        return;
+    }
+    if std::str::starts_with(req, "POST /v1/audio/transcriptions ") {
+        if mode == "deaf" {
+            answer(s, "500 Internal Server Error", "{\"error\":\"the audio could not be read\"}");
+            return;
+        }
+        let ct = std::str::index_of(req, "\r\nContent-Type: ");
+        let after = if ct < 0 { "" } else { req[(ct + 16)..len(req)] };
+        let end = std::str::index_of(after, "\r\n");
+        let wrong = form_problem(if end < 0 { after } else { after[0..end] }, body_bytes);
+        if len(wrong) > 0 {
+            answer(s, "400 Bad Request", "{\"error\":" + node::q(wrong) + "}");
+            return;
+        }
+        answer(s, "200 OK", "{\"text\":\"\"}");
+        return;
+    }
     if std::str::starts_with(req, "POST /tokenize ") && mode != "notok" {
         let field = if llama { "content" } else { "prompt" };
         let special = if llama { "add_special" } else { "add_special_tokens" };
@@ -119,12 +252,18 @@ locus Engine {
     params {
         fd: Int = -1;
         key: String = "";
+        // the file whose presence lets a `held` image go
+        hold: String = "";
     }
     run() {
         while true {
             let conn = std::io::tcp::accept_one(self.fd) or - 1;
             if conn < 0 { return; }
-            engine_conn(std::io::tcp::Stream { conn_fd: conn, owns_fd: false }, self.key);
+            engine_conn(
+                std::io::tcp::Stream { conn_fd: conn, owns_fd: false },
+                self.key,
+                self.hold,
+            );
             std::io::tcp::close_fd(conn);
         }
     }
@@ -157,14 +296,20 @@ fn listen_from(from: Int) -> Int {
 main locus App {
     params {
         engine: Engine = Engine { };
+        // the image seat's server, apart: it holds its answer
+        image_engine: Engine = Engine { };
         port: Int = 0;
         runner: node::Runner = node::Runner { };
         key: String = "";
         data: String = "";
         broken_pid: Int = 0;
+        gone_pid: Int = 0;
     }
     placement {
         engine: cooperative(pool = io);
+        // in a pool of its own: its held answer sleeps, and must hold up
+        // no other server here, as a loading sd-server holds up none
+        image_engine: cooperative(pool = held);
         runner: pinned;
     }
     run() {
@@ -174,61 +319,213 @@ main locus App {
 
         // ---- each server's first answers --------------------------------------------
         std::test::assert_eq_str(
-            node::smoke_problem("llama-server", port, key + ".llama", "m"),
+            node::smoke_problem("llama-server", port, key + ".llama", "m", "generative"),
             "",
             "llama-server's: its tokenizer gives the text back (a SentencePiece start's one space is no change) and it completes in plain text",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("vllm", port, key + ".vllm", "m"),
+            node::smoke_problem("vllm", port, key + ".vllm", "m", "generative"),
             "",
             "vLLM's",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("tensorfold", port, key + ".vllm", "m"),
+            node::smoke_problem("tensorfold", port, key + ".vllm", "m", "generative"),
             "",
             "TensorFold's, which answers as vLLM does",
         );
-        let broken = node::smoke_problem("vllm", port, key + ".broken", "m");
+        let broken = node::smoke_problem("vllm", port, key + ".broken", "m", "generative");
         std::test::assert(
             std::str::starts_with(broken, "its tokenizer does not round-trip: ")
                 && std::str::contains(broken, "Helloworld,secondline:café"),
             "a detokenize that loses spaces and newlines is a tokenizer that does not round-trip: "
                 + broken,
         );
-        let garbled = node::smoke_problem("vllm", port, key + ".garbled", "m");
+        let garbled = node::smoke_problem("vllm", port, key + ".garbled", "m", "generative");
         std::test::assert(
             std::str::starts_with(garbled, "its first generation is garbled: ")
                 && std::str::contains(garbled, "ĠParis"),
             "a completion in raw byte-level pieces is garbled: " + garbled,
         );
         std::test::assert_eq_str(
-            node::smoke_problem("vllm", port, key + ".notok", "m"),
+            node::smoke_problem("vllm", port, key + ".notok", "m", "generative"),
             "",
             "a server with no tokenizer routes is checked by its completion alone",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("decision", port, key + ".decision", "jev"),
+            node::smoke_problem("decision", port, key + ".decision", "jev", "decision"),
             "",
             "a decision server answers its question",
         );
-        let undecided = node::smoke_problem("decision", port, key + ".undecided", "jev");
+        let undecided = node::smoke_problem(
+            "decision",
+            port,
+            key + ".undecided",
+            "jev",
+            "decision",
+        );
         std::test::assert(
             std::str::starts_with(undecided, "its first decision is wrong: "),
             "one that does not answer it is wrong: " + undecided,
         );
-        let unkeyed = node::smoke_problem("vllm", port, "another.vllm", "m");
+        let unkeyed = node::smoke_problem("vllm", port, "another.vllm", "m", "generative");
         std::test::assert(
             std::str::contains(unkeyed, "answered 401"),
             "every call presents the seat's key: " + unkeyed,
         );
         std::test::assert(!std::str::contains(unkeyed, key), "and says no key");
-        let gone = node::smoke_problem("vllm", listen_from(port + 1), key + ".vllm", "m");
+        let gone = node::smoke_problem(
+            "vllm",
+            listen_from(port + 1),
+            key + ".vllm",
+            "m",
+            "generative",
+        );
         std::test::assert(len(gone) > 0, "a server that does not answer fails: " + gone);
         std::test::assert(
             node::garbled("aĊb") && node::garbled("a�b"),
             "a newline's raw piece, a replacement character",
         );
         std::test::assert(!node::garbled("Paris — café, 東京"), "text outside ASCII is not garbled");
+
+        // ---- an image seat's, and a transcription seat's ------------------------------
+        std::test::assert_eq_str(
+            node::smoke_problem("sd-server", port, key + ".sd", "m", "image"),
+            "",
+            "an image seat's first image comes back as a PNG",
+        );
+        let blank = node::smoke_problem("sd-server", port, key + ".blank", "m", "image");
+        std::test::assert(
+            std::str::starts_with(blank, "its first image is not a 256×256 PNG")
+                && std::str::contains(blank, "no PNG"),
+            "one whose image is no PNG is wrong: " + blank,
+        );
+        let tiny = node::smoke_problem("sd-server", port, key + ".tiny", "m", "image");
+        std::test::assert(
+            std::str::starts_with(tiny, "its first image is not a 256×256 PNG")
+                && std::str::contains(tiny, "it is 1×1"),
+            "a PNG of another size is not the image asked for: " + tiny,
+        );
+        let cut = node::smoke_problem("sd-server", port, key + ".cut", "m", "image");
+        std::test::assert(
+            std::str::starts_with(cut, "its first image is not a 256×256 PNG")
+                && std::str::contains(cut, "cut short"),
+            "a PNG cut short in its header is wrong: " + cut,
+        );
+        let png = std::text::base64::decode(PNG);
+        std::test::assert_eq_int(len(png), 270, "the fixture is the whole PNG");
+        std::test::assert(
+            node::png_width(png) == 256 && node::png_height(png) == 256
+                && node::png_width(std::text::base64::decode(TINY)) == 1
+                && node::png_height(std::text::base64::decode(TINY)) == 1
+                && node::png_width(std::text::base64::decode(CUT)) == -1
+                && node::png_width(std::text::base64::decode(JPEG)) == -1
+                && node::png_width(b"") == -1,
+            "a PNG's size is read from its IHDR, and none from what is no PNG",
+        );
+        std::test::assert(
+            node::png_width(std::bytes::slice(png, 0, 33)) == 256
+                && node::png_height(std::bytes::slice(png, 0, 33)) == 256
+                && node::png_width(std::bytes::slice(png, 0, 32)) == -1
+                && node::png_height(std::bytes::slice(png, 0, 24)) == -1,
+            "its IHDR read once the chunk is whole, 33 bytes in, and not from one cut short of that",
+        );
+        // whole as a decoder reads it: a header alone, a byte changed in
+        // flight, an image without its end or with more after it is no image
+        std::test::assert_eq_str(node::png_problem(png), "", "the fixture is a whole PNG");
+        let header = std::bytes::slice(png, 0, 33);
+        std::test::assert_eq_str(
+            node::png_problem(header),
+            "it holds no image data",
+            "a PNG of its header alone holds no image",
+        );
+        let headed = node::image_judgment(
+            200,
+            "{\"data\": [{\"b64_json\": \"" + std::text::base64::encode(header) + "\"}]}",
+        );
+        std::test::assert_eq_str(
+            headed,
+            "its first image is not a 256×256 PNG: it holds no image data",
+            "a seat that answers a header of the size asked for and nothing after is not up",
+        );
+        let changed = std::bytes::concat(
+            std::bytes::concat(std::bytes::slice(png, 0, 60), b"\x01"),
+            std::bytes::slice(png, 61, 270),
+        );
+        std::test::assert_eq_str(
+            node::png_problem(changed),
+            "its IDAT chunk's CRC does not hold",
+            "a byte of the image data changed",
+        );
+        std::test::assert_eq_str(
+            node::png_problem(std::text::base64::decode(PNG_SPLIT)),
+            "",
+            "a zlib header split across two IDAT chunks is still a whole PNG",
+        );
+        std::test::assert_eq_str(
+            node::image_judgment(200, "{\"data\": [{\"b64_json\": \"" + PNG_SPLIT + "\"}]}"),
+            "",
+            "and a seat that answers it is up",
+        );
+        std::test::assert_eq_str(
+            node::png_problem(std::text::base64::decode(PNG_BADZ)),
+            "its image data is no zlib stream",
+            "image data whose chunks hold but whose stream is none",
+        );
+        std::test::assert_eq_str(
+            node::png_problem(std::bytes::slice(png, 0, 258)),
+            "it ends without its IEND chunk",
+            "an image without its end",
+        );
+        std::test::assert_eq_str(
+            node::png_problem(std::bytes::concat(png, b"\x00")),
+            "it goes on past its IEND chunk",
+            "an image with more after its end",
+        );
+        std::test::assert(
+            node::stepped("image") && node::stepped("transcription") && !node::stepped("generative")
+                && !node::stepped("decision"),
+            "an image or transcription seat's first answer is probed in steps, a text or decision seat's in one call",
+        );
+        let unmade = node::smoke_problem("sd-server", port, key + ".deaf", "m", "image");
+        std::test::assert(
+            std::str::starts_with(unmade, "it made no image: ")
+                && std::str::contains(unmade, "answered 500"),
+            "a job that fails made no image, with what the server said: " + unmade,
+        );
+        let unkeyed_image = node::smoke_problem("sd-server", port, "another.sd", "m", "image");
+        std::test::assert(
+            std::str::contains(unkeyed_image, "answered 401"),
+            "an image is asked for with the seat's key: " + unkeyed_image,
+        );
+        std::test::assert_eq_str(
+            node::smoke_problem("vllm", port, key + ".whisper", "m", "transcription"),
+            "",
+            "a transcription seat's silence is transcribed, the form as the server expects it",
+        );
+        let deaf = node::smoke_problem("vllm", port, key + ".deaf", "m", "transcription");
+        std::test::assert(
+            std::str::starts_with(deaf, "it transcribed nothing: ")
+                && std::str::contains(deaf, "answered 500"),
+            "one that fails transcribed nothing: " + deaf,
+        );
+        let wav = node::silence_wav();
+        std::test::assert_eq_int(
+            len(wav),
+            8044,
+            "a quarter second of 16 kHz mono PCM16, with its 44-byte header",
+        );
+        std::test::assert(
+            find_in(wav, "RIFF", 0) == 0
+                && find_in(wav, "WAVEfmt ", 8) == 8
+                && find_in(wav, "data", 36) == 36,
+            "a RIFF/WAVE header",
+        );
+        std::test::assert(
+            (std::bytes::at(wav, 22) or 0) == 1 && (std::bytes::at(wav, 24) or 0) == 128
+                && (std::bytes::at(wav, 25) or 0) == 62 && (std::bytes::at(wav, 34) or 0) == 16
+                && (std::bytes::at(wav, 100) or 1) == 0,
+            "one channel, 16000 Hz, sixteen bits, silence",
+        );
 
         // ---- a runner's seats ---------------------------------------------------------
         // its looks run twice a second; a few of them
@@ -245,6 +542,34 @@ main locus App {
         );
         std::test::assert(!node::alive(self.broken_pid), "its server is stopped");
         std::test::assert(!std::str::contains(told, key), "no key is told");
+
+        // ---- a cold image seat holds up no other seat -----------------------------------
+        // the image seat's server answers its health and holds its first
+        // image (loading); meanwhile another seat's server ends, which the
+        // runner must see and say while the image is still held
+        std::test::assert(
+            !std::str::contains(told, "img\tup") && !std::str::contains(told, "img\tdown"),
+            "the image seat is still starting, its first image held: " + told,
+        );
+        node::end_process(self.gone_pid);
+        std::time::sleep(4000ms);
+        let meanwhile = std::io::fs::read_file(self.data + "/told") or "";
+        std::test::assert(
+            std::str::contains(meanwhile, "gone\tdown\tits server ended"),
+            "a server that ended while the image is held is seen: " + meanwhile,
+        );
+        std::test::assert(
+            !std::str::contains(meanwhile, "img\tup")
+                && !std::str::contains(meanwhile, "img\tdown"),
+            "and the image is still held: " + meanwhile,
+        );
+        std::io::fs::write_file(self.data + "/release", "go\n") or discard;
+        std::time::sleep(4000ms);
+        let after = std::io::fs::read_file(self.data + "/told") or "";
+        std::test::assert(
+            std::str::contains(after, "img\tup\t"),
+            "the image seat goes up once its first image comes: " + after,
+        );
     }
 }
 
@@ -267,6 +592,12 @@ fn main() {
     let port = listen_from(42000 + std::process::pid() % 7000);
     let good_pid = stand_in(data);
     let bad_pid = stand_in(data);
+    let img_pid = stand_in(data);
+    let gone_pid = stand_in(data);
+    // the image seat's server, on a port of its own; and a port nobody
+    // serves, for a seat whose server never answers its health
+    let image_port = listen_from(port + 1);
+    let dead_port = listen_from(image_port + 1);
     let mut runs = node::Runs { };
     runs.items.push(node::Run {
         seat: "good",
@@ -292,8 +623,34 @@ fn main() {
         model: "m",
     })
     or discard;
+    runs.items.push(node::Run {
+        seat: "img",
+        port: image_port,
+        health: "http://127.0.0.1:" + to_string(image_port) + "/v1/models",
+        endpoint: "http://127.0.0.1:" + to_string(image_port) + "/v1",
+        pid: img_pid,
+        log: data + "/stand-in.log",
+        server: "sd-server",
+        key: key + ".held",
+        model: "m",
+        contract: "image",
+    })
+    or discard;
+    runs.items.push(node::Run {
+        seat: "gone",
+        port: dead_port,
+        health: "http://127.0.0.1:" + to_string(dead_port) + "/health",
+        endpoint: "http://127.0.0.1:" + to_string(dead_port) + "/v1",
+        pid: gone_pid,
+        log: data + "/stand-in.log",
+        server: "vllm",
+        key: key + ".vllm",
+        model: "m",
+    })
+    or discard;
     App {
         engine: Engine { fd: listen(port), key: key },
+        image_engine: Engine { fd: listen(image_port), key: key, hold: data + "/release" },
         port: port,
         runner: node::Runner {
             id: "smoke-test-" + to_string(std::process::pid()),
@@ -303,7 +660,9 @@ fn main() {
         key: key,
         data: data,
         broken_pid: bad_pid,
+        gone_pid: gone_pid,
     };
     node::end_process(good_pid);
+    node::end_process(img_pid);
     node::run_out("rm\n-rf\n" + data);
 }

@@ -1,0 +1,201 @@
+// A seat's server is started by what its requests are, its config's
+// contract (lib/work `seat_contract`), not by its server alone (run.hl
+// `server_args`): an image seat's sd-server on its variant's components,
+// its key in the file its container mounts and never on its command line;
+// a transcription seat's vLLM for audio, with none of a text model's
+// context flags and the environment that admits the api's audio; and every
+// other seat as it always was.
+import ".." as node;
+
+const IMAGE: String = "{\"id\": \"safetensors-bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"files\": [{\"path\": \"split_files/diffusion_models/fixture-image-bf16.safetensors\", \"bytes\": 12300000000, \"sha256\": \"1111\"}, {\"path\": \"split_files/text_encoders/fixture-text-encoder-bf16.safetensors\", \"bytes\": 8100000000, \"sha256\": \"2222\"}, {\"path\": \"split_files/vae/fixture-vae.safetensors\", \"bytes\": 335000000, \"sha256\": \"3333\"}], \"memory_bytes\": 23800000000, \"components\": {\"diffusion\": \"split_files/diffusion_models/fixture-image-bf16.safetensors\", \"text_encoder\": \"split_files/text_encoders/fixture-text-encoder-bf16.safetensors\", \"vae\": \"split_files/vae/fixture-vae.safetensors\"}}";
+
+const SD_ARGS: String = "--diffusion-model\n/models/split_files/diffusion_models/fixture-image-bf16.safetensors\n--llm\n/models/split_files/text_encoders/fixture-text-encoder-bf16.safetensors\n--vae\n/models/split_files/vae/fixture-vae.safetensors\n--listen-ip\n0.0.0.0\n--listen-port\n8080\n--api-key-file\n/run/key\n--max-pending-jobs\n1\n--diffusion-fa\n--vae-tiling";
+
+const SPEECH: String = "{\"id\": \"safetensors-bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"files\": [{\"path\": \"config.json\", \"bytes\": 1888, \"sha256\": \"6c8f\"}], \"memory_bytes\": 4000000000}";
+
+/// A text model's variant, which names what vLLM serves text with: a
+/// transcription seat is never given any of it.
+const TEXTUAL: String = "{\"id\": \"safetensors-fp8\", \"format\": \"safetensors\", \"files\": [{\"path\": \"config.json\", \"bytes\": 1888, \"sha256\": \"6c8f\"}], \"memory_bytes\": 4000000000, \"kv_cache_dtype\": \"fp8\", \"reasoning_parser\": \"deepseek_v4\", \"tool_call_parser\": \"deepseek_v4\"}";
+
+fn sd(slots: Int, variant: String) -> String {
+    return node::server_args(
+        "sd-server",
+        "/models",
+        "/models/.",
+        8080,
+        "0.0.0.0",
+        "fixture-image",
+        "",
+        0,
+        slots,
+        "",
+        variant,
+        "image",
+    );
+}
+
+fn vllm(share: String, load: String, variant: String, contract: String) -> String {
+    return node::server_args(
+        "vllm",
+        "/models",
+        "/models/config.json",
+        8080,
+        "0.0.0.0",
+        "fixture-speech",
+        share,
+        0,
+        8,
+        load,
+        variant,
+        contract,
+    );
+}
+
+fn main() {
+    // ---- an image seat: sd-server on its components -------------------------------
+    std::test::assert_eq_str(
+        sd(1, IMAGE),
+        SD_ARGS,
+        "sd-server is started on the variant's three components under the weights, listening where it is told, its key from the mounted file, one job queued, flash attention and a tiled VAE",
+    );
+    std::test::assert_eq_str(sd(0, IMAGE), SD_ARGS, "no concurrency queues one job all the same");
+    std::test::assert(
+        !std::str::contains(sd(1, IMAGE), "--api-key\n"),
+        "the key itself is never among its arguments",
+    );
+    std::test::assert_eq_str(
+        node::component_path(IMAGE, "diffusion"),
+        "split_files/diffusion_models/fixture-image-bf16.safetensors",
+        "the diffusion model, as the variant names it",
+    );
+    std::test::assert_eq_str(
+        node::component_path(IMAGE, "text_encoder"),
+        "split_files/text_encoders/fixture-text-encoder-bf16.safetensors",
+        "the text encoder",
+    );
+    std::test::assert_eq_str(
+        node::component_path(IMAGE, "vae"),
+        "split_files/vae/fixture-vae.safetensors",
+        "the VAE",
+    );
+    std::test::assert_eq_str(
+        node::component_path(SPEECH, "vae"),
+        "",
+        "a variant that names no components: none",
+    );
+    std::test::assert_eq_str(
+        node::component_path("{\"components\": {\"diffusion\": \"d.gguf\"}}", "vae"),
+        "",
+        "one that leaves a component out: none for it",
+    );
+    std::test::assert_eq_str(
+        node::component_path("{\"components\": {\"vae\": 3}}", "vae"),
+        "",
+        "one whose component is not a path: none",
+    );
+    std::test::assert_eq_str(
+        node::health_path("sd-server"),
+        "/v1/models",
+        "healthy once it listens",
+    );
+    std::test::assert_eq_str(node::server_program("sd-server"), "sd-server", "the program it is");
+    std::test::assert_eq_str(
+        node::key_env("sd-server"),
+        "SD_SERVER_API_KEY",
+        "a variable set for it, which it reads nothing from: its key is the file",
+    );
+    std::test::assert_eq_str(node::KEY_MOUNT, "/run/key", "where its container finds the key");
+    std::test::assert_eq_str(
+        node::key_file("/data", "s"),
+        "/data/run/s.key",
+        "the file the node keeps the key in, under its run directory",
+    );
+    // the file reaches the container read-only, in the slot the key is
+    // handed through, before the image
+    let argv = node::container_argv(
+        "voice.node-a.s",
+        "node-a",
+        9000,
+        "/data/models/s",
+        "/data/blobs",
+        "--gpus\nall\n",
+        "-e\nSD_SERVER_API_KEY\n-v\n/data/run/s.key:/run/key:ro\n"
+            + node::contract_env("sd-server", "image"),
+        "",
+        "ghcr.io/example/sd-server@sha256:5d5e",
+        sd(1, IMAGE),
+    );
+    std::test::assert(
+        std::str::contains(
+            argv,
+            "\n-e\nSD_SERVER_API_KEY\n-v\n/data/run/s.key:/run/key:ro\nghcr.io/example/sd-server@sha256:5d5e\n--diffusion-model\n",
+        ),
+        "the key file is mounted read-only at /run/key: " + argv,
+    );
+    std::test::assert_eq_str(
+        node::contract_env("sd-server", "image"),
+        "",
+        "sd-server needs no environment",
+    );
+
+    // ---- a transcription seat: vLLM for audio ------------------------------------
+    std::test::assert_eq_str(
+        vllm("0.42", "fastsafetensors", SPEECH, "transcription"),
+        "vllm\nserve\n/models\n--host\n0.0.0.0\n--port\n8080\n--served-model-name\nfixture-speech\n--max-num-seqs\n8\n--gpu-memory-utilization\n0.42\n--load-format\nfastsafetensors",
+        "vLLM serving a transcription model keeps its share of the GPU and how it reads the weights, and takes none of a text model's context flags",
+    );
+    std::test::assert_eq_str(
+        vllm("", "", SPEECH, "transcription"),
+        "vllm\nserve\n/models\n--host\n0.0.0.0\n--port\n8080\n--served-model-name\nfixture-speech\n--max-num-seqs\n8",
+        "with no share and no loader, neither flag",
+    );
+    let speech = vllm("0.42", "fastsafetensors", TEXTUAL, "transcription");
+    std::test::assert(
+        !std::str::contains(speech, "--max-model-len")
+            && !std::str::contains(speech, "--enable-prompt-tokens-details")
+            && !std::str::contains(speech, "parser")
+            && !std::str::contains(speech, "--kv-cache-dtype")
+            && !std::str::contains(speech, "tool"),
+        "a transcription seat is given no context, no cached-token count, no cache dtype and no parser, whatever its variant says: "
+            + speech,
+    );
+    let text = vllm("0.42", "fastsafetensors", TEXTUAL, "generative");
+    std::test::assert(
+        std::str::contains(text, "\n--max-model-len\nauto")
+            && std::str::contains(text, "\n--enable-prompt-tokens-details")
+            && std::str::contains(text, "\n--reasoning-parser\ndeepseek_v4"),
+        "a text seat under vLLM starts as it always did: " + text,
+    );
+    std::test::assert_eq_str(
+        node::contract_env("vllm", "transcription"),
+        "-e\nVLLM_MAX_AUDIO_CLIP_FILESIZE_MB=64\n-e\nVLLM_MAX_AUDIO_DECODE_DURATION_S=1800\n",
+        "its environment admits an audio file of 64 MiB and thirty minutes",
+    );
+    std::test::assert(
+        node::AUDIO_CLIP_MB >= 10,
+        "at least the 10 MiB the api admits on its transcription endpoint",
+    );
+    std::test::assert_eq_str(node::contract_env("vllm", "generative"), "", "a text seat's: none");
+    std::test::assert_eq_str(
+        node::contract_env("llama-server", "generative"),
+        "",
+        "nor llama-server's",
+    );
+    std::test::assert_eq_str(node::health_path("vllm"), "/health", "vLLM's health as it was");
+
+    // ---- the contract is part of what a server serves -----------------------------
+    let config = "{\"placement\": \"p\", \"model\": \"m\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": "
+        + SPEECH + ", \"contract\": \"transcription\"}";
+    let as_text = "{\"placement\": \"p\", \"model\": \"m\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": "
+        + SPEECH + ", \"contract\": \"generative\"}";
+    std::test::assert_eq_str(
+        node::wanted_action(node::serving_identity(config), config),
+        "keep",
+        "a seat asked for with the same config is kept serving",
+    );
+    std::test::assert_eq_str(
+        node::wanted_action(node::serving_identity(config), as_text),
+        "replace",
+        "one asked for with another contract is started again: its server's arguments differ",
+    );
+}

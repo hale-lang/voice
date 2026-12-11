@@ -12,7 +12,21 @@
 // server's own check, `key_env`); the node presents it on every call it
 // makes to the server, its health check, its context and the requests it
 // serves. The key reaches the server in its environment, never on a
-// command line.
+// command line; sd-server, which reads no environment, reads it from a
+// file of the seat's own (`key_file`, mode 0600, under `run/`), mounted
+// read-only into its container, and gone when its server is.
+//
+// A seat's server is started and checked by what its requests are, its
+// config's contract (lib/work `seat_contract`): a generative seat's as
+// above, asked for its context once it answers; a decision seat's on the
+// decision server; a transcription seat's under vLLM, started for audio
+// (`contract_env`) and without the flags that size a text model's context;
+// an image seat's under sd-server, on its variant's components. A seat
+// that answers no text has no context, and is never asked for one. Its
+// first answer may take minutes (sd-server loads its weights for it), so
+// it is probed a step each look (smoke.hl `SmokeProbe`), one seat at a
+// time, and the look goes on to the other servers between steps: one that
+// ends meanwhile is seen and started again.
 //
 // Voice decides how a runtime runs; nothing here is configured:
 // - a container runtime runs under docker, its image by digest, the
@@ -100,6 +114,9 @@ type Run {
     // the catalog model its server serves as, which the node's own calls
     // to it name (smoke.hl)
     model: String = "";
+    // what its requests are (lib/work `seat_contract`), which its server
+    // was started by and its first answers are judged by (smoke.hl)
+    contract: String = "generative";
     // the config it was started with, to start it again should it end
     config: String = "";
     // when it was started (monotonic ns)
@@ -183,6 +200,9 @@ locus Runner {
         // the kernel's tables of TCP sockets, one a line, which say whether
         // a leader's follower has joined it (`awaits_follower`)
         sockets: String = "/proc/net/tcp\n/proc/net/tcp6";
+        // the first request of an image or transcription seat, advanced a
+        // step each look (smoke.hl `SmokeProbe`): one seat's at a time
+        probe: SmokeProbe = SmokeProbe { };
     }
 
     bus {
@@ -347,6 +367,8 @@ locus Runner {
     /// else its seat down, with what it wrote last.
     @unbounded
     fn ended(r: Run) {
+        // its key goes with it: a start again draws a fresh one
+        std::io::fs::unlink(key_file(self.data, r.seat)) or discard;
         let wrote = last_of(std::io::fs::read_file(r.log) or "", 1500);
         if self.draining || !self.heard || !self.holds(r.seat) || len(r.config) == 0 {
             self.tell(r.seat, "down", "its server ended: " + ended_line(wrote), "");
@@ -379,6 +401,18 @@ locus Runner {
         if len(tokenizer) > 0 {
             self.tell(seat, "down", tokenizer, "");
             return;
+        }
+        // what its requests are, which its server is started and checked by
+        let contract = work::seat_contract(config);
+        // an image seat's server is started on its variant's components,
+        // each a file the variant lays out (`component_path`)
+        if server == "sd-server" {
+            for name in ["diffusion", "text_encoder", "vae"] {
+                if len(component_path(variant, name)) == 0 {
+                    self.tell(seat, "down", "its variant names no " + name + " component", "");
+                    return;
+                }
+            }
         }
         // a TensorFold seat's: its readied inputs beside its weights, and
         // its file sets, each a folder of its own (tensorfold.hl)
@@ -462,8 +496,14 @@ locus Runner {
             return;
         }
         // a container is handed it by name (`docker run -e NAME`), its
-        // value from the environment docker is started with
-        let key_flag = "-e\n" + key_env(server) + "\n";
+        // value from the environment docker is started with; sd-server
+        // reads it from the seat's key file instead, mounted read-only at
+        // `KEY_MOUNT`; and a server is handed what its contract needs of
+        // its environment (`contract_env`)
+        let keyed = key_file(self.data, seat);
+        let handed = "-e\n" + key_env(server) + "\n"
+            + (if server == "sd-server" { "-v\n" + keyed + ":" + KEY_MOUNT + ":ro\n" } else { "" })
+            + contract_env(server, contract);
         let mut r = Run {
             seat: seat,
             identity: serving_identity(config),
@@ -475,6 +515,7 @@ locus Runner {
             spans: spans,
             key: key,
             model: std::json::find_string_field(config, "model"),
+            contract: contract,
             config: config,
             attempt: after.attempt,
             ends: after.ends,
@@ -528,7 +569,7 @@ locus Runner {
                             "sha256",
                         ),
                     ),
-                    env + key_flag,
+                    env + handed,
                     std::json::find_string_field(artifact, "image") + "@"
                         + std::json::find_string_field(artifact, "digest"),
                     rank_launch(
@@ -551,7 +592,7 @@ locus Runner {
                     self.id,
                     models,
                     self.data + "/blobs",
-                    env + key_flag,
+                    env + handed,
                     server_cache_args(
                         server,
                         self.data,
@@ -570,6 +611,7 @@ locus Runner {
                         concurrency::placed(config),
                         load_format(runtime),
                         std::json::find_field_raw(config, "variant"),
+                        contract,
                     ) + span_args(cluster),
                 )
             } else {
@@ -580,7 +622,7 @@ locus Runner {
                     models,
                     self.data + "/blobs",
                     gpu_args(std::json::find_string_field(runtime, "accelerator")),
-                    key_flag,
+                    handed,
                     server_cache_args(
                         server,
                         self.data,
@@ -599,6 +641,7 @@ locus Runner {
                         concurrency::placed(config),
                         load_format(runtime),
                         std::json::find_field_raw(config, "variant"),
+                        contract,
                     ),
                 )
             };
@@ -635,12 +678,19 @@ locus Runner {
                     concurrency::placed(config),
                     load_format(runtime),
                     std::json::find_field_raw(config, "variant"),
+                    contract,
                 );
         }
         std::io::fs::mkdir(self.data + "/run") or discard;
         r.log = self.data + "/run/" + seat + ".log";
+        // sd-server's key, in the file its container mounts
+        if server == "sd-server" && !write_key_file(keyed, key) {
+            self.tell(seat, "down", "its key could not be written to " + keyed, "");
+            return;
+        }
         let pid = launch(self.data, r.log, argv, server, key);
         if pid <= 0 {
+            std::io::fs::unlink(keyed) or discard;
             self.tell(seat, "down", "its server could not be started", "");
             return;
         }
@@ -676,6 +726,7 @@ locus Runner {
             i = i + 1;
             if !alive(r.pid) {
                 std::io::fs::unlink(self.data + "/run/" + r.seat + ".pid") or discard;
+                if self.probe.seat == r.seat { self.probe.drop(); }
                 self.ended(r);
                 continue;
             }
@@ -685,22 +736,42 @@ locus Runner {
                 r.phase = "up";
                 changed = true;
                 self.tell_up(r);
-            } else if r.phase == "starting" && healthy(r.health, r.key) {
+            } else if r.phase == "starting"
+                && (self.probe.seat == r.seat || healthy(r.health, r.key))
+            {
                 // its first answers checked before it is up: a server that
                 // loaded a model may still read or write text wrong
                 // (smoke.hl), and one that does is stopped, its seat down
-                // with why
-                let wrong = smoke_problem(r.server, r.port, r.key, r.model);
-                if len(wrong) > 0 {
+                // with why. A text seat's are checked in one call, a few
+                // seconds; an image or transcription seat's first answer
+                // may take minutes, so it is probed a step a look, and
+                // this look goes on to the other servers meanwhile
+                let v = if stepped(r.contract) {
+                    self.probe_step(r)
+                } else {
+                    Verdict {
+                        done: true,
+                        problem: smoke_problem(r.server, r.port, r.key, r.model, r.contract),
+                    }
+                };
+                if v.done && len(v.problem) > 0 {
                     self.stop(r);
-                    self.tell(r.seat, "down", wrong, "");
+                    self.tell(r.seat, "down", v.problem, "");
                     continue;
                 }
-                r.phase = "up";
-                r.context = served_context(r.server, r.port, r.key);
-                r.asked = 1;
-                changed = true;
-                self.tell_up(r);
+                if v.done {
+                    r.phase = "up";
+                    if r.contract == "generative" {
+                        r.context = served_context(r.server, r.port, r.key);
+                        r.asked = 1;
+                    } else {
+                        // a seat that answers no text has no context to ask for
+                        r.context = 0;
+                        r.asked = CONTEXT_ASKS;
+                    }
+                    changed = true;
+                    self.tell_up(r);
+                }
             } else if r.phase == "starting" && r.meet > 0 {
                 // a leader not yet answering: waiting for its follower, or
                 // loading
@@ -761,7 +832,20 @@ locus Runner {
 
     /// A server stopped (`stop_run`).
     fn stop(r: Run) {
+        if self.probe.seat == r.seat { self.probe.drop(); }
         stop_run(self.data, r);
+    }
+
+    /// One step of the probe of `r`'s first answer (smoke.hl `SmokeProbe`):
+    /// begun for `r` when no seat's is under way, advanced when `r`'s is;
+    /// a seat whose turn it is not waits, starting.
+    @unbounded
+    fn probe_step(r: Run) -> Verdict {
+        if self.probe.seat != r.seat {
+            if len(self.probe.seat) > 0 { return Verdict { }; }
+            self.probe.begin(r.seat, r.contract, r.port, r.key, r.model);
+        }
+        return self.probe.step();
     }
 
     /// What a node that stopped left running, stopped (`stop_left`).
@@ -1233,9 +1317,12 @@ fn gpu_share(need: Int, gpu: Int) -> String {
 
 /// The path a server answers its health on: the decision server's `/healthz` (200
 /// once its model is loaded), TensorFold's `/v1/models` (which it answers
-/// once both ranks have joined and loaded), the others' `/health`.
+/// once both ranks have joined and loaded), sd-server's `/v1/models` (which
+/// it answers once it listens: it loads its weights on its first job, so
+/// the smoke's image, not its health, says it serves), the others'
+/// `/health`.
 fn health_path(server: String) -> String {
-    if server == "tensorfold" { return "/v1/models"; }
+    if server == "tensorfold" || server == "sd-server" { return "/v1/models"; }
     return if server == "decision" { "/healthz" } else { "/health" };
 }
 
@@ -1243,6 +1330,7 @@ fn health_path(server: String) -> String {
 fn server_program(server: String) -> String {
     if server == "decision" { return "voice-decide"; }
     if server == "tensorfold" { return "tensorfold-native"; }
+    if server == "sd-server" { return "sd-server"; }
     return if server == "vllm" { "vllm" } else { "llama-server" };
 }
 
@@ -1260,9 +1348,12 @@ fn archive_program(dir: String, server: String) -> String {
 /// file, or the directory of a model of several), where it listens, the
 /// catalog model it goes by, the requests it serves at once (`slots`, its
 /// seat's concurrency, lib/concurrency), how it reads the weights (`load`,
-/// the runtime's `load_format`; "" for the server's default), and what its
+/// the runtime's `load_format`; "" for the server's default), what its
 /// `variant` says vLLM must serve the weights with (`kv_cache_dtype`,
-/// `reasoning_parser`, `tool_call_parser`).
+/// `reasoning_parser`, `tool_call_parser`) or names as an image model's
+/// components, and the `contract` its seat serves (lib/work
+/// `seat_contract`), which picks vLLM's arm: a transcription model's
+/// context is its audio, so none of a text model's context flags.
 fn server_args(
     server: String,
     dir: String,
@@ -1274,13 +1365,39 @@ fn server_args(
     tokens: Int,
     slots: Int,
     load: String,
-    variant: String
+    variant: String,
+    contract: String
 ) -> String {
     // the decision server: the placed weights (a release's files in
     // its own layout) and where it listens; the launcher in the runtime's
     // archive pairs them with the runtime file it pins
     if server == "decision" {
         return "--weights\n" + dir + "\n--host\n" + host + "\n--port\n" + to_string(port);
+    }
+    // sd-server: the variant's components, each under the weights (`dir`);
+    // its key from the file its container mounts (`KEY_MOUNT`), never its
+    // arguments; the jobs it queues, the seat's concurrency; flash
+    // attention in the diffusion and the VAE run in tiles, which hold a
+    // large image's decode to the memory the placement counted
+    if server == "sd-server" {
+        return "--diffusion-model\n" + dir + "/" + component_path(variant, "diffusion")
+            + "\n--llm\n"
+            + dir + "/" + component_path(variant, "text_encoder") + "\n--vae\n" + dir + "/"
+            + component_path(variant, "vae") + "\n--listen-ip\n" + host + "\n--listen-port\n"
+            + to_string(port) + "\n--api-key-file\n" + KEY_MOUNT + "\n--max-pending-jobs\n"
+            + to_string(if slots >= 1 { slots } else { 1 }) + "\n--diffusion-fa\n--vae-tiling";
+    }
+    if server == "vllm" && contract == "transcription" {
+        // a transcription model: its share of the GPU and how it reads the
+        // weights as a text model's, and nothing of a text model's context
+        // (no `--max-model-len`, which it would size for text; no cached
+        // prompt tokens to count; no cache dtype, reasoning or tool
+        // parser, which its recipe names none of)
+        return "vllm\nserve\n" + dir + "\n--host\n" + host + "\n--port\n" + to_string(port)
+            + "\n--served-model-name\n" + name + "\n--max-num-seqs\n"
+            + to_string(if slots >= 1 { slots } else { 1 })
+            + vllm_flag("--gpu-memory-utilization", share)
+            + vllm_flag("--load-format", load);
     }
     if server == "vllm" {
         // vLLM takes the share of the GPU's memory it is given, all of it
@@ -1455,6 +1572,62 @@ fn vllm_flag(flag: String, value: String) -> String {
     return if len(value) > 0 { "\n" + flag + "\n" + value } else { "" };
 }
 
+/// The path, among a variant's files, of the component `name` of an image
+/// model (`RecipeVariant.components`: `diffusion`, `text_encoder`, `vae`),
+/// which sd-server is started with; "" when the variant names none.
+fn component_path(variant: String, name: String) -> String {
+    let path = std::json::string_field(std::json::find_field_raw(variant, "components"), name);
+    return if path.kind == "string" { path.text } else { "" };
+}
+
+/// The most a transcription seat's vLLM takes of one request's audio: its
+/// file, in MiB, and its length, in seconds. The api admits an audio file
+/// of at most 10 MiB on its transcription endpoint, and the engine must
+/// take at least that: 64 MiB, and thirty minutes, which a 10 MiB file of
+/// compressed speech may run to. vLLM's own defaults (25 MiB, 448 s) would
+/// refuse audio the api admitted.
+const AUDIO_CLIP_MB: Int = 64;
+const AUDIO_SECONDS: Int = 1800;
+
+/// What a server of `server` serving a seat of `contract` is handed of its
+/// environment beside its key, `docker run` arguments one a line (`-e`,
+/// then `NAME=value`): vLLM serving a transcription model takes audio up
+/// to `AUDIO_CLIP_MB` and `AUDIO_SECONDS` (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`,
+/// `VLLM_MAX_AUDIO_DECODE_DURATION_S`); any other server nothing.
+fn contract_env(server: String, contract: String) -> String {
+    if server == "vllm" && contract == "transcription" {
+        return "-e\nVLLM_MAX_AUDIO_CLIP_FILESIZE_MB=" + to_string(AUDIO_CLIP_MB)
+            + "\n-e\nVLLM_MAX_AUDIO_DECODE_DURATION_S=" + to_string(AUDIO_SECONDS) + "\n";
+    }
+    return "";
+}
+
+/// Where sd-server's container finds the seat's key file (`--api-key-file`),
+/// mounted read-only from `key_file`.
+const KEY_MOUNT: String = "/run/key";
+
+/// The file a seat's key is kept in for a server that reads it from one
+/// (sd-server), under the node's data: `run/<seat>.key`. Written by
+/// `write_key_file` as its server starts, and gone when its server is
+/// (`stop_run`, `stop_left`, `Runner.ended`).
+fn key_file(data: String, seat: String) -> String {
+    return data + "/run/" + seat + ".key";
+}
+
+/// `key` written to `path` (`key_file`), a line, readable by the node's user
+/// alone: the file is made empty and closed to others (0600) before the
+/// key is written into it, so no one reads a key through a wider mode.
+/// True when it is written.
+@unbounded
+fn write_key_file(path: String, key: String) -> Bool {
+    std::io::fs::unlink(path) or discard;
+    std::io::fs::write_file(path, "") or { return false; };
+    run_out("chmod\n600\n" + path);
+    if !std::str::starts_with(run_out("ls\n-l\n" + path), "-rw-------") { return false; }
+    std::io::fs::write_file(path, key + "\n") or { return false; };
+    return true;
+}
+
 /// The prompt cache, in tokens, a llama-server seat keeps, divided among
 /// its slots: what its placement sized (`cache_tokens`), or, placed before
 /// voice sized it, the context a placement promises a request
@@ -1592,10 +1765,11 @@ fn find_program(dir: String, program: String) -> String {
 /// What a managed seat's config has its server serve, as one text: its
 /// runtime (the server, the accelerator, the artifact it is pinned to), its
 /// variant (the files and what they are), and what its server is started
-/// with (the model it goes by, the context and cache it takes, the memory
-/// reserved for it, its part across two nodes). Two configs with the same are served by the same
-/// server; anything else in a config (its placement's id, a field voice
-/// adds later) never restarts one.
+/// with (the model it goes by, the contract it serves, the context and
+/// cache it takes, the memory reserved for it, its part across two nodes).
+/// Two configs with the same are served by the same server; anything else
+/// in a config (its placement's id, a field voice adds later) never
+/// restarts one.
 @unbounded
 fn serving_identity(config: String) -> String {
     let b = std::bytes::BytesBuilder { };
@@ -1603,6 +1777,7 @@ fn serving_identity(config: String) -> String {
         "runtime",
         "variant",
         "model",
+        "contract",
         "context_length",
         "cache_tokens",
         "reserved_bytes",
@@ -1643,8 +1818,9 @@ fn queue_without(queue: String, seat: String) -> String {
 }
 
 /// A server stopped, all of it: its container removed, or its process
-/// ended (`end_process`) and its pid file gone. It returns once the server
-/// holds nothing, so what replaces it never runs beside it.
+/// ended (`end_process`) and its pid file gone, and its key file with it
+/// (`key_file`). It returns once the server holds nothing, so what
+/// replaces it never runs beside it.
 @unbounded
 fn stop_run(data: String, r: Run) {
     if len(r.container) > 0 {
@@ -1653,6 +1829,7 @@ fn stop_run(data: String, r: Run) {
         if r.pid > 0 { end_process(r.pid); }
         std::io::fs::unlink(data + "/run/" + r.seat + ".pid") or discard;
     }
+    std::io::fs::unlink(key_file(data, r.seat)) or discard;
 }
 
 /// A process ended: asked to stop (TERM), then, if it is still there after
@@ -1688,10 +1865,11 @@ fn alive(pid: Int) -> Bool {
 
 /// The servers a node started, stopped: its containers by the label that
 /// names it, its processes by the pids it wrote (each only if it is the
-/// process it started). Run when the node starts, for what a node that
-/// stopped left running, as the node drains (`Node.drain`), and once
-/// its service has stopped (`voice-node stop-seats`, the unit's
-/// `ExecStopPost`), so nothing of its is left in the service's group.
+/// process it started), and the key files it wrote gone (`key_file`). Run
+/// when the node starts, for what a node that stopped left running, as the
+/// node drains (`Node.drain`), and once its service has stopped
+/// (`voice-node stop-seats`, the unit's `ExecStopPost`), so nothing of its
+/// is left in the service's group.
 @unbounded
 fn stop_left(id: String, data: String) {
     let names = run_out("docker\nps\n-aq\n--filter\nlabel=" + OWNER_LABEL + "=" + id);
@@ -1703,8 +1881,8 @@ fn stop_left(id: String, data: String) {
         start = nl + 1;
         if len(c) > 0 { run_out("docker\nrm\n-f\n" + c); }
     }
-    // the pid files' names first, then each: one removed would move the
-    // others' places in the directory
+    // the pid and key files' names first, then each: one removed would
+    // move the others' places in the directory
     let dir = data + "/run";
     let n = std::io::fs::list_dir_count(dir) or 0;
     let found = std::bytes::BytesBuilder { };
@@ -1712,7 +1890,7 @@ fn stop_left(id: String, data: String) {
     while i < n {
         let name = std::io::fs::list_dir_at(dir, i) or "";
         i = i + 1;
-        if std::str::ends_with(name, ".pid") {
+        if std::str::ends_with(name, ".pid") || std::str::ends_with(name, ".key") {
             found.append_str(name);
             found.append_str("\n");
         }
@@ -1723,7 +1901,11 @@ fn stop_left(id: String, data: String) {
     while from >= 0 {
         let name = it.line_at(names_v, from);
         from = it.next_idx(names_v, from);
-        if len(name) > 0 {
+        if std::str::ends_with(name, ".key") {
+            // a key file a stopped node left: its server is gone with the
+            // container, and a start draws a fresh key
+            std::io::fs::unlink(dir + "/" + name) or discard;
+        } else if len(name) > 0 {
             let line = std::str::trim(std::io::fs::read_file(dir + "/" + name) or "");
             let tab = std::str::index_of(line, "\t");
             if tab > 0 {
@@ -1788,10 +1970,14 @@ fn engine_key() -> String {
 /// `LLAMA_API_KEY`, vLLM's `VLLM_API_KEY` (which it requires of its `/v1`
 /// routes), TensorFold's `TENSORFOLD_API_KEY`, and the decision server's
 /// `VOICE_DECIDE_API_KEY` (decide/, and the MLX build's launcher).
+/// sd-server reads no environment: its key reaches it in the seat's key
+/// file (`key_file`, `--api-key-file`); `SD_SERVER_API_KEY` is set all the
+/// same, read by nothing, so every server's start hands its key one way.
 fn key_env(server: String) -> String {
     if server == "vllm" { return "VLLM_API_KEY"; }
     if server == "tensorfold" { return "TENSORFOLD_API_KEY"; }
     if server == "decision" { return "VOICE_DECIDE_API_KEY"; }
+    if server == "sd-server" { return "SD_SERVER_API_KEY"; }
     return "LLAMA_API_KEY";
 }
 

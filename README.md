@@ -12,7 +12,8 @@ A caller names a model and presents a project key. Voice picks a seat that
 can serve the model, enforces the project's limits and budget, and records
 what the request used against the project, the key and the account that pays.
 It speaks the OpenAI-compatible `/v1/chat/completions` and `/v1/responses`,
-streamed or not, and serves many requests at once.
+streamed or not, `/v1/images/generations` and `/v1/audio/transcriptions`,
+and serves many requests at once.
 
 A seat is a hosted model under one of your accounts (any OpenAI-compatible
 endpoint) or a model voice runs itself on your own GPUs, pinned to the byte.
@@ -34,8 +35,11 @@ Voice is written in [Hale](https://github.com/hale-lang/hale).
   configuration lives in Postgres.
 - **node** runs on a machine that can reach a model. It offers that
   machine's engines as **seats**, each pulling requests from its queues:
-  - `managed`: a local model voice fetches, verifies and runs (llama.cpp on
-    Metal, vLLM or llama.cpp on CUDA), as the operator places it;
+  - `managed`: a local model voice fetches, verifies and runs, as the
+    operator places it: text on llama.cpp (Metal, CUDA, ROCm, Vulkan), vLLM
+    or TensorFold (the last two also one model across two cabled DGX
+    Sparks), decisions on voice's own decision engine, speech to text on
+    vLLM, images on stable-diffusion.cpp;
   - `openai-compatible`: an endpoint that speaks the OpenAI API;
   - `static`: a canned answer, for trying voice and for tests.
 - **brain** keeps the work queues and plans which each seat pulls, in
@@ -229,8 +233,10 @@ The operator decides which weights and which servers may run:
 - a **recipe** pins a model's weights: one commit of one Hugging Face repo,
   every file by its sha256, and only tensor, tokenizer and settings files
   (never a pickle or code, so nothing runs when they load);
-- a **runtime** pins the server that runs them (vLLM or llama-server) by its
-  container digest or archive sha256;
+- a **runtime** pins the server that runs them (llama-server, vLLM,
+  TensorFold, voice's decision engine, or sd-server, the image server voice
+  builds in [`runtimes/sd-server/`](./runtimes/sd-server/)) by its container
+  digest or archive sha256, for the GPUs its build carries code for;
 - a **placement** puts a catalog model on a node: voice picks the variant
   and runtime that fit the node's hardware, the node fetches and checks every
   file, and the seat comes up. A model too large for one machine is placed
@@ -250,6 +256,12 @@ The operator decides which weights and which servers may run:
   planned again on demand, after a node joins, say (`voice-api arrange plan
   --arrangement ID`, the screen's **re-plan**); the screen says when the
   fleet has changed since it was last planned, and plans nothing on its own.
+
+A catalog model says what it answers, its **contract**: text, a decision
+over a request's choices, a transcription, or images. The contract decides
+the endpoint that serves it (a request to the wrong one is refused, never
+translated), the runtimes that may run it, and the unit it is priced in:
+tokens, minutes of audio, or images.
 
 Voice ships a default catalog of recipes per memory tier and platform
 ([`recipes/README.md`](./recipes/README.md),
@@ -315,23 +327,38 @@ need their own of each.
 | [`api/`](./api/) | the api: caller endpoints, admin plane, node plane |
 | [`node/`](./node/) | the node and its engines |
 | [`brain/`](./brain/) | the work queues, and the plan of which each seat pulls |
+| [`decide/`](./decide/) | voice's decision engine, a runtime a node starts like any other |
+| [`lib/`](./lib/) | what the programs share: the work protocol, the law each program is held to, multipart, NATS (pond) and more |
 | [`store/`](./store/) | the Postgres schema and migrations |
 | [`ui/`](./ui/) | the admin UI |
 | [`spec/`](./spec/) | the contract: OpenAPI, the node and internal protocols, the store's schema |
 | [`docs/api/`](./docs/api/) | the API reference, generated from the contract: [the caller and admin API](./docs/api/voice.md), [the node's](./docs/api/node.md) (`spec/tools/apidocs.sh`) |
-| [`recipes/`](./recipes/), [`runtimes/`](./runtimes/) | the models and servers voice ships |
+| [`recipes/`](./recipes/), [`runtimes/`](./runtimes/), [`catalog/`](./catalog/) | the models and servers voice ships, and which it suggests per node |
+| [`deploy/`](./deploy/) | deployment configuration: NATS, a node's capabilities file |
+| [`dna/`](./dna/) | the DNA organization voice is developed under (its purpose, its application) |
 | [`scripts/`](./scripts/) | end-to-end, race and catalog scripts; [the shell tools](#from-a-shell) |
 
 CI checks format and `hale verify`, the tests (the store's over Postgres too),
 the api's export against the contract, the UI's build, a node on macOS, an
 end-to-end run over Postgres and NATS, a fresh clone as a graft takes it, and the image.
+The runtimes voice builds (the decision engine, TensorFold's archive, sd-server)
+each have a workflow of their own.
 
 ## Status
 
 Running: configuration, the caller's endpoints (streamed and not, many at
-once), the node plane, the brain, OpenAI-compatible, managed local and static seats, usage metering and the ledger, peek recordings, the admin event
-stream and the live hub, and voice as a habitat organism (a provider of
-models to the habitat's other organisms, each a project under the habitat's).
+once), the node plane, the brain and its work queues, OpenAI-compatible,
+managed local and static seats, usage metering and the ledger, peek
+recordings, the admin event stream and the live hub, and voice as a habitat
+organism (a provider of models to the habitat's other organisms, each a
+project under the habitat's). Local models run text (one node, or one model
+across two cabled DGX Sparks), decisions, transcription (Whisper large-v3
+turbo on vLLM) and images (Z-Image-Turbo on sd-server), each priced in its
+own unit; arrangements plan the fleet and apply only when asked.
+
+Next: **dynamic placement**, a node the operator hands to voice to run, one
+at a time, whichever of a set of models callers are waiting for
+([design](./docs/design/dynamic-placement.md)).
 
 ## More
 

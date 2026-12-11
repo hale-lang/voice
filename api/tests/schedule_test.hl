@@ -1,0 +1,303 @@
+// A dynamic placement's schedule (schedule.hl; docs/design/dynamic-placement.md,
+// "The scheduler"): the scheduler's decision, applied in one write. A
+// decision on a stale revision is refused 409, as is one retried after it
+// applied; one for demand whose interests were withdrawn is refused 409,
+// the revision and the tenure untouched; of two placements that answer one
+// interest, the first claims it and the second is refused. Applied, the
+// model's seat leaves standby and the one it replaces goes back to it, the
+// interests it claimed are deleted, the revision is raised and the active
+// model and why kept, each change is written under the principal
+// `scheduler`, and the node's assignment is raised; keeping the active
+// model for another tenure answers no interest, turns no seat, and raises
+// the tenure and the revision.
+import ".." as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+/// A node that keeps seats on standby, 128 GB for models and ample disk.
+fn node(store: st::Store, id: String) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": "
+                + GB10 + ", \"disk_free_bytes\": 3500000000000}}",
+            features: "[\"standby\"]",
+            present: true,
+        },
+    ) or discard;
+}
+
+/// Recipe and catalog model `id`: one GGUF variant of one file of `bytes`.
+fn model(recipes: api::Recipes, catalog: api::Catalog, id: String, c: String, bytes: Int) {
+    let text = "[{\"id\": \"q4\", \"format\": \"gguf\", \"quantization\": \"q4_k_m\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \""
+        + id + ".gguf\", \"bytes\": " + to_string(bytes) + ", \"sha256\": \""
+        + std::str::repeat(c, 64)
+        + "\"}], \"memory_bytes\": " + to_string(bytes + 2000000000) + "}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(api::CatalogModelCreate { id: id, has_recipe: true, recipe: id }) or discard;
+}
+
+/// A dynamic placement `id` of `models` (a model a line) on `node`.
+fn dynamic(id: String, node: String, models: String) -> api::PlacementCreate {
+    let mut c = api::PlacementCreate {
+        id: id,
+        kind: api::PlacementKind::dynamic,
+        account: "local",
+    };
+    c.nodes.push(node) or discard;
+    let mut rest = models;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        c.models.push(api::PlacementModelCreate { model: rest[0..nl] }) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return c;
+}
+
+/// Interest `id` of key `key` in `model`, naming `placements` (a JSON
+/// list), live for ten minutes.
+fn interest(store: st::Store, id: String, key: String, model: String, placements: String) {
+    let now = api::now_seconds();
+    store.renew_interest(
+        st::InterestRow {
+            id: id,
+            model: model,
+            project: "work",
+            key: key,
+            placements: placements,
+            first_at: now,
+            last_at: now,
+            lease_until: std::time::time_from_unix(std::time::unix(now) + 600),
+        },
+        false,
+    ) or discard;
+}
+
+fn decision(placement: String, model: String, ids: String, revision: Int) -> api::ScheduleDecision {
+    let mut d = api::ScheduleDecision {
+        placement: placement,
+        model: model,
+        revision: revision,
+    };
+    let mut rest = ids;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        d.interests.push(rest[0..nl]) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return d;
+}
+
+/// The status a refused decision answers with, 200 when it applied.
+fn status_of(placements: api::Placements, d: api::ScheduleDecision) -> Int {
+    placements.schedule(d) or { return api::ctl_status(err); };
+    return 200;
+}
+
+fn read(store: st::Store, id: String) -> api::Placement {
+    let row = store.placement(id) or st::PlacementRow { };
+    return api::placement_of(row) or api::Placement { };
+}
+
+fn standby(store: st::Store, node: String, seat: String) -> Bool {
+    let s = store.seat(node, seat) or st::SeatRow { };
+    std::test::assert(s.present, "seat " + seat);
+    return work::seat_standby(s.config);
+}
+
+fn live(store: st::Store, id: String) -> Bool {
+    let r = store.interest(id, api::now_seconds()) or st::InterestRow { };
+    return r.present;
+}
+
+fn version(store: st::Store, node: String) -> Int {
+    let n = store.node(node) or st::NodeRow { };
+    return n.assignment_version;
+}
+
+/// The newest change under `target`.
+fn last_change(store: st::Store, target: String) -> st::ChangeRow {
+    let rows = store.changes(st::ChangeQuery { target: target, limit: 1 }) or st::ChangeRows { };
+    return rows.rows.at(0) or st::ChangeRow { };
+}
+
+fn main() {
+    let store = st::MemoryStore { };
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seats = api::Seats { store: store, link: api::NatsLink { } };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+    };
+    let accounts = api::Accounts { store: store };
+    accounts.create(api::AccountCreate { id: "local", name: "Local" }) or discard;
+    model(recipes, catalog, "small", "a", 4000000000);
+    model(recipes, catalog, "medium", "b", 18000000000);
+    node(store, "node-a");
+    node(store, "node-b");
+    let flex = placements.create(
+        dynamic("flex", "node-a", "small\nmedium\n"),
+    ) or api::Placement { };
+    std::test::assert_eq_str(flex.id, "flex", "flex placed");
+    let flex_b = placements.create(dynamic("flex-b", "node-b", "small\n")) or api::Placement { };
+    std::test::assert_eq_str(flex_b.id, "flex-b", "flex-b placed");
+    std::test::assert(
+        standby(store, "node-a", "flex-1") && standby(store, "node-a", "flex-2"),
+        "both of flex's seats on standby",
+    );
+    // shared: small, asked of either placement; flex's own: medium
+    interest(store, "oi_shared", "k1", "small", "[\"flex\", \"flex-b\"]");
+    interest(store, "oi_medium", "k2", "medium", "[\"flex\"]");
+
+    // ---- refused before anything is written
+    std::test::assert_eq_int(
+        status_of(placements, decision("nowhere", "small", "oi_shared\n", 1)),
+        404,
+        "no such placement",
+    );
+    std::test::assert_eq_int(
+        status_of(placements, decision("flex", "large", "oi_shared\n", 1)),
+        422,
+        "a model not the placement's",
+    );
+    std::test::assert_eq_int(
+        status_of(placements, decision("flex", "small", "oi_shared\n", 2)),
+        409,
+        "a stale revision",
+    );
+    // withdrawn meanwhile: a decision for demand that claims nothing
+    std::test::assert(
+        store.withdraw_interest("oi_medium", "k2", api::now_seconds()) or false,
+        "medium's interest withdrawn",
+    );
+    let before = version(store, "node-a");
+    std::test::assert_eq_int(
+        status_of(placements, decision("flex", "medium", "oi_medium\n", 1)),
+        409,
+        "its interest withdrawn",
+    );
+    // a start with no interest at all is no demand
+    std::test::assert_eq_int(
+        status_of(placements, decision("flex-b", "small", "", 1)),
+        409,
+        "a start answering nothing",
+    );
+    let untouched = read(store, "flex");
+    std::test::assert(
+        untouched.revision == 1 && !untouched.has_active,
+        "the revision and the tenure untouched",
+    );
+    std::test::assert_eq_int(version(store, "node-a"), before, "no new assignment");
+    std::test::assert(standby(store, "node-a", "flex-2"), "medium's seat still on standby");
+
+    // ---- two placements answer one interest: the first claims it
+    let started = placements.schedule(decision("flex", "small", "oi_shared\n", 1)) or {
+        std::test::assert(false, "flex starts small: " + api::ctl_message(err));
+        api::Placement { }
+    };
+    std::test::assert(
+        started.has_active && started.active.model == "small" && started.revision == 2,
+        "small active, at revision 2",
+    );
+    std::test::assert_eq_int(
+        status_of(placements, decision("flex-b", "small", "oi_shared\n", 1)),
+        409,
+        "flex-b finds the interest claimed",
+    );
+    std::test::assert(!read(store, "flex-b").has_active, "and runs nothing");
+
+    // ---- applied: seats, interests, revision, change, assignment
+    let flex_now = read(store, "flex");
+    std::test::assert(
+        flex_now.revision == 2 && flex_now.active.model == "small"
+            && std::str::starts_with(flex_now.active.why, "started"),
+        "the body says what runs and why: " + flex_now.active.why,
+    );
+    std::test::assert(!standby(store, "node-a", "flex-1"), "small's seat out of standby");
+    std::test::assert(standby(store, "node-a", "flex-2"), "medium's still on standby");
+    std::test::assert(!live(store, "oi_shared"), "the claimed interest deleted");
+    std::test::assert(version(store, "node-a") > before, "node-a's assignment raised");
+    let c = last_change(store, "placements/flex");
+    std::test::assert(
+        c.action == "update" && c.principal == "scheduler",
+        "the placement's change, the scheduler's: " + c.principal,
+    );
+    let sc = last_change(store, "nodes/node-a/seats/flex-1");
+    std::test::assert(
+        sc.principal == "scheduler" && !std::str::contains(sc.after, "\"standby\": true"),
+        "the seat's change, the scheduler's",
+    );
+    // retried after its answer was lost: stale
+    std::test::assert_eq_int(
+        status_of(placements, decision("flex", "small", "oi_shared\n", 1)),
+        409,
+        "a decision already applied",
+    );
+
+    // ---- a switch: the new seat out of standby, the old one back in
+    interest(store, "oi_medium2", "k2", "medium", "[\"flex\"]");
+    let at = version(store, "node-a");
+    let switched = placements.schedule(decision("flex", "medium", "oi_medium2\n", 2)) or {
+        std::test::assert(false, "flex switches: " + api::ctl_message(err));
+        api::Placement { }
+    };
+    std::test::assert(
+        switched.active.model == "medium" && switched.revision == 3
+            && std::str::starts_with(switched.active.why, "switched from small"),
+        "medium active, at revision 3: " + switched.active.why,
+    );
+    std::test::assert(
+        standby(store, "node-a", "flex-1") && !standby(store, "node-a", "flex-2"),
+        "small's seat back on standby, medium's out",
+    );
+    std::test::assert(version(store, "node-a") > at, "a new assignment");
+    std::test::assert(!live(store, "oi_medium2"), "its interest claimed");
+
+    // ---- kept: no interest needed, no seat turned, the tenure raised
+    let at_keep = version(store, "node-a");
+    let since = std::time::unix(switched.active.since);
+    let kept = placements.schedule(decision("flex", "medium", "", 3)) or {
+        std::test::assert(false, "flex keeps medium: " + api::ctl_message(err));
+        api::Placement { }
+    };
+    std::test::assert(
+        kept.active.model == "medium" && kept.revision == 4
+            && std::time::unix(kept.active.since) >= since
+            && std::str::starts_with(kept.active.why, "kept"),
+        "medium kept, at revision 4, its tenure from now",
+    );
+    std::test::assert_eq_int(
+        version(store, "node-a"),
+        at_keep,
+        "no seat turned, no new assignment",
+    );
+}

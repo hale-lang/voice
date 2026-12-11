@@ -192,7 +192,8 @@ decide_speaks_no_voice_protocol: forbid reaches(program, work_protocol);
 ```
 
 The vocabulary, in `lib/law`: `postgres` (pond's `pq`, `db` and
-`migrations`), `drivers` (those and pond's NATS client), `stream_publish`
+`migrations`), `drivers` (those, pond's NATS client and
+[`lib/scheduler_client`](../lib/scheduler_client/scheduler_client.hl)), `stream_publish`
 (`js_publish`, `js_publish_id`, `js_publish_headers`), `stream_consume`
 (`JsPuller`, `js_next`, `js_ack`, `js_nak`, `js_term`), `stream_keeping`
 (creating, updating and deleting streams and consumers), and queue routing's
@@ -200,6 +201,23 @@ codec ([`lib/work`](../lib/work/work.hl)) by side: `ticket_writing`
 (`ticket_json`), `ticket_reading` (`ticket_of`), `claiming` (`claim_json`,
 `claim_subject`, `answer_of`) and `granting` (`claim_of`, `decline_json`),
 and `work_protocol` (all of it).
+
+`lib/scheduler_client` joined `drivers` on 2026-12-11, approved by the
+operator for dynamic placement ([dynamic-placement.md](./design/dynamic-placement.md),
+"Its credential"). The brain's one HTTP call, its decision for a dynamic
+placement to the api's admin plane, carries the scheduler token: the
+library reads it from the vault and reveals it there alone, into the
+request's `Authorization` header, as pond's Postgres driver reveals its
+password into its startup message. So `brain_holds_no_secret` still holds
+the brain's own code to no secret, and any other call it made with one
+would break it: the HTTP client itself (`std::http::*`) is no driver. A
+sealed `std::http::BodyReader { bearer }` was tried first and is refused,
+witness `std::http::BodyReader::__start` ->
+`std::secret::Credential::__send_in_head`: the on-demand stdlib file that
+declares the reader joins the program that uses it (below), so its code
+counts as the brain's own, whoever calls it. The library being a driver
+also keeps it from voice-decide (`decide_never_reaches_nats`) and from the
+hosted fetch (`fetch_reaches_no_driver`).
 
 ## What claims can say on v0.39.0
 

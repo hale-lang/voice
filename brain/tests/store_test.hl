@@ -186,6 +186,52 @@ fn main() {
         "the live one kept",
     );
     std::test::assert_eq_int(brain::sweep_interests(c2, std::time::current()), 0, "once");
+
+    // the scheduler's reads (schedule.hl): dynamic placements and the live
+    // interests, as it decides from them
+    run(
+        c2,
+        "INSERT INTO placement (id, model, body) VALUES ('flex', '', '{\"id\": \"flex\", \"kind\": \"dynamic\", \"models\": [{\"model\": \"small\"}, {\"model\": \"medium\"}], \"tenure\": 3600, \"active\": null, \"revision\": 3}'), ('pinned', 'small', '{\"id\": \"pinned\", \"kind\": \"pinned\"}')",
+    );
+    let read = c2.query_params(st::DYNAMIC_PLACEMENTS, db::Args { });
+    std::test::assert(read.ok, "dynamic placements read: " + read.err.detail);
+    let line = std::str::trim(read.csv);
+    std::test::assert(!std::str::contains(line, "pinned"), "a pinned placement is not one");
+    let flex = brain::dynamic_of(line);
+    std::test::assert(
+        flex.id == "flex" && flex.models.items.count() == 2 && flex.revision == 3
+            && flex.active == "" && flex.tenure == 3600,
+        "read as the scheduler decides from it: " + line,
+    );
+    let at = db::Args { };
+    at.add(to_string(std::json::find_int_field(line, "now")));
+    at.add(std::json::find_string_field(line, "at"));
+    let summed = c2.query_params(st::INTEREST_SCORES, at);
+    std::test::assert(summed.ok, "live interest summed: " + summed.err.detail);
+    let scores = brain::scores_for(st::interest_scores_of(summed.csv), "flex");
+    let only = scores.items.at(0) or work::ModelScore { };
+    std::test::assert(
+        scores.items.count() == 1 && only.model == "small" && only.interests == 1
+            && only.score >= 60,
+        "the live one alone, summed: " + summed.csv,
+    );
+    let now = std::json::find_int_field(line, "now");
+    let d = brain::decide(flex, scores, now);
+    std::test::assert(
+        d.act == "start" && d.model == "small" && d.revision == 3,
+        "and decided: start small, at revision 3",
+    );
+    let named = db::Args { };
+    named.add("flex");
+    named.add("small");
+    let answered = c2.query_params(st::INTERESTS_ANSWERED, named);
+    std::test::assert(answered.ok, "the interests answered: " + answered.err.detail);
+    let ids = brain::answered_of(answered.csv);
+    std::test::assert(
+        ids.items.count() == 1 && (ids.items.at(0) or "") == "oi_live",
+        "the live one, answered: " + answered.csv,
+    );
+    run(c2, "DELETE FROM placement");
     run(c2, "DELETE FROM interest");
 
     // an instance that beats again between the read and its reclaim keeps

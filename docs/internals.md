@@ -1079,6 +1079,49 @@ and chosen by lib/work `next_of`, which the brain's scheduler takes as its
 own. Reads never count a lapsed interest; the brain deletes them once a
 minute.
 
+Which model a dynamic placement runs is the brain's to decide (see "The
+brain") and the api's to apply: `POST
+/admin/v1/placements/{id}/schedule` (api/schedule.hl; the design's "The
+scheduler") takes `{model, interests, revision}` with the scheduler token
+and no other credential. The api checks the placement is dynamic and the
+model one of its own, refuses a revision it is not at (`409`), and hands
+the store one write (`Store.schedule_placement`; spec/store.md, "A dynamic
+placement's schedule"): in one transaction, the placement's body updated
+only at that revision (which also holds its row until the commit), the
+named interests still live that name this placement and the model
+deleted, a start or switch (a model not the active one) rolled back when
+it deleted none (`409`, nothing changed), then the new model's seat out of
+standby and the old one's back into it in the database's own JSON
+(`config - 'standby'`, `config || '{"standby": true}'`), the node's
+assignment raised when a seat turned, and the placement's and each seat's
+change written under the principal `scheduler` (`change.principal`, null
+for the operator's). Of two placements that name one interest, the second
+one's delete waits on the first's and finds the row gone. Applied, the
+node is told its assignment, and the changes reach the admin event stream
+as every change does. The same call with the active model keeps it for
+another tenure: no interest need be named, no seat turns, and its
+`active.since` and revision move on. The body keeps `active {model, since,
+why}`, `why` the scheduler's reason in a line (`schedule_why`).
+
+The scheduler token (api/scheduler.hl) is `vs-` and 64 hex digits, kept as
+its sha256 (`scheduler_token`, migration 58) as a node's enrollment token
+and a key are, never itself. `POST /admin/v1/scheduler/token` (the
+operator's) issues one and answers it once; `voice-api scheduler-token
+[--database URL] [--vault DIR] [--entry NAME]` issues one over the
+database and writes it into vault directory `DIR` (`--vault`, else
+`VOICE_SCHEDULER_VAULT`) as entry `NAME` (`scheduler-token`), a new mode
+600 file renamed over the one before, printing no secret; the one before
+stops admitting at once, on every api instance, since each check of a
+`vs-` bearer reads the digest kept. The exposure's principal source
+(`AdminBearer`) names its holder `scheduler`, and `AdminRoles` gives it the
+role `scheduler`, which the schedule row alone requires: every other admin
+row is `403` for it, the event stream and the board (which admit the
+operator alone) `401`, the caller plane `401`; and the operator is `403` on
+the schedule row. Grafted, the habitat draws the token (hale.toml
+`[dna.secrets.scheduler-token]`, readers the api and the brain), the api
+compares a bearer with it on the sealed side (`Credential.matches`), and
+both the endpoint and the command refuse to issue one.
+
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an
 openai-compatible seat whose upstream draws images, or a managed seat
@@ -1236,6 +1279,38 @@ Each second the one that works:
   migration 57; `sweep_interests`): every read of them leaves the lapsed
   out, so this only keeps the table to the live ones, and a sweep that
   fails is said and left for the next;
+- given the api's address (`--api`), schedules each dynamic placement
+  ([`brain/schedule.hl`](../brain/schedule.hl); the design's "The
+  scheduler"): it reads every dynamic placement (its models, its active
+  model since when, its tenure, its revision) and the live interest
+  summed by placement and model, every interest counted, as the policy
+  page sums it (store `DYNAMIC_PLACEMENTS`, `INTEREST_SCORES`, at the
+  store's clock), and decides each placement, at most one decision
+  applied to it every 30 s (`due`): idle with interest, it starts the
+  model most asked for (lib/work `next_of`);
+  with a tenure running, nothing, whatever is asked; at the tenure's end,
+  a switch to a model asked for more, else the active model kept for
+  another tenure answering what asks for it, else, nothing asked, it is
+  left running (`decide`). A decision that acts reads the interests it
+  answers (those live naming the placement and the model, first asked
+  first, at most 1024: `INTERESTS_ANSWERED`) and is one call to the
+  schedule endpoint, one a tick, through
+  [`lib/scheduler_client`](../lib/scheduler_client/scheduler_client.hl),
+  which reads the scheduler token from the vault (the brain's
+  `HALE_VAULT_DIR`, entry `--scheduler-token`, else the habitat's
+  `HALE_SECRET_SCHEDULER_TOKEN`, else `scheduler-token`) and reveals it
+  there alone, into the request's header: the brain's own code holds no
+  secret (lib/law `brain_holds_no_secret`; the library is one of the law's
+  `drivers`, docs/constitution.md). The call is bounded at 3 s, well
+  inside the 10 s Postgres waits on the brain's silent session. A `409`
+  (the placement changed, or its interests went) is said, once while it
+  repeats, and the placement decided again at the next tick from what is
+  there then; so is an api that does not answer, and it, a vault without
+  the token, or another refusal is said once while it lasts. Standalone, the operator issues the token into the vault the
+  brain reads: `docker compose exec api voice-api scheduler-token` writes
+  it into compose's `scheduler-vault` volume, which the brain mounts
+  read-only as its vault; running it again rotates it. Grafted, the
+  habitat draws it into the vault it hands both;
 - in one transaction, writes each node's `up` or `down` from its heartbeat
   and the board (`board`, spec/store.md, "The board"; internal.yaml
   `Board`), its version from Postgres's clock and never below the one
@@ -1323,7 +1398,7 @@ The store, its rows and its migrations are the seed
 
 ```sh
 hale build brain
-brain/brain --database postgres://voice:voice@127.0.0.1:5432/voice --nats nats://127.0.0.1:4222
+brain/brain --database postgres://voice:voice@127.0.0.1:5432/voice --nats nats://127.0.0.1:4222 --api http://127.0.0.1:8080
 hale test brain     # VOICE_TEST_DATABASE_URL=... for the Postgres half,
                     # VOICE_TEST_NATS_URL=... (JetStream) for the work stream
 ```

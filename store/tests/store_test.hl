@@ -2261,6 +2261,8 @@ fn main() {
     let shared = st::MemoryStore { };
     claims(shared, shared, "memory");
     interests(st::MemoryStore { }, "memory");
+    schedules(st::MemoryStore { }, "memory");
+    scheduler_tokens(st::MemoryStore { }, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2361,6 +2363,13 @@ fn main() {
     shared_before(pg);
     pg.conn.exec("TRUNCATE placement_claim, placement, interest");
     interests(pg, "postgres");
+    pg.conn.exec(
+        "TRUNCATE interest, placement, seat_state, seat, node, account RESTART IDENTITY CASCADE",
+    );
+    schedules(pg, "postgres");
+    pg.conn.exec("TRUNCATE scheduler_token");
+    pg.conn.exec("DELETE FROM change WHERE target = 'scheduler/token'");
+    scheduler_tokens(pg, "postgres");
 }
 
 /// Migration 56 over placements two api instances placed at once before
@@ -3992,4 +4001,258 @@ fn reverified(s: st::Store, label: String) {
         k,
         label + ": a report of the new assignment names them",
     );
+}
+
+/// A dynamic placement's seat `id` on node-s, on standby.
+fn standby_seat(s: st::Store, id: String, model: String) {
+    let mut seat = st::SeatRow {
+        node: "node-s",
+        id: id,
+        engine: "managed",
+        account: "sched",
+        data_classes: names("internal", ""),
+        config: "{\"placement\": \"flex\", \"model\": \"" + model + "\", \"standby\": true}",
+    };
+    seat.serves.items.push(st::SeatModel { model: model }) or discard;
+    s.insert_seat(seat, ch("create", "nodes/node-s/seats/" + id)) or discard;
+}
+
+fn on_standby(s: st::Store, id: String) -> Bool {
+    let seat = s.seat("node-s", id) or st::SeatRow { };
+    std::test::assert(seat.present, "seat " + id);
+    return std::json::find_bool_field(seat.config, "standby");
+}
+
+fn claim_ids(a: String, b: String) -> st::InterestIds {
+    let mut out = st::InterestIds { };
+    if len(a) > 0 { out.items.push(a) or discard; }
+    if len(b) > 0 { out.items.push(b) or discard; }
+    return out;
+}
+
+/// A decision for placement `id`: `model` on its revision `revision`,
+/// answering `interests`, turning seats `on` and `off` of node-s.
+fn decided(
+    id: String,
+    revision: Int,
+    model: String,
+    interests: st::InterestIds,
+    demand: Bool,
+    on: String,
+    off: String
+) -> st::ScheduleWrite {
+    let mut c = ch("update", "placements/" + id);
+    c.principal = "scheduler";
+    let mut on_c = ch("update", "nodes/node-s/seats/" + on);
+    on_c.principal = "scheduler";
+    let mut off_c = ch("update", "nodes/node-s/seats/" + off);
+    off_c.principal = "scheduler";
+    return st::ScheduleWrite {
+        placement: st::PlacementRow {
+            id: id,
+            body: placed_body(id, revision + 1, model),
+        },
+        revision: revision,
+        model: model,
+        interests: interests,
+        demand: demand,
+        now: past_ten(100),
+        node: "node-s",
+        on: on,
+        on_change: on_c,
+        off: off,
+        off_change: off_c,
+        change: c,
+    };
+}
+
+/// Dynamic placement `id`'s body (`dynamic_body`) at `revision`, running
+/// `active`: flex's on node-a, another's on node-b, since a node's model is
+/// one placement's (migration 56).
+fn placed_body(id: String, revision: Int, active: String) -> String {
+    let body = std::str::replace(dynamic_body(revision, active), "\"flex\"", "\"" + id + "\"");
+    return if id == "flex" { body } else { std::str::replace(body, "\"node-a\"", "\"node-b\"") };
+}
+
+fn outcome(s: st::Store, w: st::ScheduleWrite) -> String {
+    let done = s.schedule_placement(w) or st::Scheduled { outcome: "failed: " + err.message };
+    return done.outcome;
+}
+
+fn assignment(s: st::Store) -> Int {
+    return (s.node("node-s") or st::NodeRow { }).assignment_version;
+}
+
+/// A dynamic placement's decision in one write (`schedule_placement`):
+/// refused at a stale revision or a removed placement, and, made for
+/// demand, when none of its interests is still live for the placement and
+/// the model, nothing written either way; applied, its interests claimed
+/// and deleted (another model's, a lapsed one, left), its body at the next
+/// revision, its seats turned and their changes and the placement's
+/// written under the principal they carry, the node's assignment raised;
+/// of two placements answering one interest, the second claims nothing;
+/// a keep answers none and turns no seat.
+fn schedules(s: st::Store, label: String) {
+    let at = t("2026-12-11T09:00:00Z");
+    s.insert_account(
+        st::AccountRow { id: "sched", name: "Sched", billing: "none", created_at: at },
+        ch("create", "accounts/sched"),
+    ) or discard;
+    s.insert_node(
+        st::NodeRow { id: "node-s", name: "node-s", token_digest: "abcd", created_at: at },
+        ch("create", "nodes/node-s"),
+    ) or discard;
+    standby_seat(s, "flex-1", "m-1");
+    standby_seat(s, "flex-2", "m-2");
+    for id in ["flex", "flex-b"] {
+        s.insert_placement(
+            st::PlacementRow {
+                id: id,
+                model: "",
+                body: placed_body(id, 1, ""),
+                created_at: at,
+            },
+            ch("create", "placements/" + id),
+        ) or discard;
+    }
+    let both = "[\"flex\", \"flex-b\"]";
+    s.renew_interest(asked("oi_a", "k1", "m-1", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
+    s.renew_interest(asked("oi_b", "k2", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
+    s.renew_interest(asked("oi_c", "k3", "m-2", both, 1, 0, 600, "{}"), false) or discard;
+    s.renew_interest(asked("oi_old", "k4", "m-1", "[\"flex\"]", 1, 0, 60, "{}"), false) or discard;
+    let first = assignment(s);
+
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-1", claim_ids("oi_a", ""), true, "flex-1", "")),
+        "stale",
+        label + ": a decision on a revision the placement is not at",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 1, "m-1", claim_ids("oi_old", "oi_b"), true, "flex-1", "")),
+        "unclaimed",
+        label + ": for demand, a lapsed interest and another model's claim nothing",
+    );
+    std::test::assert(
+        st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 1
+            && on_standby(s, "flex-1") && assignment(s) == first,
+        label + ": and nothing is written",
+    );
+
+    let applied = s.schedule_placement(
+        decided("flex", 1, "m-1", claim_ids("oi_a", "oi_b"), true, "flex-1", ""),
+    ) or st::Scheduled { };
+    std::test::assert(
+        applied.outcome == "applied" && applied.claimed == 1,
+        label + ": applied, claiming the interest in its model alone: " + applied.outcome,
+    );
+    let now = past_ten(100);
+    std::test::assert(
+        !(s.interest("oi_a", now) or st::InterestRow { }).present
+            && (s.interest("oi_b", now) or st::InterestRow { }).present,
+        label + ": the claimed interest deleted, another model's kept",
+    );
+    let body = (s.placement("flex") or st::PlacementRow { }).body;
+    std::test::assert(
+        st::body_revision(body) == 2
+            && std::json::find_string_field(std::json::find_field_raw(body, "active"), "model")
+            == "m-1",
+        label + ": its body at the next revision, m-1 active",
+    );
+    std::test::assert(
+        !on_standby(s, "flex-1") && on_standby(s, "flex-2"),
+        label + ": m-1's seat out of standby, m-2's on it",
+    );
+    let seat = s.seat("node-s", "flex-1") or st::SeatRow { };
+    std::test::assert_eq_str(
+        std::json::find_string_field(seat.config, "placement"),
+        "flex",
+        label + ": the seat's config else as it was",
+    );
+    std::test::assert(assignment(s) > first, label + ": node-s's assignment raised");
+    let changed = s.changes(st::ChangeQuery { target: "placements/flex", limit: 1 }) or {
+        st::ChangeRows { }
+    };
+    let c = changed.rows.at(0) or st::ChangeRow { };
+    std::test::assert_eq_str(c.principal, "scheduler", label + ": its change, the scheduler's");
+    let turned = s.changes(st::ChangeQuery { target: "nodes/node-s/seats/flex-1", limit: 1 }) or {
+        st::ChangeRows { }
+    };
+    std::test::assert_eq_str(
+        (turned.rows.at(0) or st::ChangeRow { }).principal,
+        "scheduler",
+        label + ": the seat's too",
+    );
+    std::test::assert_eq_str(
+        (s.change(c.id) or st::ChangeRow { }).principal,
+        "scheduler",
+        label + ": read whole, the same",
+    );
+    let created = s.changes(st::ChangeQuery { target: "placements/flex-b", limit: 1 }) or {
+        st::ChangeRows { }
+    };
+    std::test::assert_eq_str(
+        (created.rows.at(0) or st::ChangeRow { }).principal,
+        "",
+        label + ": the operator's change names nobody",
+    );
+
+    // two placements answer one interest: the first claims it
+    std::test::assert_eq_str(
+        outcome(s, decided("flex-b", 1, "m-2", claim_ids("oi_c", ""), true, "", "")),
+        "applied",
+        label + ": flex-b claims the shared interest",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", claim_ids("oi_c", ""), true, "flex-2", "flex-1")),
+        "unclaimed",
+        label + ": flex finds it claimed",
+    );
+    std::test::assert(!on_standby(s, "flex-1"), label + ": and turns no seat");
+
+    // kept: no interest, no seat, no new assignment
+    let before = assignment(s);
+    let kept = s.schedule_placement(
+        decided("flex", 2, "m-1", claim_ids("", ""), false, "", ""),
+    ) or {
+        st::Scheduled { }
+    };
+    std::test::assert(
+        kept.outcome == "applied" && kept.claimed == 0 && assignment(s) == before
+            && st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 3,
+        label + ": a keep answers nothing and raises the revision alone",
+    );
+    s.remove_placement(
+        st::PlacementRow { id: "flex-b", removed_at: at },
+        ch("delete", "placements/flex-b"),
+    ) or discard;
+    std::test::assert_eq_str(
+        outcome(s, decided("flex-b", 2, "m-2", claim_ids("", ""), false, "", "")),
+        "stale",
+        label + ": a removed placement",
+    );
+}
+
+/// The scheduler token (migration 58): none, then the one kept, replaced
+/// by the next, each write a change.
+fn scheduler_tokens(s: st::Store, label: String) {
+    std::test::assert(
+        !(s.scheduler_token() or st::SchedulerTokenRow { present: true }).present,
+        label + ": none issued yet",
+    );
+    s.put_scheduler_token(
+        st::SchedulerTokenRow { digest: "d1", issued_at: t("2026-12-11T10:00:00Z") },
+        ch("create", "scheduler/token"),
+    ) or discard;
+    s.put_scheduler_token(
+        st::SchedulerTokenRow { digest: "d2", issued_at: t("2026-12-11T11:00:00Z") },
+        ch("rotate", "scheduler/token"),
+    ) or discard;
+    let kept = s.scheduler_token() or st::SchedulerTokenRow { };
+    std::test::assert(
+        kept.present && kept.digest == "d2"
+            && std::time::iso8601(kept.issued_at) == "2026-12-11T11:00:00Z",
+        label + ": the last issued kept",
+    );
+    let changes = s.changes(st::ChangeQuery { target: "scheduler/token" }) or st::ChangeRows { };
+    std::test::assert_eq_int(changes.rows.count(), 2, label + ": each a change");
 }

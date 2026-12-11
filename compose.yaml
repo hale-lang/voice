@@ -41,6 +41,16 @@
 #
 #   hale dna secret show operator-token
 #
+# The brain schedules dynamic placements by calling the api's admin plane
+# (--api) with the scheduler token, which it reads from a vault. Standalone
+# that vault is the `scheduler-vault` volume, which the api writes and the
+# brain reads; issue the token into it (and again to rotate it) with
+#
+#   docker compose exec api voice-api scheduler-token
+#
+# Grafted, the habitat draws it (hale.toml [dna.secrets.scheduler-token])
+# into the vault it hands both, and the brain reads it from there.
+#
 # Postgres and NATS are the heart roles voice brings (hale.toml, `[dna]
 # brings`): the `database` and `broker` profiles, which the repository's
 # .env turns on (COMPOSE_PROFILES=database,broker), so `docker compose up`
@@ -209,6 +219,11 @@ services:
       # standalone, where the api mints its own
       HALE_VAULT_DIR: ${HALE_VAULT_DIR:-}
       HALE_SECRET_OPERATOR_TOKEN: ${HALE_SECRET_OPERATOR_TOKEN:-}
+      # grafted, the entry the habitat drew the scheduler token into, which
+      # the api compares there; standalone, the vault `voice-api
+      # scheduler-token` writes it into, which the brain reads
+      HALE_SECRET_SCHEDULER_TOKEN: ${HALE_SECRET_SCHEDULER_TOKEN:-}
+      VOICE_SCHEDULER_VAULT: /run/voice/scheduler-vault
       # grafted into a habitat that makes voice its organisms' model
       # provider: each organism's key, a member of the tenant-key family,
       # its entries' prefix (hale.toml [dna.provides.models]); unset
@@ -220,6 +235,7 @@ services:
       HALE_DNA_HABITAT_NAME: ${HALE_DNA_HABITAT_NAME:-}
     volumes:
       - *vault
+      - scheduler-vault:/run/voice/scheduler-vault
     # --node-nats: the NATS a node dials, the habitat's broker when it
     # provides one, else compose's own by the name this host is reached by
     command: ["voice-api", "--host", "0.0.0.0", "--port", "8080", "--nats", *broker, "--node-nats", "${HALE_DNA_BROKER_URL:-nats://${VOICE_NODE_HOST:-${HALE_DNA_HOST_NAME:-127.0.0.1}}:${VOICE_NATS_PORT:-4222}}", "--ui", "/usr/share/voice/ui", "--recipes", "/usr/share/voice/recipes", "--runtimes", "/usr/share/voice/runtimes", "--picks", "/usr/share/voice/catalog/picks.json", "--roles", "/usr/share/voice/catalog/roles.json", "--database", *database]
@@ -245,12 +261,17 @@ services:
     mem_limit: 256m
     <<: *voice
     restart: unless-stopped
-    command: ["voice-brain", "--database", *database, "--nats", *broker]
+    # --api: the api the scheduler calls, with the scheduler token from its
+    # vault (the habitat's grafted, standalone the `scheduler-vault` the
+    # api writes it into)
+    command: ["voice-brain", "--database", *database, "--nats", *broker, "--api", "http://api:8080"]
     environment:
       <<: *broker-env
-      HALE_VAULT_DIR: ${HALE_VAULT_DIR:-}
+      HALE_VAULT_DIR: ${HALE_VAULT_DIR:-/run/voice/scheduler-vault}
+      HALE_SECRET_SCHEDULER_TOKEN: ${HALE_SECRET_SCHEDULER_TOKEN:-}
     volumes:
       - *vault
+      - scheduler-vault:/run/voice/scheduler-vault:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -264,3 +285,5 @@ services:
 volumes:
   postgres:
   nats:
+  # the standalone scheduler token's vault (voice-api scheduler-token)
+  scheduler-vault:

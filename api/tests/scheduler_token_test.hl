@@ -1,0 +1,213 @@
+// The scheduler token (scheduler.hl): the operator issues it, and it is
+// answered once; over a real listener it is taken on the one row the
+// scheduler calls, a dynamic placement's schedule, and refused on every
+// other admin row, on the admin paths the data plane serves and on the
+// caller plane; the operator token is refused on the schedule row; and
+// issuing another stops the one before at once.
+import ".." as api;
+import "../../store" as st;
+
+/// The operator token the front's store keeps.
+const OPERATOR: String = "va-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn call(method: String, url: String, headers: String, body: String) -> std::http::ClientResponse {
+    let u = std::http::parse_url(url) or std::http::Url { };
+    let req = std::http::ClientRequest {
+        method: method,
+        url: u,
+        headers: headers,
+        body: std::bytes::from_string(body),
+    };
+    return std::http::request(req) or std::http::ClientResponse {
+        status: -1,
+        headers: "",
+        body: b"",
+    };
+}
+
+fn text(r: std::http::ClientResponse) -> String {
+    return std::str::from_bytes(r.body);
+}
+
+type Done { ok: Bool; }
+type Go { address: String; }
+
+/// A decision for a placement there is none of: the row's own answer (404)
+/// once the credential is taken.
+const DECISION: String = "{\"model\": \"small\", \"interests\": [], \"revision\": 1}";
+
+locus Driver {
+    bus {
+        publish "scheduler.done" of type Done;
+        subscribe "scheduler.go" as on_go of type Go;
+    }
+    fn on_go(g: Go) {
+        let base = "http://" + g.address;
+        let json = "Content-Type: application/json";
+        let operator = "Authorization: Bearer " + OPERATOR;
+        let schedule = base + "/admin/v1/placements/nowhere/schedule";
+
+        // ---- issued by the operator, answered once
+        let none = call("POST", base + "/admin/v1/scheduler/token", json, "{}");
+        std::test::assert_eq_int(none.status, 403, "no token issues none: " + text(none));
+        let issued = call(
+            "POST",
+            base + "/admin/v1/scheduler/token",
+            operator + "\r\n" + json,
+            "{}",
+        );
+        std::test::assert_eq_int(issued.status, 200, "the operator issues it: " + text(issued));
+        let token = std::json::find_string_field(text(issued), "token");
+        std::test::assert(
+            std::str::starts_with(token, "vs-") && len(token) == 67,
+            "a vs- token: " + token,
+        );
+        std::test::assert(
+            len(std::json::find_string_field(text(issued), "issued_at")) > 0,
+            "and when it was issued",
+        );
+        let bearer = "Authorization: Bearer " + token;
+
+        // ---- taken on the schedule row
+        let taken = call("POST", schedule, bearer + "\r\n" + json, DECISION);
+        std::test::assert_eq_int(
+            taken.status,
+            404,
+            "the schedule row takes it, and answers for the placement: " + text(taken),
+        );
+        let by_operator = call("POST", schedule, operator + "\r\n" + json, DECISION);
+        std::test::assert_eq_int(
+            by_operator.status,
+            403,
+            "the operator does not schedule: " + text(by_operator),
+        );
+
+        // ---- refused everywhere else
+        let listed = call("GET", base + "/admin/v1/projects", bearer, "");
+        std::test::assert_eq_int(listed.status, 403, "an admin read: " + text(listed));
+        let placements = call("GET", base + "/admin/v1/placements", bearer, "");
+        std::test::assert_eq_int(placements.status, 403, "the placements: " + text(placements));
+        let made = call(
+            "POST",
+            base + "/admin/v1/projects",
+            bearer + "\r\n" + json,
+            "{\"id\": \"work\", \"name\": \"Work\"}",
+        );
+        std::test::assert_eq_int(made.status, 403, "an admin write: " + text(made));
+        let again = call("POST", base + "/admin/v1/scheduler/token", bearer + "\r\n" + json, "{}");
+        std::test::assert_eq_int(again.status, 403, "issuing itself another: " + text(again));
+        let events = call("GET", base + "/admin/v1/events?type=change", bearer, "");
+        std::test::assert_eq_int(events.status, 401, "the event stream: " + text(events));
+        let board = call("GET", base + "/admin/v1/queues", bearer, "");
+        std::test::assert_eq_int(board.status, 401, "the board: " + text(board));
+        let caller = call("GET", base + "/v1/models", bearer, "");
+        std::test::assert_eq_int(caller.status, 401, "the caller plane: " + text(caller));
+        // its last digit changed, whatever it was
+        let last = if token[66..67] == "0" { "1" } else { "0" };
+        let wrong = call(
+            "POST",
+            schedule,
+            "Authorization: Bearer vs-" + token[3..66] + last + "\r\n" + json,
+            DECISION,
+        );
+        std::test::assert_eq_int(wrong.status, 401, "a wrong scheduler token: " + text(wrong));
+
+        // ---- issuing another stops the one before
+        let next = call("POST", base + "/admin/v1/scheduler/token", operator + "\r\n" + json, "{}");
+        std::test::assert_eq_int(next.status, 200, "issued again: " + text(next));
+        let fresh = std::json::find_string_field(text(next), "token");
+        std::test::assert(fresh != token, "a new token");
+        let old = call("POST", schedule, bearer + "\r\n" + json, DECISION);
+        std::test::assert_eq_int(old.status, 401, "the one before is refused: " + text(old));
+        let renewed = call(
+            "POST",
+            schedule,
+            "Authorization: Bearer " + fresh + "\r\n" + json,
+            DECISION,
+        );
+        std::test::assert_eq_int(renewed.status, 404, "the new one taken: " + text(renewed));
+        "scheduler.done" <- Done { ok: true };
+    }
+}
+
+main locus App {
+    params {
+        front: api::Front = api::Front {
+            bind: "127.0.0.1:0",
+            store: st::MemoryStore { operator: OPERATOR },
+        };
+        driver: Driver = Driver { };
+        finished: Bool = false;
+    }
+    bus {
+        subscribe "scheduler.done" as on_done of type Done;
+        publish "scheduler.go" of type Go;
+    }
+    placement {
+        front: cooperative(pool = edge) where async_io;
+        driver: cooperative(pool = client) where async_io;
+    }
+    run() {
+        let mut i = 0;
+        while std::str::ends_with(self.front.web.address, ":0") && i < 3000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        "scheduler.go" <- Go { address: std::str::clone(self.front.web.address) };
+        i = 0;
+        while !self.finished && i < 3000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.finished, "the client ran to its end");
+    }
+    fn on_done(d: Done) {
+        self.finished = d.ok;
+    }
+}
+
+/// `voice-api scheduler-token`'s write: the entry is mode 600, replaced
+/// whole when written again, and its name is a vault entry's.
+fn written_into_the_vault() {
+    let file = std::io::fs::mktemp("/tmp/voice-scheduler-", "") or "";
+    std::test::assert(len(file) > 0, "a scratch name");
+    let dir = file + ".d";
+    std::io::fs::mkdir(dir) or {
+        std::test::assert(false, "a vault directory");
+        return;
+    };
+    std::test::assert_eq_str(
+        api::write_vault_entry(dir, "scheduler-token", "vs-one"),
+        "",
+        "written",
+    );
+    std::test::assert_eq_str(
+        std::io::fs::read_file(dir + "/scheduler-token") or "",
+        "vs-one",
+        "the token kept",
+    );
+    std::test::assert_eq_int(api::mode_of(dir + "/scheduler-token"), 384, "mode 600");
+    std::test::assert_eq_str(api::write_vault_entry(dir, "scheduler-token", "vs-two"), "", "again");
+    std::test::assert_eq_str(
+        std::io::fs::read_file(dir + "/scheduler-token") or "",
+        "vs-two",
+        "replaced whole",
+    );
+    std::test::assert_eq_int(std::io::fs::list_dir_count(dir) or 0, 1, "no draft left beside it");
+    std::test::assert(
+        std::str::contains(api::write_vault_entry(dir + "/missing", "x", "vs-three"), "no file"),
+        "a directory that is not there is said",
+    );
+    std::test::assert(api::vault_entry_name("scheduler-token"), "a plain name");
+    std::test::assert(!api::vault_entry_name("../escape"), "no path");
+    std::test::assert(!api::vault_entry_name(".hidden"), "no dot first");
+    std::test::assert(!api::vault_entry_name(""), "not empty");
+    std::io::fs::unlink(dir + "/scheduler-token") or discard;
+    std::process::run("rmdir\n" + dir) or discard;
+    std::io::fs::unlink(file) or discard;
+}
+
+fn main() {
+    written_into_the_vault();
+    App { };
+}

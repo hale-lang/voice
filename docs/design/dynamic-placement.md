@@ -197,6 +197,19 @@ vault, handed to the HTTP client and never read by the brain's own code
 The api issues it as it issues a node's enrollment token, and the
 operator can rotate it.
 
+As built: the one call is lib/scheduler_client's, which reads the token
+from the vault and reveals it there alone, into the request's header, as
+pond's Postgres driver reveals its password; the law names the library
+among its `drivers` (approved by the operator, 2026-12-11;
+docs/constitution.md), since a sealed `BodyReader { bearer }` counts as
+the brain's own code. The token is `vs-...`, kept as its digest (migration
+58); `POST /admin/v1/scheduler/token` answers a new one once, and
+`voice-api scheduler-token` writes one into the vault directory the brain
+reads (compose's `scheduler-vault`). Grafted, the habitat draws it
+(`[dna.secrets.scheduler-token]`) into the vault it hands the api and the
+brain, and the api issues none. Every change the scheduler makes is
+written under the principal `scheduler`.
+
 ### Load times and the estimate
 
 Each node measures each load of a seat's server: from its runner starting

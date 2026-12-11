@@ -63,6 +63,8 @@ const MAP = {
   VariantFits: 'VariantFits',
   TargetFit: 'TargetFit',
   PlacementCreate: 'PlacementCreate',
+  ScheduleDecision: 'ScheduleDecision',
+  SchedulerToken: 'SchedulerToken',
   PlacementList: 'GET /admin/v1/placements',
   ArrangementRoles: 'GET /admin/v1/arrangement-roles',
   ArrangementWants: 'ArrangementWants',
@@ -132,7 +134,7 @@ const NOT_COMPARED = {
 };
 
 // Fields of a row's request that are the path's or the query's.
-const PARAMS = new Set(['model', 'project', 'key', 'account', 'node', 'seat', 'peer', 'include_archived', 'change', 'arrangement']);
+const PARAMS = new Set(['model', 'project', 'key', 'account', 'node', 'seat', 'peer', 'include_archived', 'change', 'arrangement', 'placement']);
 // Records that stand for a list: the list rides in `items`. A row's list
 // is a `bounded` field of its own; these are left only inside a record
 // that stands for a value or null (`Restriction.names`).

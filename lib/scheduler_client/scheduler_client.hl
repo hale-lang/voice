@@ -1,0 +1,78 @@
+// The scheduler's one call (docs/design/dynamic-placement.md, "The
+// scheduler"): the brain's decision for a dynamic placement, POSTed to the
+// api's admin plane, `/admin/v1/placements/{id}/schedule`, with the
+// scheduler token as its bearer.
+//
+// The token is a `std::secret::Credential` naming its vault entry, read
+// fresh for each call and revealed here alone, into the request's
+// `Authorization` header, as pond's Postgres driver reveals its password
+// into its startup message. It is a driver in lib/law's sense (`group
+// drivers`): the brain's own code holds no secret, and the one HTTP call
+// that carries one is this library's.
+
+/// What the api answered: its status and body, or, when there was no
+/// answer (the api unreachable, the deadline passed), status 0 and why.
+type Answer {
+    status: Int = 0;
+    body: String = "";
+    failure: String = "";
+}
+
+/// The longest a decision's call waits for the api's whole answer: well
+/// inside the ten seconds Postgres waits on the brain's silent session
+/// before it ends it, and the brain's lock with it (brain/main.hl).
+const SCHEDULE_TIMEOUT_MS: Int = 3000;
+
+/// The schedule endpoint's URL for `placement` under the api's base URL
+/// (`http://host:port`, a trailing slash or not).
+fn schedule_url(api: String, placement: String) -> String {
+    let base = if std::str::ends_with(api, "/") {
+        std::str::slice(std::str::bytes_view(api), 0, len(api) - 1)
+    } else {
+        api
+    };
+    return base + "/admin/v1/placements/" + std::url::encode(placement) + "/schedule";
+}
+
+/// The api at `api` (its base URL), called with the scheduler token the
+/// vault keeps under `vault`.
+locus SchedulerClient {
+    params {
+        api: String = "";
+        vault: String = "";
+    }
+
+    /// Whether the vault holds the token (read fresh, never revealed).
+    fn ready() -> Bool {
+        return std::secret::Credential { vault: self.vault }.ready();
+    }
+
+    /// POST `body` (a `ScheduleDecision`, JSON) to `placement`'s schedule
+    /// endpoint, presenting the token as the bearer, once (a 5xx is
+    /// answered, not retried), within `SCHEDULE_TIMEOUT_MS`.
+    fn schedule(placement: String, body: String) -> Answer {
+        let url = std::http::parse_url(schedule_url(self.api, placement)) or {
+            return Answer { failure: "the api's URL does not parse: " + self.api };
+        };
+        let credential = std::secret::Credential { vault: self.vault };
+        if !credential.ready() {
+            return Answer { failure: "the vault holds no scheduler token under " + self.vault };
+        }
+        let client = std::http::Client { timeout_ms: SCHEDULE_TIMEOUT_MS, max_retries: 0 };
+        let r = client.request(
+            std::http::ClientRequest {
+                method: "POST",
+                url: url,
+                headers: "Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer "
+                    + credential.reveal_text(),
+                body: std::bytes::from_string(body),
+            },
+        ) or {
+            if err.status > 0 {
+                return Answer { status: err.status, body: std::str::from_bytes(err.body) };
+            }
+            return Answer { failure: err.kind + ": " + err.detail };
+        };
+        return Answer { status: r.status, body: std::str::from_bytes(r.body) };
+    }
+}

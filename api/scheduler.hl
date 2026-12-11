@@ -1,0 +1,196 @@
+// The scheduler's credential (docs/design/dynamic-placement.md, "Its
+// credential"): the token the brain presents on the one endpoint it calls,
+// `POST /admin/v1/placements/{id}/schedule` (placements.hl `schedule`), and
+// on no other. It holds the role `scheduler`, which that row alone
+// requires: a leaked one can only reorder dynamic placements.
+//
+// Standalone, the api issues it as it issues a node's enrollment token: a
+// `vs-` token, kept as its digest (migration 58), answered once by
+// `POST /admin/v1/scheduler/token` or written into a vault directory by
+// `voice-api scheduler-token`, the one the brain reads it from; issuing
+// another stops the one before at once. Grafted, the habitat draws it
+// (hale.toml `[dna.secrets.scheduler-token]`) into the vault the api and
+// the brain both read, and the api compares it there, sealed, and issues
+// none.
+
+/// What a scheduler token starts with.
+const SCHEDULER_PREFIX: String = "vs-";
+
+/// The vault entry a standalone `voice-api scheduler-token` writes, and the
+/// brain reads, when none is named.
+const SCHEDULER_ENTRY: String = "scheduler-token";
+
+/// Grafted, the vault entry the habitat drew the scheduler token into
+/// (`HALE_SECRET_SCHEDULER_TOKEN`); "" standalone.
+fn granted_scheduler_entry() -> String {
+    if !std::env::var_exists("HALE_SECRET_SCHEDULER_TOKEN") { return ""; }
+    return std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"));
+}
+
+/// `SchedulerToken`: the scheduler token, answered once as it is issued,
+/// and when.
+type SchedulerToken {
+    token: String = "";
+    issued_at: Time = `1970-01-01T00:00:00Z`;
+}
+
+/// True when `token` is the scheduler token the store keeps (its digest
+/// compared as the operator token's is, `operator_matches`); false for any
+/// other, and when none was issued.
+fn scheduler_matches(store: st::Store, token: String) -> Bool {
+    if !std::str::starts_with(token, SCHEDULER_PREFIX) { return false; }
+    let kept = store.scheduler_token() or {
+        log_error("the scheduler token could not be read", std::log::kv("why", err.message));
+        return false;
+    };
+    return kept.present && operator_matches(kept.digest, token);
+}
+
+/// The scheduler token as the change log keeps it: when it was issued,
+/// never the token or its digest.
+fn scheduler_token_json(at: Time) -> String {
+    return "{\"issued_at\": " + jtime(at) + "}";
+}
+
+/// The receiver of `POST /admin/v1/scheduler/token`.
+locus SchedulerTokens {
+    params {
+        store: st::Store;
+        // serializes the store's use across requests (store/lock.hl)
+        gate: st::Lock = st::Lock { };
+    }
+
+    /// `rotateSchedulerToken`: a new scheduler token, answered once; the
+    /// one before admits nothing from then. Grafted, refused: the
+    /// habitat's is rotated there.
+    fn rotate() -> SchedulerToken fallible(CtlError) {
+        self.gate.enter();
+        let issued = self.issue() or {
+            self.gate.leave();
+            fail err;
+        };
+        self.gate.leave();
+        return issued;
+    }
+
+    /// The scheduler token issued now, its digest kept in place of the one
+    /// before (whose holder is refused from then), and the change written:
+    /// one an operator's request, or the command's run.
+    @unbounded
+    fn issue() -> SchedulerToken fallible(CtlError) {
+        if len(granted_scheduler_entry()) > 0 {
+            fail clash(
+                "the habitat holds the scheduler token (hale.toml [dna.secrets.scheduler-token]): rotate it there",
+            );
+        }
+        let before = self.store.scheduler_token() or fail store_down(err);
+        let token = SCHEDULER_PREFIX + (random_hex(32) or fail entropy_down(err.message));
+        let at = now_seconds();
+        self.store.put_scheduler_token(
+            st::SchedulerTokenRow { digest: secret_digest(token), issued_at: at },
+            change(
+                if before.present { "rotate" } else { "create" },
+                "scheduler/token",
+                if before.present { scheduler_token_json(before.issued_at) } else { "" },
+                scheduler_token_json(at),
+            ),
+        ) or fail store_down(err);
+        return SchedulerToken { token: token, issued_at: at };
+    }
+}
+
+// ---- `voice-api scheduler-token` ------------------------------------------
+
+/// `api scheduler-token [--database URL] [--vault DIR] [--entry NAME]`:
+/// issue a scheduler token over the api's database and write it into
+/// vault directory `DIR` (`--vault`, else `VOICE_SCHEDULER_VAULT`) as entry
+/// `NAME` (`scheduler-token` by default), mode 600, replacing the one
+/// before, where the brain reads it (`--scheduler-token NAME`). It prints
+/// no secret. Grafted, refused: the habitat draws the token.
+fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
+    if len(granted_scheduler_entry()) > 0 {
+        log_error(
+            "scheduler-token: the habitat holds the scheduler token (hale.toml [dna.secrets.scheduler-token])",
+            "",
+        );
+        return 1;
+    }
+    if len(database) == 0 {
+        log_error(
+            "scheduler-token: the scheduler token is kept in the api's database: --database URL (or VOICE_DATABASE_URL)",
+            "",
+        );
+        return 2;
+    }
+    if len(vault) == 0 {
+        log_error(
+            "scheduler-token: --vault DIR (or VOICE_SCHEDULER_VAULT) names the vault directory the brain reads",
+            "",
+        );
+        return 2;
+    }
+    if !vault_entry_name(entry) {
+        log_error(
+            "scheduler-token: --entry is a vault entry's name: letters, digits, dots, dashes and underscores",
+            std::log::kv("entry", entry),
+        );
+        return 2;
+    }
+    let tokens = SchedulerTokens { store: st::PgStore { url: database } };
+    let issued = tokens.issue() or {
+        log_error("scheduler-token: " + ctl_message(err), "");
+        return 1;
+    };
+    let written = write_vault_entry(vault, entry, issued.token);
+    if len(written) > 0 {
+        log_error(
+            "scheduler-token: issued, and not written: " + written
+                + "; issue another once the vault is writable",
+            std::log::kv("vault", vault),
+        );
+        return 1;
+    }
+    log_info(
+        "the scheduler token is issued and kept in the vault; the one before admits nothing",
+        fields2(std::log::kv("vault", vault), std::log::kv("entry", entry)),
+    );
+    return 0;
+}
+
+/// True when `name` may name a vault entry: a file's name in the vault
+/// directory, of letters, digits, `.`, `-` and `_`, not starting with `.`.
+fn vault_entry_name(name: String) -> Bool {
+    let v = std::str::bytes_view(name);
+    if v.n == 0 || v.n > 128 || std::str::byte_at(v, 0) == 46 { return false; }
+    let mut i = 0;
+    while i < v.n {
+        let c = std::str::byte_at(v, i);
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46
+            || c == 45 || c == 95;
+        if !ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Write `token` as vault entry `entry` in directory `dir`: a new file of
+/// mode 600 beside it, renamed over the entry, so a reader finds the one
+/// before or this one whole. Why it was not, "" when it was.
+fn write_vault_entry(dir: String, entry: String, token: String) -> String {
+    let draft = std::io::fs::mktemp(dir + "/." + entry + "-", "") or {
+        return "no file could be made in " + dir;
+    };
+    let mut written = true;
+    std::io::fs::write_file(draft, token) or { written = false; };
+    if !written || mode_of(draft) != 384 {
+        std::io::fs::unlink(draft) or discard;
+        return "the entry could not be written privately in " + dir;
+    }
+    let mut moved = true;
+    std::io::fs::rename(draft, dir + "/" + entry) or { moved = false; };
+    if !moved {
+        std::io::fs::unlink(draft) or discard;
+        return "the entry could not be put in place in " + dir;
+    }
+    return "";
+}

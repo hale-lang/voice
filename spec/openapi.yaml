@@ -44,7 +44,10 @@ info:
     The admin plane takes the operator token, `Authorization: Bearer va-...`:
     the api mints it on its first start and keeps it in its store, and
     `voice-api admin-token` prints it. A request without it is refused
-    (`401`, or `403` for one with no credential at all). OIDC principals drop
+    (`401`, or `403` for one with no credential at all). One operation takes
+    another credential and refuses the operator's: a dynamic placement's
+    schedule (`schedulePlacement`), which voice's brain calls with the
+    scheduler token, `vs-...`, taken nowhere else. OIDC principals drop
     in later with no change to these endpoints. Project keys on the caller
     plane and nodes' enrollment tokens are enforced from the MVP on.
 
@@ -2506,6 +2509,105 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /admin/v1/placements/{placement}/schedule:
+    parameters:
+      - $ref: '#/components/parameters/PlacementId'
+    post:
+      tags: [placements]
+      operationId: schedulePlacement
+      summary: Run a dynamic placement's model, as its scheduler decided
+      description: |
+        The scheduler's call (voice's brain), with the scheduler token,
+        which no other operation takes; the operator token is refused here
+        (`403`). The model is one of the placement's `models`; the
+        interests are those the choice answers; the revision is the
+        placement's the decision was made on.
+
+        In one transaction: the revision is compared (a placement changed
+        since is `409`, and so is a decision retried after it applied); the
+        interests still live that name this placement and the model are
+        claimed and deleted; a start or a switch, made for demand, is `409`
+        when it claims none (withdrawn, lapsed, or claimed by another
+        placement meanwhile), nothing changed. Then the model's seat leaves
+        standby and the one it replaces goes back to it, `active` says the
+        model, since now and why, the revision is raised, each change is
+        written under the principal `scheduler`, and the node is sent its
+        new assignment; the changes go out on the admin event stream.
+
+        The model already active keeps the node for another tenure: it
+        answers whatever asks for it, `interests` may be empty, and no seat
+        is turned. The api does not judge the tenure: the scheduler never
+        cuts one short.
+      security:
+        - schedulerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScheduleDecision' }
+      responses:
+        '200':
+          description: The placement as the decision left it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Placement'
+        '400':
+          $ref: '#/components/responses/Malformed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/AdminNotFound'
+        '409':
+          description: |
+            The placement is pinned; it changed since the revision the
+            decision names; or, for a start or a switch, no interest it
+            names still asks this placement for the model. Nothing changed:
+            decide again from what is there now.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminConflict' }
+        '422':
+          $ref: '#/components/responses/AdminInvalid'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/v1/scheduler/token:
+    post:
+      tags: [placements]
+      operationId: rotateSchedulerToken
+      summary: Issue the scheduler a new token
+      description: |
+        The scheduler token is the credential voice's brain presents to
+        schedule dynamic placements (`schedulePlacement`), and on nothing
+        else. It is kept as its digest and returned once, in this response
+        only; the one before stops admitting at once. `voice-api
+        scheduler-token` issues one the same way and writes it into the
+        vault directory the brain reads. Grafted into a habitat, the habitat
+        draws it (`[dna.secrets.scheduler-token]`) and this is `409`.
+      security:
+        - operatorToken: []
+      responses:
+        '200':
+          description: The new token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchedulerToken'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Grafted, the habitat holds the scheduler token; it is rotated there.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminConflict' }
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /admin/v1/accounts:
     get:
       tags: [accounts]
@@ -4101,6 +4203,10 @@ components:
       type: http
       scheme: bearer
       description: "A node's enrollment token, presented as `Authorization: Bearer vn-...` on the node plane."
+    schedulerToken:
+      type: http
+      scheme: bearer
+      description: "The scheduler token, presented as `Authorization: Bearer vs-...` by voice's brain on `schedulePlacement`, and taken nowhere else. `rotateSchedulerToken` and `voice-api scheduler-token` issue it; grafted, the habitat draws it."
     operatorToken:
       type: http
       scheme: bearer
@@ -7262,6 +7368,37 @@ components:
           minimum: 1
           description: What its seat holds of the node's memory for models once it runs, as a pinned placement's `held_bytes`.
 
+    ScheduleDecision:
+      type: object
+      description: A dynamic placement's scheduler's decision (`schedulePlacement`).
+      required: [model, interests, revision]
+      properties:
+        model:
+          type: string
+          description: The model to run, one of the placement's `models`; the one active to keep it for another tenure.
+        interests:
+          type: array
+          maxItems: 1024
+          description: The ids of the live interests the choice answers (`OpenInterest.id`), each naming this placement and the model; claimed and deleted as it applies. May be empty only to keep the active model.
+          items: { type: string }
+        revision:
+          type: integer
+          minimum: 1
+          description: The placement's `revision` the decision was made on.
+
+    SchedulerToken:
+      type: object
+      description: The scheduler token, as it is issued (`rotateSchedulerToken`).
+      required: [token, issued_at]
+      properties:
+        token:
+          type: string
+          description: '`vs-` and 64 hex digits; shown once, here.'
+          examples: ['vs-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef']
+        issued_at:
+          type: string
+          format: date-time
+
     PlacementActive:
       type: object
       description: The model a dynamic placement's scheduler runs now, since when, and why it chose it.
@@ -8735,7 +8872,7 @@ components:
         at: { type: string, format: date-time }
         principal:
           type: [string, 'null']
-          description: Who made it. Null while admin authentication is off, as in the MVP.
+          description: Who made it. `scheduler` for a dynamic placement's scheduler's decisions (`schedulePlacement`); null for the operator's, whose token names no person.
         action:
           type: string
           enum: [create, update, delete, archive, revoke, rotate]

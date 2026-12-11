@@ -1,0 +1,89 @@
+// A dynamic placement's schedule (docs/design/dynamic-placement.md, "The
+// scheduler"): the decision the brain made, `POST
+// /admin/v1/placements/{id}/schedule` with the scheduler token
+// (scheduler.hl), applied as any placement change is, in one write
+// (st::Store `schedule_placement`).
+//
+// The api checks the placement is dynamic and the model one of its own;
+// then, in the store's one transaction, the revision the brain decided on
+// is compared (a stale one is refused `409`, as is a decision retried after
+// its answer was lost), the interests it answers are claimed, those still
+// live that name this placement and model, and deleted; a start or a
+// switch, made for demand, is refused `409` when it claims none (withdrawn,
+// lapsed, or claimed by another placement meanwhile), the revision and the
+// tenure untouched. Applied, the model's seat leaves standby and the one it
+// replaces goes back to it, the placement's body says the model is active,
+// since now and why, its revision is raised, each change is written under
+// the principal `scheduler`, and the node's assignment is raised; then the
+// node is told, and the changes go out on the admin event stream as every
+// change does. Keeping the active model for another tenure is the same
+// call with that model: it raises the tenure and its revision, and may
+// answer no interest, since nothing need ask for a model to keep it.
+
+/// `ScheduleDecision`, for the placement the path names: the model to run,
+/// the interests the choice answers (their ids), and the placement's
+/// revision it was decided on.
+type ScheduleDecision {
+    placement: String;
+    model: String;
+    interests: bounded[String; 1024];
+    revision: Int;
+}
+
+/// The principal a scheduler's decision is written under.
+const SCHEDULER_PRINCIPAL: String = "scheduler";
+
+/// Why the scheduler made `model` active on a placement running `active`
+/// ("" for none), as its body keeps it (`PlacementActive.why`).
+fn schedule_why(model: String, active: String) -> String {
+    if len(active) == 0 { return "started: most asked for"; }
+    if active == model { return "kept for another tenure: no other model was asked for more"; }
+    return "switched from " + active + " at its tenure's end: most asked for";
+}
+
+/// The seat id of a placement model's seat (`<node>/<seat>`).
+fn seat_id_of(seat: String) -> String {
+    let at = std::str::index_of(seat, "/");
+    return if at < 0 { seat } else { seat[(at + 1)..len(seat)] };
+}
+
+/// A seat's turn as a decision makes it (`ScheduleWrite.on`/`off`): its id
+/// and its change, or "" when it needs none (no such seat, or already as
+/// it would be turned).
+type SeatTurn { id: String = ""; change: st::ChangeRow = st::ChangeRow { }; }
+
+/// Seat `seat` (`<node>/<id>`) set on standby or out of it, as a turn with
+/// its change under the scheduler's name; none when it is already so, or
+/// there is no such seat.
+fn seat_turn(
+    store: st::Store,
+    n: st::NodeRow,
+    seat: String,
+    standby: Bool
+) -> SeatTurn fallible(CtlError) {
+    if len(seat) == 0 { return SeatTurn { }; }
+    let row = store.seat(n.id, seat_id_of(seat)) or fail store_down(err);
+    if !row.present { return SeatTurn { }; }
+    if work::seat_standby(row.config) == standby { return SeatTurn { }; }
+    let before = seat_view(store, row, n) or raise;
+    let mut turned = row;
+    turned.config = st::with_standby(row.config, standby);
+    let after = seat_view(store, turned, n) or raise;
+    let mut c = checked_change(
+        "update",
+        seat_target(row),
+        seat_json(before),
+        seat_json(after),
+    ) or raise;
+    c.principal = SCHEDULER_PRINCIPAL;
+    return SeatTurn { id: row.id, change: c };
+}
+
+/// A decision made on revision `decided` of placement `id`, which has
+/// changed since (or was already applied): refused, to be decided again.
+fn stale_schedule(id: String, decided: Int) -> CtlError {
+    return clash(
+        "placement " + id + " has changed since revision " + to_string(decided)
+            + ": decide again from what it is now",
+    );
+}

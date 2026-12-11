@@ -968,19 +968,33 @@ Each model is fitted to the node as a pinned placement's model is
 (`choose_fit`, the one path both take: the runtimes that may serve it, the
 operator's variant and runtime per model, `fit_recipe` and `reserve`),
 beside what the node's other placements hold, and the placement is refused
-`422`, naming the model, with the same reasons when one does not fit. A
-node serves a model once: no model of it may be one another placement there
-places, pinned or dynamic (`beside_row`, for each model a row places,
-`placed_models`). What it holds of the node's memory for models is its
+`422`, naming the model, with the same reasons when one does not fit.
+Either kind is judged with what its nodes hold (`judging_store`: each
+node's last `Inventory` and the file sets a seat there fetched whole,
+`readied_on`): a variant's files a node holds take none of its free disk
+(`disk_now`), nor does readying a variant it holds whole; a set pinned by
+a manifest counts its manifest and, apart, what it lists (its `bytes`,
+whose files the recipe does not name, so no report can say they are held)
+until a seat on the node reports `up` or `standby` with it, so a manifest
+held from a fetch cut off is no set held (`unheld_bytes`). A judgment of
+the hardware alone (the fit view, the arranger) counts every file, as
+before. A node serves a model once: no model of it may be one another
+placement there places, pinned or dynamic (`beside_row`, for each model a
+row places, `placed_models`), and the store holds it across api instances,
+which could both pass that check at once: a placement's insert claims each
+model it places on each of its nodes in its transaction (`placement_claim`,
+migration 56, its primary key the node and the model), a claim another
+holds refuses it `409` (`claimed`, naming the holder), and its removal gives
+them back. What it holds of the node's memory for models is its
 largest model's footprint, one running at a time: its body's
 `reserved_bytes` is that model's, so `held_by`, and through it every later
 placement's fit, the fit view and the arranger, count that and nothing
 more; and since each model was fitted in what the others leave, that much
 is free when it is made. Every model is fetched, so `disk_together` holds
-their files to the node's disk at once: the files none of its store holds
-(by sha256, each once however many variants name it) and what readying a
-variant it does not hold whole makes, against the disk it declared free
-less the files its other placements name that its store does not hold
+their files to the node's disk at once: what none of them the node holds
+(`unheld_bytes`, by sha256, each once however many variants name it) and
+what readying a variant it does not hold whole makes, against the disk it
+declared free less what its other placements fetch that it does not hold
 yet, the downloads under way there; two models that each fit alone may not
 fit together. Each model gets a seat, `<id>-<n>` in its order, config
 `standby: true`, through the one `make_seat`, so the first refused on a
@@ -989,7 +1003,10 @@ before any is made, and those made are withdrawn when a later one or the
 row's insert is refused. After the insert the node is read again, as for a
 pinned placement, and the placement withdrawn if, its largest model
 counted, the node is overfilled (`still_room`). Removing it removes every
-seat it made. Its body (`placement_json`) keeps its models, each with its
+seat it made that is still its own: each is read and removed under its
+node's hold only while its config names the placement (nodes.hl
+`remove_placed`), so a seat of the same id the operator made since for
+something else stays; a pinned placement's are removed the same way. Its body (`placement_json`) keeps its models, each with its
 recipe, variant, runtime, chooser, seat, fit, cache and reservation; its
 tenure; its active model (`null` until the scheduler starts one); and a
 `revision`, as a pinned placement's body does: 1 as it is made, and raised

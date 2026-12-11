@@ -1902,3 +1902,34 @@ alter table seat add column config_version integer;  -- the node's assignment ve
 update seat s set config_version = n.assignment_version from node n where n.id = s.node;
 alter table seat_state add column report_version integer;  -- the assignment version of the report that wrote the row; null for none, as every row from before migration 55: a ready status counts only while it is not null and not below its seat's config_version (store.hl status_for), so a seat ready before the upgrade is ready again on its node's next versioned report, never on its word from before
 ```
+
+### Migration 56: a node serves a model once
+
+A node serves a model once: no two live placements place one model on one
+node, a pinned placement's on its leader and its follower alike, a dynamic
+one's each of its models on its node. The api checks it before it places,
+and two api instances placing at once both pass that check, so the store
+holds it: a placement's row claims each of its node's models in the
+transaction that inserts it, the claim's primary key refuses a second, and
+its removal gives them back. Of two transactions claiming one, the second
+waits on the first and finds it taken once it commits. The live placements
+migrated claim what they place.
+
+```sql
+create table placement_claim (
+  node      text not null,
+  model     text not null,
+  placement text not null references placement (id),  -- the live placement that places the model there
+  primary key (node, model)                             -- a node serves a model once
+);
+create index placement_claim_placement on placement_claim (placement);
+insert into placement_claim (node, model, placement)
+  select n.node, p.model, p.id
+    from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node)
+   where p.removed_at is null and p.model <> ''
+  union all
+  select n.node, m->>'model', p.id
+    from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node), jsonb_array_elements(p.body->'models') as m
+   where p.removed_at is null and p.body->>'kind' = 'dynamic'
+  on conflict do nothing;
+```

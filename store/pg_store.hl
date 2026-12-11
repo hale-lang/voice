@@ -620,6 +620,35 @@ locus PgStore {
             self.rollback();
             return false;
         }
+        // its claims, in the same transaction: a claim another holds is
+        // its primary key's, so of two transactions claiming one, the
+        // second waits on the first and finds it taken once it commits
+        let claims = placement_claims(row);
+        for k in claims.items {
+            let tab = std::str::index_of(k, "\t");
+            let c = db::Args { };
+            c.add(k[0..tab]);
+            c.add(k[(tab + 1)..len(k)]);
+            c.add(row.id);
+            let took = self.step(
+                "INSERT INTO placement_claim (node, model, placement) VALUES ($1, $2, $3) ON CONFLICT (node, model) DO NOTHING",
+                c,
+            ) or raise;
+            if took == 0 {
+                let h = db::Args { };
+                h.add(k[0..tab]);
+                h.add(k[(tab + 1)..len(k)]);
+                let holder = self.row(
+                    "SELECT row_to_json(t) FROM (SELECT placement FROM placement_claim WHERE node = $1 AND model = $2) t",
+                    h,
+                ) or raise;
+                self.rollback();
+                fail StoreError {
+                    kind: "claimed",
+                    message: claimed_message(k, std::json::find_string_field(holder, "placement")),
+                };
+            }
+        }
         self.commit_with(change) or raise;
         return true;
     }
@@ -639,6 +668,9 @@ locus PgStore {
         a.add(row.id);
         a.add(std::time::iso8601(row.removed_at));
         self.step("UPDATE placement SET removed_at = $2::timestamptz WHERE id = $1", a) or raise;
+        let c = db::Args { };
+        c.add(row.id);
+        self.step("DELETE FROM placement_claim WHERE placement = $1", c) or raise;
         self.commit_with(change) or raise;
     }
 

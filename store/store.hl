@@ -774,6 +774,42 @@ fn revised_at(body: String, revision: Int) -> Bool fallible(StoreError) {
     return true;
 }
 
+/// What placement `row` claims, `<node>\t<model>` each: every model it
+/// places (a pinned placement's `model`, each of a dynamic one's body's
+/// `models`) on every node it names (its body's `nodes`, a leader and a
+/// follower alike): a node serves a model once.
+@bounded_by(row)
+fn placement_claims(row: PlacementRow) -> Names {
+    let mut models = Names { };
+    if len(row.model) > 0 {
+        models.items.push(row.model) or discard;
+    } else {
+        let mut m = std::json::array_first(std::json::find_field_raw(row.body, "models"));
+        while !m.done {
+            models.items.push(std::json::find_string_field(m.element, "model")) or discard;
+            m = std::json::array_next(m);
+        }
+    }
+    let mut out = Names { };
+    let mut it = std::json::array_first(std::json::find_field_raw(row.body, "nodes"));
+    while !it.done {
+        let node = std::json::find_string_field("{\"n\": " + it.element + "}", "n");
+        for model in models.items {
+            out.items.push(node + "\t" + model) or discard;
+        }
+        it = std::json::array_next(it);
+    }
+    return out;
+}
+
+/// Why claim `key` (`<node>\t<model>`) is refused: placement `holder` has
+/// it, as the api says it (api/placements.hl `beside_problem`).
+fn claimed_message(key: String, holder: String) -> String {
+    let tab = std::str::index_of(key, "\t");
+    return "model " + key[(tab + 1)..len(key)] + " is placed on node " + key[0..tab] + " by "
+        + holder;
+}
+
 /// Placement body `body`'s nodes in byte order, a tab between.
 fn placement_nodes_key(body: String) -> String {
     let mut it = std::json::array_first(std::json::find_field_raw(body, "nodes"));
@@ -1134,9 +1170,14 @@ interface Store {
     /// The placement row for `id`; `present` is false when there is none.
     fn placement(id: String) -> PlacementRow fallible(StoreError);
     fn placements() -> PlacementRows fallible(StoreError);
-    /// Add a row; false, and nothing written, when its id is taken.
+    /// Add a row; false, and nothing written, when its id is taken. With it,
+    /// in the same write, it claims each model it places on each of its
+    /// nodes (`placement_claims`): a node serves a model once, so a claim
+    /// another live placement holds refuses the row (`claimed`, naming it),
+    /// whichever api instance made either.
     fn insert_placement(row: PlacementRow, change: ChangeRow) -> Bool fallible(StoreError);
-    /// Mark the row with `row.id` removed, at `row.removed_at`.
+    /// Mark the row with `row.id` removed, at `row.removed_at`, giving back
+    /// its claims.
     fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError);
     /// Write `row.body` over the placement of `row.id`, a change to it: only
     /// while the row is live and its body still at `revision`
@@ -1405,6 +1446,14 @@ locus RuntimeTable { capacity { pool rows of RuntimeRow indexed_by id; } }
 @form(hashmap)
 locus PlacementTable { capacity { pool rows of PlacementRow indexed_by id; } }
 
+/// A `placement_claim` row: a node's model (`key`, `<node>\t<model>`) and
+/// the live placement that places it there; `placement` "" once it is
+/// given back.
+type ClaimRow { key: String = ""; placement: String = ""; }
+
+@form(hashmap)
+locus ClaimTable { capacity { pool rows of ClaimRow indexed_by key; } }
+
 @form(hashmap)
 locus ProjectTable { capacity { pool rows of ProjectRow indexed_by id; } }
 
@@ -1461,6 +1510,7 @@ locus MemoryStore {
         runtime_order: IdOrder = IdOrder { };
         placement_rows: PlacementTable = PlacementTable { };
         placement_order: IdOrder = IdOrder { };
+        placement_claims: ClaimTable = ClaimTable { };
         project_rows: ProjectTable = ProjectTable { };
         project_order: IdOrder = IdOrder { };
         key_rows: KeyTable = KeyTable { };
@@ -1673,6 +1723,16 @@ locus MemoryStore {
         if self.placement_order.len() >= 256 {
             fail StoreError { kind: "full", message: "voice holds at most 256 placements" };
         }
+        let claims = placement_claims(row);
+        for k in claims.items {
+            let held = self.placement_claims.get(k) or ClaimRow { };
+            if len(held.placement) > 0 {
+                fail StoreError { kind: "claimed", message: claimed_message(k, held.placement) };
+            }
+        }
+        for k in claims.items {
+            self.placement_claims.set(ClaimRow { key: k, placement: row.id });
+        }
         let mut r = row;
         r.present = true;
         self.placement_rows.set(r);
@@ -1685,6 +1745,11 @@ locus MemoryStore {
     fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError) {
         let mut r = self.placement_rows.get(row.id) or PlacementRow { };
         if !r.present { return; }
+        let claims = placement_claims(r);
+        for k in claims.items {
+            let held = self.placement_claims.get(k) or ClaimRow { };
+            if held.placement == r.id { self.placement_claims.set(ClaimRow { key: k }); }
+        }
         r.removed = true;
         r.removed_at = row.removed_at;
         self.placement_rows.set(r);

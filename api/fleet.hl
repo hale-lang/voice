@@ -136,11 +136,15 @@ fn no_capabilities() -> NodeCapabilities {
 /// `Registration`. `local` is the node's own controls. `endpoints` is the
 /// JSON list of the `Serve.endpoint`s the node knows, as the store keeps it
 /// (`node_state.endpoints`); "" when it declared none, a node from before
-/// the field, which knows `responses` and `decision`.
+/// the field, which knows `responses` and `decision`. `features` is the JSON
+/// list of what it does beyond them that this coordinator knows (lib/work
+/// `FEATURES`), as the store keeps it (`node_state.features`); "" when it
+/// declared none.
 type Registration {
     protocol: Int = 0;
     version: String = "";
     endpoints: String = "";
+    features: String = "";
     capabilities: NodeCapabilities = NodeCapabilities { };
     local: LocalControls = LocalControls { paused: false };
 }
@@ -335,6 +339,7 @@ locus NodePlane {
                 registered_at: now,
                 protocol: r.protocol,
                 endpoints: r.endpoints,
+                features: r.features,
             },
         ) or fail store_failed(err);
         self.store.put_beat(n.id, now, 0) or fail store_failed(err);
@@ -556,6 +561,7 @@ locus NodePlane {
 fn is_seat_status(s: String) -> Bool {
     return s == "starting"
         || s == "fetching"
+        || s == "standby"
         || s == "up"
         || s == "down"
         || s == "disabled"
@@ -567,7 +573,9 @@ fn is_seat_status(s: String) -> Bool {
 
 /// The node's whole desired state: every seat configured on it, each with
 /// the requests it serves at once (`seat_concurrency`), and, for a node
-/// from before that reads one, their sum as its cap (at least 1).
+/// from before that reads one, their sum as its cap (at least 1). A seat on
+/// standby (lib/work `seat_standby`) is assigned disabled to a node that
+/// has not registered `standby` (`standby_unknown`), which would start it.
 fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st::StoreError) {
     let f = store.fleet(n.id) or raise;
     let mut out = AssignmentRead { version: n.assignment_version };
@@ -586,7 +594,7 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
                 engine: s.engine,
                 account: s.account,
                 concurrency: seat_concurrency(s),
-                enabled: s.enabled,
+                enabled: s.enabled && !standby_unknown(f, s.config),
                 config: s.config,
             };
             a.serves = s.serves.items;
@@ -596,6 +604,14 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
     }
     out.max_in_flight = capacity_of(out.seats);
     return out;
+}
+
+/// True when a seat of `config` is on standby (lib/work `seat_standby`) and
+/// its node, as it last registered (`f`; not registered at all, none), did
+/// not say it keeps standby seats (`Registration.features`): a node from
+/// before would start every seat it is assigned.
+fn standby_unknown(f: st::FleetRow, config: String) -> Bool {
+    return work::seat_standby(config) && !work::has_feature(f.features, "standby");
 }
 
 /// `pending` until it first registers, `up` while its last sign of life
@@ -717,7 +733,7 @@ fn seat_state_list(body: String, name: String) -> SeatStateList fallible(ApiErro
         let status = required_string(e, "status") or raise;
         if !is_seat_status(status) {
             fail invalid(
-                "a seat's status is starting, fetching, up, down, disabled, paused or refused",
+                "a seat's status is starting, fetching, standby, up, down, disabled, paused or refused",
                 name
             );
         }
@@ -875,6 +891,7 @@ fn read_registration(body: String) -> Registration fallible(ApiError) {
         protocol: std::json::find_int_field(body, "protocol"),
         version: required_string(body, "version") or raise,
         endpoints: read_endpoints(body) or raise,
+        features: read_features(body) or raise,
         capabilities: node_capabilities(
             std::str::trim(std::json::find_field_raw(body, "capabilities")),
         ) or raise,
@@ -917,6 +934,33 @@ fn read_endpoints(body: String) -> String fallible(ApiError) {
         );
     }
     return st::jnames(names.items);
+}
+
+/// `Registration.features`, as the store keeps it: the JSON list of the
+/// features the node declared that this coordinator knows (lib/work
+/// `FEATURES`), each once, at most 8 declared; "" when it declared none (a
+/// node from before the field, which does none). One this coordinator does
+/// not know is read past, never refused: a feature is what the node offers,
+/// and a node upgraded before its coordinator still registers, offering
+/// nothing the coordinator would ask of it.
+fn read_features(body: String) -> String fallible(ApiError) {
+    let kind = kind_of(body, "features");
+    if kind == "missing" || kind == "null" { return ""; }
+    if kind != "array" { fail invalid("`features` is a list of features", "features"); }
+    let names = names_of(std::json::find_field_raw(body, "features"), "features") or raise;
+    if names.items.count() > 8 {
+        fail invalid("`features` names at most 8 features", "features");
+    }
+    let mut known = st::Names { };
+    for f in names.items {
+        if !std::str::contains(f, "\n")
+            && std::str::contains("\n" + work::FEATURES + "\n", "\n" + f + "\n")
+            && !has_name(known.items, f)
+        {
+            known.items.push(f) or discard;
+        }
+    }
+    return if known.items.count() > 0 { st::jnames(known.items) } else { "" };
 }
 
 fn read_heartbeat(body: String) -> Heartbeat fallible(ApiError) {

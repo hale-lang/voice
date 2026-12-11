@@ -1817,3 +1817,23 @@ create table seat_load (
 );
 create index seat_load_recent on seat_load (node, model, variant, runtime, recorded_at desc);
 ```
+
+### Migration 55: standby seats
+
+A managed seat whose config says `standby` (protocol.yaml
+`ManagedConfig.standby`) is fetched, verified and readied on its node and
+not started: its node reports it `standby`, a seat that serves nothing and
+is never ready for a request. A node from before would start every seat it
+is assigned, so a node now registers what it does beyond its endpoints
+(`Registration.features`, `standby` among them), and the api keeps the
+features it knows with the node: it refuses a seat on standby on a node
+that has not registered `standby`, and assigns one it holds already to
+such a node disabled. A node registered before this migration, or one that
+sends no list, has none on record (null).
+
+```sql
+alter table seat_state drop constraint seat_state_status_check;
+alter table seat_state add constraint seat_state_status_check
+  check (status in ('starting', 'fetching', 'standby', 'up', 'down', 'disabled', 'paused', 'refused'));
+alter table node_state add column features jsonb;  -- what the node last registered it does beyond its endpoints, of what the api knows (protocol.yaml Registration.features); null for none, as a node from before migration 55
+```

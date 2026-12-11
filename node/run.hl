@@ -57,6 +57,12 @@
 // (smoke.hl), which a restart would only repeat; that seat stays down with
 // why until it is assigned again.
 //
+// A managed seat whose config says `standby` (protocol.yaml
+// `ManagedConfig.standby`) is fetched and readied as any, and not started:
+// it says `standby`, runs no server and holds none of the node's memory for
+// models. Assigned `standby: false` it is started as any seat; assigned
+// `standby: true` while it runs, its server is stopped and its weights kept.
+//
 // A seat's part of a placement across two nodes (its config's `cluster`,
 // span.hl) runs vLLM's multi-node executor in the runtime's container on
 // the host's network, its API on loopback alone. The leader's is `up` once
@@ -173,6 +179,10 @@ const RESTART_STABLE_NS: Int = 600000000000;
 const LOOP_ENDS: Int = 5;
 const LOOP_WINDOW_NS: Int = 1800000000000;
 
+/// What a seat on standby says (`Runner.stand_by`), whether its server was
+/// stopped for it or never ran, so the word stays as assignments come.
+const STANDBY_REASON: String = "fetched and ready: its server starts when it is taken off standby";
+
 /// The label a node's containers carry, its id the value.
 const OWNER_LABEL: String = "net.hale-lang.voice.node";
 
@@ -256,6 +266,13 @@ locus Runner {
     /// runtime, its variant, what its server is started with): the old
     /// server served while the new one was fetched, and is stopped, all of
     /// it, before the new one starts, so the two never hold memory at once.
+    ///
+    /// A seat on standby (lib/work `seat_standby`) is not started: its
+    /// server, if it runs one, is stopped, all of it, and it says
+    /// `standby`, its weights kept where they are. Assigned `standby: false`
+    /// again it is started as any seat. `standby` is no part of what a
+    /// server serves (`serving_identity`): the flip starts or stops one,
+    /// and never replaces it.
     @unbounded
     fn on_wanted(j: RunJob) {
         // a fetch that finished after its seat was withdrawn starts nothing
@@ -264,6 +281,10 @@ locus Runner {
         // restart waiting gives way to it
         self.queue = queue_without(self.queue, j.seat);
         self.drop_restart(j.seat);
+        if work::seat_standby(j.config) {
+            self.stand_by(j.seat);
+            return;
+        }
         let mut next = Runs { };
         let mut replaced = false;
         for r in self.runs.items {
@@ -323,6 +344,27 @@ locus Runner {
             }
         }
         self.runs = next;
+    }
+
+    /// Seat `seat`, fetched and ready, on standby: the server it runs, if
+    /// any, stopped (`stop_run`), so it holds none of the memory for
+    /// models and a start after it counts none of it (`start`); the seat
+    /// says `standby`. Its laid-out weights and the store are left as they
+    /// are, so leaving standby fetches nothing again.
+    @unbounded
+    fn stand_by(seat: String) {
+        let mut next = Runs { };
+        let mut stopped = false;
+        for r in self.runs.items {
+            if r.seat == seat {
+                self.stop(r);
+                stopped = true;
+            } else {
+                next.items.push(r) or discard;
+            }
+        }
+        if stopped { self.runs = next; }
+        self.tell(seat, "standby", STANDBY_REASON, "");
     }
 
     /// True when the assignment holds managed seat `seat` (or the session
@@ -438,7 +480,10 @@ locus Runner {
         // reserved for it (its variant and its prompt cache), or, placed
         // before voice sized that, its variant's need, and its server's own.
         // It is started only beside what the node's other seats hold, never
-        // past what the node gives models, as the placement judged it
+        // past what the node gives models, as the placement judged it. Only
+        // the servers running count: a seat on standby holds nothing, so it
+        // never keeps one from starting, and one taken off standby is
+        // judged against what runs then
         let reserved = std::json::find_int_field(config, "reserved_bytes");
         let need = footprint(
             if reserved > 0 {
@@ -450,9 +495,13 @@ locus Runner {
                 )
             },
         );
-        let mut held = 0;
-        for r in self.runs.items { held = held + r.footprint; }
-        let refused = start_refusal(server, need, held, self.model_memory, self.gpu_memory);
+        let refused = start_refusal(
+            server,
+            need,
+            running_footprint(self.runs),
+            self.model_memory,
+            self.gpu_memory,
+        );
         if len(refused) > 0 {
             self.tell(seat, "down", refused, "");
             return;
@@ -1315,6 +1364,15 @@ fn footprint(reserved: Int) -> Int {
     return reserved + SEAT_OVERHEAD_BYTES;
 }
 
+/// What the servers in `runs` hold together of the memory for models: the
+/// servers running (or starting), never a seat on standby, which runs none
+/// (`Runner.stand_by`).
+fn running_footprint(runs: Runs) -> Int {
+    let mut held = 0;
+    for r in runs.items { held = held + r.footprint; }
+    return held;
+}
+
 /// Why a seat of `server` that holds `need` is not started on a node whose
 /// running seats hold `held` of the `memory` it gives models (-1 for
 /// unknown), its GPU giving a server `gpu` (0 for unknown); "" when it is
@@ -1809,7 +1867,9 @@ fn find_program(dir: String, program: String) -> String {
 /// cache it takes, the memory reserved for it, its part across two nodes).
 /// Two configs with the same are served by the same server; anything else
 /// in a config (its placement's id, a field voice adds later) never
-/// restarts one.
+/// restarts one. `standby` is not in it: whether the server runs at all is
+/// the runner's to start or stop (`Runner.on_wanted`), never a server of
+/// another kind to fetch and replace it with.
 @unbounded
 fn serving_identity(config: String) -> String {
     let b = std::bytes::BytesBuilder { };

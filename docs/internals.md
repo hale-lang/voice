@@ -832,6 +832,30 @@ is refused `503 no_eligible_seat`, naming the seat whose node predates
 the endpoint and that its node needs upgrading; `responses` and
 `decision` requests are never held this way.
 
+A managed seat may be on standby (`ManagedConfig.standby`, which a dynamic
+placement's seats carry, [`design/dynamic-placement.md`](./design/dynamic-placement.md)):
+the fetcher fetches, verifies and readies it as any, and the runner does
+not start it (`Runner.stand_by`): it is `standby`, runs no server, consumes
+no queue whatever a plan names for it (`seat_pull_of` gives it none), and
+holds none of the memory for models, which a start judges against the
+servers running alone (`running_footprint`), so a seat on standby never
+keeps another from starting, and one taken off standby is judged against
+what runs then. An assignment that sets it `false` has it started as any
+seat; one that sets it `true` while it runs has its server stopped, all of
+it, its weights left laid out and in the store. `standby` is no part of
+what a server serves (`serving_identity`), so a flip is a start or a stop,
+never a replacement: the fetcher finds every file held and downloads
+nothing. A node from before would start every seat, so the node registers
+what it does beyond its endpoints (`Registration.features`, lib/work
+`FEATURES`: `standby`), and the api keeps the features it knows with the
+node (`node_state.features`; one it does not know is read past, so a node
+upgraded first still registers). A seat on standby is refused `409` on a
+node that has not registered `standby` (api/nodes.hl `check_standby`,
+naming the node and that it needs upgrading), and one a node registered
+again from before is assigned to it disabled, its view saying why
+(api/fleet.hl `standby_unknown`). A seat the node reports `standby` is
+never ready for a request (`seat_ready`).
+
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an
 openai-compatible seat whose upstream draws images, or a managed seat

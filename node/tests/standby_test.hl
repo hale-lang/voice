@@ -1,0 +1,328 @@
+// A managed seat on standby (protocol.yaml `ManagedConfig.standby`):
+// fetched, verified and readied as any, then not started (run.hl
+// `Runner.on_wanted`, `stand_by`). It says `standby`, runs no server,
+// consumes no queue (pull.hl `seat_pull_of`) and holds none of the node's
+// memory for models, so a start beside it counts none of it
+// (`running_footprint`). Taken off standby it is started as any seat; put
+// back, its server is stopped and its weights kept. Whether a server runs
+// is no part of what it serves (`serving_identity`): a flip replaces
+// nothing and downloads nothing.
+//
+// Then the fetcher and the runner together, the store holding every file
+// and the hub unreachable, so any download would fail: an assignment's
+// flips, as the session hands them on (`FetchWanted`).
+import ".." as node;
+import "../../lib/work" as work;
+
+const GIB: Int = 1073741824;
+
+const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
+
+const WEIGHTS: String = "the weights";
+
+const ARCHIVE: String = "the runtime";
+
+fn sha(s: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(s)));
+}
+
+/// A placed seat's config, valid to the node (fetch.hl `managed_problem`):
+/// one file, an archive runtime built for a GPU this node does not say it
+/// has, so a start that gets past the memory it needs is refused there,
+/// starting nothing; 4 GiB reserved, so it holds 6 GiB once it runs
+/// (`footprint`). `standby` as given, or no field.
+fn config(standby: String) -> String {
+    return "{\"placement\": \"p\", \"model\": \"m\", \"reserved_bytes\": " + to_string(4 * GIB)
+        + ", \"variant\": {\"id\": \"v\", \"source\": {\"repo\": \"org/model\", \"revision\": \""
+        + REVISION + "\"}, \"files\": [{\"path\": \"w.gguf\", \"bytes\": "
+        + to_string(len(WEIGHTS)) + ", \"sha256\": \"" + sha(WEIGHTS)
+        + "\"}]}, \"runtime\": {\"server\": \"llama-server\", \"compute_capabilities\": [\"12.1\"], \"artifact\": {\"kind\": \"archive\", \"url\": \"https://example.invalid/rt.tar.gz\", \"sha256\": \""
+        + sha(ARCHIVE) + "\", \"bytes\": " + to_string(len(ARCHIVE)) + "}}"
+        + (if len(standby) > 0 { ", \"standby\": " + standby } else { "" }) + "}";
+}
+
+const MISFIT: String = "down\tit does not fit";
+
+const STARTED: String = "down\tits runtime's kernels are built for compute capability 12.1";
+
+fn rules() {
+    std::test::assert(work::seat_standby(config("true")), "a config that says standby");
+    std::test::assert(
+        !work::seat_standby(config("")) && !work::seat_standby(config("false"))
+            && !work::seat_standby(config("\"true\"")),
+        "one that says nothing, false, or anything but true, is not",
+    );
+    std::test::assert(
+        node::stands_by("managed", config("true")) && !node::stands_by("static", config("true")),
+        "only a managed seat stands by",
+    );
+
+    // assigned on standby, it is fetched as any managed seat
+    let caps = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}]}";
+    let assignment = "{\"version\": 7, \"seats\": [{\"id\": \"ready\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [{\"model\": \"m\"}], \"config\": "
+        + config("true")
+        + "}, {\"id\": \"off\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [{\"model\": \"m\"}], \"enabled\": false, \"config\": "
+        + config("true") + "}]}";
+    let seats = node::apply_assignment(assignment, caps, node::LOCAL_DEFAULT);
+    let ready = node::seat_of(seats, "ready");
+    std::test::assert(
+        ready.managed && ready.status == "fetching",
+        "a seat on standby is fetched: " + ready.status + " " + ready.reason,
+    );
+    std::test::assert(
+        !node::seat_of(seats, "off").managed && node::seat_of(seats, "off").status == "disabled",
+        "a disabled one on standby fetches nothing, as any disabled seat",
+    );
+
+    // it consumes no queue, whatever a plan names for it
+    let seat = "{\"id\": \"ready\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [{\"model\": \"m\"}], \"config\": "
+        + config("true") + "}";
+    let running = "{\"id\": \"ready\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [{\"model\": \"m\"}], \"config\": "
+        + config("false") + "}";
+    let mut plan = work::ConsumePlan { version: 3 };
+    let mut sp = work::SeatPlan { seat: "ready" };
+    sp.consume.push("voice.work.s.laptop.ready") or discard;
+    plan.seats.push(sp) or discard;
+    std::test::assert_eq_int(
+        node::seat_pull_of(
+            "voice",
+            "laptop",
+            seat,
+            "managed",
+            work::ConsumePlan { },
+            false,
+        ).queues.count(),
+        0,
+        "on standby, none of its own eligibility",
+    );
+    std::test::assert_eq_int(
+        node::seat_pull_of("voice", "laptop", seat, "managed", plan, true).queues.count(),
+        0,
+        "nor what a plan names for it",
+    );
+    std::test::assert(
+        node::seat_pull_of(
+            "voice",
+            "laptop",
+            running,
+            "managed",
+            work::ConsumePlan { },
+            false,
+        ).queues.count()
+            > 0
+            && node::seat_pull_of("voice", "laptop", running, "managed", plan, true).queues.count()
+            == 1,
+        "taken off standby, it consumes its queues again",
+    );
+    std::test::assert_eq_str(
+        node::pull_off_reason(node::NodeSeat { id: "ready", status: "standby" }),
+        "the seat is standby",
+        "and pulls nothing while it says standby",
+    );
+
+    // a flip is no other server: kept, never fetched and replaced
+    std::test::assert_eq_str(
+        node::serving_identity(config("true")),
+        node::serving_identity(config("")),
+        "standby is no part of what a server serves",
+    );
+    std::test::assert_eq_str(
+        node::wanted_action(node::serving_identity(config("")), config("false")),
+        "keep",
+        "a seat running assigned standby false is kept",
+    );
+
+    // the runner's word on a seat up takes it to standby
+    std::test::assert_eq_str(
+        node::merged_fetch(
+            node::FetchState { seat: "s", status: "up", by_runner: true },
+            node::FetchState { seat: "s", status: "standby", by_runner: true },
+        ).status,
+        "standby",
+        "a server stopped for standby: the seat says standby",
+    );
+
+    // only servers count against the memory for models
+    let mut runs = node::Runs { };
+    runs.items.push(node::Run { seat: "x", footprint: 6 * GIB }) or discard;
+    std::test::assert_eq_int(node::running_footprint(runs), 6 * GIB, "a server's footprint");
+    std::test::assert_eq_int(
+        node::running_footprint(node::Runs { }),
+        0,
+        "seats on standby run nothing, and hold nothing",
+    );
+}
+
+// ---- the fetcher and the runner ------------------------------------------
+
+/// The first line of `told` that says a seat is down for anything but the
+/// two this test means (`MISFIT`, `STARTED`), "" for none: a download that
+/// failed, a file that did not verify, no room.
+@unbounded
+fn other_down(told: String) -> String {
+    let it = std::iter::Lines { };
+    let mut from = 0;
+    while from >= 0 {
+        let line = it.line_at(told, from);
+        from = it.next_idx(told, from);
+        let tab = std::str::index_of(line, "\t");
+        if tab < 0 { continue; }
+        let said = line[(tab + 1)..len(line)];
+        if std::str::starts_with(said, "down\t") && !std::str::starts_with(said, MISFIT)
+            && !std::str::starts_with(said, STARTED)
+        {
+            return line;
+        }
+    }
+    return "";
+}
+
+/// What the fetcher and the runner said of the seats, a line each: the
+/// seat, its status and why.
+locus Told {
+    params { file: String = ""; }
+    bus { subscribe node::FetchUpdated as on_told; }
+    fn on_told(f: node::FetchState) {
+        std::io::fs::write_file_append(self.file, f.seat + "\t" + f.status + "\t" + f.reason + "\n")
+        or discard;
+    }
+}
+
+/// The session, as far as the fetcher hears it: a seat to fetch, as
+/// assigned.
+locus Session {
+    params { }
+    bus { publish node::FetchWanted; }
+    fn want(seat: String, config: String) {
+        node::FetchWanted <- node::FetchJob { seat: seat, config: config };
+    }
+}
+
+main locus App {
+    params {
+        fetcher: node::Fetcher = node::Fetcher { };
+        runner: node::Runner = node::Runner { };
+        session: Session = Session { };
+        data: String = "";
+        pid: Int = 0;
+    }
+    placement {
+        fetcher: pinned;
+        runner: pinned;
+    }
+    run() {
+        let told_file = self.data + "/told";
+        // a seat assigned beside the one running, which needs more than is
+        // free beside it
+        self.session.want("c", config(""));
+        std::time::sleep(1500ms);
+        let first = std::io::fs::read_file(told_file) or "";
+        std::test::assert(
+            std::str::contains(first, "c\t" + MISFIT),
+            "a running server's memory counts: " + first,
+        );
+
+        // the running seat put on standby; another assigned on standby
+        self.session.want("a", config("true"));
+        self.session.want("b", config("true"));
+        std::time::sleep(1500ms);
+        let put = std::io::fs::read_file(told_file) or "";
+        std::test::assert(
+            std::str::contains(put, "a\tstandby\t" + node::STANDBY_REASON + "\n"),
+            "a seat put on standby says so: " + put,
+        );
+        std::test::assert(!node::alive(self.pid), "its server stopped");
+        std::test::assert(
+            std::io::fs::file_exists(self.data + "/models/a/w.gguf")
+                && std::io::fs::file_exists(self.data + "/blobs/" + sha(WEIGHTS)),
+            "its weights kept, laid out and in the store",
+        );
+        std::test::assert(
+            std::str::contains(put, "b\tstandby\t" + node::STANDBY_REASON + "\n"),
+            "a seat assigned on standby, fetched, says standby: " + put,
+        );
+        std::test::assert(
+            !std::str::contains(put, "a\tstarting") && !std::str::contains(put, "b\tstarting")
+                && !std::str::contains(put, "b\t" + STARTED),
+            "neither is started: " + put,
+        );
+
+        // with nothing running, the seat that did not fit is started: the
+        // seats on standby hold none of the memory
+        self.session.want("c", config(""));
+        std::time::sleep(1500ms);
+        let fits = std::io::fs::read_file(told_file) or "";
+        std::test::assert(
+            std::str::contains(fits, "c\t" + STARTED),
+            "seats on standby do not keep another from starting: " + fits,
+        );
+
+        // taken off standby: started as any seat
+        self.session.want("b", config("false"));
+        std::time::sleep(1500ms);
+        let off = std::io::fs::read_file(told_file) or "";
+        std::test::assert(
+            std::str::contains(off, "b\tstarting\t") && std::str::contains(off, "b\t" + STARTED),
+            "a seat taken off standby is started: " + off,
+        );
+
+        // and back on standby: told so again, nothing fetched for any flip
+        self.session.want("b", config("true"));
+        std::time::sleep(1500ms);
+        let back = std::io::fs::read_file(told_file) or "";
+        std::test::assert(
+            std::str::contains(back[len(off)..len(back)], "b\tstandby\t"),
+            "back on standby: " + back,
+        );
+        std::test::assert_eq_str(
+            other_down(back),
+            "",
+            "every flip found its files held: nothing downloaded, nothing failed",
+        );
+    }
+}
+
+fn main() {
+    rules();
+
+    let data = "/tmp/voice-standby-test-" + to_string(std::process::pid());
+    std::io::fs::mkdir(data) or discard;
+    std::io::fs::mkdir(data + "/run") or discard;
+    std::io::fs::mkdir(data + "/blobs") or discard;
+    std::io::fs::write_file(data + "/blobs/" + sha(WEIGHTS), WEIGHTS) or discard;
+    std::io::fs::write_file(data + "/blobs/" + sha(ARCHIVE), ARCHIVE) or discard;
+    // seat a, running: laid out, and a process standing in for its server
+    node::run_out("mkdir\n-p\n" + data + "/models/a");
+    node::run_out("ln\n-s\n" + data + "/blobs/" + sha(WEIGHTS) + "\n" + data + "/models/a/w.gguf");
+    let pid = node::launch(data, data + "/run/a.out", "sleep\n60", "llama-server", "");
+    std::test::assert(pid > 0 && node::alive(pid), "a server running");
+    let mut runs = node::Runs { };
+    runs.items.push(node::Run {
+        seat: "a",
+        phase: "up",
+        pid: pid,
+        log: data + "/run/a.out",
+        footprint: node::footprint(4 * GIB),
+        identity: node::serving_identity(config("")),
+        config: config(""),
+    })
+    or discard;
+    let sink = Told { file: data + "/told" };
+    // a hub no one answers at: a file the fetcher went for would fail
+    let caps = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"local\": {\"hub_url\": \"http://127.0.0.1:9\"}}]}";
+    App {
+        fetcher: node::Fetcher { id: "standby-test", data: data, file: caps },
+        runner: node::Runner {
+            id: "standby-test-" + to_string(std::process::pid()),
+            data: data,
+            runs: runs,
+            assigned: "a\nb\nc\n",
+            heard: true,
+            model_memory: 10 * GIB,
+        },
+        data: data,
+        pid: pid,
+    };
+    if node::alive(pid) { node::end_process(pid); }
+    node::run_out("rm\n-rf\n" + data);
+}

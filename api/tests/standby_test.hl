@@ -205,7 +205,7 @@ fn main() {
     );
     std::test::assert_eq_str(
         api::seat_unready(e.store, ready) or "",
-        "seat ready is standby",
+        "seat ready is on standby",
         "and says so",
     );
     std::test::assert(
@@ -214,6 +214,52 @@ fn main() {
     );
     let avail = api::availability(e.store, "m") or api::Availability { };
     std::test::assert(avail.available, "the model is served by the one up");
+
+    // the healthy seat put on standby: its node, its next fetch still to
+    // come, says the new assignment applied and the seat still up; it is
+    // not ready from the moment its config says standby
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "plain",
+            has_config: true,
+            config: std::json::Value::parse("{\"standby\": true}") or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "a healthy seat put on standby: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let flipped = plane(e, "GET", "/node/v1/assignment", token, "");
+    let next = std::json::find_int_field(flipped.body, "version");
+    std::test::assert(next > version, "a new assignment");
+    let cached = "{\"assignment_version\": " + to_string(next)
+        + ", \"seats\": [{\"id\": \"ready\", \"status\": \"standby\", \"in_flight\": 0}, {\"id\": \"plain\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, cached), 204, "the seat still reported up");
+    let put_by = e.store.seat("laptop", "plain") or st::SeatRow { };
+    std::test::assert(
+        !(api::seat_ready(e.store, put_by) or true),
+        "a seat whose config says standby is never ready, whatever its node reports",
+    );
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, put_by) or "",
+        "seat plain is on standby",
+        "and says why",
+    );
+    std::test::assert(
+        !(api::availability(e.store, "m") or api::Availability { available: true }).available,
+        "the model has no seat that would take a request",
+    );
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "plain",
+            has_config: true,
+            config: std::json::Value::parse("{\"standby\": false}") or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "taken off standby: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
 
     // the node goes back to a release from before: the seat on standby is
     // assigned disabled, which every node honours, and says why

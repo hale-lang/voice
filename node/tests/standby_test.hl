@@ -8,9 +8,16 @@
 // is no part of what it serves (`serving_identity`): a flip replaces
 // nothing and downloads nothing.
 //
+// The session reports a seat assigned standby `standby` at once, never the
+// `up` its server said before (session.hl `reported`), and its fetch as it
+// goes (`fetch_kept`).
+//
 // Then the fetcher and the runner together, the store holding every file
-// and the hub unreachable, so any download would fail: an assignment's
-// flips, as the session hands them on (`FetchWanted`).
+// but one and the hub unreachable, so any download fails: an assignment's
+// flips, as the session hands them on (`ManagedAssigned`, `FetchWanted`).
+// A running seat put on standby on a variant whose fetch fails has its
+// server stopped as the assignment comes (`Runner.on_assigned`), and its
+// memory free.
 import ".." as node;
 import "../../lib/work" as work;
 
@@ -36,9 +43,18 @@ fn config(standby: String) -> String {
         + ", \"variant\": {\"id\": \"v\", \"source\": {\"repo\": \"org/model\", \"revision\": \""
         + REVISION + "\"}, \"files\": [{\"path\": \"w.gguf\", \"bytes\": "
         + to_string(len(WEIGHTS)) + ", \"sha256\": \"" + sha(WEIGHTS)
-        + "\"}]}, \"runtime\": {\"server\": \"llama-server\", \"compute_capabilities\": [\"12.1\"], \"artifact\": {\"kind\": \"archive\", \"url\": \"https://example.invalid/rt.tar.gz\", \"sha256\": \""
+        + "\"}]}, \"runtime\": {\"id\": \"llama-server-test\", \"server\": \"llama-server\", \"compute_capabilities\": [\"12.1\"], \"artifact\": {\"kind\": \"archive\", \"url\": \"https://example.invalid/rt.tar.gz\", \"sha256\": \""
         + sha(ARCHIVE) + "\", \"bytes\": " + to_string(len(ARCHIVE)) + "}}"
         + (if len(standby) > 0 { ", \"standby\": " + standby } else { "" }) + "}";
+}
+
+/// `config` on another variant, whose one file the store does not hold:
+/// its fetch goes to the hub, which does not answer.
+fn moved(standby: String) -> String {
+    let c = config(standby);
+    let at = std::str::index_of(c, sha(WEIGHTS));
+    return std::str::replace(c[0..at], "\"id\": \"v\"", "\"id\": \"v2\"") + sha("other weights")
+        + c[(at + 64)..len(c)];
 }
 
 const MISFIT: String = "down\tit does not fit";
@@ -142,6 +158,150 @@ fn rules() {
         "a server stopped for standby: the seat says standby",
     );
 
+    // a seat that was up, now assigned standby, its next fetch still to
+    // come: standby at once, never the up its server said, nothing to serve
+    let healthy = node::FetchState {
+        seat: "ready",
+        status: "up",
+        endpoint: "http://127.0.0.1:47100/v1",
+        key: "k",
+        context: 4096,
+        by_runner: true,
+    };
+    let flipped = node::reported(ready, healthy);
+    std::test::assert(
+        flipped.status == "standby" && flipped.reason == node::STANDBY_STOPPED
+            && flipped.endpoint == "" && flipped.key == "" && flipped.context == 0,
+        "a seat assigned standby is reported standby, not its cached up: " + flipped.status,
+    );
+    std::test::assert_eq_str(
+        node::pull_off_reason(flipped),
+        "the seat is standby",
+        "and pulls nothing",
+    );
+    let active = node::seat_of(
+        node::apply_assignment(
+            "{\"version\": 8, \"seats\": [{\"id\": \"ready\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [{\"model\": \"m\"}], \"config\": "
+                + config("false") + "}]}",
+            caps,
+            node::LOCAL_DEFAULT,
+        ),
+        "ready",
+    );
+    std::test::assert_eq_str(
+        node::reported(active, healthy).status,
+        "up",
+        "a seat not on standby is as its server says",
+    );
+    // its fetch: progress and failures are its own, never kept up
+    std::test::assert_eq_str(
+        node::fetch_kept(
+            healthy,
+            node::FetchState { seat: "ready", status: "fetching", done: 1, total: 9 },
+            true,
+        ).status,
+        "fetching",
+        "on standby, a fetch under way is no server serving",
+    );
+    std::test::assert_eq_str(
+        node::fetch_kept(
+            healthy,
+            node::FetchState { seat: "ready", status: "down", reason: "no room" },
+            true,
+        ).status,
+        "down",
+        "and one that failed is down",
+    );
+    std::test::assert_eq_str(
+        node::fetch_kept(
+            healthy,
+            node::FetchState { seat: "ready", status: "down", reason: "no room" },
+            false,
+        ).status,
+        "up",
+        "a seat not on standby keeps serving while its next build cannot be fetched",
+    );
+    let standing = node::FetchState {
+        seat: "ready",
+        status: "standby",
+        reason: node::STANDBY_REASON,
+        by_runner: true,
+    };
+    std::test::assert_eq_str(
+        node::fetch_kept(
+            standing,
+            node::FetchState { seat: "ready", status: "fetching", done: 9, total: 9 },
+            true,
+        ).status,
+        "standby",
+        "a seat on standby stays so while its fetch finds everything held",
+    );
+    std::test::assert_eq_str(
+        node::fetch_kept(
+            standing,
+            node::FetchState { seat: "ready", status: "fetching", done: 1, total: 9 },
+            true,
+        ).status,
+        "fetching",
+        "and fetches what it does not hold in plain sight",
+    );
+
+    // its load: a seat taken off standby is started by the runner as any
+    // (the run below), so its server's start to up is one load, of what
+    // its config names, `standby` no part of it
+    let off_standby = node::completed_load(
+        node::Run { seat: "ready", config: config("false"), began: 7000000000, load_id: 42 },
+        7000000000 + 12500000000,
+    );
+    std::test::assert(
+        std::json::find_int_field(off_standby, "id") == 42
+            && std::json::find_string_field(off_standby, "model") == "m"
+            && std::json::find_string_field(off_standby, "variant") == "v"
+            && std::json::find_string_field(off_standby, "runtime") == "llama-server-test"
+            && std::json::find_int_field(off_standby, "load_ms") == 12500,
+        "a seat taken off standby loads once, its model, variant and runtime: " + off_standby,
+    );
+    // and going on standby keeps the last load it reported: the runner's
+    // word of the stop carries none, the session keeps what it held, and
+    // the seat reports it until a newer one replaces it
+    let loaded = node::FetchState {
+        seat: "ready",
+        status: "up",
+        endpoint: "http://127.0.0.1:47100/v1",
+        load: off_standby,
+        by_runner: true,
+    };
+    let mut kept = loaded;
+    for next in [
+        node::FetchState {
+            seat: "ready",
+            status: "standby",
+            reason: node::STANDBY_STOPPED,
+            by_runner: true,
+        },
+        node::FetchState { seat: "ready", status: "fetching", done: 9, total: 9 },
+        node::FetchState {
+            seat: "ready",
+            status: "standby",
+            reason: node::STANDBY_REASON,
+            by_runner: true,
+        },
+    ] {
+        kept = node::with_load(node::fetch_kept(kept, next, true), kept);
+        std::test::assert(
+            kept.status == "standby" && kept.load == off_standby,
+            "on standby, its last load kept: " + kept.status + " " + kept.load,
+        );
+    }
+    let mut seats = node::NodeSeats { version: 9 };
+    seats.items.push(node::reported(ready, loaded)) or discard;
+    let states = node::states_json(seats, "", node::SeatPulls { });
+    std::test::assert(
+        std::str::contains(states, "\"status\": \"standby\"")
+            && std::str::contains(states, "\"load\": " + off_standby),
+        "a seat put on standby reports standby, and its last load with it: " + states,
+    );
+
     // only servers count against the memory for models
     let mut runs = node::Runs { };
     runs.items.push(node::Run { seat: "x", footprint: 6 * GIB }) or discard;
@@ -155,9 +315,10 @@ fn rules() {
 
 // ---- the fetcher and the runner ------------------------------------------
 
-/// The first line of `told` that says a seat is down for anything but the
-/// two this test means (`MISFIT`, `STARTED`), "" for none: a download that
-/// failed, a file that did not verify, no room.
+/// The first line of `told` that says a seat other than `a` (whose fetch
+/// this test fails) is down for anything but the two this test means
+/// (`MISFIT`, `STARTED`), "" for none: a download that failed, a file that
+/// did not verify, no room.
 @unbounded
 fn other_down(told: String) -> String {
     let it = std::iter::Lines { };
@@ -166,7 +327,7 @@ fn other_down(told: String) -> String {
         let line = it.line_at(told, from);
         from = it.next_idx(told, from);
         let tab = std::str::index_of(line, "\t");
-        if tab < 0 { continue; }
+        if tab < 0 || line[0..tab] == "a" { continue; }
         let said = line[(tab + 1)..len(line)];
         if std::str::starts_with(said, "down\t") && !std::str::starts_with(said, MISFIT)
             && !std::str::starts_with(said, STARTED)
@@ -188,11 +349,18 @@ locus Told {
     }
 }
 
-/// The session, as far as the fetcher hears it: a seat to fetch, as
-/// assigned.
+/// The session, as far as the fetcher and the runner hear it: the
+/// assignment's managed seats and those on standby, then a seat to fetch,
+/// as assigned.
 locus Session {
     params { }
-    bus { publish node::FetchWanted; }
+    bus {
+        publish node::ManagedAssigned;
+        publish node::FetchWanted;
+    }
+    fn assign(standby: String) {
+        node::ManagedAssigned <- node::ManagedSeats { ids: "a\nb\nc\n", standby: standby };
+    }
     fn want(seat: String, config: String) {
         node::FetchWanted <- node::FetchJob { seat: seat, config: config };
     }
@@ -222,16 +390,30 @@ main locus App {
             "a running server's memory counts: " + first,
         );
 
-        // the running seat put on standby; another assigned on standby
-        self.session.want("a", config("true"));
+        // the running seat put on standby, on another variant whose fetch
+        // fails; another assigned on standby
+        self.session.assign("a\n");
+        self.session.want("a", moved("true"));
         self.session.want("b", config("true"));
-        std::time::sleep(1500ms);
-        let put = std::io::fs::read_file(told_file) or "";
+        let mut put = "";
+        let mut waited = 0;
+        while waited < 40 && !std::str::contains(put, "a\tdown\t") {
+            std::time::sleep(250ms);
+            waited = waited + 1;
+            put = std::io::fs::read_file(told_file) or "";
+        }
         std::test::assert(
-            std::str::contains(put, "a\tstandby\t" + node::STANDBY_REASON + "\n"),
-            "a seat put on standby says so: " + put,
+            std::str::contains(put, "a\tstandby\t" + node::STANDBY_STOPPED + "\n"),
+            "a seat put on standby says so as its server is stopped: " + put,
         );
-        std::test::assert(!node::alive(self.pid), "its server stopped");
+        std::test::assert(
+            !node::alive(self.pid),
+            "its server stopped as the assignment came, though its fetch failed",
+        );
+        std::test::assert(
+            std::str::contains(put, "a\tdown\t") && !std::str::contains(put, "a\t" + STARTED),
+            "its fetch failed, and nothing was started: " + put,
+        );
         std::test::assert(
             std::io::fs::file_exists(self.data + "/models/a/w.gguf")
                 && std::io::fs::file_exists(self.data + "/blobs/" + sha(WEIGHTS)),
@@ -247,8 +429,18 @@ main locus App {
             "neither is started: " + put,
         );
 
-        // with nothing running, the seat that did not fit is started: the
-        // seats on standby hold none of the memory
+        // a fetch of what a was assigned before, finishing late, starts
+        // nothing: the assignment has it on standby
+        self.session.want("a", config(""));
+        std::time::sleep(1500ms);
+        let late = std::io::fs::read_file(told_file) or "";
+        std::test::assert(
+            !std::str::contains(late, "a\t" + STARTED) && !std::str::contains(late, "a\t" + MISFIT),
+            "a late fetch of a seat on standby is never started: " + late,
+        );
+
+        // with nothing running, the seat that did not fit is started: its
+        // memory is free, and the seats on standby hold none of it
         self.session.want("c", config(""));
         std::time::sleep(1500ms);
         let fits = std::io::fs::read_file(told_file) or "";
@@ -277,7 +469,7 @@ main locus App {
         std::test::assert_eq_str(
             other_down(back),
             "",
-            "every flip found its files held: nothing downloaded, nothing failed",
+            "every flip of b found its files held: nothing downloaded, nothing failed",
         );
     }
 }

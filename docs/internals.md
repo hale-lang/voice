@@ -842,7 +842,19 @@ servers running alone (`running_footprint`), so a seat on standby never
 keeps another from starting, and one taken off standby is judged against
 what runs then. An assignment that sets it `false` has it started as any
 seat; one that sets it `true` while it runs has its server stopped, all of
-it, its weights left laid out and in the store. `standby` is no part of
+it, its weights left laid out and in the store: at once, as the session
+applies the assignment (it hands the runner the seats on standby with the
+assignment's managed seats, `ManagedSeats.standby`, and the runner stops
+their servers and drops their starts and restarts waiting), whatever the
+fetch of what it is now assigned then does, so a fetch that fails (no
+room for another variant, say) never leaves the old server holding its
+memory, and a fetch of what it was assigned before, finishing late,
+starts nothing. From then the session reports it `standby`, never the
+`up` its server said (`reported`), or its fetch while one goes on, never
+kept `up` (`fetch_kept`), and the last load it reported (`SeatState.load`)
+with it, as any report does; one taken off standby is started by the
+runner as any seat, so its server's start to `up` is one load, of the
+model, variant and runtime its config names. `standby` is no part of
 what a server serves (`serving_identity`), so a flip is a start or a stop,
 never a replacement: the fetcher finds every file held and downloads
 nothing. A node from before would start every seat, so the node registers
@@ -853,8 +865,9 @@ upgraded first still registers). A seat on standby is refused `409` on a
 node that has not registered `standby` (api/nodes.hl `check_standby`,
 naming the node and that it needs upgrading), and one a node registered
 again from before is assigned to it disabled, its view saying why
-(api/fleet.hl `standby_unknown`). A seat the node reports `standby` is
-never ready for a request (`seat_ready`).
+(api/fleet.hl `standby_unknown`). A seat whose config says `standby` is
+never ready for a request, whatever its node last reported (`seat_ready`):
+the node stops its pulls as the assignment comes, before it reports.
 
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an

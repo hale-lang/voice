@@ -223,19 +223,24 @@ locus Session {
         self.applied();
     }
 
-    /// Every managed seat that may run told to the fetcher, which fetches
-    /// what it does not hold once, and to the runner, which stops the
-    /// server of any other (a seat a local control holds waits).
+    /// Every managed seat that may run told to the runner, which stops the
+    /// server of any other and of one on standby, at once, and then to the
+    /// fetcher, which fetches what it does not hold once (a seat a local
+    /// control holds waits).
     @unbounded
     fn schedule() {
         let mut managed = "";
+        let mut standby = "";
         for s in self.seats.items {
             if s.managed {
-                FetchWanted <- FetchJob { seat: s.id, config: s.config };
                 managed = managed + s.id + "\n";
+                if work::seat_standby(s.config) { standby = standby + s.id + "\n"; }
             }
         }
-        ManagedAssigned <- ManagedSeats { ids: managed };
+        ManagedAssigned <- ManagedSeats { ids: managed, standby: standby };
+        for s in self.seats.items {
+            if s.managed { FetchWanted <- FetchJob { seat: s.id, config: s.config }; }
+        }
     }
 
     /// True when the assignment holds a managed seat `seat`.
@@ -255,11 +260,12 @@ locus Session {
     fn on_fetch(f: FetchState) {
         // word of a seat the assignment no longer holds is dropped
         if !self.assigned(f.seat) { return; }
+        let standby = work::seat_standby(seat_of(self.seats, f.seat).config);
         let mut next = FetchStates { };
         let mut found = false;
         for held in self.fetches.items {
             if held.seat == f.seat {
-                next.items.push(with_load(merged_fetch(held, f), held)) or discard;
+                next.items.push(with_load(fetch_kept(held, f, standby), held)) or discard;
                 found = true;
             } else {
                 next.items.push(held) or discard;
@@ -271,26 +277,15 @@ locus Session {
         self.applied();
     }
 
-    /// The fetcher's and the runner's word on each managed seat.
+    /// The fetcher's and the runner's word on each managed seat
+    /// (`reported`).
     fn overlay() {
         let mut i = 0;
         while i < self.seats.items.count() {
             let mut s = self.seats.items.at(i) or NodeSeat { };
             if s.managed {
                 for f in self.fetches.items {
-                    if f.seat == s.id {
-                        s.status = f.status;
-                        s.reason = f.reason;
-                        s.has_progress = true;
-                        if f.total > 0 {
-                            s.done_bytes = f.done;
-                            s.total_bytes = f.total;
-                        }
-                        s.endpoint = f.endpoint;
-                        s.key = f.key;
-                        s.context = f.context;
-                        s.load = f.load;
-                    }
+                    if f.seat == s.id { s = reported(s, f); }
                 }
                 self.seats.items.set(i, s) or discard;
             }
@@ -610,6 +605,51 @@ fn with_load(f: FetchState, held: FetchState) -> FetchState {
     let mut out = f;
     out.load = held.load;
     return out;
+}
+
+/// Managed seat `s`, as assigned, as the fetcher's and the runner's word on
+/// it (`f`) says it is. One whose config says `standby` runs no server from
+/// the moment it is so assigned (run.hl `Runner.on_assigned`): an `up` its
+/// server said before is `standby`, with no endpoint, key or context, and
+/// never served or reported up while its fetch goes on.
+fn reported(s: NodeSeat, f: FetchState) -> NodeSeat {
+    let mut out = s;
+    out.status = f.status;
+    out.reason = f.reason;
+    out.has_progress = true;
+    if f.total > 0 {
+        out.done_bytes = f.done;
+        out.total_bytes = f.total;
+    }
+    out.endpoint = f.endpoint;
+    out.key = f.key;
+    out.context = f.context;
+    // its last load, kept on standby too: it is the api's to record once
+    out.load = f.load;
+    if work::seat_standby(s.config) && out.status == "up" {
+        out.status = "standby";
+        out.reason = STANDBY_STOPPED;
+        out.endpoint = "";
+        out.key = "";
+        out.context = 0;
+    }
+    return out;
+}
+
+/// What is kept of a managed seat as `f` says it, beside what was `held`
+/// of it: `merged_fetch`, unless the seat is on `standby`, when it serves
+/// nothing to keep `up` while it is fetched, and is as `f` says; but a seat
+/// that says `standby` stays so while the fetcher finds everything it is
+/// assigned held (each assignment has it look again), its bytes kept.
+fn fetch_kept(held: FetchState, f: FetchState, standby: Bool) -> FetchState {
+    if !standby { return merged_fetch(held, f); }
+    if held.status == "standby" && !f.by_runner && f.status == "fetching" && f.done >= f.total {
+        let mut out = held;
+        out.done = f.done;
+        out.total = f.total;
+        return out;
+    }
+    return f;
 }
 
 /// A managed seat's state as `f` says it, beside what was `held` of it.

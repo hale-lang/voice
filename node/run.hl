@@ -61,7 +61,8 @@
 // `ManagedConfig.standby`) is fetched and readied as any, and not started:
 // it says `standby`, runs no server and holds none of the node's memory for
 // models. Assigned `standby: false` it is started as any seat; assigned
-// `standby: true` while it runs, its server is stopped and its weights kept.
+// `standby: true` while it runs, its server is stopped as the assignment
+// comes, whatever its fetch then does, and its weights kept.
 //
 // A seat's part of a placement across two nodes (its config's `cluster`,
 // span.hl) runs vLLM's multi-node executor in the runtime's container on
@@ -82,8 +83,9 @@ type RunJob { seat: String = ""; config: String = ""; }
 topic RunWanted { payload: RunJob; }
 
 /// The managed seats the assignment holds, one a line: the runner stops
-/// the server of any other.
-type ManagedSeats { ids: String = ""; }
+/// the server of any other. `standby`, those of them on standby, one a
+/// line: the runner stops their servers at once, whatever their fetches do.
+type ManagedSeats { ids: String = ""; standby: String = ""; }
 
 topic ManagedAssigned { payload: ManagedSeats; }
 
@@ -179,9 +181,14 @@ const RESTART_STABLE_NS: Int = 600000000000;
 const LOOP_ENDS: Int = 5;
 const LOOP_WINDOW_NS: Int = 1800000000000;
 
-/// What a seat on standby says (`Runner.stand_by`), whether its server was
-/// stopped for it or never ran, so the word stays as assignments come.
+/// What a seat on standby says once its fetch is done (`Runner.stand_by`),
+/// whether its server was stopped for it or never ran, so the word stays as
+/// assignments come.
 const STANDBY_REASON: String = "fetched and ready: its server starts when it is taken off standby";
+
+/// What a seat put on standby says as its server is stopped, before its
+/// fetch is done (`Runner.on_assigned`; session.hl `reported`).
+const STANDBY_STOPPED: String = "on standby: its server is stopped";
 
 /// The label a node's containers carry, its id the value.
 const OWNER_LABEL: String = "net.hale-lang.voice.node";
@@ -201,6 +208,9 @@ locus Runner {
         // said them: a seat outside them is never started
         assigned: String = "";
         heard: Bool = false;
+        // those of them on standby, one a line: none is started, whatever a
+        // fetch of what it was assigned before hands on
+        standing: String = "";
         // the memory the GPU gives a server (hardware.hl), 0 for none
         gpu_memory: Int = 0;
         // the memory the node gives models (hardware.hl `model_memory`):
@@ -272,7 +282,8 @@ locus Runner {
     /// `standby`, its weights kept where they are. Assigned `standby: false`
     /// again it is started as any seat. `standby` is no part of what a
     /// server serves (`serving_identity`): the flip starts or stops one,
-    /// and never replaces it.
+    /// and never replaces it. Its server was stopped already as the
+    /// assignment came (`on_assigned`); this says it is fetched and ready.
     @unbounded
     fn on_wanted(j: RunJob) {
         // a fetch that finished after its seat was withdrawn starts nothing
@@ -285,6 +296,10 @@ locus Runner {
             self.stand_by(j.seat);
             return;
         }
+        // a fetch of what the seat was assigned before it went on standby,
+        // finished since: started, it would run beside what the assignment
+        // keeps the memory for
+        if self.stands(j.seat) { return; }
         let mut next = Runs { };
         let mut replaced = false;
         for r in self.runs.items {
@@ -307,12 +322,20 @@ locus Runner {
         self.queue = self.queue + j.seat + "\t" + std::json::escape_string(j.config) + "\n";
     }
 
-    /// The assignment's managed seats: the server of any other is stopped.
+    /// The assignment's managed seats: the server of any other is stopped,
+    /// and so is that of a seat on standby, at once: its fetch of what it
+    /// is assigned now may take long, or fail, and its server would hold
+    /// its memory meanwhile. A seat on standby that had a server, a start
+    /// waiting or a restart waiting says so (`STANDBY_STOPPED`); its fetch
+    /// goes on, and says how far.
     @unbounded
     fn on_assigned(m: ManagedSeats) {
         self.assigned = m.ids;
+        self.standing = m.standby;
         self.heard = true;
-        // seats waiting to start that the assignment no longer holds
+        let mut put_by = "";
+        // seats waiting to start that the assignment no longer holds, or
+        // puts on standby
         let mut queue = "";
         let qv = std::str::bytes_view(self.queue);
         let mut at_ = 0;
@@ -321,29 +344,56 @@ locus Runner {
             let line = std::str::slice(qv, at_, nl);
             at_ = nl + 1;
             let tab = std::str::index_of(line, "\t");
-            if tab > 0 && self.holds(line[0..tab]) { queue = queue + line + "\n"; }
+            if tab <= 0 { continue; }
+            let seat = line[0..tab];
+            if self.stands(seat) {
+                put_by = put_by + seat + "\n";
+            } else if self.holds(seat) {
+                queue = queue + line + "\n";
+            }
         }
         self.queue = queue;
-        // and restarts waiting, of seats it no longer holds
+        // and restarts waiting, of seats it no longer holds or puts on
+        // standby
         let mut kept = 0;
         let mut i = 0;
         while i < self.restarts.items.count() {
             let w = self.restarts.items.at(i) or Restart { };
             i = i + 1;
-            if !self.holds(w.seat) { continue; }
+            if self.stands(w.seat) { put_by = put_by + w.seat + "\n"; }
+            if !self.holds(w.seat) || self.stands(w.seat) { continue; }
             if kept < i - 1 { self.restarts.items.set(kept, w) or discard; }
             kept = kept + 1;
         }
         self.restarts.items.truncate(kept);
         let mut next = Runs { };
         for r in self.runs.items {
-            if std::str::contains("\n" + m.ids, "\n" + r.seat + "\n") {
+            if std::str::contains("\n" + m.ids, "\n" + r.seat + "\n") && !self.stands(r.seat) {
                 next.items.push(r) or discard;
             } else {
                 self.stop(r);
+                if self.stands(r.seat) { put_by = put_by + r.seat + "\n"; }
             }
         }
         self.runs = next;
+        // each seat put on standby here says so, once
+        let pv = std::str::bytes_view(put_by);
+        let mut told = "";
+        let mut at = 0;
+        while at < pv.n {
+            let nl = line_end(pv, at);
+            let seat = std::str::slice(pv, at, nl);
+            at = nl + 1;
+            if len(seat) > 0 && !std::str::contains("\n" + told, "\n" + seat + "\n") {
+                told = told + seat + "\n";
+                self.tell(seat, "standby", STANDBY_STOPPED, "");
+            }
+        }
+    }
+
+    /// True when the assignment puts managed seat `seat` on standby.
+    fn stands(seat: String) -> Bool {
+        return std::str::contains("\n" + self.standing, "\n" + seat + "\n");
     }
 
     /// Seat `seat`, fetched and ready, on standby: the server it runs, if

@@ -857,8 +857,14 @@ config with another key (`wants`): a slow fetch of variant A, outstanding
 while the seat goes on standby and comes off it on variant B, finishes
 and starts nothing, and B starts once its own fetch is done. From then the session reports it `standby`, never the
 `up` its server said (`reported`), or its fetch while one goes on, never
-kept `up` (`fetch_kept`), and the last load it reported (`SeatState.load`)
-with it, as any report does; one taken off standby is started by the
+kept `up` (`fetch_kept`); and the session keeps nothing of its server
+past that assignment (`adopted`, `stood_by`: the `up`, endpoint and key
+the runner said are dropped there, not only masked), so one that takes
+the seat off standby again, even before the runner's word of the stop
+came, has it `standby` until the runner says its new server is `up`, and
+it is neither served nor pulls on the old one's endpoint meanwhile. It
+keeps the last load it reported (`SeatState.load`) through all of it, as
+any report does; one taken off standby is started by the
 runner as any seat, so its server's start to `up` is one load, of the
 model, variant and runtime its config names. `standby` is no part of
 what a server serves (`serving_identity`), so a flip is a start or a stop,

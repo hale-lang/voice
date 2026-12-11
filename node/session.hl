@@ -212,12 +212,9 @@ locus Session {
         };
         self.seats = apply_assignment(assignment, self.capabilities, self.local);
         self.pulls.configure(self.client, self.seats, assignment, self.capabilities);
-        // the fetches kept are the assignment's seats' alone
-        let mut kept = FetchStates { };
-        for f in self.fetches.items {
-            if self.assigned(f.seat) { kept.items.push(f) or discard; }
-        }
-        self.fetches = kept;
+        // the fetches kept are the assignment's seats' alone, and one it
+        // puts on standby keeps nothing of its server (`adopted`)
+        self.fetches = adopted(self.fetches, self.seats, self.capabilities);
         self.schedule();
         self.overlay();
         self.applied();
@@ -608,6 +605,41 @@ fn with_load(f: FetchState, held: FetchState) -> FetchState {
     if len(f.load) > 0 || len(held.load) == 0 { return f; }
     let mut out = f;
     out.load = held.load;
+    return out;
+}
+
+/// The managed seats' fetches (`fetches`) as an assignment applied
+/// (`seats`, within `capabilities`) keeps them: its managed seats' alone,
+/// and each it puts on standby `stood_by`.
+@bounded_by(fetches)
+fn adopted(fetches: FetchStates, seats: NodeSeats, capabilities: String) -> FetchStates {
+    let mut kept = FetchStates { };
+    for f in fetches.items {
+        let s = seat_of(seats, f.seat);
+        if len(s.id) > 0 && engine_kind(capabilities, s.engine) == "managed" {
+            kept.items.push(if work::seat_standby(s.config) { stood_by(f) } else { f }) or discard;
+        }
+    }
+    return kept;
+}
+
+/// A seat's state as kept once an assignment puts it on standby: the
+/// runner stops its server as the assignment comes (run.hl
+/// `Runner.on_assigned`), so what the runner said of that server, `up` or
+/// `starting`, its endpoint, key and context, is no longer so, though its
+/// word of the stop may come only after a later assignment. That later
+/// assignment, taking the seat off standby, must hear a fresh `up` of the
+/// server it starts before the seat is served or pulls: until then the
+/// seat is `standby`. The fetcher's word (fetching, down) and the seat's
+/// last load are kept.
+fn stood_by(f: FetchState) -> FetchState {
+    if !f.by_runner || (f.status != "up" && f.status != "starting") { return f; }
+    let mut out = f;
+    out.status = "standby";
+    out.reason = STANDBY_STOPPED;
+    out.endpoint = "";
+    out.key = "";
+    out.context = 0;
     return out;
 }
 

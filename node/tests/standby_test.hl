@@ -273,6 +273,100 @@ fn rules() {
         "and fetches what it does not hold in plain sight",
     );
 
+    // a healthy seat on variant v put on standby, then taken off it on v2
+    // before the runner's word of the stop came: the second assignment
+    // reports standby, and the third may not report up, nor serve or pull,
+    // until the runner says its new server is up
+    let one = "{\"id\": \"ready\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [{\"model\": \"m\"}], \"config\": ";
+    let on_v = node::apply_assignment(
+        "{\"version\": 1, \"seats\": [" + one + config("") + "}]}",
+        caps,
+        node::LOCAL_DEFAULT,
+    );
+    let mut served_v = node::FetchStates { };
+    served_v.items.push(
+        node::FetchState {
+            seat: "ready",
+            status: "up",
+            endpoint: "http://127.0.0.1:47100/v1",
+            key: "k",
+            context: 4096,
+            load: "{\"id\": 7}",
+            by_runner: true,
+        },
+    ) or discard;
+    std::test::assert_eq_str(
+        node::reported(
+            node::seat_of(on_v, "ready"),
+            served_v.items.at(0) or node::FetchState { },
+        ).status,
+        "up",
+        "serving v",
+    );
+    let put_by = node::apply_assignment(
+        "{\"version\": 2, \"seats\": [" + one + config("true") + "}]}",
+        caps,
+        node::LOCAL_DEFAULT,
+    );
+    let kept_by = node::adopted(served_v, put_by, caps);
+    std::test::assert_eq_str(
+        node::reported(
+            node::seat_of(put_by, "ready"),
+            kept_by.items.at(0) or node::FetchState { },
+        ).status,
+        "standby",
+        "put on standby",
+    );
+    let on_v2 = node::apply_assignment(
+        "{\"version\": 3, \"seats\": [" + one + moved("") + "}]}",
+        caps,
+        node::LOCAL_DEFAULT,
+    );
+    let kept_v2 = node::adopted(kept_by, on_v2, caps);
+    let back_on = node::reported(
+        node::seat_of(on_v2, "ready"),
+        kept_v2.items.at(0) or node::FetchState { },
+    );
+    std::test::assert(
+        back_on.status != "up" && back_on.endpoint == "" && back_on.key == ""
+            && len(node::pull_off_reason(back_on)) > 0,
+        "taken off standby on v2, it is not up on v's server, and pulls nothing: "
+            + back_on.status + " " + back_on.endpoint,
+    );
+    std::test::assert_eq_str(back_on.load, "{\"id\": 7}", "its last load kept");
+    // the fetcher's word, then the runner's fresh up, take it up on v2
+    let mut fresh = node::FetchStates { };
+    fresh.items.push(
+        node::with_load(
+            node::fetch_kept(
+                kept_v2.items.at(0) or node::FetchState { },
+                node::FetchState {
+                    seat: "ready",
+                    status: "up",
+                    endpoint: "http://127.0.0.1:47101/v1",
+                    key: "k2",
+                    by_runner: true,
+                },
+                false,
+            ),
+            kept_v2.items.at(0) or node::FetchState { },
+        ),
+    ) or discard;
+    let up_v2 = node::reported(
+        node::seat_of(on_v2, "ready"),
+        fresh.items.at(0) or node::FetchState { },
+    );
+    std::test::assert(
+        up_v2.status == "up" && up_v2.endpoint == "http://127.0.0.1:47101/v1",
+        "up on v2 once its server says so: " + up_v2.status,
+    );
+    // a seat not put on standby keeps what it held
+    std::test::assert_eq_str(
+        (node::adopted(served_v, on_v2, caps).items.at(0) or node::FetchState { }).status,
+        "up",
+        "an assignment that keeps a seat off standby keeps its server's word",
+    );
+
     // its load: a seat taken off standby is started by the runner as any
     // (the run below), so its server's start to up is one load, of what
     // its config names, `standby` no part of it

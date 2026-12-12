@@ -304,6 +304,10 @@ type SeatRow {
     concurrency: Int = 1;
     enabled: Bool = true;
     config: String = "{}";
+    // the node's assignment version that carries this seat as it is, set
+    // by the store as it makes or changes the seat (with the node's bump):
+    // a report of an older version makes it no readier (`put_seat_report`)
+    config_version: Int = 0;
     present: Bool = false;
 }
 
@@ -1239,8 +1243,11 @@ interface Store {
     /// left, but one that would take a seat to a ready status (`up`,
     /// `standby`, `ready_status`) it does not already hold is passed over,
     /// a seat being made ready only by a report of the assignment it
-    /// applied. True when taken; false when superseded, or the node has not
-    /// registered.
+    /// applied. And a ready status is written only for a seat the store
+    /// holds whose `config_version` the report's version is not below: the
+    /// word of a seat's previous incarnation (removed and made again under
+    /// the same id) or previous config, delayed, never makes it ready. True
+    /// when taken; false when superseded, or the node has not registered.
     fn put_seat_report(
         node: String,
         version: Int,
@@ -1869,9 +1876,12 @@ locus MemoryStore {
         let mut r = row;
         r.ref = ref;
         r.present = true;
-        self.seat_rows.set(r);
         if !self.seen(ref) { self.seat_order.push(ref); }
         self.bump(row.node);
+        // made in the node's new assignment, with no state of its own yet
+        r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
+        self.seat_rows.set(r);
+        self.seat_state_rows.set(SeatStateRow { ref: ref, node: row.node, seat: row.id });
         self.append(change);
         return true;
     }
@@ -1881,8 +1891,10 @@ locus MemoryStore {
         let mut r = row;
         r.ref = row.node + "/" + row.id;
         r.present = true;
-        self.seat_rows.set(r);
         self.bump(row.node);
+        // changed in the node's new assignment
+        r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
+        self.seat_rows.set(r);
         self.append(change);
     }
 
@@ -2636,6 +2648,12 @@ locus MemoryStore {
             if version < 0 && ready_status(r.status) {
                 let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
                 if !cur.present || cur.status != r.status { continue; }
+            } else if ready_status(r.status) {
+                // ready only on a report of the assignment that carries the
+                // seat as it is, or a later one: never the word of its
+                // previous incarnation or config
+                let seat = self.seat_rows.get(r.ref) or SeatRow { };
+                if !seat.present || version < seat.config_version { continue; }
             }
             self.put_seat_state(r) or raise;
         }

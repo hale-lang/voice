@@ -747,7 +747,10 @@ a report a newer one overtook, delayed or retried, changes no seat's state
 (a seat its newer report has `fetching` is never taken back to `up`), its
 loads still recorded once each; one naming no version (a heartbeat may
 leave it out) is taken for liveness and for states that take a seat no
-nearer serving, never to make one `up` or `standby`. On NATS it takes
+nearer serving, never to make one `up` or `standby`; and a seat is made
+ready only by a report of the assignment that carries it as it is (its
+`config_version`), or a later one, so the delayed word of a seat removed
+and made again under the same id never makes the new one ready. On NATS it takes
 `assign`, pulls its seats' work (below), and serves each request it is
 granted on its seat, streaming the standard's events and the result to the
 reply subject the ticket named (`protocol.yaml`); a `cancel` stops it. It

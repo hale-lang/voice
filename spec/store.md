@@ -394,8 +394,14 @@ left, but writes no seat to a ready status (`up`, `standby`) it does not
 already hold: its ready states only update a row that holds that status as
 the update finds it, never insert one, so a seat deleted while the report
 waited is not made again; only a report of the assignment applied makes a
-seat ready. A seat's deletion removes its `seat_state` row in the same
-transaction. The
+seat ready. Nor does a versioned report make a seat ready unless the store
+holds the seat (its row locked for share while the report writes) and
+the report's version is not below the seat's `config_version`, the
+assignment version stamped on the seat in the transaction that makes or
+changes it: the delayed word of a seat removed and made again under the
+same id, or of its config before, makes it no readier. A seat's deletion
+removes its `seat_state` row in the same transaction, as its making does
+any left. The
 seats' loads (`seat_load`) are recorded whatever the report's version,
 each once by its id.
 
@@ -1846,9 +1852,19 @@ that has not registered `standby`, and assigns one it holds already to
 such a node disabled. A node registered before this migration, or one that
 sends no list, has none on record (null).
 
+A seat records the node's assignment version that carries its config as it
+is (`config_version`), set in the same transaction that makes the seat or
+changes it and bumps the node's assignment version: a report of an older
+version (the seat's previous incarnation's, or its previous config's,
+delayed) never makes the seat ready, so a seat removed and made again
+under the same id is ready only on its own node's word of the new
+assignment. Rows from before take their node's current assignment version.
+
 ```sql
 alter table seat_state drop constraint seat_state_status_check;
 alter table seat_state add constraint seat_state_status_check
   check (status in ('starting', 'fetching', 'standby', 'up', 'down', 'disabled', 'paused', 'refused'));
 alter table node_state add column features jsonb;  -- what the node last registered it does beyond its endpoints, of what the api knows (protocol.yaml Registration.features); null for none, as a node from before migration 55
+alter table seat add column config_version integer;  -- the node's assignment version that carries the seat's config as it is: a report of an older one makes it no readier (store.hl put_seat_report)
+update seat s set config_version = n.assignment_version from node n where n.id = s.node;
 ```

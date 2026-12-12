@@ -600,6 +600,13 @@ locus Placements {
         }
         let hw = self.hardware_of(leader, lead) or raise;
         let hw_f = if parts == 2 { self.hardware_of(follower, follow) or raise } else { "" };
+        // a trained recipe's adapter, which a node takes only from its own
+        // store (trained.hl): on each of its nodes already
+        let adapted = adapted_variant(recipe.variants.text);
+        if len(adapted) > 0 {
+            let refused = self.adapter_refused(m.recipe, adapted, leader, follower) or raise;
+            if len(refused) > 0 { fail bad(refused, "nodes"); }
+        }
         let where = if parts == 2 {
             "nodes " + leader + " and " + follower
         } else {
@@ -843,6 +850,40 @@ locus Placements {
             );
         }
         return hw;
+    }
+
+    /// Why trained variant `v` of recipe `recipe` is not placed on `leader`
+    /// and `follower` ("" for none), each of which must hold its adapter,
+    /// naming the nodes that do; "" when they hold it.
+    fn adapter_refused(
+        recipe: String,
+        v: String,
+        leader: String,
+        follower: String
+    ) -> String fallible(CtlError) {
+        let mut missing = "";
+        for n in [leader, follower] {
+            if len(n) > 0 && !(self.holds_adapter_on(n, v) or raise) {
+                missing = missing + n + "\n";
+            }
+        }
+        if len(missing) == 0 { return ""; }
+        let all = self.store.nodes() or fail store_down(err);
+        let mut holders = "";
+        for n in all.rows {
+            if !n.revoked && (self.holds_adapter_on(n.id, v) or raise) {
+                holders = holders + n.id + "\n";
+            }
+        }
+        return adapter_refusal(recipe, and_said(missing), and_said(holders));
+    }
+
+    /// True when node `node`'s store, as it last reported it, holds every
+    /// file of variant `v`'s adapter.
+    fn holds_adapter_on(node: String, v: String) -> Bool fallible(CtlError) {
+        let blobs = HeldBlobs { };
+        hold_blobs(blobs, (self.store.inventory(node) or fail store_down(err)).blobs);
+        return holds_adapter(v, blobs);
     }
 
     /// Placement `out`'s seat on `node`, on its managed engine `engine`, its
@@ -1883,6 +1924,20 @@ fn accelerator_rank(on: String) -> Int {
 /// when none does.
 @bounded_by(rts)
 fn runtime_for(format: String, hw: String, rts: RuntimeList, contract: String) -> String {
+    return runtime_reading(format, hw, rts, contract, false);
+}
+
+/// `runtime_for`, among the runtimes that load adapters
+/// (`RuntimeCreate.adapters`) alone when `adapters`: a trained recipe's
+/// variant is served by one.
+@bounded_by(rts)
+fn runtime_reading(
+    format: String,
+    hw: String,
+    rts: RuntimeList,
+    contract: String,
+    adapters: Bool
+) -> String {
     let os = std::json::find_string_field(hw, "os");
     let arch = std::json::find_string_field(hw, "arch");
     let accel = accelerator_kinds(hw);
@@ -1892,6 +1947,7 @@ fn runtime_for(format: String, hw: String, rts: RuntimeList, contract: String) -
         // a server serves the contracts it does: the decision server
         // decision models and only those, vLLM text and transcription
         if !work::serves_contract(r.server, contract) { continue; }
+        if adapters && !r.adapters { continue; }
         let mut reads = false;
         for f in r.formats {
             if model_format_name(f) == format { reads = true; }
@@ -2241,7 +2297,19 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
             reason: "its variant names no components: an image model's recipe names its diffusion model, text encoder and VAE",
         };
     }
-    let rt = runtime_for(format, hw, rts, contract);
+    // a trained recipe's variant: its adapter served over its base's
+    // weights by a runtime that loads adapters (trained.hl), and only as a
+    // model that answers text, as its base does
+    let trained = carries_adapter(v);
+    if trained && contract != "generative" {
+        return VariantFit {
+            variant: id,
+            fits: false,
+            reason: "its adapter is served over a generative model, and this model is served as "
+                + contract,
+        };
+    }
+    let rt = runtime_reading(format, hw, rts, contract, trained);
     if len(rt) == 0 {
         return VariantFit {
             variant: id,
@@ -2253,6 +2321,10 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
                     "no transcription runtime (vLLM)"
                 } else if contract == "image" {
                     "no image runtime (sd-server)"
+                } else if trained && parts > 1 {
+                    "no runtime that spans nodes and loads adapters"
+                } else if trained {
+                    "no runtime that loads adapters"
                 } else if parts > 1 {
                     "no runtime that spans nodes"
                 } else {

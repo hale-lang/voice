@@ -10,7 +10,7 @@ URL and sha256. A runtime names no command.
 
 | Runtime | Serves | On | Artifact |
 |---|---|---|---|
-| `vllm-26.09` | safetensors | CUDA, linux arm64 and x86_64 | `nvcr.io/nvidia/vllm:26.09-py3` |
+| `vllm-26.09` | safetensors, and a trained recipe's LoRA adapter over them | CUDA, linux arm64 and x86_64 | `nvcr.io/nvidia/vllm:26.09-py3` |
 | `tensorfold-0.7.5` | exl3, DeepSeek-V4.1-Flash across two nodes | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and voice's engine archive, built by [`tensorfold/build.sh`](tensorfold/build.sh) |
 | `llama-server-b12977-cuda` | gguf | CUDA, linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-cuda-v1.1.1` |
 | `llama-server-b12977-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-v1.1.1` |
@@ -68,6 +68,19 @@ Fastsafetensors loads 55 times faster at that size, with no more memory and
 the same output; on Qwen3-0.6B (1.5 GB) it took 0.36–0.42 s against the
 default's 8.3–8.75 s and eager's 1.63–1.68 s. The warm caches save their 28 s
 of a restart's initialization whatever the loader.
+
+`vllm-26.09` loads adapters (`adapters: true`): a trained recipe's variant,
+a LoRA adapter over its base's safetensors weights (`recipes/README.md`), is
+placed only on a runtime that says so, and the node starts it with vLLM's
+`--enable-lora --max-lora-rank 16 --lora-modules`, the adapter served as the
+catalog model over the base weights (`docs/internals.md`). It is a fact of
+the build, as `load_format` is: vLLM v0.29.0 takes those flags, and serves
+an adapter over the architectures it has LoRA support for (Qwen3, Llama,
+gpt-oss and DeepSeek-V2 among those its own tests cover); a base it has none
+for refuses to start, and the seat goes down with vLLM's own words. Only a
+vLLM runtime that reads safetensors may say it. llama-server's runtimes load
+none: llama.cpp serves GGUF adapters, which a later change takes up; the
+other servers none at all.
 
 The operator is the authority on what may run: they allow more runtimes on
 the admin plane (`POST /admin/v1/runtimes`). These are read by the api at

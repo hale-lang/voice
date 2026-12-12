@@ -1,7 +1,8 @@
 // Hold every curated file in a directory to the contract: each a recipe
 // (`RecipeCreate`) or a runtime (`RuntimeCreate`), spec/openapi.yaml,
 // bundled. Its schema, no field the schema does not name, its id the file's
-// name, and a recipe's variants' ids distinct. With --refused, every file
+// name, a recipe's variants' ids distinct, and no trained recipe (voice
+// ships none). With --refused, every file
 // must be refused instead: the fixtures in recipes/refused and
 // runtimes/refused say what curation keeps out.
 //
@@ -17,7 +18,13 @@ const schema = contract.components.schemas[schemaName];
 if (!schema) { console.log(`no schema ${schemaName} in the contract`); process.exit(2); }
 const ajv = new Ajv2020({ strict: false, allErrors: true }); addFormats(ajv);
 const valid = ajv.compile(schema);
-const fields = Object.keys(schema.properties);
+// its fields, its parts' among them (`RecipeCreate` is `RecipeFields` and
+// a trained recipe's)
+const fieldsOf = (s) => [...Object.keys(s.properties || {}), ...(s.allOf || []).flatMap(fieldsOf)];
+const fields = fieldsOf(schema);
+// what voice never ships: a trained recipe (its adapter is held by the
+// node that trained it alone), nor a variant's adapter, which voice derives
+const TRAINED = ['origin', 'base', 'adapter', 'trained'];
 
 function problems(file) {
   let r;
@@ -29,7 +36,9 @@ function problems(file) {
   if (r.variants) {
     const ids = r.variants.map(v => v.id);
     if (new Set(ids).size !== ids.length) out.push('two variants share an id');
+    if (r.variants.some(v => v && v.adapter)) out.push("a variant's adapter is a trained recipe's, which voice derives");
   }
+  if (schemaName === 'RecipeCreate' && TRAINED.some(k => k in r)) out.push('voice ships no trained recipe');
   return out;
 }
 

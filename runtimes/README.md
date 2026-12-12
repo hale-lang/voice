@@ -237,6 +237,12 @@ It serves no requests: only a training placement's seats run it
 (`ManagedConfig.contract: training`), and the api picks it for them as the
 one runtime whose server serves that contract (`unsloth`).
 `unsloth-0.1.0-cuda` pins `cuda-0.1.0` by its manifest list's digest.
+A trainer runtime names the methods its image trains (`methods`, required
+of an `unsloth` runtime and of no other): `unsloth-0.1.0-cuda` trains
+`supervised` alone, and image 0.2.0 adds `dpo`. A job is handed only to a
+training seat whose runtime trains its method; a dpo job that only
+supervised trainers could take waits, saying to place one on
+unsloth-0.2.0 or later.
 
 The node runs it as it runs every image: by digest, as its own account
 (`--user`, `HOME=/tmp`), with `--gpus all` and **no network**

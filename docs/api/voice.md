@@ -4852,8 +4852,11 @@ Type: object
 
 ### FineTuningJobWaiting
 
-What a queued job waits for: `placement`, a training placement that
-lists its base and spends an account it may; `busy`, the placements
+What a queued job waits for: `method`, a training placement for its
+base whose trainer trains its method (every one that lists the base
+runs a trainer that does not: `RuntimeCreate.methods`; for `dpo`,
+place one on unsloth-0.2.0 or later); `placement`, a training
+placement that lists its base and spends an account it may; `busy`, the placements
 whose node holds its files to be free, each saying why it is not
 (running another job, its base being fetched, its node down);
 `adopting`, its file in a node's inbox, which the node is taking
@@ -4865,7 +4868,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `reason` | string, one of `placement`, `busy`, `adopting`, `dataset` | yes |  |  |
+| `reason` | string, one of `method`, `placement`, `busy`, `adopting`, `dataset` | yes |  |  |
 | `message` | string | yes |  |  |
 | `file` | string \| null | yes | The dataset it waits for, its training or validation file. |  |
 | `sha256` | string \| null | yes |  |  |

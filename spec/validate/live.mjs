@@ -61,7 +61,7 @@ await setup('/admin/v1/models', { id: 'live-local-2', recipe: 'live-placed' });
 // an operator's runtime (no runtime file pins it yet)
 await setup('/admin/v1/recipes', { id: 'live-trainable', license: { name: 'apache-2.0', url: 'https://www.apache.org/licenses/LICENSE-2.0' }, variants: [{ id: 'safetensors-bf16', format: 'safetensors', quantization: 'bf16', source: { hub: 'huggingface', repo: 'example/live-trainable', revision: '0123456789abcdef0123456789abcdef01234567' }, files: [{ path: 'model.safetensors', bytes: 1500000000, sha256: 'c'.repeat(64) }], memory_bytes: 2000000000, training: { memory_bytes: 6000000000, max_seq_len: 2048 } }] });
 await setup('/admin/v1/models', { id: 'live-base', recipe: 'live-trainable', price: { input_per_mtok_micros: 100000, output_per_mtok_micros: 300000, training_per_mtok_micros: 2000000, currency: 'USD' } });
-await setup('/admin/v1/runtimes', { id: 'live-unsloth', license: { name: 'apache-2.0', url: 'https://github.com/unslothai/unsloth/blob/main/LICENSE' }, server: 'unsloth', formats: ['safetensors'], accelerator: 'cuda', platforms: [{ os: 'linux', arch: 'arm64' }], artifact: { kind: 'container', image: 'ghcr.io/hale-lang/voice-trainer', digest: 'sha256:' + '7'.repeat(64) } });
+await setup('/admin/v1/runtimes', { id: 'live-unsloth', license: { name: 'apache-2.0', url: 'https://github.com/unslothai/unsloth/blob/main/LICENSE' }, server: 'unsloth', formats: ['safetensors'], accelerator: 'cuda', platforms: [{ os: 'linux', arch: 'arm64' }], artifact: { kind: 'container', image: 'ghcr.io/hale-lang/voice-trainer', digest: 'sha256:' + '7'.repeat(64) }, methods: ['supervised'] });
 await setup('/admin/v1/placements', { id: 'live-tune', kind: 'training', models: [{ model: 'live-base' }], nodes: ['laptop'], account: 'claude-work' });
 await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', nodes: ['laptop'], account: 'claude-work', runtime: 'llama-server-b12977-cuda' });
 // an arrangement kept (a PUT, so not `setup`'s POST), which the reads and the re-plan name
@@ -199,6 +199,14 @@ for (const [body, status, says] of [
   const r = await fetch(base + '/v1/fine_tuning/jobs', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...auth } }); n++;
   const b = await r.json().catch(() => null);
   if (r.status !== status || !b?.error?.message?.includes(says)) fail('a fine-tuning job refused: ' + says, `${r.status} ${JSON.stringify(b)}`);
+}
+
+// a dpo job on its preference dataset is made, and waits for a trainer that
+// runs dpo: the one training placement here runs a supervised trainer
+{
+  const r = await fetch(base + '/v1/fine_tuning/jobs', { method: 'POST', body: JSON.stringify({ model: 'live-base', training_file: pairs.id, method: { type: 'dpo' } }), headers: { 'content-type': 'application/json', ...auth } }); n++;
+  const b = await r.json().catch(() => null);
+  if (r.status !== 200 || b?.status !== 'queued' || b?.voice?.waiting?.reason !== 'method' || !b?.voice?.waiting?.message?.includes('runs dpo')) fail('a dpo job waits for a trainer that runs dpo', `${r.status} ${JSON.stringify(b)}`);
 }
 
 // a transcription that is not a form is refused, saying what to send (asked

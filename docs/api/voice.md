@@ -1838,7 +1838,10 @@ Authentication: operatorToken
 The operator allows a model's weights: from one revision of one
 source, every file pinned by its digest, in a format that holds only
 tensors. A recipe never changes; other weights are another recipe.
-An id voice ships is taken.
+An id voice ships is taken. A trained recipe (`origin: trained`) is
+an adapter over a published recipe's safetensors variant: it is
+refused when its base is not one, and when its adapter is not
+exactly `adapter_model.safetensors` and `adapter_config.json`.
 
 Request body
 
@@ -1848,16 +1851,15 @@ Schema: [RecipeCreate](#schema-recipecreate)
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `id` | string | yes | Stable; never reused for other weights. A shipped recipe's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
-| `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). A generative recipe's: a `transcription` or `image` recipe has no context and names none. | ≥ 1; ≤ 16777216 |
-| `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). A generative recipe's, as the variant's KV, parser and tokenizer fields are a generative variant's: a `transcription` or `image` recipe keeps no KV cache and names none. | ≥ 1; ≤ 16777216 |
-| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
-| `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
-| `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
+| … | all of [RecipeFields](#schema-recipefields) |  |  |  |
+| `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
+| `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
+| `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
+| `adapter.files[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter.files[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter.files[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 
 Responses:
 
@@ -1901,8 +1903,9 @@ Responses:
 
 Authentication: operatorToken
 
-Refused for a recipe voice ships, and for one a model in the catalog
-names. Its id is never reused.
+Refused for a recipe voice ships, for one a model in the catalog
+names, and for one a trained recipe is trained over (its `base`).
+Its id is never reused.
 
 Parameters:
 
@@ -2005,23 +2008,6 @@ Request body
 `application/json`
 
 Schema: [RuntimeCreate](#schema-runtimecreate)
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `id` | string | yes | Stable; never reused for another build. A shipped runtime's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
-| `server` | string, one of `vllm`, `llama-server`, `decision`, `tensorfold`, `sd-server`, `unsloth` | yes | The server program, which the node knows how to start and stop. `tensorfold`: TensorFold's native engine with its DeepSeek-V4.1 family, which serves `exl3` weights on `cuda` across two nodes (`multi_node: lanes`), from an image and the engine's archive (`artifact.archive`). `decision`: voice's decision server, `voice-decide`, which answers a decision model's requests (`CatalogModel.contract: decision`, asked as `/v1/systemone`): its MLX build, an archive that reads `mlx` on `metal`, or its native build, which reads `gguf` on any accelerator (an archive on macOS, a container on Linux). A decision recipe is placed only with a `decision` runtime, and a generative one never. `sd-server`: stable-diffusion.cpp's server, voice's own image (`runtimes/sd-server`), which serves an `image` recipe's components (`RecipeVariant.components`) on one node, as a container alone (no `archive`, no `multi_node`), reading `safetensors` or `gguf`. An image recipe is placed only with an `sd-server` runtime, and no other recipe ever is. `unsloth`: voice's trainer (`runtimes/unsloth`, docs/design/fine-tuning.md), which serves no requests: it runs a training seat's runs (`ManagedConfig.contract: training`), QLoRA on a base's `safetensors` weights, on one node, as a container alone (no `archive`, no `multi_node`). Only a training placement's seats run it, and a training placement's seats run nothing else. |  |
-| `formats` | array of string, one of `safetensors`, `gguf`, `mlx`, `exl3` | yes | The weight formats it reads. | items ≥ 1; items ≤ 3 |
-| `accelerator` | string, one of `cuda`, `rocm`, `vulkan`, `metal`, `cpu` | yes | What it runs on. `cuda`: an NVIDIA GPU. `rocm`: an AMD GPU through ROCm. `vulkan`: an AMD or Intel GPU (or any with a Vulkan driver). `metal`: Apple silicon. `cpu` runs on any machine. A machine's GPU is placed on through its native API first (CUDA, ROCm, Metal), then Vulkan, then the processors. |  |
-| `platforms` | array of object | yes |  | items ≥ 1; items ≤ 4 |
-| `platforms[].os` | string, one of `linux`, `darwin` | yes |  |  |
-| `platforms[].arch` | string, one of `arm64`, `x86_64` | yes |  |  |
-| `artifact` | any | yes | Where it comes from. `container`: an image, pulled by its digest, never a tag; for several platforms, a manifest list's digest. `archive`: a tarball, fetched from `url` and used only when its sha256 matches. A `tensorfold` container runs an engine built apart from its image (`archive`): a tarball fetched and checked as an archive runtime is, unpacked once and mounted read-only. |  |
-| `multi_node` | string, one of `mp`, `lanes` |  | How its server spans two nodes, when it can; left out, a model it serves is placed on one node. `mp`: vLLM's own multi-node executor (`--nnodes`, `--node-rank`, `--master-addr`, the follower `--headless`), with no Ray cluster, as NVIDIA's guide to serving vLLM across two DGX Sparks runs it. `lanes`: TensorFold's two ranks, the leader serving (`tensorfold-native serve`) and the follower running its lanes (`tf-dsv41-lanes`), meeting at the leader's address on the link; a `lanes` runtime runs only across two nodes, and a placement on one never chooses it. |  |
-| `compute_capabilities` | array of string |  | The NVIDIA GPUs its kernels are built for, by compute capability, when it runs on no other: a binary built for one does not load on another major one. A placement chooses it only for nodes each of whose GPU declares one of them (`Accelerator.compute_capability`), and a node whose GPU does not refuses to start it. Left out, a runtime runs on any GPU of its accelerator. Only a `cuda` runtime's; a `tensorfold` runtime names them (its archive is built for the DGX Spark's GB10, `12.1`). | items ≥ 1; items ≤ 8 |
-| `load_format` | string, one of `fastsafetensors` |  | How its server reads a model's weights, when its image ships a loader faster than the server's default; left out, the server's default. A fact of the image, not a setting: the node starts every seat of the runtime with it, on one node and on each rank across two. `fastsafetensors`: vLLM's `--load-format fastsafetensors`, which the image must ship (the package `fastsafetensors`); it reads the files straight to the GPU rather than through lazily mapped pages, 6.8 s for gpt-oss-120b's 65 GB on a DGX Spark where the default took 376 s, with the same output and memory. Only `vllm`'s. |  |
 
 Responses:
 
@@ -3443,7 +3429,7 @@ Schema: [Registration](#schema-registration)
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
-| `features` | array of string, one of `standby`, `training` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it; the coordinator assigns one to a node that did not say so disabled. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
+| `features` | array of string, one of `standby`, `training`, `adapters` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it; the coordinator assigns one to a node that did not say so disabled. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 
@@ -4897,31 +4883,85 @@ allows (`createRecipe`), and the form of a file voice ships in
 `recipes/<id>.json`. A recipe says only what the weights are; what
 callers name, the price and the limits are the catalog's.
 
+Published weights give their `license` and `variants`. A trained
+recipe (`origin: trained`) is a LoRA adapter trained over a
+published recipe: it gives its `base`, its `adapter` and what
+trained it (`trained`), and nothing its base says (`license`,
+`context_length`, `kv_bytes_per_token`, `contract`, `variants`,
+`parameters`, `active_parameters`), which it takes from its base.
+Voice ships no trained recipe: its adapter is held by the node that
+trained it alone.
+
+Type: [RecipeFields](#schema-recipefields) & object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| … | all of [RecipeFields](#schema-recipefields) |  |  |  |
+| `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
+| `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
+| `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
+| `adapter.files[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter.files[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter.files[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
+
+<a id="schema-recipelicense"></a>
+
+### RecipeLicense
+
+A recipe's license. A trained recipe's is its base's, which governs
+the adapter, a work made from the base's weights.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `name` | string | yes |  | length ≥ 1; length ≤ 64 |
+| `url` | string (uri) | yes |  | length ≤ 512 |
+
+<a id="schema-recipefields"></a>
+
+### RecipeFields
+
+What a recipe says, given (`RecipeCreate`) and answered (`Recipe`),
+beside its `license` and `variants`.
+
 Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `id` | string | yes | Stable; never reused for other weights. A shipped recipe's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
 | `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). A generative recipe's: a `transcription` or `image` recipe has no context and names none. | ≥ 1; ≤ 16777216 |
 | `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). A generative recipe's, as the variant's KV, parser and tokenizer fields are a generative variant's: a `transcription` or `image` recipe keeps no KV cache and names none. | ≥ 1; ≤ 16777216 |
 | `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
 | `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
 | `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
+| `base` | object |  | A trained recipe's base: the published recipe, and the variant of it, its adapter was trained over. A generative recipe's `safetensors` variant, which vLLM serves an adapter over; never a trained recipe's. While a trained recipe names it, the base is not removed. The base's license governs the adapter, a work made from its weights: the trained recipe takes it, and says it as its own `license`, with the base's context, KV cache figure, parameters and parsers. |  |
+| `base.recipe` | string | yes |  |  |
+| `base.variant` | string | yes |  |  |
+| `trained` | object |  | What trained a trained recipe's adapter: the node it was trained on (`node`), and the run that trained it (`run`), which an adapter made by hand has none of. Opaque ids, recorded. |  |
+| `trained.node` | string | yes |  | pattern `^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$` |
+| `trained.run` | string |  |  | pattern `^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$` |
 
 <a id="schema-recipe"></a>
 
 ### Recipe
 
-Type: [RecipeCreate](#schema-recipecreate) & object
+A recipe as voice keeps it. A trained recipe's says what it takes
+from its base (its `license`, `context_length`, `kv_bytes_per_token`,
+`parameters`), and its one variant is derived: its base variant's
+files and fields, the adapter's files (`RecipeVariant.adapter`), and
+the memory of both (`RecipeVariant.memory_bytes`).
+
+Type: [RecipeFields](#schema-recipefields) & object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| … | all of [RecipeCreate](#schema-recipecreate) |  |  |  |
-| `origin` | string, one of `shipped`, `operator` | yes | `shipped`: in voice's `recipes/`, read-only. `operator`: allowed through `createRecipe`. |  |
+| … | all of [RecipeFields](#schema-recipefields) |  |  |  |
+| `license` | [RecipeLicense](#schema-recipelicense) | yes |  |  |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes |  | items ≥ 1; items ≤ 8 |
+| `origin` | string, one of `shipped`, `operator`, `trained` | yes | `shipped`: in voice's `recipes/`, read-only. `operator`: published weights allowed through `createRecipe`. `trained`: a LoRA adapter over its `base`, kept as the operator's are. |  |
 | `created_at` | string (date-time) |  | When the operator allowed it; left out for a shipped recipe. |  |
 
 <a id="schema-recipesummary"></a>
@@ -4942,7 +4982,10 @@ Type: object
 | `context_length` | integer |  |  | ≥ 1 |
 | `kv_bytes_per_token` | integer |  |  | ≥ 1 |
 | `contract` | string, one of `generative`, `decision`, `transcription`, `image` | yes |  |  |
-| `origin` | string, one of `shipped`, `operator` | yes |  |  |
+| `origin` | string, one of `shipped`, `operator`, `trained` | yes |  |  |
+| `base` | object |  | A trained recipe's base (`Recipe.base`). |  |
+| `base.recipe` | string | yes |  |  |
+| `base.variant` | string | yes |  |  |
 | `created_at` | string (date-time) |  | When the operator allowed it; left out for a shipped recipe. |  |
 | `variants` | array of [RecipeVariantSummary](#schema-recipevariantsummary) | yes |  | items ≤ 8 |
 
@@ -5020,6 +5063,11 @@ Type: object
 | `prepared[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 | `prepared[].rank` | integer |  |  | ≥ 0; ≤ 1 |
 | `training` | [RecipeVariantTraining](#schema-recipevarianttraining) |  |  |  |
+| `adapter` | object |  | A trained recipe's variant's LoRA adapter (`RecipeCreate.adapter`), which voice derives: never given in a published recipe's variant. Its node takes the files only from its own store, checked against their size and sha256 there (a seat whose node does not hold them is down, saying so), lays them out in an `adapter` folder beside the base's weights, and starts vLLM with `--enable-lora --max-lora-rank 16` and the adapter as the catalog model (`--lora-modules`), the base weights served under a name of their own (the model's, `-base` added), so a request names the adapter alone. Only a runtime that loads adapters (`RuntimeCreate.adapters`) serves the variant. Its `memory_bytes` is its base variant's and twice the adapter's files: vLLM holds the adapter once in its CPU cache of adapters and once in the slot it keeps on the GPU for one adapter of rank up to 16 in the base's dtype, which a rank-16 adapter over every projection fills at its own size at 16 bits (half of it at 32). A slot larger than the adapter (one that adapts fewer modules) is taken from the seat's KV cache, inside the share of the GPU vLLM is given, never past it. |  |
+| `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
+| `adapter.files[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter.files[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter.files[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 
 <a id="schema-recipevarianttraining"></a>
 
@@ -5050,24 +5098,7 @@ allows (`createRuntime`), and the form of a file voice ships in
 `runtimes/<id>.json`. A node starts only a `server` it knows, from
 this artifact and nothing else, so a runtime names no command.
 
-Type: object
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `id` | string | yes | Stable; never reused for another build. A shipped runtime's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
-| `server` | string, one of `vllm`, `llama-server`, `decision`, `tensorfold`, `sd-server`, `unsloth` | yes | The server program, which the node knows how to start and stop. `tensorfold`: TensorFold's native engine with its DeepSeek-V4.1 family, which serves `exl3` weights on `cuda` across two nodes (`multi_node: lanes`), from an image and the engine's archive (`artifact.archive`). `decision`: voice's decision server, `voice-decide`, which answers a decision model's requests (`CatalogModel.contract: decision`, asked as `/v1/systemone`): its MLX build, an archive that reads `mlx` on `metal`, or its native build, which reads `gguf` on any accelerator (an archive on macOS, a container on Linux). A decision recipe is placed only with a `decision` runtime, and a generative one never. `sd-server`: stable-diffusion.cpp's server, voice's own image (`runtimes/sd-server`), which serves an `image` recipe's components (`RecipeVariant.components`) on one node, as a container alone (no `archive`, no `multi_node`), reading `safetensors` or `gguf`. An image recipe is placed only with an `sd-server` runtime, and no other recipe ever is. `unsloth`: voice's trainer (`runtimes/unsloth`, docs/design/fine-tuning.md), which serves no requests: it runs a training seat's runs (`ManagedConfig.contract: training`), QLoRA on a base's `safetensors` weights, on one node, as a container alone (no `archive`, no `multi_node`). Only a training placement's seats run it, and a training placement's seats run nothing else. |  |
-| `formats` | array of string, one of `safetensors`, `gguf`, `mlx`, `exl3` | yes | The weight formats it reads. | items ≥ 1; items ≤ 3 |
-| `accelerator` | string, one of `cuda`, `rocm`, `vulkan`, `metal`, `cpu` | yes | What it runs on. `cuda`: an NVIDIA GPU. `rocm`: an AMD GPU through ROCm. `vulkan`: an AMD or Intel GPU (or any with a Vulkan driver). `metal`: Apple silicon. `cpu` runs on any machine. A machine's GPU is placed on through its native API first (CUDA, ROCm, Metal), then Vulkan, then the processors. |  |
-| `platforms` | array of object | yes |  | items ≥ 1; items ≤ 4 |
-| `platforms[].os` | string, one of `linux`, `darwin` | yes |  |  |
-| `platforms[].arch` | string, one of `arm64`, `x86_64` | yes |  |  |
-| `artifact` | any | yes | Where it comes from. `container`: an image, pulled by its digest, never a tag; for several platforms, a manifest list's digest. `archive`: a tarball, fetched from `url` and used only when its sha256 matches. A `tensorfold` container runs an engine built apart from its image (`archive`): a tarball fetched and checked as an archive runtime is, unpacked once and mounted read-only. |  |
-| `multi_node` | string, one of `mp`, `lanes` |  | How its server spans two nodes, when it can; left out, a model it serves is placed on one node. `mp`: vLLM's own multi-node executor (`--nnodes`, `--node-rank`, `--master-addr`, the follower `--headless`), with no Ray cluster, as NVIDIA's guide to serving vLLM across two DGX Sparks runs it. `lanes`: TensorFold's two ranks, the leader serving (`tensorfold-native serve`) and the follower running its lanes (`tf-dsv41-lanes`), meeting at the leader's address on the link; a `lanes` runtime runs only across two nodes, and a placement on one never chooses it. |  |
-| `compute_capabilities` | array of string |  | The NVIDIA GPUs its kernels are built for, by compute capability, when it runs on no other: a binary built for one does not load on another major one. A placement chooses it only for nodes each of whose GPU declares one of them (`Accelerator.compute_capability`), and a node whose GPU does not refuses to start it. Left out, a runtime runs on any GPU of its accelerator. Only a `cuda` runtime's; a `tensorfold` runtime names them (its archive is built for the DGX Spark's GB10, `12.1`). | items ≥ 1; items ≤ 8 |
-| `load_format` | string, one of `fastsafetensors` |  | How its server reads a model's weights, when its image ships a loader faster than the server's default; left out, the server's default. A fact of the image, not a setting: the node starts every seat of the runtime with it, on one node and on each rank across two. `fastsafetensors`: vLLM's `--load-format fastsafetensors`, which the image must ship (the package `fastsafetensors`); it reads the files straight to the GPU rather than through lazily mapped pages, 6.8 s for gpt-oss-120b's 65 GB on a DGX Spark where the default took 376 s, with the same output and memory. Only `vllm`'s. |  |
+Type: any
 
 <a id="schema-runtime"></a>
 
@@ -7935,7 +7966,7 @@ Type: object
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
-| `features` | array of string, one of `standby`, `training` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it; the coordinator assigns one to a node that did not say so disabled. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
+| `features` | array of string, one of `standby`, `training`, `adapters` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it; the coordinator assigns one to a node that did not say so disabled. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 

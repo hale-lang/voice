@@ -534,6 +534,11 @@ locus Runner {
             self.tell(seat, "down", tokenizer, "");
             return;
         }
+        // a trained recipe's adapter, which vLLM alone is started to load
+        if adapted(variant) && server != "vllm" {
+            self.tell(seat, "down", "its variant carries an adapter, which only vLLM loads", "");
+            return;
+        }
         // what its requests are, which its server is started and checked by
         let contract = work::seat_contract(config);
         // an image seat's server is started on its variant's components,
@@ -1002,7 +1007,7 @@ locus Runner {
     fn lay_out(dir: String, variant: String) -> String {
         run_out("rm\n-rf\n" + dir);
         run_out("mkdir\n-p\n" + dir);
-        let layout = variant_layout(variant);
+        let layout = variant_layout(variant) + adapter_layout(variant);
         if len(link_files(self.data, dir, layout)) > 0 { return ""; }
         let mut first = "";
         let mut it = std::json::array_first(std::json::find_field_raw(variant, "files"));
@@ -1358,6 +1363,61 @@ fn variant_layout(variant: String) -> String {
     return std::str::clone(out.text_view());
 }
 
+/// The folder, among a seat's weights, a trained recipe's adapter is laid
+/// out in (api/trained.hl `ADAPTER_DIR`), which vLLM loads it from.
+const ADAPTER_DIR: String = "adapter";
+
+/// The most rank of an adapter a seat serves (`--max-lora-rank`): voice's
+/// method trains at rank 16, and vLLM keeps a slot for one adapter of up to
+/// this rank (api/trained.hl `trained_memory`). vLLM refuses a higher one.
+const LORA_RANK: Int = 16;
+
+/// True when `variant` is a trained recipe's: it carries an adapter.
+@bounded_by(variant)
+fn adapted(variant: String) -> Bool {
+    return len(std::json::find_field_raw(variant, "adapter")) > 0;
+}
+
+/// A trained variant's adapter files as its server reads them, under
+/// `ADAPTER_DIR`, `path\tsha256` a line; "" for a variant with none.
+@bounded_by(variant)
+fn adapter_layout(variant: String) -> String {
+    let out = std::bytes::BytesBuilder { };
+    let mut it = std::json::array_first(
+        std::json::find_field_raw(std::json::find_field_raw(variant, "adapter"), "files"),
+    );
+    while !it.done {
+        out.append_str(
+            ADAPTER_DIR + "/" + std::json::find_string_field(it.element, "path") + "\t"
+                + std::json::find_string_field(it.element, "sha256")
+                + "\n",
+        );
+        it = std::json::array_next(it);
+    }
+    return std::str::clone(out.text_view());
+}
+
+/// The name a trained seat's server serves its base weights by: never the
+/// catalog model's (`name`), which is its adapter's, so a request names the
+/// adapter alone.
+fn base_name(name: String) -> String {
+    return name + "-base";
+}
+
+/// vLLM's flags for a trained variant's adapter, laid out under `dir`
+/// (`ADAPTER_DIR`): LoRA on, a slot for one adapter of up to `LORA_RANK`,
+/// and the adapter served as `name` over the base weights
+/// (`base_name`), given as vLLM v0.29.0's JSON form of `--lora-modules`,
+/// which a name with any character reads as it is; "" for a variant with
+/// none.
+fn lora_flags(variant: String, dir: String, name: String) -> String {
+    if !adapted(variant) { return ""; }
+    return "\n--enable-lora\n--max-lora-rank\n" + to_string(LORA_RANK)
+        + "\n--lora-modules\n{\"name\": "
+        + q(name) + ", \"path\": " + q(dir + "/" + ADAPTER_DIR) + ", \"base_model_name\": "
+        + q(base_name(name)) + "}";
+}
+
 /// Each file of `layout` (`path\tsha256` a line) linked under `dir` to its
 /// place in the store, in the folders its path names; "" when every one is
 /// there, else the first path that is not.
@@ -1596,8 +1656,11 @@ fn server_args(
         // the context it serves is fitted to what is left after the
         // weights (`auto`), not the model's whole context, whose cache
         // alone may not fit the share
+        // a trained recipe's seat serves its adapter as the catalog model,
+        // and its base weights under a name of their own (`lora_flags`)
         return "vllm\nserve\n" + dir + "\n--host\n" + host + "\n--port\n" + to_string(port)
-            + "\n--served-model-name\n" + name
+            + "\n--served-model-name\n"
+            + (if adapted(variant) { base_name(name) } else { name })
         // the sequences it batches at once, the seat's concurrency: its
         // cache is paged, so a sequence holds only what its tokens fill
             + "\n--max-num-seqs\n" + to_string(if slots >= 1 { slots } else { 1 })
@@ -1620,7 +1683,7 @@ fn server_args(
         // reads its tool calls, when the variant says
             + vllm_flag("--kv-cache-dtype", kv_cache_dtype(variant))
             + vllm_flag("--reasoning-parser", reasoning_parser(variant))
-            + tool_flags(tool_call_parser(variant));
+            + tool_flags(tool_call_parser(variant)) + lora_flags(variant, dir, name);
     }
     // llama-server keeps one prompt cache of `tokens` (served_tokens): left
     // to itself it would size it for the model's whole context. Its slots,

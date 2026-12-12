@@ -1,0 +1,175 @@
+// A trained recipe's seat: its adapter, which has no source, taken from
+// the node's own store and checked there as a fetched file is, or the seat
+// down with why; laid out beside the base weights; and vLLM started with
+// LoRA on, the adapter served as the catalog model over the base weights,
+// which go by a name of their own. A re-place onto another adapter is not
+// carried on the old server: it answers as another model.
+import ".." as node;
+import "../../lib/work" as work;
+
+const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
+
+fn sha(s: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(s)));
+}
+
+const WEIGHTS: String = "adapter weights, as safetensors";
+const SETTINGS: String = "{\"r\": 16, \"lora_alpha\": 32}";
+
+/// A trained variant: its base's file, and its adapter's two.
+fn trained() -> String {
+    return "{\"id\": \"safetensors-bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"org/base\", \"revision\": \""
+        + REVISION
+        + "\"}, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 4, \"sha256\": \""
+        + sha("base") + "\"}], \"memory_bytes\": 1600000000, \"tool_call_parser\": \"hermes\", "
+        + "\"adapter\": {\"files\": [{\"path\": \"adapter_model.safetensors\", \"bytes\": "
+        + to_string(len(WEIGHTS)) + ", \"sha256\": \"" + sha(WEIGHTS)
+        + "\"}, {\"path\": \"adapter_config.json\", \"bytes\": " + to_string(len(SETTINGS))
+        + ", \"sha256\": \"" + sha(SETTINGS) + "\"}]}}";
+}
+
+fn config(variant: String) -> String {
+    return "{\"placement\": \"p\", \"model\": \"style-1\", \"variant\": " + variant
+        + ", \"runtime\": {\"artifact\": {\"kind\": \"container\", \"image\": \"nvcr.io/nvidia/vllm\", \"digest\": \"sha256:"
+        + sha("img") + "\"}}}";
+}
+
+fn main() {
+    // ---- vLLM's arguments --------------------------------------------------------
+    let args = node::server_args(
+        "vllm",
+        "/models",
+        "/models/.",
+        8080,
+        "0.0.0.0",
+        "style-1",
+        "0.10",
+        0,
+        4,
+        "fastsafetensors",
+        trained(),
+        "generative",
+    );
+    std::test::assert_eq_str(
+        args,
+        "vllm\nserve\n/models\n--host\n0.0.0.0\n--port\n8080\n--served-model-name\nstyle-1-base\n--max-num-seqs\n4\n--enable-prompt-tokens-details\n--gpu-memory-utilization\n0.10\n--max-model-len\nauto\n--load-format\nfastsafetensors\n--enable-auto-tool-choice\n--tool-call-parser\nhermes\n--enable-lora\n--max-lora-rank\n16\n--lora-modules\n{\"name\": \"style-1\", \"path\": \"/models/adapter\", \"base_model_name\": \"style-1-base\"}",
+        "a trained seat serves its adapter as the catalog model, over the base weights by a name of their own",
+    );
+    let plain = node::server_args(
+        "vllm",
+        "/models",
+        "/models/.",
+        8080,
+        "0.0.0.0",
+        "base-1",
+        "0.10",
+        0,
+        4,
+        "",
+        std::str::replace(trained(), "\"adapter\"", "\"elsewhere\""),
+        "generative",
+    );
+    std::test::assert(
+        std::str::contains(plain, "--served-model-name\nbase-1\n")
+            && !std::str::contains(plain, "lora"),
+        "a seat with no adapter starts as it did: " + plain,
+    );
+    std::test::assert_eq_str(
+        node::lora_flags(trained(), "/models", "a \"quoted\", name=x"),
+        "\n--enable-lora\n--max-lora-rank\n16\n--lora-modules\n{\"name\": \"a \\\"quoted\\\", name=x\", \"path\": \"/models/adapter\", \"base_model_name\": \"a \\\"quoted\\\", name=x-base\"}",
+        "a name of any character is handed in vLLM's JSON form, as it is",
+    );
+
+    // ---- its layout ----------------------------------------------------------------
+    std::test::assert_eq_str(
+        node::adapter_layout(trained()),
+        "adapter/adapter_model.safetensors\t" + sha(WEIGHTS) + "\nadapter/adapter_config.json\t"
+            + sha(SETTINGS) + "\n",
+        "its adapter laid out under adapter/, beside the base's weights",
+    );
+    std::test::assert_eq_str(node::adapter_layout(config("{}")), "", "a variant with none: none");
+
+    // ---- another adapter is another model to admit ---------------------------------
+    std::test::assert(
+        work::admits_alike(config(trained()), config(trained())),
+        "the same adapter admits alike",
+    );
+    std::test::assert(
+        !work::admits_alike(
+            config(trained()),
+            config(std::str::replace(trained(), sha(SETTINGS), sha("{\"r\": 8}"))),
+        ),
+        "an adapter of another digest does not: its old server is not kept serving",
+    );
+    std::test::assert(
+        !work::admits_alike(
+            config(trained()),
+            config(std::str::replace(trained(), "\"adapter\"", "\"elsewhere\"")),
+        ),
+        "nor the base without it",
+    );
+    std::test::assert(
+        work::seat_adapted(config(trained()))
+            && !work::seat_adapted(config(std::str::replace(trained(), "\"adapter\"", "\"x\""))),
+        "a trained seat's config says so",
+    );
+
+    // ---- what a config needs -------------------------------------------------------
+    std::test::assert_eq_str(
+        node::managed_problem(config(trained())),
+        "",
+        "a trained config is taken",
+    );
+    std::test::assert(
+        std::str::contains(
+            node::managed_problem(
+                config(std::str::replace(trained(), "adapter_config.json", "adapter_model.bin")),
+            ),
+            "adapter_model.safetensors and adapter_config.json",
+        ),
+        "an adapter of any other file is refused",
+    );
+
+    // ---- taken from the store alone ------------------------------------------------
+    let root = std::str::trim(node::run_out("mktemp\n-d"));
+    let blobs = root + "/blobs";
+    std::io::fs::mkdir(blobs) or discard;
+    let missing = node::adapter_problem(blobs, trained());
+    std::test::assert(
+        std::str::contains(
+            missing,
+            "its adapter's adapter_model.safetensors is not in this node's store",
+        )
+            && std::str::contains(missing, "no source to fetch it from"),
+        "an adapter the store does not hold leaves its seat down, saying why: " + missing,
+    );
+    std::io::fs::write_file(blobs + "/" + sha(WEIGHTS), WEIGHTS) or discard;
+    std::io::fs::write_file(blobs + "/" + sha(SETTINGS), SETTINGS) or discard;
+    std::test::assert_eq_str(
+        node::adapter_problem(blobs, trained()),
+        "",
+        "one the store holds is taken from it, with no download",
+    );
+    // its size, another content
+    std::io::fs::write_file(
+        blobs + "/" + sha(SETTINGS),
+        "{\"r\": 64, \"lora_alpha\": 32}",
+    ) or discard;
+    let wrong = node::adapter_problem(blobs, trained());
+    std::test::assert(
+        std::str::contains(wrong, "adapter_config.json's sha256 in this node's store is")
+            && std::str::contains(wrong, "refused"),
+        "a file in the store that is not the one pinned is refused: " + wrong,
+    );
+    std::io::fs::write_file(blobs + "/" + sha(SETTINGS), SETTINGS + " ") or discard;
+    std::test::assert(
+        std::str::contains(node::adapter_problem(blobs, trained()), "bytes, not the"),
+        "and one of another size",
+    );
+    std::test::assert_eq_str(
+        node::adapter_problem(blobs, std::str::replace(trained(), "\"adapter\"", "\"elsewhere\"")),
+        "",
+        "a variant with no adapter asks nothing of the store",
+    );
+    node::run_out("rm\n-rf\n" + root);
+}

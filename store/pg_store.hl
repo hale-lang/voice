@@ -399,6 +399,72 @@ locus PgStore {
 
     fn insert_recipe_locked(row: RecipeRow, change: ChangeRow) -> Bool fallible(StoreError) {
         self.begin() or raise;
+        let added = self.insert_recipe_in(row) or raise;
+        if !added {
+            self.rollback();
+            return false;
+        }
+        self.commit_with(change) or raise;
+        return true;
+    }
+
+    fn insert_recipe_over(
+        row: RecipeRow,
+        base: String,
+        change: ChangeRow
+    ) -> String fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.insert_recipe_over_locked(row, base, change) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    fn insert_recipe_over_locked(
+        row: RecipeRow,
+        base: String,
+        change: ChangeRow
+    ) -> String fallible(StoreError) {
+        self.begin() or raise;
+        // the base's row held to the end of the transaction: a removal of
+        // it on any api instance waits, then finds this recipe; one that
+        // went first is seen here
+        let a = db::Args { };
+        a.add(base);
+        let held = self.locked_row(
+            "SELECT row_to_json(t) FROM (SELECT removed_at FROM recipe WHERE id = $1 FOR UPDATE) t",
+            a,
+        ) or raise;
+        if len(held) > 0 && std::json::string_field(held, "removed_at").kind == "string" {
+            self.rollback();
+            return "base";
+        }
+        let added = self.insert_recipe_in(row) or raise;
+        if !added {
+            self.rollback();
+            return "taken";
+        }
+        self.commit_with(change) or raise;
+        return "";
+    }
+
+    /// One row's JSON inside the open transaction, "" for none; a failure
+    /// rolls it back.
+    fn locked_row(sql: String, a: db::Args) -> String fallible(StoreError) {
+        let r = self.conn.query_params(sql, a);
+        if !r.ok {
+            self.rollback();
+            fail StoreError { message: r.err.kind + ": " + r.err.detail };
+        }
+        let nl = std::str::index_of(r.csv, "\n");
+        return std::str::trim(if nl < 0 { r.csv } else { r.csv[0..nl] });
+    }
+
+    /// `row` inserted in the open transaction, under the bound every read
+    /// holds; false when its id is taken.
+    fn insert_recipe_in(row: RecipeRow) -> Bool fallible(StoreError) {
         self.room(
             "SELECT count(*) FROM recipe",
             db::Args { },
@@ -413,30 +479,46 @@ locus PgStore {
             "INSERT INTO recipe (id, body, created_at) VALUES ($1, $2::jsonb, $3::timestamptz) ON CONFLICT (id) DO NOTHING",
             a,
         ) or raise;
-        if n == 0 {
-            self.rollback();
-            return false;
-        }
-        self.commit_with(change) or raise;
-        return true;
+        return n > 0;
     }
 
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) fallible(StoreError) {
+    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError) {
         self.lock.enter();
-        self.remove_recipe_locked(row, change) or {
+        let named = self.remove_recipe_locked(row, change) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
+        return named;
     }
 
-    fn remove_recipe_locked(row: RecipeRow, change: ChangeRow) fallible(StoreError) {
+    fn remove_recipe_locked(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError) {
         self.begin() or raise;
+        // its row held first, as a trained recipe's insert over it holds it,
+        // so of the two the later sees the earlier
         let a = db::Args { };
         a.add(row.id);
-        a.add(std::time::iso8601(row.removed_at));
-        self.step("UPDATE recipe SET removed_at = $2::timestamptz WHERE id = $1", a) or raise;
+        self.locked_row(
+            "SELECT row_to_json(t) FROM (SELECT id FROM recipe WHERE id = $1 FOR UPDATE) t",
+            a,
+        )
+        or raise;
+        let b = db::Args { };
+        b.add(row.id);
+        let named = self.locked_row(
+            "SELECT row_to_json(t) FROM (SELECT id FROM recipe WHERE removed_at IS NULL AND id <> $1 AND body->'base'->>'recipe' = $1 ORDER BY created_at, id LIMIT 1) t",
+            b,
+        ) or raise;
+        if len(named) > 0 {
+            self.rollback();
+            return std::json::find_string_field(named, "id");
+        }
+        let c = db::Args { };
+        c.add(row.id);
+        c.add(std::time::iso8601(row.removed_at));
+        self.step("UPDATE recipe SET removed_at = $2::timestamptz WHERE id = $1", c) or raise;
         self.commit_with(change) or raise;
+        return "";
     }
 
     // ---- runtimes

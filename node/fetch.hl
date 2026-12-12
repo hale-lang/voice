@@ -197,6 +197,22 @@ fn managed_problem(config: String) -> String {
         }
         sets = std::json::array_next(sets);
     }
+    // a trained recipe's adapter: its two files, each pinned
+    let adapter = std::json::find_field_raw(v, "adapter");
+    if len(adapter) > 0 {
+        let mut f = std::json::array_first(std::json::find_field_raw(adapter, "files"));
+        if f.done { return "config.variant's adapter lists no files"; }
+        while !f.done {
+            let path = std::json::find_string_field(f.element, "path");
+            if (path != "adapter_model.safetensors" && path != "adapter_config.json")
+                || !hex(std::json::find_string_field(f.element, "sha256"), 64)
+                || std::json::find_int_field(f.element, "bytes") < 1
+            {
+                return "config.variant's adapter is adapter_model.safetensors and adapter_config.json, each with its size and a sha256";
+            }
+            f = std::json::array_next(f);
+        }
+    }
     let a = std::json::find_field_raw(std::json::find_field_raw(config, "runtime"), "artifact");
     let kind = std::json::find_string_field(a, "kind");
     if kind == "archive" {
@@ -324,6 +340,13 @@ locus Fetcher {
             std::json::find_field_raw(config, "runtime"),
             "artifact",
         );
+        // a trained recipe's adapter has no source yet: it is taken from
+        // this node's own store, or the seat is down
+        let unheld = adapter_problem(blobs, variant);
+        if len(unheld) > 0 {
+            self.blobs.tell(seat, "down", unheld, 0, 0);
+            return;
+        }
         let pins = distinct_pins(variant_pins(hub, variant) + archive_pins(artifact));
         // a manifest's files count at the bytes its set pins until it is held
         let listed = distinct_pins(manifest_pins(blobs, hub, variant));
@@ -753,6 +776,43 @@ fn variant_pins(hub: String, variant: String) -> String {
         sets = std::json::array_next(sets);
     }
     return std::str::clone(out.text_view());
+}
+
+/// Why a trained variant's adapter cannot be used from the store at
+/// `blobs`, "" when it can (or the variant has none): each of its files is
+/// there, at its size and its sha256, checked as a fetched file is. An
+/// adapter has no source to fetch it from: a node takes it only from its
+/// own store, where training put it (or the operator, by hand).
+@unbounded
+fn adapter_problem(blobs: String, variant: String) -> String {
+    let mut it = std::json::array_first(
+        std::json::find_field_raw(std::json::find_field_raw(variant, "adapter"), "files"),
+    );
+    while !it.done {
+        let path = std::json::find_string_field(it.element, "path");
+        let sha = std::json::find_string_field(it.element, "sha256");
+        let bytes = std::json::find_int_field(it.element, "bytes");
+        it = std::json::array_next(it);
+        let at = blobs + "/" + sha;
+        if !held(blobs, sha) {
+            return "its adapter's " + path + " is not in this node's store (blobs/" + sha
+                + "): a trained recipe's adapter has no source to fetch it from, and is taken only from the store of a node that holds it";
+        }
+        let size = std::io::fs::file_size(at) or - 1;
+        if size != bytes {
+            return "its adapter's " + path + " in this node's store is " + to_string(size)
+                + " bytes, not the " + to_string(bytes) + " pinned: refused";
+        }
+        let digest = std::crypto::sha256_file(at) or {
+            return "its adapter's " + path + " could not be read back to verify it: " + err.detail;
+        };
+        let got = std::hex::encode(digest);
+        if got != sha {
+            return "its adapter's " + path + "'s sha256 in this node's store is " + got
+                + ", not the " + sha + " pinned: refused";
+        }
+    }
+    return "";
 }
 
 /// A runtime's archives as pins: an archive runtime's, or the engine

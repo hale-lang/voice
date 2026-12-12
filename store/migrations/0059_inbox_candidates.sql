@@ -1,0 +1,1 @@
+alter table node_inventory add column inbox text not null default '';  -- "<sha256> <bytes>" a file, a line, by sha256: the files the node's inboxes hold, hashed and not taken into its store yet (protocol.yaml Inventory.inbox)

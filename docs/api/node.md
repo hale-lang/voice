@@ -635,6 +635,19 @@ Type: object
 | `gids[].address` | string | yes | The GID as an address, an IPv4-mapped GID as its IPv4 address. |  |
 | `neighbors` | array of string |  | The hardware addresses the node sees on the link: its neighbour tables' (IPv6 neighbour discovery after a ping to all nodes on the link, `ff02::1`, and ARP after a ping to the other end of a /30 or /31) and LLDP's, where the machine runs it. | items ≤ 16 |
 
+<a id="schema-source"></a>
+
+### Source
+
+One source of datasets a node declares.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `name` | string | yes | Its name on the node, distinct among its sources. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `kind` | string | yes | `inbox`, the one kind voice's node reads now: a directory on the node the operator copies JSONL files into; the node moves each into its store once it holds still. `git` and `s3` are reserved for kinds to come. No enum: the coordinator keeps a kind it does not know as the node declared it, so a node upgraded before its coordinator still registers. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+
 <a id="schema-capabilities"></a>
 
 ### Capabilities
@@ -652,3 +665,4 @@ Type: object
 | `hardware` | [Hardware](#schema-hardware) |  |  |  |
 | `links` | array of [Link](#schema-link) |  | The direct links to other nodes its operator declared on the machine, in the node's capabilities file beside its engines (each machine's own interfaces and addresses): for each peer, the local ports cabled to it. A link declared here wins over the one the coordinator finds from `ports` for the same peer. A model is placed across two nodes only when each has a link to the other, declared or found, and their link passed its check (openapi.yaml `checkNodeLink`). | items ≤ 4 |
 | `ports` | array of [CabledPort](#schema-cabledport) |  | The machine's cabled ports, as the node finds them: each network interface with an RDMA (RoCE) device and a carrier. The node looks at start and again whenever a carrier comes or goes, and reports its capabilities again when what it found changed (`reportCapabilities`). The coordinator pairs two nodes' ports by what each sees on its link (`neighbors`), and uses the link it finds as a declared one (`Link`): its first port the pair of ports that share an address family (and an IPv4 subnet), each port at the address it already has, IPv4 before IPv6 link-local, and the RoCE v2 GID that carries that address as its `gid_index`. Voice configures no host networking: a port with neither address is cabled but not addressed. | items ≤ 8 |
+| `sources` | array of [Source](#schema-source) |  | Where datasets reach the node from, as its operator configured them in its capabilities file (node.yaml, "The capabilities file"): each source's name and kind, never what it holds or needs on the machine (a path, a credential), which stays there. A dataset is pinned by its sha256 alone, and a node that took a file from a source holds it in its store like any other (`reportInventory`), so the coordinator learns which nodes hold a digest from their inventories, never from here (docs/design/fine-tuning.md). Absent when it declares none, and from a node from before. | items ≤ 8 |

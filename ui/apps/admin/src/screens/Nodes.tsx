@@ -463,7 +463,7 @@ function NodeInspector({ node }: { node: Node }) {
       <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Offers</h3>
       <Contained what="Offers" resetKey={node}>
         {caps ? (
-          <Kv rows={caps.engines.map((e) => ({ k: e.id, v: <>{e.kind}{e.models ? <span className="muted"> · {e.models.join(', ')}</span> : null}</> }))} />
+          <Kv rows={[...caps.engines.map((e) => ({ k: e.id, v: <>{e.kind}{e.models ? <span className="muted"> · {e.models.join(', ')}</span> : null}</> })), ...(caps.sources?.length ? [{ k: 'datasets from', v: caps.sources.map((s) => `${s.name} (${s.kind})`).join(', ') }] : [])]} />
         ) : (
           <span className="faint">not declared yet: the node has not registered</span>
         )}

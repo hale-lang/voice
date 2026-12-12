@@ -256,6 +256,137 @@ fn main() {
         "[\"responses\", \"decision\", \"transcription\", \"image\"]",
         "a refused registration changes nothing",
     );
+    // the sources datasets reach it from (`Capabilities.sources`): each
+    // one's name and kind, kept with its capabilities; a kind this
+    // coordinator does not know yet is kept as declared; a name twice, or
+    // one that is no name, is refused
+    // CAPS without its closing brace, to add to
+    let open = CAPS[0..(len(CAPS) - 1)];
+    let sourced = open
+        + ", \"sources\": [{\"name\": \"inbox\", \"kind\": \"inbox\"}, {\"name\": \"repo\", \"kind\": \"git\"}]}";
+    expect(
+        plane(
+            e,
+            "POST",
+            "/node/v1/register",
+            token,
+            "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + sourced
+                + ", \"local\": "
+                + LOCAL + "}",
+        ),
+        200,
+        "a node declaring its sources",
+    );
+    let kept = std::json::find_field_raw(
+        (e.store.fleet("laptop") or st::FleetRow { }).capabilities,
+        "sources",
+    );
+    let s0 = std::json::array_first(kept);
+    let s1 = std::json::array_next(s0);
+    std::test::assert(
+        std::json::find_string_field(s0.element, "name") == "inbox"
+            && std::json::find_string_field(s0.element, "kind") == "inbox"
+            && std::json::find_string_field(s1.element, "name") == "repo"
+            && std::json::find_string_field(s1.element, "kind") == "git"
+            && std::json::array_next(s1).done,
+        "kept with its capabilities, each as declared: " + kept,
+    );
+    let shown = node_of(nodes, "laptop").capabilities;
+    std::test::assert(
+        shown.has_sources && shown.sources.count() == 2
+            && (shown.sources.at(0) or api::NodeSource { name: "", kind: "" }).name == "inbox",
+        "and shown with the node",
+    );
+    for bad in [
+        "[{\"name\": \"inbox\", \"kind\": \"inbox\"}, {\"name\": \"inbox\", \"kind\": \"inbox\"}]",
+        "[{\"name\": \"In Box\", \"kind\": \"inbox\"}]",
+        "[{\"name\": \"inbox\"}]",
+        "{\"name\": \"inbox\", \"kind\": \"inbox\"}",
+    ] {
+        expect(
+            plane(
+                e,
+                "POST",
+                "/node/v1/register",
+                token,
+                "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + open
+                    + ", \"sources\": " + bad + "}, \"local\": " + LOCAL + "}",
+            ),
+            400,
+            "sources refused: " + bad,
+        );
+    }
+    // registered again as before: what it declares replaces what it did
+    expect(
+        plane(
+            e,
+            "POST",
+            "/node/v1/register",
+            token,
+            "{\"protocol\": 3, \"version\": \"0.1.0\", \"endpoints\": [\"responses\", \"decision\", \"transcription\", \"image\"], \"capabilities\": "
+                + CAPS + ", \"local\": " + LOCAL + "}",
+        ),
+        200,
+        "registered again",
+    );
+    std::test::assert(
+        len(
+            std::json::find_field_raw(
+                (e.store.fleet("laptop") or st::FleetRow { }).capabilities,
+                "sources",
+            ),
+        ) == 0,
+        "a node that declares none has none on record",
+    );
+    // the files its inboxes hold, reported with its store and kept beside
+    // it (`Inventory.inbox`)
+    let partial = std::str::repeat("b", 64);
+    expect(
+        plane(
+            e,
+            "PUT",
+            "/node/v1/inventory",
+            token,
+            "{\"blobs\": [], \"inbox\": [{\"sha256\": \"" + partial + "\", \"bytes\": 9}]}",
+        ),
+        204,
+        "an inventory with the inboxes' files",
+    );
+    std::test::assert_eq_str(
+        (e.store.inventory("laptop") or st::InventoryRow { }).inbox,
+        partial + " 9\n",
+        "kept beside the store",
+    );
+    expect(
+        plane(e, "PUT", "/node/v1/inventory", token, "{\"blobs\": []}"),
+        204,
+        "and one with none",
+    );
+    std::test::assert_eq_str(
+        (e.store.inventory("laptop") or st::InventoryRow { }).inbox,
+        "",
+        "replaces them",
+    );
+    // the digests a node is to take from its inboxes (`Assignment.adopt`):
+    // none named, none written, so a node from before reads what it did
+    let plain = api::assignment_json(api::AssignmentRead { version: 7 });
+    std::test::assert(!std::str::contains(plain, "adopt"), "no adopt when none is named: " + plain);
+    let named = api::assignment_json(
+        api::AssignmentRead {
+            version: 7,
+            adopt: partial + "\n" + std::str::repeat("c", 64) + "\n",
+        },
+    );
+    std::test::assert(std::json::valid_object(named), "one object: " + named);
+    std::test::assert_eq_str(
+        std::str::trim(std::json::find_field_raw(named, "adopt")),
+        "[\"" + partial + "\", \"" + std::str::repeat("c", 64) + "\"]",
+        "each digest named, in order",
+    );
+    std::test::assert(
+        !std::str::contains(std::json::find_field_raw(registered.body, "assignment"), "adopt"),
+        "and until datasets name digests, no assignment names one",
+    );
     std::test::assert_eq_int(
         std::json::find_int_field(registered.body, "heartbeat_interval_ms"),
         5000,

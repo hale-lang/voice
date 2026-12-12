@@ -1643,6 +1643,12 @@ Queue routing's board has a screen of its own in the Models layer, Queues
 waiting and their oldest's age, and each seat's plan beside how its node
 says it pulls (`SeatSummary.pull`) and its prefill rate; the live view
 draws each model's backlog as a badge on the model and marks a held seat.
+Fine-tuning has a screen of its own in the Models layer
+(`GET /admin/v1/fine-tuning/jobs`): every project's jobs, each saying what
+it is doing now (what it waits for, its tokens trained, what it trained or
+why it failed), and a job's inspector its events and its loss by step; a
+training placement's inspector lists its run and the jobs waiting for one of
+its bases, the oldest first.
 
 ## The contract
 

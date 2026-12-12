@@ -42,6 +42,8 @@ export type RecipeSummary = Schemas['RecipeSummary'];
 export type Runtime = Schemas['Runtime'];
 export type Placement = Schemas['Placement'];
 export type Dataset = Schemas['Dataset'];
+export type FineTuningJob = Schemas['FineTuningJob'];
+export type FineTuningJobEvent = Schemas['FineTuningJobEvent'];
 
 type GetPaths = PathsWithMethod<paths, 'get'>;
 

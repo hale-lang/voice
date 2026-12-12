@@ -105,6 +105,37 @@ The node finds NATS where the api tells it when it registers (the api's
 `--node-nats`), so the machine needs a route to that address as well as to
 the api.
 
+### An inbox for datasets
+
+A node takes training data from the sources its capabilities file names.
+The first kind is an inbox, a directory you copy JSONL files into:
+
+```json
+"sources": [{ "name": "inbox", "kind": "inbox" }]
+```
+
+The node makes `~/.voice/node-data/inbox` (or the absolute `path` the
+source names) and, once a file there held still for a 10 s look, hashes it
+and reports its digest. It copies the file into its store only when the
+coordinator asks for that digest, for a dataset pinned to it, and keeps the
+copy only when it hashes to that digest. The node never removes the file:
+remove it yourself once you are done sending it and the dataset shows its
+digest held. Copy to a dot-name and rename it whole, so no half-sent file
+is reported:
+
+```sh
+scp chat.jsonl node-a:.voice/node-data/inbox/.chat.jsonl
+ssh node-a mv .voice/node-data/inbox/.chat.jsonl .voice/node-data/inbox/chat.jsonl
+```
+
+`/node/v1/status` on the machine lists what the inbox holds and took
+lately, each file's name with its digest. The node considers at most 512
+files (not counting directories, links or files linked elsewhere) across
+its inboxes; `overflow` counts any more, which wait until the
+files taken are cleared. A file under `originals` has its
+digest in the store; whether you finished sending it is yours to know. Install keeps the `sources` you
+wrote.
+
 ### Cabled to another node
 
 Two machines cabled to each other (two DGX Sparks over their ConnectX-7

@@ -1231,6 +1231,80 @@ the api, and a session waiting there could not pull, claim or relay the
 attempt that fails that request over to it. The static engine's `fail_after_ms` makes a
 seat fail every request after that long, for drills.
 
+Datasets reach a node through the sources its capabilities file names
+([`node/sources.hl`](../node/sources.hl); `node.yaml`, "The capabilities
+file"), each a name and a kind; the node declares the two with its
+capabilities (`Capabilities.sources`) and keeps the rest (a path, later a
+credential) to itself. The one kind read now is `inbox`, a directory
+(`<data>/inbox` unless the file names an absolute path, never inside
+`blobs/`, on any filesystem) that the node makes when it is missing,
+0700; `git` and `s3` are reserved and refused at start, as any other kind
+is.
+`Inbox` ([`node/inbox.hl`](../node/inbox.hl), a thread of its own) looks
+at each inbox every 10 s. Each look lists an inbox (its first
+`INBOX_LIST_MAX`, 16384, directory entries, in the directory's order; a
+warning is logged when one holds more) and describes the names ending
+`.jsonl` and not beginning with `.` by `stat`, 256 a call, so it knows
+which are eligible: a regular file, no other name linked to it, at most
+4 GiB. It considers at most 512 eligible files across all its inboxes
+(`INBOX_FILES_MAX`: the first in the sources' order, and by name within
+each; every one of them it can report, as `Inventory.inbox` holds 512, and
+any more eligible files are counted as `inbox.overflow` in
+`/node/v1/status`, with a warning logged when the count changes, and wait
+for room). A link, a directory or another entry takes no place and is
+never counted, so no number of them hides a dataset. Of the files
+considered it judges 64 an inbox a look, the next 64 each time and round
+to the start, so an inbox of more is seen whole across looks; what a look saw of a file is kept until the file is looked at again
+or is gone, so its stillness is judged, and a candidate reported, across
+the turns. One `stat` describes a look's files, never following a link
+(GNU's `-c` or BSD's `-f` spelling, by `uname`): a link, a directory and a
+file with another hard link are passed over, and a file is known by its
+inode, device, size, mtime and ctime. A file the same as the look before
+saw it is hashed (`std::crypto::sha256_file`, 1 MiB reads, never the whole
+file in memory), its digest kept with that identity so it is hashed once
+and any change, another file renamed over it at the same size and mtime
+among them, is hashed afresh; stat'd again and still the same, it is
+reported as a candidate: the inbox tells the plane its candidates
+(`InboxSeen`, `<sha256> <bytes>` a line, by digest, each once, at most
+512) whenever they change, and the plane sends them with the store
+(`Inventory.inbox`), which the api keeps beside it (`node_inventory.inbox`,
+migration 59). The file stays where it is: a plain scp that paused through
+a look holds still as a whole file does, so holding still never makes a
+file a dataset. The node takes a file only when its assignment names the
+digest (`Assignment.adopt`, the session hands the list to the inbox as
+`AdoptWanted`, and the inbox looks at once): the file is copied to
+`blobs/<sha256>.inbox.<source>`, a name the inventory never reports and
+each source's own, so two sources offering one digest never share a copy (`cp
+--reflink=auto` on Linux; `cp -c`, clonefile(2), on macOS, then a plain
+`cp` when the clone is refused; a clone shares the file's blocks, so an
+inbox on a cloning filesystem such as APFS, btrfs or XFS costs its bytes
+once, and one elsewhere twice while the original stays), the copy hashed,
+and renamed to `blobs/<sha256>` and made read-only (`chmod a-w`) only when
+it matches; then the inbox publishes `BlobKept`, the fetcher's own event,
+and the plane sends the inventory again, the copy one of its `blobs`. A
+copy that does not match is removed and the file hashed afresh. Copied,
+never moved or linked: a paused writer holds the file open, and a rename
+would carry its descriptor into the store (B is A's lines and one more: a
+plain scp of B paused after A's lines hashes as A, and once moved its last
+line would land in the blob named for A), as a hard link would let a
+second upload under the same name rewrite the blob. The node never removes
+a file from an inbox: it cannot know a sender is done, and a name it
+checked could be another file by the time it unlinked it. A file taken,
+or whose digest the store held already, is an original (`inbox.json`'s
+`originals`: name, digest, identity, when): its digest is in the store,
+and whether its sender has finished writing it is the sender's to know
+(the original of a paused upload of B is listed as taken for A while B is
+still being written). While it stays as it was taken it is no candidate;
+once it changes it is a new file, and once its sender removes it, it is
+forgotten. A file over 4 GiB, or one linked elsewhere, stays, and is
+logged once. `inbox.json`, written beside and renamed over, holds the
+files waiting, each with its digest, the originals, and the newest 16
+adoptions (source, name, digest, size, when, `kept`, `held` or
+`changed`), which `/node/v1/status` serves as `inbox`. A coordinator from
+before refuses an inventory with `inbox` (`400`): the plane reports the
+store alone to it until it registers again. The node never reads a
+dataset's lines here: they are judged before a run trains on them.
+
 ```sh
 hale build node
 node/node --id laptop --api http://127.0.0.1:8080 --token-vault node-laptop-enrollment --data node-data --capabilities deploy/node/capabilities.json --port 8081
@@ -1907,6 +1981,9 @@ The node's capabilities file, written by its operator, and its local
 controls. Everything else about what it runs comes from the coordinator, so
 it needs no database. Beside them, what the node fetched (`blobs/`, by
 sha256, with a `.part` and its `.ranges` for a file still being fetched), the
+default inbox (`inbox/`) and what the inboxes hold and took (`inbox.json`:
+the files waiting, by digest, the originals taken and still there, and the
+newest 16 adoptions), the
 archives it unpacked (`runtimes/<sha256>`), each running server's log and,
 for an archive's process, its pid file (`run/<seat>.log`, `run/<seat>.pid`),
 an sd-server seat's key file (`run/<seat>.key`, 0600, mounted read-only

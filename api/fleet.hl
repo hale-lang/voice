@@ -35,6 +35,9 @@ type AssignmentRead {
     seats: bounded[AssignedRead; 16];
     // the ranks of link checks the node is to run (links.hl)
     link_checks: LinkJobs = LinkJobs { };
+    // the inbox files' digests the node is to take into its store
+    // (`Assignment.adopt`), one a line; "" for none
+    adopt: String = "";
 }
 
 /// `Engine` (protocol.yaml): one engine a node offers. Its `config_schema` is a JSON
@@ -111,9 +114,14 @@ type NodeCabledPort {
     neighbors: bounded[String; 16];
 }
 
+/// `Source` (protocol.yaml): one source of datasets a node declares, its
+/// name and kind; what it holds or needs on the machine stays there.
+type NodeSource { name: String; kind: String; }
+
 /// `Capabilities` (protocol.yaml): what the node can run, the machine it
 /// runs on when the node measured it, the nodes it is cabled to as its
-/// operator declared them, and its cabled ports as it found them.
+/// operator declared them, its cabled ports as it found them, and the
+/// sources datasets reach it from.
 /// A node from before still declares `max_in_flight`, its own cap: it is
 /// read past, as no cap of a node's stands (its capacity is its seats').
 type NodeCapabilities {
@@ -126,6 +134,9 @@ type NodeCapabilities {
     // left out when it found none
     has_ports: Bool = false;
     ports: bounded[NodeCabledPort; 8];
+    // left out when it declares none, and by a node from before
+    has_sources: Bool = false;
+    sources: bounded[NodeSource; 8];
 }
 
 /// No capabilities: what a node that has not declared any holds.
@@ -448,6 +459,7 @@ locus NodePlane {
             st::InventoryRow {
                 node: n.id,
                 blobs: i.blobs,
+                inbox: i.inbox,
                 files: i.files,
                 bytes: i.bytes,
                 reported_at: now_seconds(),
@@ -628,6 +640,8 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
         }
     }
     out.max_in_flight = capacity_of(out.seats);
+    // `adopt` names no digest yet: the datasets callers pin to one, which
+    // it will name, come next (docs/design/fine-tuning.md, slice 3)
     return out;
 }
 
@@ -1074,10 +1088,46 @@ fn node_capabilities(json: String) -> NodeCapabilities fallible(ApiError) {
         it = std::json::array_next(it);
         i = i + 1;
     }
+    sources_checked(json) or raise;
     return NodeCapabilities::api_decode(json) or fail invalid(
         "the node's capabilities: `" + err.field + "` is " + capabilities_problem_of(err.kind),
         "capabilities"
     );
+}
+
+/// `Capabilities.sources`, when the node declares them: at most 8, each
+/// named `^[a-z0-9][a-z0-9-]{0,62}$`, no name twice, and a kind of the
+/// same shape. A kind this coordinator does not know is kept as the node
+/// declared it, so a node upgraded before its coordinator still registers.
+fn sources_checked(json: String) fallible(ApiError) {
+    let kind = kind_of(json, "sources");
+    if kind == "missing" || kind == "null" { return; }
+    if kind != "array" { fail invalid("`capabilities.sources` is a list", "capabilities"); }
+    let mut seen = "\n";
+    let mut n = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(json, "sources"));
+    while !it.done {
+        n = n + 1;
+        if n > 8 { fail invalid("`capabilities.sources` names at most 8 sources", "capabilities"); }
+        let s = std::str::trim(it.element);
+        let name = std::json::find_string_field(s, "name");
+        if !std::json::valid_object(s) || !is_slug(name)
+            || !is_slug(std::json::find_string_field(s, "kind"))
+        {
+            fail invalid(
+                "every source in `capabilities.sources` has a name and a kind, each matching ^[a-z0-9][a-z0-9-]{0,62}$",
+                "capabilities"
+            );
+        }
+        if std::str::contains(seen, "\n" + name + "\n") {
+            fail invalid(
+                "`capabilities.sources` names the source " + name + " twice",
+                "capabilities"
+            );
+        }
+        seen = seen + name + "\n";
+        it = std::json::array_next(it);
+    }
 }
 
 /// A codec refusal in plain words.
@@ -1269,7 +1319,23 @@ fn assignment_json(a: AssignmentRead) -> String {
     let seats = seats_list.text();
     return "{\"version\": " + to_string(a.version) + ", \"max_in_flight\": "
         + to_string(a.max_in_flight) + ", \"seats\": [" + seats + "], \"link_checks\": ["
-        + link_jobs_json(a.link_checks) + "]}";
+        + link_jobs_json(a.link_checks) + "]" + adopt_json(a.adopt) + "}";
+}
+
+/// `Assignment.adopt`, from digests one a line, as the member that ends
+/// the assignment: `, "adopt": [...]`, "" when it names none, so a node
+/// from before reads what it always read.
+fn adopt_json(adopt: String) -> String {
+    if len(adopt) == 0 { return ""; }
+    let out = st::JsonList { };
+    let mut rest = adopt;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        if nl < 0 { break; }
+        out.add(jq(rest[0..nl]));
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return ", \"adopt\": [" + out.text() + "]";
 }
 
 fn registered_json(r: RegisteredRead) -> String {

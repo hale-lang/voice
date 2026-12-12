@@ -1,0 +1,191 @@
+// Where a dataset's bytes come from: the sources the capabilities file
+// names (`sources`, node.yaml), each a name and a kind. A dataset is
+// pinned by its sha256 (docs/design/fine-tuning.md); the source is only
+// how its bytes reach the data directory's store, `blobs/<sha256>`, so
+// what a source holds or needs (a path here, a credential later) stays on
+// the node, and the node declares each source's name and kind alone, with
+// its capabilities (protocol.yaml `Capabilities.sources`).
+//
+// This build reads one kind, `inbox`: a directory on the node the operator
+// copies JSONL files into (inbox.hl adopts them). `git` and `s3` are
+// reserved for later kinds and refused at start, as any other kind is.
+
+/// The source kinds this build reads.
+const SOURCE_KINDS: String = "inbox";
+
+/// The most sources a capabilities file names.
+const SOURCES_MAX: Int = 8;
+
+/// Why the capabilities file's `sources` are not usable, "" when they are
+/// or there are none. `data` is the node's data directory, absolute: an
+/// inbox is never inside its store, `blobs/`. Runs once, at start, over
+/// the operator's own file, so the loop is bounded by that file.
+@unbounded
+fn sources_problem(file: String, data: String) -> String {
+    let raw = std::str::trim(top_value(file, "sources"));
+    if len(raw) == 0 || raw == "null" { return ""; }
+    if !std::str::starts_with(raw, "[") { return "sources must be a list"; }
+    let blobs = data + "/blobs";
+    let mut names = "\n";
+    let mut paths = "\n";
+    let mut n = 0;
+    let mut it = std::json::array_first(raw);
+    while !it.done {
+        n = n + 1;
+        if n > SOURCES_MAX {
+            return "sources names at most " + to_string(SOURCES_MAX) + " sources";
+        }
+        let s = std::str::trim(it.element);
+        if !std::json::valid_object(s) {
+            return "every source is an object with a name and a kind";
+        }
+        let name = std::json::find_string_field(s, "name");
+        if !is_slug(name) { return "every source needs a name matching ^[a-z0-9][a-z0-9-]{0,62}$"; }
+        if std::str::contains(names, "\n" + name + "\n") {
+            return "source name " + name + " appears twice";
+        }
+        names = names + name + "\n";
+        let kind = std::json::find_string_field(s, "kind");
+        if kind == "git" || kind == "s3" {
+            return "source " + name + ": kind " + kind
+                + " is not one this build reads yet (it reads " + SOURCE_KINDS
+                + "; git and s3 come later)";
+        }
+        if kind != "inbox" {
+            return "source " + name + ": kind " + (if len(kind) > 0 { kind } else { "(none)" })
+                + " is not a source kind (this build reads " + SOURCE_KINDS
+                + "; git and s3 come later)";
+        }
+        let extra = other_key(s, ",name,kind,path,");
+        if len(extra) > 0 { return "source " + name + ": an inbox has no field " + extra; }
+        let field = std::json::string_field(s, "path");
+        if field.kind != "missing" && field.kind != "string" {
+            return "source " + name + ": path is a directory's absolute path";
+        }
+        let path = inbox_path(s, data);
+        if !clean_absolute(path) {
+            return "source " + name + ": path " + path
+                + " must be absolute, with no empty, . or .. part and no control character";
+        }
+        if path == blobs || std::str::starts_with(path, blobs + "/") {
+            return "source " + name + ": path " + path
+                + " is inside the node's store (blobs/), which only the node writes";
+        }
+        if std::str::contains(paths, "\n" + path + "\n") {
+            return "source " + name + ": path " + path + " is another source's";
+        }
+        paths = paths + path + "\n";
+        it = std::json::array_next(it);
+    }
+    return "";
+}
+
+/// The first key of object `obj` that is not in `allowed` (",a,b,"), ""
+/// when there is none.
+@unbounded
+fn other_key(obj: String, allowed: String) -> String {
+    let mut it = std::json::object_first(obj);
+    while !it.done {
+        let key = std::json::obj_key_string(it, obj);
+        if !std::str::contains(allowed, "," + key + ",") { return key; }
+        it = std::json::object_next(it, obj);
+    }
+    return "";
+}
+
+/// An inbox source's directory: its `path`, or `<data>/inbox` when it
+/// names none.
+@unbounded
+fn inbox_path(source: String, data: String) -> String {
+    let path = std::json::find_string_field(source, "path");
+    return if len(path) > 0 { path } else { data + "/inbox" };
+}
+
+/// An absolute path with no empty, `.` or `..` part, no trailing slash
+/// and no control character: one the node compares as it is written.
+@unbounded
+fn clean_absolute(path: String) -> Bool {
+    if !std::str::starts_with(path, "/") || len(path) < 2 { return false; }
+    if std::str::ends_with(path, "/") { return false; }
+    let v = std::str::bytes_view(path);
+    let mut i = 0;
+    while i < len(path) {
+        let b = std::str::byte_at(v, i);
+        if b < 32 || b == 127 { return false; }
+        i = i + 1;
+    }
+    let padded = path + "/";
+    return !std::str::contains(padded, "//") && !std::str::contains(padded, "/./")
+        && !std::str::contains(padded, "/../");
+}
+
+/// The sources as the node declares them (protocol.yaml
+/// `Capabilities.sources`): each one's name and kind, in the file's order,
+/// never its path; "" for none. The file is one `sources_problem` passed.
+@unbounded
+fn declared_sources(file: String) -> String {
+    let raw = std::str::trim(top_value(file, "sources"));
+    if !std::str::starts_with(raw, "[") { return ""; }
+    let out = std::bytes::BytesBuilder { initial_cap: 128 };
+    let mut n = 0;
+    let mut it = std::json::array_first(raw);
+    while !it.done {
+        if n > 0 { out.append_str(", "); }
+        out.append_str(
+            "{\"name\": " + "\""
+                + std::json::escape_string(std::json::find_string_field(it.element, "name")) + "\""
+                + ", \"kind\": "
+                + "\"" + std::json::escape_string(std::json::find_string_field(it.element, "kind"))
+                + "\"" + "}",
+        );
+        n = n + 1;
+        it = std::json::array_next(it);
+    }
+    if n == 0 { return ""; }
+    return "[" + std::str::from_bytes(out.snapshot() or b"") + "]";
+}
+
+/// The inbox sources, one a line, `<name>\t<path>`; "" for none. The file
+/// is one `sources_problem` passed.
+@unbounded
+fn inbox_lines(file: String, data: String) -> String {
+    let raw = std::str::trim(top_value(file, "sources"));
+    if !std::str::starts_with(raw, "[") { return ""; }
+    let mut out = "";
+    let mut it = std::json::array_first(raw);
+    while !it.done {
+        if std::json::find_string_field(it.element, "kind") == "inbox" {
+            out = out + std::json::find_string_field(it.element, "name") + "\t"
+                + inbox_path(it.element, data) + "\n";
+        }
+        it = std::json::array_next(it);
+    }
+    return out;
+}
+
+/// Each inbox's directory made when it is missing: "" when they are
+/// there, else why not. An inbox may be on any filesystem: a file is taken
+/// into the store by copy (inbox.hl), a clone of its blocks where the
+/// filesystem can make one, so one on the data directory's filesystem
+/// costs its bytes once where that filesystem clones. Runs once, at start.
+@unbounded
+fn inboxes_ready(inboxes: String) -> String {
+    let mut rest = inboxes;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        let tab = std::str::index_of(line, "\t");
+        let name = line[0..tab];
+        let path = line[(tab + 1)..len(line)];
+        // made the node's user's alone, as a missing one is made; one the
+        // operator made keeps what they gave it
+        if !std::io::fs::file_exists(path) {
+            run_out("mkdir\n-p\n-m\n700\n" + path);
+            if !std::io::fs::file_exists(path) {
+                return "source " + name + ": its directory " + path + " could not be made";
+            }
+        }
+    }
+    return "";
+}

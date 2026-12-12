@@ -3634,6 +3634,7 @@ Schema: [schemas-Capabilities](#schema-schemas-capabilities)
 | `hardware` | [Hardware](#schema-hardware) |  |  |  |
 | `links` | array of [Link](#schema-link) |  | The direct links to other nodes its operator declared on the machine, in the node's capabilities file beside its engines (each machine's own interfaces and addresses): for each peer, the local ports cabled to it. A link declared here wins over the one the coordinator finds from `ports` for the same peer. A model is placed across two nodes only when each has a link to the other, declared or found, and their link passed its check (openapi.yaml `checkNodeLink`). | items ≤ 4 |
 | `ports` | array of [CabledPort](#schema-cabledport) |  | The machine's cabled ports, as the node finds them: each network interface with an RDMA (RoCE) device and a carrier. The node looks at start and again whenever a carrier comes or goes, and reports its capabilities again when what it found changed (`reportCapabilities`). The coordinator pairs two nodes' ports by what each sees on its link (`neighbors`), and uses the link it finds as a declared one (`Link`): its first port the pair of ports that share an address family (and an IPv4 subnet), each port at the address it already has, IPv4 before IPv6 link-local, and the RoCE v2 GID that carries that address as its `gid_index`. Voice configures no host networking: a port with neither address is cabled but not addressed. | items ≤ 8 |
+| `sources` | array of [Source](#schema-source) |  | Where datasets reach the node from, as its operator configured them in its capabilities file (node.yaml, "The capabilities file"): each source's name and kind, never what it holds or needs on the machine (a path, a credential), which stays there. A dataset is pinned by its sha256 alone, and a node that took a file from a source holds it in its store like any other (`reportInventory`), so the coordinator learns which nodes hold a digest from their inventories, never from here (docs/design/fine-tuning.md). Absent when it declares none, and from a node from before. | items ≤ 8 |
 
 Responses:
 
@@ -3651,9 +3652,10 @@ Responses:
 
 Authentication: enrollmentToken
 
-The files the node holds whole, replacing what it reported before.
-Sent once it registers and whenever what it holds changes. Refused
-when a file is listed twice or out of order.
+The files the node holds whole, and those its inboxes hold hashed
+and not yet taken (`inbox`), replacing what it reported before.
+Sent once it registers and whenever either changes. Refused when a
+file is listed twice or out of order.
 
 Request body
 
@@ -3664,6 +3666,7 @@ Schema: [Inventory](#schema-inventory)
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `blobs` | array of [InventoryBlob](#schema-inventoryblob) | yes | Sorted by `sha256`, each file once. | items ≤ 4096 |
+| `inbox` | array of [InventoryBlob](#schema-inventoryblob) |  | The files the node's inbox sources hold (`Capabilities.sources`), each hashed once it stayed the same (inode, device, size, mtime, ctime) from one look at it to the next, and left where it is: sorted by `sha256`, each digest once, each at least a byte. A node considers at most 512 inbox files, all its sources together, so every one it hashed fits here. Holding still does not make a file whole (a plain scp that paused holds still too), so a file listed here is a candidate, never a dataset: the node takes one into its store only once the coordinator names its digest (`Assignment.adopt`), and it is one of `blobs` from then on. A file that changes is listed by its new digest once it holds still again. Absent from a node from before, and when its inboxes hold nothing; a coordinator from before refuses it, and the node then reports `blobs` alone. | items ≤ 512 |
 
 Responses:
 
@@ -7868,6 +7871,19 @@ Type: object
 | `gids[].address` | string | yes | The GID as an address, an IPv4-mapped GID as its IPv4 address. |  |
 | `neighbors` | array of string |  | The hardware addresses the node sees on the link: its neighbour tables' (IPv6 neighbour discovery after a ping to all nodes on the link, `ff02::1`, and ARP after a ping to the other end of a /30 or /31) and LLDP's, where the machine runs it. | items ≤ 16 |
 
+<a id="schema-source"></a>
+
+### Source
+
+One source of datasets a node declares.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `name` | string | yes | Its name on the node, distinct among its sources. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `kind` | string | yes | `inbox`, the one kind voice's node reads now: a directory on the node the operator copies JSONL files into; the node moves each into its store once it holds still. `git` and `s3` are reserved for kinds to come. No enum: the coordinator keeps a kind it does not know as the node declared it, so a node upgraded before its coordinator still registers. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+
 <a id="schema-schemas-capabilities"></a>
 
 ### schemas-Capabilities
@@ -7885,6 +7901,7 @@ Type: object
 | `hardware` | [Hardware](#schema-hardware) |  |  |  |
 | `links` | array of [Link](#schema-link) |  | The direct links to other nodes its operator declared on the machine, in the node's capabilities file beside its engines (each machine's own interfaces and addresses): for each peer, the local ports cabled to it. A link declared here wins over the one the coordinator finds from `ports` for the same peer. A model is placed across two nodes only when each has a link to the other, declared or found, and their link passed its check (openapi.yaml `checkNodeLink`). | items ≤ 4 |
 | `ports` | array of [CabledPort](#schema-cabledport) |  | The machine's cabled ports, as the node finds them: each network interface with an RDMA (RoCE) device and a carrier. The node looks at start and again whenever a carrier comes or goes, and reports its capabilities again when what it found changed (`reportCapabilities`). The coordinator pairs two nodes' ports by what each sees on its link (`neighbors`), and uses the link it finds as a declared one (`Link`): its first port the pair of ports that share an address family (and an IPv4 subnet), each port at the address it already has, IPv4 before IPv6 link-local, and the RoCE v2 GID that carries that address as its `gid_index`. Voice configures no host networking: a port with neither address is cabled but not addressed. | items ≤ 8 |
+| `sources` | array of [Source](#schema-source) |  | Where datasets reach the node from, as its operator configured them in its capabilities file (node.yaml, "The capabilities file"): each source's name and kind, never what it holds or needs on the machine (a path, a credential), which stays there. A dataset is pinned by its sha256 alone, and a node that took a file from a source holds it in its store like any other (`reportInventory`), so the coordinator learns which nodes hold a digest from their inventories, never from here (docs/design/fine-tuning.md). Absent when it declares none, and from a node from before. | items ≤ 8 |
 
 <a id="schema-seat"></a>
 
@@ -8046,6 +8063,7 @@ Type: object
 | `max_in_flight` | integer | yes | The sum of its seats' `concurrency` (at least 1), for a node from before, which reads it as its cap. A node now reads past it: it has no cap of its own. | ≥ 1; deprecated |
 | `seats` | array of [Seat](#schema-seat) | yes | A seat the node is running and this list leaves out is stopped once its in-flight requests finish. | items ≤ 16 |
 | `link_checks` | array of [LinkCheckJob](#schema-linkcheckjob) |  | The link checks the node is to run, one rank of each. A node runs each once and reports it; a check it has reported, or one thirty minutes old, is left out. | items ≤ 4 |
+| `adopt` | array of string |  | The digests of inbox files the node is to take into its store (`Inventory.inbox`): the coordinator names one a dataset is pinned to. For each, a file in an inbox the node last hashed to it is copied into the store, never moved (a paused writer may hold it open), the copy hashed and kept as `blobs/<sha256>` only when it matches; a copy that does not is dropped and the file hashed afresh, reported by its new digest. A digest the store holds already is taken as held. The node never removes the file from its inbox: its sender does. A digest no inbox file has is passed over. Absent when it names none; a node from before reads past it. | items ≤ 64 |
 
 <a id="schema-registered"></a>
 
@@ -8171,6 +8189,7 @@ Type: object
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `blobs` | array of [InventoryBlob](#schema-inventoryblob) | yes | Sorted by `sha256`, each file once. | items ≤ 4096 |
+| `inbox` | array of [InventoryBlob](#schema-inventoryblob) |  | The files the node's inbox sources hold (`Capabilities.sources`), each hashed once it stayed the same (inode, device, size, mtime, ctime) from one look at it to the next, and left where it is: sorted by `sha256`, each digest once, each at least a byte. A node considers at most 512 inbox files, all its sources together, so every one it hashed fits here. Holding still does not make a file whole (a plain scp that paused holds still too), so a file listed here is a candidate, never a dataset: the node takes one into its store only once the coordinator names its digest (`Assignment.adopt`), and it is one of `blobs` from then on. A file that changes is listed by its new digest once it holds still again. Absent from a node from before, and when its inboxes hold nothing; a coordinator from before refuses it, and the node then reports `blobs` alone. | items ≤ 512 |
 
 <a id="schema-quotareport"></a>
 

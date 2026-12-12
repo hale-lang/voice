@@ -1,0 +1,145 @@
+// Fine-tuning's jobs (migration 61; docs/design/fine-tuning.md, "Caller
+// API", "Training placement"): durable rows, never work-queue tickets. A
+// job is `queued` until a training placement takes it, which claims it
+// (`Store.claim_job`) in the write that gives its base's seat the run
+// (`ManagedConfig.run`); then `validating_files` and `running` while its
+// node runs the two stages; then `succeeded`, `failed` or `cancelled`. Its
+// events are voice's own and the trainer's progress lines, each line once;
+// its checkpoints are the steps its trainer saved, by step.
+
+/// What a job is while no run of it ends: waiting, or held by a placement.
+const JOB_QUEUED: String = "queued";
+const JOB_VALIDATING: String = "validating_files";
+const JOB_RUNNING: String = "running";
+
+/// The most jobs, events or checkpoints one page holds.
+const JOB_PAGE: Int = 100;
+
+/// The most jobs the memory store holds, as Postgres holds any number.
+const JOB_HELD: Int = 4096;
+
+/// A `fine_tuning_job` row. `method` is the job's `method` JSON;
+/// `metadata`, `waiting`, `result` and `error` JSON or "" for `null`;
+/// `validation_file` "" for none. The fields from `status` on change as
+/// the job goes; the rest are as it was made.
+type JobRow {
+    id: String = "";
+    // the order it was made in, numbered by the store: its place in the
+    // queue, and in a list
+    seq: Int = 0;
+    project: String = "";
+    key: String = "";
+    model: String = "";
+    account: String = "";
+    training_file: String = "";
+    training_sha256: String = "";
+    training_bytes: Int = 0;
+    validation_file: String = "";
+    validation_sha256: String = "";
+    validation_bytes: Int = 0;
+    method: String = "{}";
+    suffix: String = "";
+    seed: Int = 0;
+    metadata: String = "";
+    status: String = "queued";
+    placement: String = "";
+    node: String = "";
+    seat: String = "";
+    waiting: String = "";
+    examples: Int = 0;
+    tokens: Int = 0;
+    epochs: Int = 0;
+    reserved_micros: Int = 0;
+    has_trained_tokens: Bool = false;
+    trained_tokens: Int = 0;
+    fine_tuned_model: String = "";
+    result: String = "";
+    error: String = "";
+    created_at: Time = `1970-01-01T00:00:00Z`;
+    has_started: Bool = false;
+    started_at: Time = `1970-01-01T00:00:00Z`;
+    has_finished: Bool = false;
+    finished_at: Time = `1970-01-01T00:00:00Z`;
+    present: Bool = false;
+}
+
+/// A page of jobs; `more` when another follows.
+type JobPage { rows: bounded[JobRow; 100]; more: Bool = false; }
+
+/// One of a job's events: `n` its place among them, numbered by the store
+/// from 1; `line` the trainer's progress line it is (from 0), -1 for
+/// voice's own; `level` info, warn or error; `kind` its `type`, message
+/// or metrics;
+/// `data` what it measured, JSON, "" for none.
+type JobEventRow {
+    job: String = "";
+    n: Int = 0;
+    line: Int = -1;
+    created_at: Time = `1970-01-01T00:00:00Z`;
+    level: String = "info";
+    kind: String = "message";
+    message: String = "";
+    data: String = "";
+}
+
+/// Events to write, in order: a node's report holds at most 200 lines.
+type JobEvents { rows: bounded[JobEventRow; 256]; }
+
+/// A page of events, newest first.
+type JobEventPage { rows: bounded[JobEventRow; 100]; more: Bool = false; }
+
+/// A step the trainer checkpointed, and what it measured there (`metrics`,
+/// a JSON object).
+type JobCheckpointRow {
+    job: String = "";
+    step: Int = 0;
+    created_at: Time = `1970-01-01T00:00:00Z`;
+    metrics: String = "{}";
+}
+
+type JobCheckpoints { rows: bounded[JobCheckpointRow; 16]; }
+
+/// A page of checkpoints, the latest step first.
+type JobCheckpointPage { rows: bounded[JobCheckpointRow; 100]; more: Bool = false; }
+
+/// True while job status `s` has a run on a placement.
+fn job_active(s: String) -> Bool {
+    return s == JOB_VALIDATING || s == JOB_RUNNING;
+}
+
+/// True once job status `s` is final.
+fn job_ended(s: String) -> Bool {
+    return s == "succeeded" || s == "failed" || s == "cancelled";
+}
+
+/// True when job `a` was made before job `b` (`seq`): its place in the
+/// queue, first in first out, whatever second each was made in.
+fn job_before(a: JobRow, b: JobRow) -> Bool {
+    return a.seq < b.seq;
+}
+
+/// True when seat config `config` carries a run (`ManagedConfig.run`).
+fn carries_run(config: String) -> Bool {
+    let raw = std::str::trim(std::json::find_field_raw(config, "run"));
+    return len(raw) > 0 && raw != "null";
+}
+
+/// The id of the run seat config `config` carries, "" for none.
+fn run_of(config: String) -> String {
+    if !carries_run(config) { return ""; }
+    return std::json::find_string_field(std::json::find_field_raw(config, "run"), "id");
+}
+
+/// `e` as the Postgres store writes a batch of them: one JSON object.
+fn job_event_json(e: JobEventRow) -> String {
+    return "{\"line\": " + (if e.line >= 0 { to_string(e.line) } else { "null" })
+        + ", \"created_at\": " + jq(std::time::iso8601(e.created_at)) + ", \"level\": "
+        + jq(e.level) + ", \"type\": " + jq(e.kind) + ", \"message\": " + jq(e.message)
+        + (if len(e.data) > 0 { ", \"data\": " + e.data } else { "" }) + "}";
+}
+
+/// `c` as the Postgres store writes a batch of them.
+fn job_checkpoint_json(c: JobCheckpointRow) -> String {
+    return "{\"step\": " + to_string(c.step) + ", \"created_at\": "
+        + jq(std::time::iso8601(c.created_at)) + ", \"metrics\": " + c.metrics + "}";
+}

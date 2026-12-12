@@ -4561,6 +4561,7 @@ Type: object
 | `audio_per_minute_micros` | integer |  | Per minute of audio transcribed, for a transcription model. | default `0`; ≥ 0 |
 | `per_image_micros` | integer |  | Per image made, for an image model. | default `0`; ≥ 0 |
 | `currency` | string | yes |  | default `"USD"` |
+| `training_per_mtok_micros` | integer |  | Per million tokens trained, for a generative model a fine-tuning job trains (`FineTuningJob`), beside its own unit: a job's tokens times its epochs are reserved at it, and the tokens it trained charged. No other model is trained, so no other says it. | default `0`; ≥ 0 |
 
 <a id="schema-model"></a>
 

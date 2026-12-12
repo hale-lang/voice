@@ -2101,10 +2101,19 @@ token never reached the brain is put back only over its own. Grafted, the habita
 and the row is never written.
 
 The same migration gives each interest its place in the order interests
-are recorded (`seq`, a sequence): a scheduler's decision names the last
-it read (`asked_through`) and claims those through it, so a decision
-whose demand went never takes an interest recorded since in its place,
-however close in time. A renewal keeps the row's `seq` (it is the same
+are recorded (`seq`): a scheduler's decision names the last it read
+(`asked_through`) and claims those through it, so a decision whose
+demand went never takes an interest recorded since in its place, however
+close in time. A `seq` is given in commit order, not in the order writes
+begin: a write that records a new interest takes the next from the one
+counter row (`interest_seq`, `update ... set n = n + 1 returning n`) in
+its own transaction and holds that row's lock to its commit, so no
+interest commits with a `seq` below one already visible, and a scheduler
+that read `through` never claims one it could not see (a Postgres
+sequence gives its number at the write, and an earlier write that
+commits later would land below it). The lock serialises only the writes
+that record a new interest; interests are written at the rate callers
+are refused a model, low, and a live renewal takes no lock. A renewal keeps the row's `seq` (it is the same
 want, which a decision that read it must still answer: a caller retrying
 on its `Retry-After` renews it while the scheduler decides); a row lapsed
 and asked again takes the next, as it takes a new id.
@@ -2115,5 +2124,10 @@ create table scheduler_token (
   digest    text not null,           -- the scheduler token's sha256, hex; never the token
   issued_at timestamptz not null     -- when it was issued; the one before admits nothing from then
 );
-alter table interest add column seq bigserial;  -- when it was recorded, in order: a scheduler's decision answers those through the one it read last; a renewal keeps it, a lapsed one asked anew takes another
+alter table interest add column seq bigint not null default 0;  -- when it was recorded, in commit order: a scheduler's decision answers those through the one it read last; a renewal keeps it, a lapsed one asked anew takes another
+create table interest_seq (
+  id boolean primary key default true check (id),
+  n  bigint not null                -- the last `interest.seq` given: taken with its row lock held to the commit, so seqs are given in commit order
+);
+insert into interest_seq (n) values (0);
 ```

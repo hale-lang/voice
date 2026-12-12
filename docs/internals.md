@@ -1092,8 +1092,10 @@ model's seat read and locked, and the write rolled back (`409`) when it
 is gone or its config no longer names this placement and this model,
 every interest still live in the model that names this placement and was
 recorded through `asked_through` (the `seq` of the last the brain read:
-each interest takes the next as it is recorded, a renewal keeps its own,
-one lapsed and asked anew takes another) deleted, however many, so
+each interest takes the next as it is recorded, in commit order, from a
+one-row counter whose lock its write holds to the commit, so none commits
+below one already visible; a live renewal keeps its own and takes no
+lock, one lapsed and asked anew takes another) deleted, however many, so
 demand one start answers is left to no other placement and none recorded
 after the brain's read is taken in place of what it saw, a start or switch (a model not the active one) rolled back when
 it deleted none (`409`, nothing changed), then the new model's seat out of

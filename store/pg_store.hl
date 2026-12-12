@@ -239,6 +239,16 @@ locus PgStore {
         self.conn.rollback();
     }
 
+    /// Commit the open transaction, which records no change.
+    fn commit_alone() fallible(StoreError) {
+        self.held = false;
+        let st = self.conn.commit();
+        if !st.ok {
+            self.conn.rollback();
+            fail StoreError { message: "commit: " + st.err.detail };
+        }
+    }
+
     // ---- the catalog
 
     fn model(id: String) -> ModelRow fallible(StoreError) {
@@ -2897,10 +2907,37 @@ locus PgStore {
         return taken;
     }
 
-    /// One statement: the row's key, model and placements are unique
-    /// (`interest_once`), so of two renewals at once one inserts and the
-    /// other renews what it inserted.
+    /// A live row renewed in one statement, its `seq` kept and no lock
+    /// taken. Else a new want, in a transaction of its own: its `seq` the
+    /// counter's next (`TAKE_INTEREST_SEQ`), whose row lock is held to the
+    /// commit, so seqs are given in commit order; then the row inserted, or
+    /// a lapsed one replaced whole. The row's key, model and placements
+    /// are unique (`interest_once`), so of two writes at once one inserts
+    /// and the other renews what it inserted.
     fn renew_interest_locked(row: InterestRow, weighted: Bool) -> InterestRow fallible(StoreError) {
+        let pk = placements_key(row.placements);
+        let l = db::Args { };
+        l.add(row.key);
+        l.add(row.model);
+        l.add(pk);
+        l.add(row.project);
+        l.add(to_string(row.weight));
+        l.add(if weighted { "true" } else { "false" });
+        l.add(row.metadata);
+        l.add(std::time::iso8601(row.last_at));
+        l.add(std::time::iso8601(row.lease_until));
+        let live = self.row(RENEW_LIVE_INTEREST, l) or raise;
+        if len(live) > 0 { return interest_row(live); }
+        self.begin() or raise;
+        let taken = self.row(TAKE_INTEREST_SEQ, db::Args { }) or {
+            self.rollback();
+            fail err;
+        };
+        let seq = std::json::find_int_field(taken, "n");
+        if seq < 1 {
+            self.rollback();
+            fail StoreError { message: "no interest seq was taken (interest_seq, migration 58)" };
+        }
         let a = db::Args { };
         a.add(row.id);
         a.add(row.model);
@@ -2912,9 +2949,17 @@ locus PgStore {
         a.add(std::time::iso8601(row.last_at));
         a.add(std::time::iso8601(row.lease_until));
         a.add(if weighted { "true" } else { "false" });
-        a.add(placements_key(row.placements));
-        let line = self.row(RENEW_INTEREST, a) or raise;
-        if len(line) == 0 { fail StoreError { message: "an interest renewed answered no row" }; }
+        a.add(pk);
+        a.add(to_string(seq));
+        let line = self.row(RENEW_INTEREST, a) or {
+            self.rollback();
+            fail err;
+        };
+        if len(line) == 0 {
+            self.rollback();
+            fail StoreError { message: "an interest renewed answered no row" };
+        }
+        self.commit_alone() or raise;
         return interest_row(line);
     }
 
@@ -3977,10 +4022,24 @@ fn key_row(j: String) -> KeyRow {
 /// An interest's columns, as its row reads.
 const INTEREST_COLUMNS: String = "id, model, project, key, placements, weight, metadata, first_at, last_at, lease_until, seq";
 
-/// An interest recorded, or renewed (`Store.renew_interest`): `$10` says
-/// whether a live row takes the new weight. A row lapsed at the asking
-/// (`$8`), not swept yet, is replaced whole: a new id, asked anew.
-const RENEW_INTEREST: String = "WITH w AS (INSERT INTO interest AS i (id, model, project, key, placements, placements_key, weight, metadata, first_at, last_at, lease_until) VALUES ($1, $2, $3, $4, $5::jsonb, $11, $6::int, $7::jsonb, $8::timestamptz, $8::timestamptz, $9::timestamptz) ON CONFLICT (key, model, placements_key) DO UPDATE SET id = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.id ELSE i.id END, first_at = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.first_at ELSE i.first_at END, weight = CASE WHEN i.lease_until <= excluded.last_at OR $10::boolean THEN excluded.weight ELSE i.weight END, project = excluded.project, metadata = excluded.metadata, last_at = excluded.last_at, lease_until = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.lease_until ELSE greatest(i.lease_until, excluded.lease_until) END, seq = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.seq ELSE i.seq END RETURNING i.id, i.model, i.project, i.key, i.placements, i.weight, i.metadata, i.first_at, i.last_at, i.lease_until, i.seq) SELECT row_to_json(w) FROM w";
+/// A live interest renewed (`Store.renew_interest`), the row of key `$1`,
+/// model `$2` and placements `$3` live at the asking (`$8`): asked at
+/// `$8`, its lease the later of its own and `$9`, its project and metadata
+/// the new ones, its weight `$5` when `$6`; its id, first asking and `seq`
+/// kept. No row when there is none live.
+const RENEW_LIVE_INTEREST: String = "WITH w AS (UPDATE interest SET project = $4, weight = CASE WHEN $6::boolean THEN $5::int ELSE weight END, metadata = $7::jsonb, last_at = $8::timestamptz, lease_until = greatest(lease_until, $9::timestamptz) WHERE key = $1 AND model = $2 AND placements_key = $3 AND lease_until > $8::timestamptz RETURNING id, model, project, key, placements, weight, metadata, first_at, last_at, lease_until, seq) SELECT row_to_json(w) FROM w";
+
+/// The next `interest.seq`, the counter's row locked to the commit
+/// (migration 58): every write that gives a new one takes it, so they are
+/// given in commit order.
+const TAKE_INTEREST_SEQ: String = "WITH u AS (UPDATE interest_seq SET n = n + 1 RETURNING n) SELECT row_to_json(u) FROM u";
+
+/// An interest recorded, or renewed (`Store.renew_interest`), with `seq`
+/// `$12` taken for it: `$10` says whether a live row takes the new weight.
+/// A row lapsed at the asking (`$8`), not swept yet, is replaced whole: a
+/// new id, asked anew, the new `seq`; one live (renewed by another write
+/// meanwhile) keeps its own.
+const RENEW_INTEREST: String = "WITH w AS (INSERT INTO interest AS i (id, model, project, key, placements, placements_key, weight, metadata, first_at, last_at, lease_until, seq) VALUES ($1, $2, $3, $4, $5::jsonb, $11, $6::int, $7::jsonb, $8::timestamptz, $8::timestamptz, $9::timestamptz, $12::bigint) ON CONFLICT (key, model, placements_key) DO UPDATE SET id = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.id ELSE i.id END, first_at = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.first_at ELSE i.first_at END, weight = CASE WHEN i.lease_until <= excluded.last_at OR $10::boolean THEN excluded.weight ELSE i.weight END, project = excluded.project, metadata = excluded.metadata, last_at = excluded.last_at, lease_until = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.lease_until ELSE greatest(i.lease_until, excluded.lease_until) END, seq = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.seq ELSE i.seq END RETURNING i.id, i.model, i.project, i.key, i.placements, i.weight, i.metadata, i.first_at, i.last_at, i.lease_until, i.seq) SELECT row_to_json(w) FROM w";
 
 /// The interests lapsed at `$1` deleted, and how many (`n`): the store's
 /// `sweep_interests`, and the brain's sweep each minute (brain/main.hl).

@@ -1,0 +1,373 @@
+# Fine-tuning
+
+Proposed, 2026-12-11. Decided with the operator the same day
+([hale-lang/voice#295](https://github.com/hale-lang/voice/issues/295)); the
+first iteration's data rule was approved the same day.
+
+A caller starts a **job**: a base model, a dataset, a method. The job runs
+on a **training placement**, a kind of placement the operator hands to
+training. It produces a **trained recipe**: the base plus a LoRA adapter,
+each file pinned by its sha256. The operator places it like any model.
+
+Training data is the organisation's own material or, later, the model's own
+samples. Voice does not plan, enable or document training on another
+provider's model outputs (no distillation): a standing rule of the operator.
+
+## What the operator decided
+
+- **Methods.** LoRA SFT first; DPO next, on the same job object; RL against
+  tests later.
+- **Trainer.** A voice-built Unsloth container, pinned by digest, as
+  sd-server is.
+- **Caller API.** OpenAI-shaped `/v1/fine_tuning/jobs`, a compatibility
+  surface, extended only by the `voice` object.
+- **Output.** A `trained` recipe, which the operator places.
+- **Identity is the digest; transport is the node's business.** A dataset
+  is a sha256. How its bytes reach a node never reaches the job. A recipe
+  already works this way, and the fetcher already lands every file in
+  `blobs/<sha256>` ([`node/fetch.hl`](../../node/fetch.hl)).
+- **The first iteration's data rule.** Datasets reach nodes only by the
+  operator's scp into a node's `inbox` source. A job names its dataset,
+  never a node, and runs only where the dataset's digest is held.
+
+## Data
+
+### Datasets
+
+A dataset is one JSONL file, scoped to a project and created on the caller
+plane. It is a record of a digest, never the bytes: the api never holds or
+reads a dataset's content.
+
+- `format`: `chat` (SFT, a `messages` array per line) or `preference` (DPO,
+  a prompt with a chosen and a rejected answer per line).
+- `sha256` and `bytes`: what the file is. A node uses a file only if its
+  sha256 matches, whichever way it arrived.
+- `source`: where the bytes come from, with that source's locator. First
+  `{"kind": "inbox"}`, which has no locator: the file's name on the node is
+  never part of the dataset.
+- JSONL only: never code, a pickle or a remote reference.
+
+### Sources live on the node
+
+This follows two axioms: "the node decides what is possible", and "voice
+never holds the credential; the engine does, on its node"
+(`hub_token_vault` and `api_key_vault` today).
+
+The capabilities file ([`node.yaml`](../../spec/node.yaml), "The
+capabilities file") gains `sources`, each named, with a kind:
+
+- `inbox` (first): a directory on the node, `<data>/inbox` unless the file
+  names one. The operator scps files there. No credential.
+- `git` (later): a host and the repos it allows, with `token_vault`. A
+  dataset pins `repo`, `commit` (40 hex) and `path`.
+- `s3` (later): an S3-compatible endpoint and bucket, credentials in the
+  vault. A dataset pins `key` (and `version_id`). A habitat's storage
+  organism is reached this way.
+
+The node declares each source's name and kind with its capabilities
+([`protocol.yaml`](../../spec/protocol.yaml): `Capabilities.sources`), never
+its secret, and again when the file changes. The coordinator and the brain
+never see a credential. Later, the Hugging Face path reads as one more
+source kind; nothing is refactored for it now.
+
+### The inbox
+
+The node watches each `inbox` source on a thread of its own, every 10 s:
+
+1. **It sees a file.** Only a regular file at the top of the directory,
+   never a link, a directory or a name that begins with `.`.
+2. **It waits for the file to hold still.** It keeps each name's size and
+   mtime from the scan before, and hashes a file only once both held
+   through a whole scan, since a plain scp still writing changes them. The
+   digest is kept with that size and mtime, so a file is hashed once: a
+   scan that finds the same name, size and mtime reuses it, and one that
+   finds them changed drops it and waits again.
+3. **It adopts it.** Once hashed, and while its size and mtime still match,
+   the file is **moved** into the store: renamed to `blobs/<sha256>` and
+   made read-only, as a fetched file is kept. A file whose digest the store
+   already holds is removed from the inbox: its bytes are there.
+4. **It reports it.** Adopting a file is keeping a blob (`BlobKept`,
+   [`node/inventory.hl`](../../node/inventory.hl)), so the node sends its
+   inventory again (`PUT /node/v1/inventory`). The inventory is the one
+   report: it already lists every blob by sha256 and size, and a dataset is
+   one more. Nothing new crosses the protocol.
+
+**Moved, not linked.** Both keep one copy on disk. A rename is atomic, and
+the store then owns the file alone. A hard link would leave the inbox name
+and the blob one inode, and scp to an existing name truncates and rewrites
+that inode: a second upload under the same name would change a blob's bytes
+under its digest. With a move the inbox stays a drop box, and a file sent
+again under the same name is a new file. The node logs each adoption (the
+name, the digest, the size), and its local API lists the recent ones
+(`GET /node/v1/status`), so the operator who sent a file can read its
+digest there, or compute it before sending (`sha256sum`).
+
+The inbox must be on the same filesystem as `blobs/`, so that a move is a
+rename: an `inbox` source on another filesystem is refused at start, saying
+so. The node makes the directory when it is missing, the node's user's
+alone (0700).
+
+A file moved while still being written (an scp that stalled through a whole
+scan) is caught where every file is: the node verifies a dataset against
+its digest before it trains on it. The safe ways to send are `rsync`, which
+writes to a dot-name and renames it at the end, or scp to a dot-name and
+then `mv`.
+
+### Where a job's data is
+
+A job names its dataset by id, and a dataset is pinned to a sha256. Where
+the job runs is decided when it is assigned:
+
+- **The job names a digest, never a node.** Callers never name a node.
+- **Of the training placements free to take the job, oldest job first,
+  only those whose node's inventory holds the digest are eligible:** the
+  training file's and, when the job names one, the validation file's.
+- **A job no holder can take stays `queued`.** It says which digest it
+  waits for and which nodes hold it (each busy); when none does, it says to
+  scp the file into a training node's inbox, and names the training nodes
+  that declare one.
+- A dataset's `held_by` is read from the inventories when it is read: the
+  nodes whose last report lists its sha256 at its size.
+
+Later steps change neither the API nor the job object, because a job names
+only a digest: first a node-to-node fetch from a holder, then a habitat
+storage organism behind the `s3` source kind.
+
+The same rule places a trained recipe: only on nodes whose inventory holds
+the adapter's blobs, at first the training node alone.
+
+## Training placement
+
+`PlacementCreate.kind` gains `training`, beside dynamic placement's `pinned`
+and `dynamic` ([`dynamic-placement.md`](./dynamic-placement.md), the `kind`
+its slice 4 adds). A training placement names:
+
+- one node;
+- `models`: the base catalog models it may train;
+- `account`: what its runs spend.
+
+**Fit.**
+
+- Only a recipe whose safetensors variant carries a **`training` block** can
+  be a base: `{memory_bytes, max_seq_len}` (`RecipeVariant.training`). It is
+  one hand-measured figure for voice's fixed method (QLoRA, rank 16, a fixed
+  sequence length), so the "one figure" rule holds.
+- The placement holds the **largest** training figure among its bases, as a
+  dynamic placement holds its largest model's footprint: one run at a time.
+- Disk is checked for every base together, as a dynamic placement's models
+  are.
+
+**Seats.** Each base gets a seat with `contract: training`, on standby
+(`ManagedConfig.standby`, [`protocol.yaml`](../../spec/protocol.yaml)): the
+node fetches and verifies the base's weights and the trainer's image when
+the placement is made, and starts nothing. Downloads are the placement's,
+never a run's. A base's weights are on the node when its seat's `verified`
+(`SeatState.verified`) is the key of the config the api assigned it, and a
+run is assigned only to such a seat. A training seat consumes no queue: a
+run is no ticket. The api assigns a training placement only to a node that
+registered the `training` feature (`Registration.features`).
+
+**Runs are durable Postgres rows.** State stays in Postgres. They are not
+tickets on the work queues ([`queue-routing.md`](./queue-routing.md)): no
+api instance holds a caller across a multi-hour run.
+
+**Assignment.** The api assigns runs when a job is created, a run ends, a
+training placement is made, or a node with one registers or reports its
+inventory. In one transaction, under the placement's lock, it gives each
+free training placement the oldest `queued` job it may take:
+
+- the job's base is one of the placement's `models`, and that seat is
+  verified;
+- the placement's account is one the job may spend (its `voice.account`, or
+  one of its project's accounts);
+- the node's inventory holds the job's digests;
+- the node is up and not revoked.
+
+A job no free placement can take never holds back one behind it. The run
+goes into its base seat's `ManagedConfig.run`, with `standby: false`,
+through the assignment path that already exists
+([`api/link.hl`](../../api/link.hl) `assign`). Two api instances never give
+one seat two runs, or one job two seats.
+
+## A run on the node
+
+The runner ([`node/run.hl`](../../node/run.hl)) runs a training seat's run
+as it runs a server, its steps in a file of their own. A run has two
+stages, which the api sets in the seat's `ManagedConfig.run.stage`, so the
+coordinator decides what runs and a restarted node takes up what its
+assignment says:
+
+1. **`validate`.**
+   - Verify the dataset's blob against its digest. The base weights are
+     already there, fetched with the placement.
+   - Check each line against its format's schema, and count its tokens with
+     the base model's tokenizer.
+   - Report the count. The api reserves the job's budget on it (below) and
+     sets the stage to `train`, or fails the job.
+2. **`train`.**
+   - Start the trainer container: by digest, under `--network none`, the
+     weights and the dataset mounted read-only, one writable run directory
+     (`train/<job>/` in the node's data). Voice writes its config file.
+   - Tail the trainer's progress JSONL (step, loss, trained tokens, eval
+     loss).
+   - Keep checkpoints in the run directory alone, so a run resumes from its
+     last one after a node restart. Checkpoints hold trainer state, which
+     can include pickles, so they **never** become recipe files.
+   - When the run ends, hash `adapter_model.safetensors` and
+     `adapter_config.json` into `blobs/`. The inventory reports them.
+
+The node reports a run on the node plane, `PUT /node/v1/runs/{id}`: its
+stage, its progress, its count, its adapter's files by sha256 and size, or
+why it failed. It reports at each change of stage and at most every 10 s
+between. The api turns each report into the job's events.
+
+**Cancel.** The api takes the run out of the assignment, and the node stops
+the container. A run directory leaves the node when its run leaves the
+assignment, its adapter already in the store.
+
+## Trainer runtime
+
+- **Image:** `runtimes/unsloth/` builds `ghcr.io/hale-lang/voice-trainer`,
+  CUDA arm64 first (GB10, sm_121), in the pattern of `runtimes/sd-server/`
+  and `.github/workflows/runtime-*.yml`
+  ([`runtimes/README.md`](../../runtimes/README.md)).
+- **Runtime:** a new `SERVERS` entry, `unsloth`
+  ([`api/runtimes.hl`](../../api/runtimes.hl)), that serves the `training`
+  contract alone, and a runtime JSON per architecture.
+- **Entrypoint:** voice's own, in the image. It reads voice's config and
+  writes progress JSONL. It loads safetensors with
+  `trust_remote_code=False`. Voice sets no knobs beyond the OpenAI
+  hyperparameters (epochs, learning rate multiplier, batch size, and DPO's
+  beta).
+
+## Caller API
+
+A compatibility surface, extended only by the `voice` object. Every job and
+dataset belongs to the key's project.
+
+**Datasets** are voice's own, since OpenAI has no file held by reference:
+
+```
+POST /v1/datasets
+{"format": "chat", "sha256": "<64 hex>", "bytes": 1048576,
+ "source": {"kind": "inbox"}, "name": "support-replies", "metadata": {}}
+```
+
+- It answers the dataset: `id` (`ds_…`), `object: "dataset"`, the fields
+  above, `created_at`, and `held_by`, the nodes that hold its digest now.
+- A dataset of the same `sha256` and `format` in the project is answered as
+  the one already there, never made twice.
+- A source kind no node declares is refused `400`, naming it.
+- `GET /v1/datasets` and `GET /v1/datasets/{id}`.
+
+**Jobs** are OpenAI-shaped:
+
+- `POST /v1/fine_tuning/jobs`: `model` (the base), `training_file` and
+  `validation_file` (dataset ids), `method` (`{type: supervised | dpo,
+  supervised | dpo: {hyperparameters}}`), `suffix`, `seed`, `metadata`,
+  and `voice: {account}`. What the api can judge without the bytes is
+  refused `400` at once: a dataset not in the project, a format the method
+  does not take, a base no training placement lists.
+- `GET /v1/fine_tuning/jobs[/{id}]`, `/{id}/events`, `/{id}/checkpoints`,
+  `POST /{id}/cancel`.
+- Statuses: `queued`, then `validating_files` (the node's `validate`
+  stage), `running`, and one of `succeeded | failed | cancelled`. OpenAI
+  validates before it queues; voice validates where the bytes are, once a
+  placement takes the job. A client that waits for a terminal status sees
+  no difference.
+- A `queued` job's `voice.waiting` says what it waits for: the digest, and
+  the nodes that hold it or, when none does, the inboxes to scp it to. Each
+  change of it is a `message` event too.
+- `fine_tuned_model` is the catalog model voice creates for the trained
+  recipe (`ft:<base>[:<suffix>]:<job>`). It serves once placed, and is
+  refused `no_eligible_seat` until then.
+- `/checkpoints` lists the steps the run checkpointed, with their metrics.
+  None is a model, so `fine_tuned_model_checkpoint` is null on each.
+
+**Billing.** The unit is the trained token. `ModelPrice` gains
+`training_per_mtok_micros`, the one price a generative model carries beside
+its own unit's, and `UsageRecord` gains `trained_tokens`. The api reserves
+the budget for the count times the epochs when the node reports the count,
+and fails a job the budget cannot cover. A job records its usage once, when
+it ends: the trained tokens its last report gave, whatever its outcome, as
+a request cut off records what it generated.
+
+**Admin.** `GET /admin/v1/fine-tuning/jobs`, every project's. A training
+placement's inspector shows its run and the jobs waiting for it.
+
+## Trained recipe and serving
+
+- **Recipe:** `Recipe.origin` gains `trained`. A trained recipe names
+  `base: {recipe, variant}` and `adapter.files` (each pinned by sha256), and
+  records its job and the node that trained it. It is held to every rule a
+  recipe is: tensors and settings only, never a checkpoint.
+- **Serving:** vLLM, `--enable-lora --lora-modules`. A runtime gains
+  `adapters: true`, and placement fit picks such a runtime. Memory is the
+  base's plus the adapter's.
+- **Where it can run:** only on a node whose inventory holds the adapter's
+  blobs, at first the training node. The base's files are fetched as any
+  recipe's.
+
+## Not in this
+
+- `git` and `s3` sources, `s3` as the output sink, and a node-to-node fetch
+  from a holder.
+- Training across two nodes (a multi-node trainer).
+- RL scored by tests.
+- Adapters on llama-server (GGUF).
+- Training as a tenant of dynamic placement.
+- Removing a dataset's bytes from a node: the store keeps what it adopted,
+  as it keeps weights a placement no longer uses.
+
+## Slices
+
+Each a pull request, with its part of the contract (openapi.yaml,
+protocol.yaml, node.yaml, store.md) beside its code:
+
+1. This design and DIRECTION.md.
+2. **The node's inbox source:** `sources` in the capabilities file and
+   `Capabilities.sources`; the watch, the hash once, the move into
+   `blobs/`, the inventory sent again.
+3. **Datasets on the api:** the table and its migration
+   ([`store.md`](../../spec/store.md)), `/v1/datasets`, `held_by` from the
+   inventory ([`api/downloads.hl`](../../api/downloads.hl)).
+4. **The trainer runtime:** the `runtimes/unsloth/` image, its workflow, a
+   runtime JSON, the entrypoint's contract; a `training` block on one
+   hand-measured recipe (qwen3-0.6b for tests, then one real base).
+5. **The training placement:** the kind, fit, the memory it holds, its
+   seats on standby ([`api/placements.hl`](../../api/placements.hl)
+   `fit_recipe`, `reserve`), the `training` feature, the UI form.
+6. **Jobs:** admission, the two stages, reservation, FIFO assignment on the
+   digest, the run on the node, progress, events, cancel, resume.
+7. **Trained recipe and serving:** `origin: trained`, the catalog model,
+   vLLM LoRA, placement on held blobs.
+8. **DPO:** the `preference` format, `method.type: dpo`.
+
+Slices 2 and 4 start now, in parallel. Slice 3 follows 2. Slice 5 builds on
+dynamic placement's `kind` (its slice 4) and on standby seats and their
+`verified` inputs (its slice 3), and comes after both merge.
+
+## Verification
+
+- **Each slice:** `hale test` (`-run` for the package touched), the spec's
+  validation (`spec/validate/`), `hale check --matrix .`, CI green, the
+  reviewer's findings resolved.
+- **End to end on a DGX Spark, after slice 7:**
+  1. scp a small chat JSONL that teaches a distinctive fixed reply style
+     into the node's inbox, and see its digest in the node's inventory.
+  2. `POST /v1/datasets`, then a training placement for qwen3-0.6b, then
+     `POST /v1/fine_tuning/jobs`.
+  3. Watch the events and the loss, and the adapter's blobs in the node's
+     downloads.
+  4. Place the trained recipe and call `/v1/chat/completions` with the
+     `fine_tuned_model`. The style shows; the base model is unchanged.
+  5. A job whose dataset no node holds stays `queued`, saying to scp it.
+
+## Open questions
+
+1. **A dataset's size.** A cap on `bytes` and on a line's length, checked
+   at creation and again at validation. *Recommend* one each source
+   declares, set once a real dataset has been measured.
+2. **The inventory's cap.** A node reports at most 4096 blobs, the first by
+   sha256; a dataset past it would not be seen as held. *Recommend* paging
+   the report when a node nears it, not before.

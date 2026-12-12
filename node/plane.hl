@@ -123,6 +123,10 @@ locus Plane {
         inventory: String = "";
         inventory_due: Bool = false;
         inventory_retry: Bool = false;
+        // the inboxes' candidates (inbox.hl), reported with the store;
+        // whether the coordinator refused them, as one from before does
+        candidates: String = "";
+        candidates_refused: Bool = false;
         // work the session asked for
         report_due: Bool = false;
         read_due: Bool = false;
@@ -137,6 +141,7 @@ locus Plane {
         subscribe LoadChanged as on_load;
         subscribe LinkCheckDone as on_checked;
         subscribe BlobKept as on_kept;
+        subscribe InboxSeen as on_inbox;
         subscribe PortsFound as on_ports;
         publish PlaneJoined;
         publish AssignmentRead;
@@ -252,14 +257,37 @@ locus Plane {
         self.inventory_due = true;
     }
 
-    /// `PUT /node/v1/inventory`: what the store holds, when the coordinator
-    /// was not told it yet; told again with the next heartbeat when the
-    /// api could not be reached or failed.
+    /// The inboxes' candidates changed: what the store holds is told next
+    /// turn, with them.
+    fn on_inbox(c: InboxCandidates) {
+        self.candidates = c.lines;
+        self.inventory_due = true;
+    }
+
+    /// `PUT /node/v1/inventory`: what the store holds, and the inboxes'
+    /// candidates, when the coordinator was not told it yet; told again
+    /// with the next heartbeat when the api could not be reached or failed.
+    /// A coordinator from before refuses the candidates (`400`, a field it
+    /// does not know): it is told the store alone until the node registers
+    /// again, and the log says so.
     @unbounded
     fn report_inventory() {
-        let body = inventory_body(self.data + "/blobs", INVENTORY_MAX);
+        let store = inventory_body(self.data + "/blobs", INVENTORY_MAX);
+        let body = if self.candidates_refused { store } else { with_inbox(store, self.candidates) };
         if body == self.inventory { return; }
-        let resp = self.call("PUT", "/node/v1/inventory", body);
+        let mut resp = self.call("PUT", "/node/v1/inventory", body);
+        if resp.status == 400 && body != store {
+            self.candidates_refused = true;
+            log_warn(
+                "the coordinator does not take the inboxes' files, as one from before: it is told the store alone",
+                "",
+            );
+            resp = self.call("PUT", "/node/v1/inventory", store);
+            if resp.status >= 200 && resp.status < 300 {
+                self.inventory = store;
+                return;
+            }
+        }
         if resp.status == 401 || resp.status == 403 {
             self.registered = false;
             return;
@@ -312,8 +340,10 @@ locus Plane {
         // the ports went with the registration
         self.ports_due = false;
         self.ports_retry = false;
-        // a coordinator registered with is told what the store holds
+        // a coordinator registered with is told what the store holds, and
+        // asked again whether it takes the inboxes' files
         self.inventory = "";
+        self.candidates_refused = false;
         self.inventory_due = true;
         self.next_beat = std::time::monotonic_ns() + self.interval_ms * 1000000;
         PlaneReport <- PlaneState { state: "registered", detail: "" };

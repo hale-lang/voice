@@ -1,0 +1,175 @@
+// The capabilities file's sources (sources.hl): an inbox at `<data>/inbox`
+// unless it names its own absolute path, never inside the store; `git`,
+// `s3` and any other kind refused at start, saying so; and what the node
+// declares of them with its capabilities (protocol.yaml
+// `Capabilities.sources`): each one's name and kind, never its path. An
+// inbox missing is made, the node's user's alone.
+import ".." as node;
+
+const DATA: String = "/srv/voice/node-data";
+
+fn caps(sources: String) -> String {
+    return "{\"engines\": [{\"id\": \"static\", \"kind\": \"static\"}], \"sources\": " + sources
+        + "}";
+}
+
+fn refused(sources: String, says: String, what: String) {
+    let problem = node::sources_problem(caps(sources), DATA);
+    std::test::assert(std::str::contains(problem, says), what + ": " + problem);
+}
+
+@unbounded
+fn main() {
+    // none: a file from before, and one that names none
+    std::test::assert_eq_str(
+        node::sources_problem("{\"engines\": []}", DATA),
+        "",
+        "a file with no sources",
+    );
+    std::test::assert_eq_str(node::sources_problem(caps("[]"), DATA), "", "an empty list");
+    std::test::assert_eq_str(
+        node::declared_capabilities("{\"engines\": []}"),
+        "{\"max_in_flight\": 40, \"engines\": []}",
+        "none declared when the file names none",
+    );
+    std::test::assert_eq_str(node::inbox_lines("{\"engines\": []}", DATA), "", "and no inbox");
+
+    // the default inbox, and one at a path of the operator's
+    let two = caps(
+        "[{\"name\": \"inbox\", \"kind\": \"inbox\"}, {\"name\": \"drop\", \"kind\": \"inbox\", \"path\": \"/srv/drop/datasets\"}]",
+    );
+    std::test::assert_eq_str(node::sources_problem(two, DATA), "", "two inboxes");
+    std::test::assert_eq_str(
+        node::inbox_lines(two, DATA),
+        "inbox\t" + DATA + "/inbox\ndrop\t/srv/drop/datasets\n",
+        "the default inbox under the data directory, the other at its path",
+    );
+    let declared = node::declared_capabilities(two);
+    std::test::assert(std::json::valid_object(declared), "declared as one object: " + declared);
+    std::test::assert_eq_str(
+        std::str::trim(std::json::find_field_raw(declared, "sources")),
+        "[{\"name\": \"inbox\", \"kind\": \"inbox\"}, {\"name\": \"drop\", \"kind\": \"inbox\"}]",
+        "each source's name and kind, in the file's order",
+    );
+    std::test::assert(
+        !std::str::contains(declared, "/srv/drop") && !std::str::contains(declared, DATA),
+        "never a path",
+    );
+
+    // refused at start
+    refused("{\"inbox\": {}}", "sources must be a list", "sources that are no list");
+    refused(
+        "[{\"name\": \"repo\", \"kind\": \"git\"}]",
+        "kind git is not one this build reads yet",
+        "git, reserved for later",
+    );
+    refused(
+        "[{\"name\": \"bucket\", \"kind\": \"s3\"}]",
+        "kind s3 is not one this build reads yet",
+        "s3, reserved for later",
+    );
+    refused(
+        "[{\"name\": \"ftp\", \"kind\": \"ftp\"}]",
+        "kind ftp is not a source kind",
+        "a kind no build reads",
+    );
+    refused("[{\"name\": \"none\"}]", "kind (none) is not a source kind", "a source with no kind");
+    refused(
+        "[{\"name\": \"rel\", \"kind\": \"inbox\", \"path\": \"datasets/inbox\"}]",
+        "must be absolute",
+        "a relative path",
+    );
+    refused(
+        "[{\"name\": \"dots\", \"kind\": \"inbox\", \"path\": \"/srv/voice/../etc\"}]",
+        "must be absolute, with no empty, . or .. part",
+        "a path with ..",
+    );
+    refused(
+        "[{\"name\": \"slash\", \"kind\": \"inbox\", \"path\": \"/srv/drop/\"}]",
+        "must be absolute",
+        "a trailing slash",
+    );
+    refused(
+        "[{\"name\": \"num\", \"kind\": \"inbox\", \"path\": 7}]",
+        "path is a directory's absolute path",
+        "a path that is no string",
+    );
+    refused(
+        "[{\"name\": \"store\", \"kind\": \"inbox\", \"path\": \"" + DATA + "/blobs\"}]",
+        "inside the node's store",
+        "the store itself",
+    );
+    refused(
+        "[{\"name\": \"store\", \"kind\": \"inbox\", \"path\": \"" + DATA + "/blobs/in\"}]",
+        "inside the node's store",
+        "a directory in the store",
+    );
+    std::test::assert_eq_str(
+        node::sources_problem(
+            caps("[{\"name\": \"near\", \"kind\": \"inbox\", \"path\": \"" + DATA + "/blobsy\"}]"),
+            DATA,
+        ),
+        "",
+        "a name that only begins like the store's is not in it",
+    );
+    refused(
+        "[{\"name\": \"a\", \"kind\": \"inbox\"}, {\"name\": \"a\", \"kind\": \"inbox\", \"path\": \"/x\"}]",
+        "source name a appears twice",
+        "a name twice",
+    );
+    refused(
+        "[{\"name\": \"a\", \"kind\": \"inbox\", \"path\": \"/x\"}, {\"name\": \"b\", \"kind\": \"inbox\", \"path\": \"/x\"}]",
+        "is another source's",
+        "one directory, two sources",
+    );
+    refused(
+        "[{\"name\": \"In Box\", \"kind\": \"inbox\"}]",
+        "needs a name matching",
+        "a name that is no slug",
+    );
+    refused(
+        "[{\"name\": \"a\", \"kind\": \"inbox\", \"token_vault\": \"x\"}]",
+        "an inbox has no field token_vault",
+        "a field an inbox does not have",
+    );
+    let mut nine = "[";
+    let mut i = 0;
+    while i < 9 {
+        if i > 0 { nine = nine + ", "; }
+        nine = nine + "{\"name\": \"s" + to_string(i) + "\", \"kind\": \"inbox\", \"path\": \"/x"
+            + to_string(i) + "\"}";
+        i = i + 1;
+    }
+    refused(nine + "]", "at most 8 sources", "more than eight");
+
+    // made when missing, the node's user's alone; on the data directory's
+    // filesystem
+    let data = "/tmp/voice-sources-test-" + to_string(std::process::pid());
+    std::io::fs::mkdir(data) or discard;
+    let file = caps("[{\"name\": \"inbox\", \"kind\": \"inbox\"}]");
+    std::test::assert_eq_str(
+        node::inboxes_ready(node::inbox_lines(file, data), data),
+        "",
+        "the default inbox is made",
+    );
+    std::test::assert(std::io::fs::file_exists(data + "/inbox"), "and is there");
+    let mode = std::str::trim(
+        node::run_out(
+            if node::os_of(node::run_out("uname\n-s")) == "darwin" {
+                "stat\n-f\n%Lp\n" + data + "/inbox"
+            } else {
+                "stat\n-c\n%a\n" + data + "/inbox"
+            },
+        ),
+    );
+    std::test::assert_eq_str(mode, "700", "the node's user's alone");
+    std::test::assert_eq_str(
+        node::mount_of(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 3896910480 3803477736  41843048    99%    /System/Volumes/My Data\n",
+        ),
+        "/dev/disk3s5 /System/Volumes/My Data",
+        "where df says a path is mounted, spaces and all",
+    );
+    std::test::assert_eq_str(node::mount_of(""), "", "nothing when df said nothing");
+    node::run_out("rm\n-rf\n" + data);
+}

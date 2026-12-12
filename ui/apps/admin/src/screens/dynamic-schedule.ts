@@ -166,13 +166,43 @@ export function actionable(s: Pick<InterestSchedule, 'active' | 'next' | 'queue'
 }
 
 /**
- * When the page first saw a placement's decision due, on the monotonic
- * clock: kept while it stays due, started at `mono` when it becomes due,
- * and forgotten when it is not.
+ * What the page has seen of a placement's decision across its reads of the
+ * schedule: `from`, the monotonic time of the first successful read in an
+ * unbroken run of them that each showed a decision due (null when the
+ * latest did not); `seen`, the monotonic time of the latest successful
+ * read taken in; `failed`, the latest read failed, so the state now is not
+ * known.
  */
-export function observe(from: number | null, due: boolean, mono: number): number | null {
-  if (!due) return null;
-  return from ?? mono;
+export type Watch = { from: number | null; seen: number | null; failed: boolean };
+
+export const UNWATCHED: Watch = { from: null, seen: null, failed: false };
+
+/**
+ * The watch after a read: a failed one breaks the run (no warning while
+ * the state is unknown, and the run starts again at the next success); a
+ * successful one not taken in yet (`mono` new, or the first after a
+ * failure) starts the run when it shows a decision due, keeps it while each
+ * next one does, and ends it when one does not. The same read seen again
+ * (a render between reads) changes nothing, so time passes only by reads.
+ */
+export function watchRead(prev: Watch, read: { ok: boolean; mono: number; due: boolean }): Watch {
+  if (!read.ok) return { from: null, seen: prev.seen, failed: true };
+  if (read.mono === prev.seen && !prev.failed) return prev;
+  return { from: read.due ? (prev.failed ? read.mono : (prev.from ?? read.mono)) : null, seen: read.mono, failed: false };
+}
+
+/**
+ * How long a decision had been due at the latest successful read, or null
+ * when none was, or when the latest read failed (the state now unknown):
+ * `dueFor` at that read, the page's watch its `observed` time.
+ */
+export function lateDue(
+  s: Pick<InterestSchedule, 'active' | 'active_since' | 'tenure' | 'tenure_left' | 'next' | 'queue' | 'interests' | 'placement'>,
+  snap: Snapshot,
+  w: Watch,
+): { seconds: number; observed: boolean } | null {
+  if (w.failed || w.seen === null) return null;
+  return dueFor(s, tenureNow(s, snap, 0), snap, 0, w.from, w.seen);
 }
 
 /**
@@ -180,10 +210,10 @@ export function observe(from: number | null, due: boolean, mono: number): number
  * From the api's times when the read tells the api's time (`Snapshot.offset`)
  * and a listed interest times the demand: since both held, its oldest
  * listed interest first asked and the tenure's end. Else `observed`: for as
- * long as this page has seen it due (`observedFrom`, `observe`), so a page
- * opened on demand already old waits its own 90 s before it says so: a
- * known limit, the price of never reading an api time off the browser's
- * clock.
+ * long as this page's successful reads have shown it due (`observedFrom`,
+ * `Watch.from`, to `mono`, the latest of them), so a page opened on demand
+ * already old waits its own 90 s before it says so: a known limit, the
+ * price of never reading an api time off the browser's clock.
  */
 export function dueFor(
   s: Pick<InterestSchedule, 'active' | 'next' | 'queue' | 'interests' | 'placement'>,
@@ -227,7 +257,7 @@ export function nextChoice(
 ): NextChoice {
   const depth = queueDepth(s);
   const late = due && due.seconds > LATE_S
-    ? `a decision has been due for ${due.observed ? 'at least ' : ''}${countdown(due.seconds)}${due.observed ? ' (as long as this page has watched)' : ''}: the scheduler decides within half a minute, so the brain may not be scheduling (it needs --api, and the scheduler token in its vault)`
+    ? `a decision has been due for ${due.observed ? 'at least ' : ''}${countdown(due.seconds)}${due.observed ? " (as long as this page's reads have shown it)" : ''}: the scheduler decides within half a minute, so the brain may not be scheduling (it needs --api, and the scheduler token in its vault)`
     : null;
   if (!s.active || t.state === 'idle') {
     if (!s.next || depth === 0) {

@@ -1654,10 +1654,13 @@ and said late once a decision has been due past a minute and a half: due
 from when both demand is waiting, its oldest listed interest first asked,
 and, for a model running, its tenure is over, on the api's clock where the
 read gives it (a tenure running in it; the api's responses carry no
-`Date`), else for as long as the page has watched it due on the
-monotonic clock, so a page opened on demand already old says so only
-after 90 s of its own; an api time is never read off the browser's
-clock); and the canvas lists each model's queue most weighed
+`Date`), else for as long as the page's successful reads have shown it
+due, an unbroken run of them on the monotonic clock, so a page opened on
+demand already old says so only after 90 s of its own; an api time is
+never read off the browser's clock; a read that fails shows the schedule
+as last known, at its time, says nothing late while the state now is
+unknown, and the run starts again at the next successful read); and the
+canvas lists each model's queue most weighed
 first, the interests waiting longest first, and the scheduler's recent
 decisions, read off the changes it wrote under the principal `scheduler`
 (start, switch or keep, from the placement's `active` before and after).

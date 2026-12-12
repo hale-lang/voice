@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   countdown, tenureWords, tenureNow, tenureLine, queueRows, queueDepth, weighed, nextChoice, decisionOf, decisionLine,
-  schedulerChanges, placementGlance, waitingInterests, metadataLine, clockOffset, apiNow, whyActive, actionable, observe, dueFor, LATE_S,
+  schedulerChanges, placementGlance, waitingInterests, metadataLine, clockOffset, apiNow, whyActive, actionable, dueFor, watchRead, lateDue, UNWATCHED, LATE_S,
 } from './dynamic-schedule.ts';
 
 const now = Date.parse('2026-12-12T10:00:00Z');
@@ -158,44 +158,85 @@ test("on the api's clock, a tenure over is late only from when demand is waiting
   assert.equal(lateOf(schedule({ active: 'qwen', next: 'qwen' }), longOver, known, 0, 0, 0), null);
 });
 
-test('what the page watches: a decision due from when it first sees it due, forgotten once it is not', () => {
-  assert.equal(observe(null, true, 1000), 1000);
-  assert.equal(observe(1000, true, 5000), 1000, 'kept while it stays due');
-  assert.equal(observe(1000, false, 6000), null, 'forgotten when it is not');
-  assert.equal(observe(null, false, 7000), null);
-  const asked = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 60 }], interests: [interest('oi_1', 'glm', 1)] });
-  assert.equal(actionable(asked, { state: 'idle' }), true);
-  assert.equal(actionable(schedule({ active: 'qwen', next: 'glm', queue: asked.queue }), { state: 'running', left: 5 }), false);
-  assert.equal(actionable(schedule({ active: 'qwen', next: 'glm', queue: asked.queue }), { state: 'over', overFor: null, endedAt: null }), true);
-  assert.equal(actionable(schedule({ active: 'qwen', next: 'qwen' }), { state: 'over', overFor: null, endedAt: null }), false);
+// the page's reads of the schedule, each at its monotonic time: a snapshot read
+// (the browser three minutes ahead, no api time), or a failure; the watch and
+// what the inspector would say late after each
+const READ_S = (mono, wallAhead = 180_000) => ({ wall: now + wallAhead + mono, mono, offset: null });
+function play(reads) {
+  let w = UNWATCHED;
+  let last = null;
+  const out = [];
+  for (const r of reads) {
+    if (r.s) last = { s: r.s, clock: r.clock ?? READ_S(r.mono) };
+    w = watchRead(w, r.s ? { ok: true, mono: last.clock.mono, due: actionable(last.s, tenureNow(last.s, last.clock, 0)) } : { ok: false, mono: last?.clock.mono ?? 0, due: false });
+    const due = last ? lateDue(last.s, last.clock, w) : null;
+    out.push({ w, due, late: last ? nextChoice(last.s, tenureNow(last.s, last.clock, 0), due).late : null, choice: last ? nextChoice(last.s, tenureNow(last.s, last.clock, 0), due) : null });
+  }
+  return out;
+}
+const waitingB = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 61 }], interests: [interest('oi_1', 'glm', 1)] });
+
+test("the page's watch moves only by its reads: started by a successful read showing a decision due, kept by the next, ended by one not, broken by a failure", () => {
+  const due = watchRead(UNWATCHED, { ok: true, mono: 1000, due: true });
+  assert.deepEqual(due, { from: 1000, seen: 1000, failed: false });
+  assert.equal(watchRead(due, { ok: true, mono: 1000, due: true }), due, 'the same read rendered again changes nothing');
+  const kept = watchRead(due, { ok: true, mono: 11_000, due: true });
+  assert.deepEqual(kept, { from: 1000, seen: 11_000, failed: false });
+  assert.deepEqual(watchRead(kept, { ok: true, mono: 21_000, due: false }), { from: null, seen: 21_000, failed: false }, 'ended by a read not due');
+  const broken = watchRead(kept, { ok: false, mono: 11_000, due: false });
+  assert.deepEqual(broken, { from: null, seen: 11_000, failed: true }, 'a failure breaks the run');
+  assert.deepEqual(watchRead(broken, { ok: false, mono: 11_000, due: false }), broken);
+  assert.deepEqual(watchRead(broken, { ok: true, mono: 31_000, due: true }), { from: 31_000, seen: 31_000, failed: false }, 'recovery starts the run at that read');
+  // the data kept across a failure, read again and succeeding with the same snapshot, is still a read after a failure
+  assert.deepEqual(watchRead(broken, { ok: true, mono: 11_000, due: true }), { from: 11_000, seen: 11_000, failed: false });
+  // and the warning is held while the latest read failed
+  assert.equal(lateDue(waitingB, READ_S(11_000), broken), null);
+  assert.equal(lateDue(waitingB, READ_S(11_000), UNWATCHED), null, 'nothing read yet');
 });
 
-test("the reviewer's case: no tenure running, the browser three minutes ahead: quiet at a second, late only after 90 s watched", () => {
-  const clock = blind(180_000);
-  // an idle placement, a request a second old by the api's clock
-  const idle = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 61 }], interests: [interest('oi_1', 'glm', 1)] });
-  const t = tenureNow(idle, clock, 0);
-  const seen = observe(null, actionable(idle, t), 10_000);
-  assert.equal(lateOf(idle, t, clock, 1000, seen, 11_000), null, 'quiet at a second, whatever the browser clock says');
-  assert.equal(lateOf(idle, t, clock, 90_000, seen, 100_000), null);
-  assert.match(lateOf(idle, t, clock, 91_000, seen, 101_000), /^a decision has been due for at least 1 m 31 s \(as long as this page has watched\): /);
+test("the reviewer's case: a successful read, failed reads spanning 90 s, then recovery: never late on the last known, and the run starts again at recovery", () => {
+  // idle, one caller waiting for glm; the reads after the first fail for 100 s
+  const reads = [{ mono: 0, s: waitingB }, ...Array.from({ length: 10 }, (_, i) => ({ mono: (i + 1) * 10_000 }))];
+  const failing = play(reads);
+  assert.equal(failing[0].late, null);
+  for (const step of failing.slice(1)) {
+    assert.equal(step.w.failed, true);
+    assert.equal(step.late, null, 'the state now unknown: no warning');
+    assert.equal(step.choice.label, 'start glm', 'the last known, shown as such');
+  }
+  // recovery: glm started meanwhile, a tenure running: nothing due
+  const started = schedule({ active: 'glm', active_since: ago(95), tenure_left: 3505, next: 'glm' });
+  const recovered = play([...reads, { mono: 110_000, s: started }]);
+  assert.deepEqual(recovered.at(-1).w, { from: null, seen: 110_000, failed: false });
+  assert.equal(recovered.at(-1).late, null);
+  // recovery with glm still waiting: watched again from that read, late only once reads span past 90 s
+  const still = play([...reads, ...[110, 120, 200, 210].map((sec) => ({ mono: sec * 1000, s: waitingB }))]);
+  assert.equal(still.at(-4).w.from, 110_000);
+  assert.equal(still.at(-4).late, null);
+  assert.equal(still.at(-2).late, null, '90 s of reads: not past the limit');
+  assert.match(still.at(-1).late, /^a decision has been due for at least 1 m 40 s \(as long as this page's reads have shown it\): /);
+});
+
+test('no tenure running, the browser three minutes ahead: quiet at the first reads, late only once successful reads have shown it due past 90 s', () => {
+  const steps = play([10, 11, 20, 100, 101].map((sec) => ({ mono: sec * 1000, s: waitingB })));
+  assert.equal(steps[0].late, null, 'a request a second old, whatever the browser clock says');
+  assert.equal(steps[1].late, null);
+  assert.equal(steps[3].late, null, '90 s of reads');
+  assert.match(steps[4].late, /due for at least 1 m 31 s/);
   // a model whose tenure ended before the read, likewise
   const ended = schedule({ active: 'qwen', active_since: ago(4000), tenure_left: 0, next: 'glm', queue: [{ model: 'glm', interests: 1, score: 61 }], interests: [interest('oi_1', 'glm', 1)] });
-  const t2 = tenureNow(ended, clock, 0);
-  const seen2 = observe(null, actionable(ended, t2), 0);
-  assert.equal(lateOf(ended, t2, clock, 1000, seen2, 1000), null);
-  assert.match(lateOf(ended, t2, clock, 91_000, seen2, 91_000), /due for at least 1 m 31 s/);
+  const steps2 = play([0, 1, 91].map((sec) => ({ mono: sec * 1000, s: ended })));
+  assert.equal(steps2[1].late, null);
+  assert.match(steps2[2].late, /due for at least 1 m 31 s/);
 });
 
-test('known limit: with no api time, a page opened on demand already old says it late only after watching it 90 s', () => {
-  const clock = blind();
+test("known limit: with no api time, a page opened on demand already old says it late only after its reads have shown it 90 s; with the api's time, at once", () => {
   const old = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 3660 }], interests: [interest('oi_1', 'glm', 3600)] });
-  const t = tenureNow(old, clock, 0);
-  const seen = observe(null, actionable(old, t), 0);
-  assert.equal(lateOf(old, t, clock, 0, seen, 0), null, 'an hour old, but only just seen');
-  assert.match(lateOf(old, t, clock, 120_000, seen, 120_000), /due for at least 2 m/);
-  // with the api's time known, the same demand is late at once
-  assert.match(lateOf(old, t, known, 0, seen, 0), /^a decision has been due for 1 h: /);
+  const steps = play([0, 120].map((sec) => ({ mono: sec * 1000, s: old })));
+  assert.equal(steps[0].late, null, 'an hour old, but only just read');
+  assert.match(steps[1].late, /due for at least 2 m/);
+  const timed = play([{ mono: 0, s: old, clock: known }]);
+  assert.match(timed[0].late, /^a decision has been due for 1 h: /);
 });
 
 const change = (id, before, after, over = {}) => ({ id, at: ago(60), principal: 'scheduler', target: 'placements/models-on-node-a', before: { active: before }, after: { active: after }, ...over });

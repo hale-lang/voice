@@ -4,7 +4,7 @@ import { useGet, useChangesWhole, useInterestSchedules, type Placement } from '.
 import { readout } from '../readout';
 import { href } from '../route';
 import {
-  SCHEDULE_MS, actionable, apiNow, decisionOf, dueFor, observe, decisionLine, metadataLine, nextChoice, placementGlance, queueDepth, queueRows, schedulerChanges,
+  SCHEDULE_MS, UNWATCHED, actionable, apiNow, decisionOf, lateDue, watchRead, decisionLine, metadataLine, nextChoice, placementGlance, queueDepth, queueRows, schedulerChanges,
   tenureLine, tenureNow, tenureWords, waited, waitingInterests, weighed, whyActive,
   type Decision, type InterestSchedule, type NextChoice, type QueueRow, type Snapshot,
 } from './dynamic-schedule';
@@ -82,6 +82,15 @@ export function ScheduleGlance({ p, schedules }: { p: Placement; schedules: { da
   );
 }
 
+/** A schedule shown as last read, the read since failed: no overdue warning while the state now is unknown. */
+function LastKnown({ at, error }: { at: number; error?: string }) {
+  return (
+    <p className="c-wait" style={{ margin: '0 0 var(--space-2)' }}>
+      ◐ last known at {when(new Date(at).toISOString())}, the schedule can't be read now{error ? `: ${error}` : ''}
+    </p>
+  );
+}
+
 /**
  * A dynamic placement's schedule in its inspector, all of it from one read
  * (`listInterestSchedules`): the model it runs and since when, its tenure
@@ -95,8 +104,11 @@ export function ScheduleSummary({ id }: { id: string }) {
   const { decisions } = useDecisions(id);
   const s = q.data?.data.find((x) => x.placement === id);
   const clock = q.data?.clock;
-  // when this page first saw a decision due here, on the monotonic clock
-  const seen = useRef<number | null>(null);
+  // what this page has seen due here across its reads (`watchRead`)
+  const watch = useRef(UNWATCHED);
+  // the latest read failed: what is shown is the last known
+  const failed = !!s && q.isError && q.errorUpdatedAt >= q.dataUpdatedAt;
+  if (clock && s) watch.current = watchRead(watch.current, { ok: !failed, mono: clock.mono, due: actionable(s, tenureNow(s, clock, 0)) });
   const unread = q.isPending ? <span className="faint">reading the schedule…</span>
     : q.isError && !s ? <span className="c-fail">the schedule is unavailable: {q.error.message}</span>
     : <span className="faint">not in the schedule yet: read again within {SCHEDULE_MS / 1000} s</span>;
@@ -108,14 +120,14 @@ export function ScheduleSummary({ id }: { id: string }) {
       </>
     );
   }
-  const { api, elapsed, mono } = nowBy(clock);
+  const { api, elapsed } = nowBy(clock);
   const t = tenureNow(s, clock, elapsed);
-  seen.current = observe(seen.current, actionable(s, t), mono);
-  const choice = nextChoice(s, t, dueFor(s, t, clock, elapsed, seen.current, mono));
+  const choice = nextChoice(s, t, lateDue(s, clock, watch.current));
   const why = whyActive(s, decisions);
   return (
     <>
       <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Schedule</h3>
+      {failed && <LastKnown at={q.dataUpdatedAt} error={q.error?.message} />}
       <Kv
         rows={[
           {
@@ -176,6 +188,7 @@ export function SchedulePanels({ id }: { id: string }) {
         <Empty>{id} is not in the schedule yet: it is read again every {SCHEDULE_MS / 1000} s.</Empty>
       ) : (
         <>
+          {q.isError && q.errorUpdatedAt >= q.dataUpdatedAt && <LastKnown at={q.dataUpdatedAt} error={q.error?.message} />}
           <QueuePanel s={s} fresh={readout(q)} />
           <WaitingPanel s={s} more={q.data?.more ?? false} now={now} fresh={readout(q)} />
         </>

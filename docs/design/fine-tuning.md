@@ -27,7 +27,8 @@ provider's model outputs (no distillation): a standing rule of the operator.
   already works this way, and the fetcher already lands every file in
   `blobs/<sha256>` ([`node/fetch.hl`](../../node/fetch.hl)).
 - **The first iteration's data rule.** Datasets reach nodes only by the
-  operator's scp into a node's `inbox` source. A job names its dataset,
+  operator's scp into a node's `inbox` source. The node adopts a file into
+  its store only for a digest a dataset declares. A job names its dataset,
   never a node, and runs only where the dataset's digest is held.
 
 ## Data
@@ -72,46 +73,69 @@ source kind; nothing is refactored for it now.
 
 ### The inbox
 
+**Adoption requires an expected digest.** The node cannot tell from the
+inbox when an upload is complete: a plain scp can pause through a whole
+scan, and the sender keeps its open descriptor and can finish writing
+after any rename. So the node never adopts a file on its own judgement. It
+adopts a file only when the api names the file's digest, and the api names
+only a digest a dataset declares. A partial file's digest never matches a
+declared one, so a paused scp is harmless; once the file is complete and
+holds still, its digest matches and it is adopted.
+
 The node watches each `inbox` source on a thread of its own, every 10 s:
 
 1. **It sees a file.** Only a regular file at the top of the directory,
    never a link, a directory or a name that begins with `.`.
-2. **It waits for the file to hold still.** It keeps each name's size and
-   mtime from the scan before, and hashes a file only once both held
-   through a whole scan, since a plain scp still writing changes them. The
-   digest is kept with that size and mtime, so a file is hashed once: a
-   scan that finds the same name, size and mtime reuses it, and one that
-   finds them changed drops it and waits again.
-3. **It adopts it.** Once hashed, and while its size and mtime still match,
-   the file is **moved** into the store: renamed to `blobs/<sha256>` and
-   made read-only, as a fetched file is kept. A file whose digest the store
-   already holds is removed from the inbox: its bytes are there.
-4. **It reports it.** Adopting a file is keeping a blob (`BlobKept`,
+2. **It hashes the file once it holds still.** It keeps each name's size
+   and mtime from the scan before, and hashes a file only once both held
+   through a whole scan. The digest is kept with that size and mtime, so a
+   file is hashed once: a scan that finds the same name, size and mtime
+   reuses it, and one that finds them changed drops it and waits again.
+3. **It reports the file as a candidate, and does not move it.** The
+   inventory (`PUT /node/v1/inventory`,
+   [`protocol.yaml`](../../spec/protocol.yaml) `Inventory`) gains `inbox`:
+   each candidate's sha256 and bytes, beside the store's `blobs`. A
+   candidate counts as held by nothing.
+4. **The api names what to adopt.** The node's assignment
+   (`Assignment.adopt`) lists the sha256 of each candidate the node
+   reported that some dataset declares, and nothing else. The api
+   recomputes the list, and sends the assignment again when it changes,
+   when a dataset is created or a node reports its candidates.
+5. **The node adopts a named candidate, and checks it again.** It renames
+   the file to `blobs/<sha256>.adopting`, which the inventory does not
+   count, then hashes it again. Only if the digest still matches is it
+   renamed to `blobs/<sha256>` and made read-only, as a fetched file is
+   kept; otherwise the move is discarded, the file renamed back into the
+   inbox (under a new name if its own was taken meanwhile) to be hashed
+   again once it holds still. A candidate whose digest the store already
+   holds is removed from the inbox: its bytes are there.
+6. **It reports the blob.** Adopting a file is keeping a blob (`BlobKept`,
    [`node/inventory.hl`](../../node/inventory.hl)), so the node sends its
-   inventory again (`PUT /node/v1/inventory`). The inventory is the one
-   report: it already lists every blob by sha256 and size, and a dataset is
-   one more. Nothing new crosses the protocol.
+   inventory again, the file now in `blobs` and no longer in `inbox`.
+
+A file in the inbox that no dataset declares stays there, reported, and is
+never moved. Datasets are created on the caller plane and the files are
+copied onto the node in either order.
 
 **Moved, not linked.** Both keep one copy on disk. A rename is atomic, and
 the store then owns the file alone. A hard link would leave the inbox name
 and the blob one inode, and scp to an existing name truncates and rewrites
 that inode: a second upload under the same name would change a blob's bytes
 under its digest. With a move the inbox stays a drop box, and a file sent
-again under the same name is a new file. The node logs each adoption (the
-name, the digest, the size), and its local API lists the recent ones
-(`GET /node/v1/status`), so the operator who sent a file can read its
-digest there, or compute it before sending (`sha256sum`).
+again under the same name is a new file. The node logs each candidate and
+each adoption (the name, the digest, the size), and its local API lists the
+recent ones (`GET /node/v1/status`).
 
 The inbox must be on the same filesystem as `blobs/`, so that a move is a
 rename: an `inbox` source on another filesystem is refused at start, saying
 so. The node makes the directory when it is missing, the node's user's
 alone (0700).
 
-A file moved while still being written (an scp that stalled through a whole
-scan) is caught where every file is: the node verifies a dataset against
-its digest before it trains on it. The safe ways to send are `rsync`, which
-writes to a dot-name and renames it at the end, or scp to a dot-name and
-then `mv`.
+`practice` **Send under a hidden name and rename.** `rsync` writes to a
+dot-name and renames it at the end; scp to a dot-name and then `mv` does
+the same. The node then never hashes a partial file at all. Adoption is
+safe without it, since a partial file's digest is never declared, but each
+pause of a plain scp costs a hash.
 
 ### Where a job's data is
 
@@ -123,11 +147,13 @@ the job runs is decided when it is assigned:
   only those whose node's inventory holds the digest are eligible:** the
   training file's and, when the job names one, the validation file's.
 - **A job no holder can take stays `queued`.** It says which digest it
-  waits for and which nodes hold it (each busy); when none does, it says to
-  scp the file into a training node's inbox, and names the training nodes
-  that declare one.
+  waits for and which nodes hold it (each busy), or which nodes' inboxes
+  hold it as a candidate being adopted; when none does, it says to scp the
+  file into a training node's inbox, and names the training nodes that
+  declare one.
 - A dataset's `held_by` is read from the inventories when it is read: the
-  nodes whose last report lists its sha256 at its size.
+  nodes whose last report lists its sha256 at its size in `blobs`, after
+  adoption. A candidate is never held.
 
 Later steps change neither the API nor the job object, because a job names
 only a digest: first a node-to-node fetch from a holder, then a habitat
@@ -171,10 +197,20 @@ registered the `training` feature (`Registration.features`).
 tickets on the work queues ([`queue-routing.md`](./queue-routing.md)): no
 api instance holds a caller across a multi-hour run.
 
-**Assignment.** The api assigns runs when a job is created, a run ends, a
-training placement is made, or a node with one registers or reports its
-inventory. In one transaction, under the placement's lock, it gives each
-free training placement the oldest `queued` job it may take:
+**Assignment.** The api tries to assign runs after any of these commits:
+
+- a job is created, or a run ends;
+- a training placement is made;
+- a node with one registers;
+- a node's inventory holds a digest it did not (an adoption);
+- a training seat reports a `verified` that newly matches the key of the
+  config it was assigned: a placement made where its base and dataset were
+  already on disk fetches nothing and reports no new inventory, and this is
+  the report that makes it eligible.
+
+Each try runs after the write that caused it commits, so it reads it. For
+each free training placement, under the placement's lock, it takes the
+oldest `queued` job that placement may take:
 
 - the job's base is one of the placement's `models`, and that seat is
   verified;
@@ -183,11 +219,20 @@ free training placement the oldest `queued` job it may take:
 - the node's inventory holds the job's digests;
 - the node is up and not revoked.
 
-A job no free placement can take never holds back one behind it. The run
-goes into its base seat's `ManagedConfig.run`, with `standby: false`,
-through the assignment path that already exists
-([`api/link.hl`](../../api/link.hl) `assign`). Two api instances never give
-one seat two runs, or one job two seats.
+A job no free placement can take never holds back one behind it.
+
+**The job is claimed atomically.** The placement's lock keeps one seat from
+two runs, but two api instances, each holding a different placement's
+lock, could both pick the same oldest job. So the transaction that writes
+the seat's assignment first claims the job by a conditional transition:
+`UPDATE` the job to `validating_files` and this placement `WHERE` its
+status is still `queued`, `RETURNING` it. Only the instance that gets the
+row back writes the run into its seat; one that gets nothing lost the job
+to another placement, and takes the next. The memory store makes the same
+compare-and-set. The run goes into its base seat's `ManagedConfig.run`,
+with `standby: false`, in that transaction, and reaches the node through
+the assignment path that already exists ([`api/link.hl`](../../api/link.hl)
+`assign`).
 
 ## A run on the node
 
@@ -326,11 +371,13 @@ protocol.yaml, node.yaml, store.md) beside its code:
 
 1. This design and DIRECTION.md.
 2. **The node's inbox source:** `sources` in the capabilities file and
-   `Capabilities.sources`; the watch, the hash once, the move into
-   `blobs/`, the inventory sent again.
+   `Capabilities.sources`; the watch, the hash once, the candidates in
+   `Inventory.inbox`; adoption of what `Assignment.adopt` names, checked
+   again after the move, and the inventory sent again.
 3. **Datasets on the api:** the table and its migration
-   ([`store.md`](../../spec/store.md)), `/v1/datasets`, `held_by` from the
-   inventory ([`api/downloads.hl`](../../api/downloads.hl)).
+   ([`store.md`](../../spec/store.md)), `/v1/datasets`, the `adopt` list
+   each node is assigned, `held_by` from the inventory
+   ([`api/downloads.hl`](../../api/downloads.hl)).
 4. **The trainer runtime:** the `runtimes/unsloth/` image, its workflow, a
    runtime JSON, the entrypoint's contract; a `training` block on one
    hand-measured recipe (qwen3-0.6b for tests, then one real base).
@@ -338,7 +385,8 @@ protocol.yaml, node.yaml, store.md) beside its code:
    seats on standby ([`api/placements.hl`](../../api/placements.hl)
    `fit_recipe`, `reserve`), the `training` feature, the UI form.
 6. **Jobs:** admission, the two stages, reservation, FIFO assignment on the
-   digest, the run on the node, progress, events, cancel, resume.
+   digest and its triggers, the atomic claim, the run on the node,
+   progress, events, cancel, resume.
 7. **Trained recipe and serving:** `origin: trained`, the catalog model,
    vLLM LoRA, placement on held blobs.
 8. **DPO:** the `preference` format, `method.type: dpo`.
@@ -352,10 +400,27 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
 - **Each slice:** `hale test` (`-run` for the package touched), the spec's
   validation (`spec/validate/`), `hale check --matrix .`, CI green, the
   reviewer's findings resolved.
+- **Cases the tests name:**
+  - *A paused upload.* A file in the inbox is hashed while partial and
+    reported as a candidate under a digest no dataset declares, and is
+    never moved; once complete and still, its digest is the declared one,
+    and it is adopted. A file that changes between the move and the second
+    hash goes back to the inbox, and no blob is kept for it (slice 2).
+  - *Everything already on disk.* A training placement made on a node that
+    already holds the base's files and the dataset's blob: its seat's
+    first `verified` report assigns the waiting job, with no inventory
+    report (slice 6).
+  - *Two placements, one job.* Two training placements free for the same
+    oldest job, each assigned by its own api instance at once, over
+    Postgres as `scripts/race.sh` runs two instances, and on the memory
+    store: exactly one claims the job and writes a run; the other assigns
+    nothing or the next job (slice 6).
 - **End to end on a DGX Spark, after slice 7:**
   1. scp a small chat JSONL that teaches a distinctive fixed reply style
-     into the node's inbox, and see its digest in the node's inventory.
-  2. `POST /v1/datasets`, then a training placement for qwen3-0.6b, then
+     into the node's inbox, and see its digest among the inventory's
+     candidates.
+  2. `POST /v1/datasets` with that digest, and see the node adopt it (its
+     `held_by`); then a training placement for qwen3-0.6b, then
      `POST /v1/fine_tuning/jobs`.
   3. Watch the events and the loss, and the adapter's blobs in the node's
      downloads.

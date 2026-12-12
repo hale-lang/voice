@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Panel, Table, Status, Loading, Unavailable, Kv, Mono, Empty, when, ago, until, type Tone } from '@hale/components';
 import { useGet, useChangesWhole, useInterestSchedules, type Placement } from '../api/client';
 import { readout } from '../readout';
 import { href } from '../route';
 import {
-  SCHEDULE_MS, apiNow, decisionOf, decisionLine, metadataLine, nextChoice, placementGlance, queueDepth, queueRows, schedulerChanges,
+  SCHEDULE_MS, actionable, apiNow, decisionOf, dueFor, observe, decisionLine, metadataLine, nextChoice, placementGlance, queueDepth, queueRows, schedulerChanges,
   tenureLine, tenureNow, tenureWords, waited, waitingInterests, weighed, whyActive,
   type Decision, type InterestSchedule, type NextChoice, type QueueRow, type Snapshot,
 } from './dynamic-schedule';
@@ -23,11 +23,21 @@ function useTick(ms: number) {
   }, [ms]);
 }
 
-/** The api's time now by a read of the schedule: its clock then, and the monotonic time since. */
-function nowBy(clock: Snapshot | undefined): { now: number; elapsed: number } {
-  if (!clock) return { now: Date.now(), elapsed: 0 };
-  const elapsed = performance.now() - clock.mono;
-  return { now: apiNow(clock, elapsed), elapsed };
+/**
+ * The time now by a read of the schedule: the monotonic ms since it, and
+ * the api's time when the read tells it (`api`, else null: an api time is
+ * then said as the time it is, never as an age off the browser's clock).
+ */
+function nowBy(clock: Snapshot | undefined): { api: number | null; elapsed: number; mono: number } {
+  const mono = performance.now();
+  if (!clock) return { api: null, elapsed: 0, mono };
+  const elapsed = mono - clock.mono;
+  return { api: apiNow(clock, elapsed), elapsed, mono };
+}
+
+/** An api time as an age, "3m ago", against the api's time now; that unknown, the time itself. */
+function sinceSaid(iso: string, api: number | null): string {
+  return api === null ? `at ${when(iso)}` : `${ago(iso, api)} ago`;
 }
 
 /** Every dynamic placement's schedule, one read, read while one is shown (`SCHEDULE_MS`). */
@@ -85,6 +95,8 @@ export function ScheduleSummary({ id }: { id: string }) {
   const { decisions } = useDecisions(id);
   const s = q.data?.data.find((x) => x.placement === id);
   const clock = q.data?.clock;
+  // when this page first saw a decision due here, on the monotonic clock
+  const seen = useRef<number | null>(null);
   const unread = q.isPending ? <span className="faint">reading the schedule…</span>
     : q.isError && !s ? <span className="c-fail">the schedule is unavailable: {q.error.message}</span>
     : <span className="faint">not in the schedule yet: read again within {SCHEDULE_MS / 1000} s</span>;
@@ -96,9 +108,10 @@ export function ScheduleSummary({ id }: { id: string }) {
       </>
     );
   }
-  const { now, elapsed } = nowBy(clock);
+  const { api, elapsed, mono } = nowBy(clock);
   const t = tenureNow(s, clock, elapsed);
-  const choice = nextChoice(s, t, now);
+  seen.current = observe(seen.current, actionable(s, t), mono);
+  const choice = nextChoice(s, t, dueFor(s, t, clock, elapsed, seen.current, mono));
   const why = whyActive(s, decisions);
   return (
     <>
@@ -110,7 +123,7 @@ export function ScheduleSummary({ id }: { id: string }) {
             v: s.active ? (
               <>
                 <Status tone="active" label={s.active} />
-                {s.active_since && <span className="muted" title={when(s.active_since)}> · since {ago(s.active_since, now)} ago{why ? `: ${why}` : ''}</span>}
+                {s.active_since && <span className="muted" title={when(s.active_since)}> · since {sinceSaid(s.active_since, api)}{why ? `: ${why}` : ''}</span>}
               </>
             ) : (
               <Status tone="quiet" label="idle" title="every seat on standby" />
@@ -121,7 +134,7 @@ export function ScheduleSummary({ id }: { id: string }) {
             v: t.state === 'running' ? (
               <span>{tenureLine(t, s.tenure)}</span>
             ) : t.state === 'over' ? (
-              <span className="muted" title={`ended ${when(new Date(t.endedAt).toISOString())}`}>{tenureLine(t, s.tenure)} · {tenureWords(s.tenure)} a model</span>
+              <span className="muted" title={t.endedAt !== null ? `ended ${when(new Date(t.endedAt).toISOString())}` : undefined}>{tenureLine(t, s.tenure)} · {tenureWords(s.tenure)} a model</span>
             ) : (
               <span className="faint">{tenureLine(t, s.tenure)} · {tenureWords(s.tenure)} a model once one starts</span>
             ),
@@ -152,7 +165,7 @@ export function SchedulePanels({ id }: { id: string }) {
   useTick(5000);
   const q = useSchedules();
   const s = q.data?.data.find((x) => x.placement === id);
-  const { now } = nowBy(q.data?.clock);
+  const { api: now } = nowBy(q.data?.clock);
   return (
     <>
       {q.isPending ? (
@@ -202,7 +215,7 @@ function QueuePanel({ s, fresh }: { s: InterestSchedule; fresh: string }) {
   );
 }
 
-function WaitingPanel({ s, more, now, fresh }: { s: InterestSchedule; more: boolean; now: number; fresh: string }) {
+function WaitingPanel({ s, more, now, fresh }: { s: InterestSchedule; more: boolean; now: number | null; fresh: string }) {
   const w = waitingInterests(s, INTERESTS);
   if (w.shown.length === 0) return null;
   return (
@@ -214,8 +227,8 @@ function WaitingPanel({ s, more, now, fresh }: { s: InterestSchedule; more: bool
           { key: 'model', header: 'Model', render: (i) => <Mono>{i.model}</Mono> },
           { key: 'caller', header: 'Caller', render: (i) => <span title={metadataLine(i.metadata) || undefined}><a href={href('projects', i.project)}><Mono>{i.project}</Mono></a> <span className="muted">· <Mono>{i.key}</Mono></span></span> },
           { key: 'weight', header: 'Weight', num: true, render: (i) => i.weight },
-          { key: 'waited', header: 'Waited', num: true, render: (i) => <span title={`first asked ${when(i.first_at)}`}>{waited(i, now)}</span> },
-          { key: 'lease', header: 'Lease', num: true, render: (i) => <span className="muted" title={`live until ${when(i.lease_until)}; asked again or renewed, it stays`}>{until(i.lease_until, now)}</span> },
+          { key: 'waited', header: now === null ? 'First asked' : 'Waited', num: true, render: (i) => <span title={`first asked ${when(i.first_at)}`}>{now === null ? when(i.first_at) : waited(i, now)}</span> },
+          { key: 'lease', header: now === null ? 'Live until' : 'Lease', num: true, render: (i) => <span className="muted" title={`live until ${when(i.lease_until)}; asked again or renewed, it stays`}>{now === null ? when(i.lease_until) : until(i.lease_until, now)}</span> },
         ]}
       />
       {w.more > 0 && <p className="faint" style={{ marginBottom: 0 }}>{w.more} more, waiting less long.</p>}
@@ -223,7 +236,7 @@ function WaitingPanel({ s, more, now, fresh }: { s: InterestSchedule; more: bool
   );
 }
 
-function DecisionsPanel({ id, now }: { id: string; now: number }) {
+function DecisionsPanel({ id, now }: { id: string; now: number | null }) {
   const { changes, decisions, failed } = useDecisions(id);
   if (changes.isPending) return <Loading what={`the scheduler's decisions on ${id}`} />;
   if (changes.isError) return <Unavailable what={`The scheduler's decisions on ${id}`} detail={changes.error.message} />;
@@ -233,7 +246,7 @@ function DecisionsPanel({ id, now }: { id: string; now: number }) {
         rows={decisions}
         rowKey={(d) => d.id}
         columns={[
-          { key: 'when', header: 'When', render: (d) => <a href={href('changes', d.id)} title={when(d.at)}>{ago(d.at, now)} ago</a> },
+          { key: 'when', header: 'When', render: (d) => <a href={href('changes', d.id)} title={when(d.at)}>{now === null ? when(d.at) : `${ago(d.at, now)} ago`}</a> },
           { key: 'decision', header: 'Decision', render: (d) => <Mono>{decisionLine(d)}</Mono> },
           { key: 'why', header: 'Why', wrap: true, render: (d) => <span className="muted">{d.why}</span> },
         ]}

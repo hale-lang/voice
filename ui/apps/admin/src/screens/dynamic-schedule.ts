@@ -51,59 +51,65 @@ export function tenureWords(seconds: number): string {
 /**
  * When a schedule was read: the browser's wall clock and its monotonic
  * clock at the fetch (`performance.now()`), and the api's clock less the
- * wall clock then (`offset`, `clockOffset`). A countdown runs on the
- * monotonic clock from the seconds the read said were left, so neither the
- * browser's clock nor its changes move it.
+ * wall clock then (`offset`, `clockOffset`), null when the read gives no
+ * way to know it. A countdown runs on the monotonic clock from the seconds
+ * the read said were left, so neither the browser's clock nor its changes
+ * move it; an api time is never compared with the browser's clock without
+ * the offset.
  */
-export type Snapshot = { wall: number; mono: number; offset: number };
+export type Snapshot = { wall: number; mono: number; offset: number | null };
 
 /**
  * The api's clock less the browser's at a read made at `wall`, from a
  * tenure the read says is running: its end (`active_since` + `tenure`) less
- * the seconds left was the api's time then. 0 when none runs, the browser's
- * clock then taken as the api's.
+ * the seconds left was the api's time then. Null when none runs: the api
+ * says no time of its own (its responses carry no `Date`), so its time is
+ * not known.
  */
-export function clockOffset(data: Pick<InterestSchedule, 'active' | 'active_since' | 'tenure' | 'tenure_left'>[], wall: number): number {
+export function clockOffset(data: Pick<InterestSchedule, 'active' | 'active_since' | 'tenure' | 'tenure_left'>[], wall: number): number | null {
   for (const s of data) {
     if (!s.active || !s.active_since || s.tenure_left <= 0) continue;
     const since = Date.parse(s.active_since);
     if (Number.isNaN(since)) continue;
     return since + (s.tenure - s.tenure_left) * 1000 - wall;
   }
-  return 0;
+  return null;
 }
 
-/** The api's time now, in ms, by a read and the monotonic ms since it (`elapsed`). */
-export function apiNow(snap: Snapshot, elapsed: number): number {
-  return snap.wall + snap.offset + Math.max(0, elapsed);
+/** The api's time now, in ms, by a read and the monotonic ms since it (`elapsed`); null when the read does not tell it. */
+export function apiNow(snap: Snapshot, elapsed: number): number | null {
+  return snap.offset === null ? null : snap.wall + snap.offset + Math.max(0, elapsed);
 }
 
 /**
  * The active model's tenure, now, from the one read of the schedule:
  * `idle` with none active; `running`, the seconds the read said were left
- * less the monotonic seconds since it; `over`, ended (when, on the api's
- * clock), and for how long.
+ * less the monotonic seconds since it; `over`, ended, when (on the api's
+ * clock) and for how long: ended since the read, by the monotonic clock;
+ * ended before it, from `active_since` and `tenure` against the api's time
+ * now, null when that is not known.
  */
 export type Tenure =
   | { state: 'idle' }
   | { state: 'running'; left: number }
-  | { state: 'over'; overFor: number; endedAt: number };
+  | { state: 'over'; overFor: number | null; endedAt: number | null };
 
 export function tenureNow(s: Pick<InterestSchedule, 'active' | 'active_since' | 'tenure' | 'tenure_left'>, snap: Snapshot, elapsed: number): Tenure {
   if (!s.active) return { state: 'idle' };
   const leftMs = s.tenure_left * 1000 - Math.max(0, elapsed);
   if (leftMs > 0) return { state: 'running', left: Math.min(s.tenure, Math.ceil(leftMs / 1000)) };
-  // ended since the read: its end is the read's time plus what was left;
-  // ended before it: `active_since` plus `tenure`, on the api's clock
   const since = s.active_since ? Date.parse(s.active_since) : NaN;
-  const endedAt = s.tenure_left > 0 || Number.isNaN(since) ? snap.wall + snap.offset + s.tenure_left * 1000 : since + s.tenure * 1000;
-  return { state: 'over', overFor: Math.max(0, Math.floor((apiNow(snap, elapsed) - endedAt) / 1000)), endedAt };
+  const endedAt = Number.isNaN(since) ? null : since + s.tenure * 1000;
+  if (s.tenure_left > 0) return { state: 'over', overFor: Math.floor(-leftMs / 1000), endedAt };
+  const now = apiNow(snap, elapsed);
+  return { state: 'over', overFor: now === null || endedAt === null ? null : Math.max(0, Math.floor((now - endedAt) / 1000)), endedAt };
 }
 
-/** A tenure, as a line: "41 m 12 s left of 1 h", "over 3 m ago", "no model active". */
+/** A tenure, as a line: "41 m 12 s left of 1 h", "over 3 m ago", "over", "no model active". */
 export function tenureLine(t: Tenure, tenure: number): string {
   if (t.state === 'idle') return 'no model active';
   if (t.state === 'running') return `${countdown(t.left)} left of ${tenureWords(tenure)}`;
+  if (t.overFor === null) return 'over';
   return `over ${t.overFor < 1 ? 'just now' : `${countdown(t.overFor)} ago`}`;
 }
 
@@ -152,15 +158,59 @@ export function weighed(score: number): string {
 }
 
 /**
+ * Whether the scheduler has a decision to make now: interest waiting for
+ * the placement, and no tenure running (idle, or its tenure over).
+ */
+export function actionable(s: Pick<InterestSchedule, 'active' | 'next' | 'queue'>, t: Tenure): boolean {
+  return !!s.next && queueDepth(s) > 0 && (!s.active || t.state !== 'running');
+}
+
+/**
+ * When the page first saw a placement's decision due, on the monotonic
+ * clock: kept while it stays due, started at `mono` when it becomes due,
+ * and forgotten when it is not.
+ */
+export function observe(from: number | null, due: boolean, mono: number): number | null {
+  if (!due) return null;
+  return from ?? mono;
+}
+
+/**
+ * How long a decision has been due, in seconds, or null when none is.
+ * From the api's times when the read tells the api's time (`Snapshot.offset`)
+ * and a listed interest times the demand: since both held, its oldest
+ * listed interest first asked and the tenure's end. Else `observed`: for as
+ * long as this page has seen it due (`observedFrom`, `observe`), so a page
+ * opened on demand already old waits its own 90 s before it says so: a
+ * known limit, the price of never reading an api time off the browser's
+ * clock.
+ */
+export function dueFor(
+  s: Pick<InterestSchedule, 'active' | 'next' | 'queue' | 'interests' | 'placement'>,
+  t: Tenure,
+  snap: Snapshot,
+  elapsed: number,
+  observedFrom: number | null,
+  mono: number,
+): { seconds: number; observed: boolean } | null {
+  if (!actionable(s, t)) return null;
+  const firsts = s.interests.filter((i) => i.placements.includes(s.placement)).map((i) => Date.parse(i.first_at)).filter((x) => !Number.isNaN(x));
+  const asked = firsts.length ? Math.min(...firsts) : null;
+  const ended = t.state === 'over' ? t.endedAt : -Infinity;
+  const now = apiNow(snap, elapsed);
+  if (now !== null && asked !== null && ended !== null) {
+    return { seconds: Math.max(0, Math.floor((now - Math.max(asked, ended)) / 1000)), observed: false };
+  }
+  return { seconds: observedFrom === null ? 0 : Math.max(0, Math.floor((mono - observedFrom) / 1000)), observed: true };
+}
+
+/**
  * What the scheduler would do now, in words: `start` an idle node's most
  * asked-for model; at the tenure's end `switch` to one asked for more, or
  * `keep` the one it runs for another tenure; `hold`, nothing asked for, the
  * model it runs left as it is (no decision: nothing wants the memory);
- * `none`, idle and nothing asked for. `late` says when a decision is
- * overdue: due since both hold, interest it can act on waiting (the oldest
- * listed interest naming the placement, first asked) and, for a model
- * running, its tenure over; past `LATE_S` of that, on the api's clock
- * (`now`). With no listed interest to time it by, it is never said late.
+ * `none`, idle and nothing asked for. `late` says a decision has been due
+ * (`due`, `dueFor`) past `LATE_S`.
  */
 export type NextChoice = {
   kind: 'none' | 'start' | 'switch' | 'keep' | 'hold';
@@ -171,34 +221,29 @@ export type NextChoice = {
 };
 
 export function nextChoice(
-  s: Pick<InterestSchedule, 'active' | 'next' | 'queue' | 'interests' | 'placement'>,
+  s: Pick<InterestSchedule, 'active' | 'next' | 'queue'>,
   t: Tenure,
-  now: number,
+  due: { seconds: number; observed: boolean } | null,
 ): NextChoice {
   const depth = queueDepth(s);
-  const firsts = s.interests.filter((i) => i.placements.includes(s.placement)).map((i) => Date.parse(i.first_at)).filter((x) => !Number.isNaN(x));
-  const asked = firsts.length ? Math.min(...firsts) : null;
-  // due from when both hold: demand waiting, and no tenure running
-  const lateFrom = (from: number | null) => {
-    if (from === null) return null;
-    const due = Math.floor((now - from) / 1000);
-    return due > LATE_S ? `a decision has been due for ${countdown(due)}: the scheduler decides within half a minute, so the brain may not be scheduling (it needs --api, and the scheduler token in its vault)` : null;
-  };
+  const late = due && due.seconds > LATE_S
+    ? `a decision has been due for ${due.observed ? 'at least ' : ''}${countdown(due.seconds)}${due.observed ? ' (as long as this page has watched)' : ''}: the scheduler decides within half a minute, so the brain may not be scheduling (it needs --api, and the scheduler token in its vault)`
+    : null;
   if (!s.active || t.state === 'idle') {
     if (!s.next || depth === 0) {
       return { kind: 'none', model: null, label: 'nothing to start', detail: 'no caller is waiting for any of its models', late: null };
     }
-    return { kind: 'start', model: s.next, label: `start ${s.next}`, detail: 'most asked for; an idle node is started within half a minute', late: lateFrom(asked) };
+    return { kind: 'start', model: s.next, label: `start ${s.next}`, detail: 'most asked for; an idle node is started within half a minute', late };
   }
   if (depth === 0 || !s.next) {
     return { kind: 'hold', model: s.active, label: `leave ${s.active} running`, detail: 'nothing asked for: no decision is made, and nothing wants its memory', late: null };
   }
   const when = t.state === 'running' ? `at its tenure's end, in ${countdown(t.left)}` : "at the scheduler's next tick: its tenure is over";
-  const late = t.state === 'over' && asked !== null ? lateFrom(Math.max(t.endedAt, asked)) : null;
+  const lateNow = t.state === 'over' ? late : null;
   if (s.next !== s.active) {
-    return { kind: 'switch', model: s.next, label: `switch to ${s.next}`, detail: `${when}; asked for more than ${s.active}`, late };
+    return { kind: 'switch', model: s.next, label: `switch to ${s.next}`, detail: `${when}; asked for more than ${s.active}`, late: lateNow };
   }
-  return { kind: 'keep', model: s.active, label: `keep ${s.active}`, detail: `for another tenure, ${when}; no other model asked for more`, late };
+  return { kind: 'keep', model: s.active, label: `keep ${s.active}`, detail: `for another tenure, ${when}; no other model asked for more`, late: lateNow };
 }
 
 /** A scheduler's decision, read off its change to the placement. */

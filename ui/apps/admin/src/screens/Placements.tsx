@@ -161,7 +161,7 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
           { k: 'placed', v: when(p.created_at) },
         ]}
       />
-      {dynamic && <ScheduleSummary id={p.id} />}
+      {dynamic && <ScheduleSummary key={p.id} id={p.id} />}
       {(p.fit ?? []).length > 0 && (
         <>
           <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Fit on {p.nodes.join(' and ')}</h3>

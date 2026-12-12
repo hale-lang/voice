@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   countdown, tenureWords, tenureNow, tenureLine, queueRows, queueDepth, weighed, nextChoice, decisionOf, decisionLine,
-  schedulerChanges, placementGlance, waitingInterests, metadataLine, clockOffset, apiNow, whyActive, LATE_S,
+  schedulerChanges, placementGlance, waitingInterests, metadataLine, clockOffset, apiNow, whyActive, actionable, observe, dueFor, LATE_S,
 } from './dynamic-schedule.ts';
 
 const now = Date.parse('2026-12-12T10:00:00Z');
@@ -27,8 +27,9 @@ test('a countdown reads as a seat state lasts, to the second under an hour', () 
   assert.equal(tenureWords(900), '15 m');
 });
 
-// a read made at `now` on the api's clock, by a browser whose clock agrees
+// a read made at `now` on the api's clock, its time known (a tenure running in it) or not
 const snap = (offset = 0) => ({ wall: now - offset, mono: 5_000, offset });
+const blind = (wallAhead = 0) => ({ wall: now + wallAhead, mono: 0, offset: null });
 
 test("the tenure counts down from the read's seconds left on the monotonic clock, and says when it is over", () => {
   const s = schedule({ active: 'qwen', active_since: ago(18 * 60 + 48), tenure_left: 41 * 60 + 12 });
@@ -38,8 +39,8 @@ test("the tenure counts down from the read's seconds left on the monotonic clock
   assert.equal(tenureLine(running, 3600), '41 m 12 s left of 1 h');
   // a second since the read, a second less
   assert.equal(tenureNow(s, snap(), 1000).left, 41 * 60 + 11);
-  // ended since the read: over for as long as it has been
-  const ranOut = tenureNow(s, snap(), (41 * 60 + 12 + 180) * 1000);
+  // ended since the read: over for as long as it has been, by the monotonic clock alone
+  const ranOut = tenureNow(s, blind(), (41 * 60 + 12 + 180) * 1000);
   assert.equal(ranOut.state, 'over');
   assert.equal(ranOut.overFor, 180);
   assert.equal(tenureLine(ranOut, 3600), 'over 3 m ago');
@@ -59,7 +60,14 @@ test("a browser clock an hour off moves neither the countdown nor how long a ten
   assert.equal(apiNow(skewed, 2000), now + 2000);
   assert.equal(tenureNow(data[0], skewed, 0).left, 3000);
   assert.equal(tenureNow(data[1], skewed, 0).overFor, 180);
-  assert.equal(clockOffset([schedule()], wall), 0, 'none running: the browser clock is taken');
+});
+
+test("with no tenure running the api's time is not known, and an ended tenure says no age off the browser's clock", () => {
+  assert.equal(clockOffset([schedule(), schedule({ active: 'qwen', active_since: ago(4000), tenure_left: 0 })], now + 180_000), null);
+  assert.equal(apiNow(blind(180_000), 1000), null);
+  const over = tenureNow(schedule({ active: 'qwen', active_since: ago(4000), tenure_left: 0 }), blind(180_000), 0);
+  assert.deepEqual(over, { state: 'over', overFor: null, endedAt: now - 400_000 });
+  assert.equal(tenureLine(over, 3600), 'over');
 });
 
 test('the queue lists every model, most weighed first; a tie keeps the active model first, then the placement order', () => {
@@ -86,34 +94,40 @@ test('a score reads as weight: each interest its weight times one plus the minut
   assert.equal(weighed(8520), '142');
 });
 
+// what the inspector says late, a read and the page's own watch given
+const lateOf = (s, t, clock, elapsed, seenFrom, mono) => nextChoice(s, t, dueFor(s, t, clock, elapsed, seenFrom, mono)).late;
+const known = { wall: now, mono: 0, offset: 0 };
+
 test('idle: nothing to start, or start the most asked for, late only once its demand has waited past the limit', () => {
   const idle = schedule();
-  assert.deepEqual(nextChoice(idle, { state: 'idle' }, now), { kind: 'none', model: null, label: 'nothing to start', detail: 'no caller is waiting for any of its models', late: null });
+  assert.deepEqual(nextChoice(idle, { state: 'idle' }, null), { kind: 'none', model: null, label: 'nothing to start', detail: 'no caller is waiting for any of its models', late: null });
+  assert.equal(dueFor(idle, { state: 'idle' }, known, 0, null, 0), null, 'nothing asked: no decision due');
   const asked = (a) => schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 75 }], interests: [interest('oi_1', 'glm', a)] });
-  const start = nextChoice(asked(1), { state: 'idle' }, now);
+  const start = nextChoice(asked(1), { state: 'idle' }, dueFor(asked(1), { state: 'idle' }, known, 0, 0, 0));
   assert.equal(start.kind, 'start');
   assert.equal(start.model, 'glm');
   assert.equal(start.label, 'start glm');
   assert.equal(start.late, null, 'quiet a second after the first demand');
-  assert.equal(nextChoice(asked(LATE_S), { state: 'idle' }, now).late, null);
-  assert.match(nextChoice(asked(LATE_S + 210), { state: 'idle' }, now).late, /^a decision has been due for 5 m: .*brain may not be scheduling/);
-  // an interest naming only another placement does not make this one late
+  assert.equal(lateOf(asked(LATE_S), { state: 'idle' }, known, 0, 0, 0), null);
+  assert.match(lateOf(asked(LATE_S + 210), { state: 'idle' }, known, 0, 0, 0), /^a decision has been due for 5 m: .*brain may not be scheduling/);
+  // an interest naming only another placement does not time this one's demand
   const elsewhere = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 400 }], interests: [interest('oi_1', 'glm', 600, { placements: ['other'] })] });
-  assert.equal(nextChoice(elsewhere, { state: 'idle' }, now).late, null);
+  assert.equal(lateOf(elsewhere, { state: 'idle' }, known, 0, 0, 0), null);
 });
 
 test('active: switch at the tenure end to a model asked for more, keep it when it is asked for most, leave it when none is', () => {
   const running = { state: 'running', left: 12 * 60 };
-  const sw = nextChoice(schedule({ active: 'qwen', next: 'glm', queue: [{ model: 'glm', interests: 2, score: 200 }], interests: [interest('oi_1', 'glm', 3000)] }), running, now);
-  assert.deepEqual(sw, { kind: 'switch', model: 'glm', label: 'switch to glm', detail: "at its tenure's end, in 12 m; asked for more than qwen", late: null });
-  const keep = nextChoice(schedule({ active: 'qwen', next: 'qwen', queue: [{ model: 'qwen', interests: 1, score: 90 }, { model: 'glm', interests: 1, score: 60 }] }), running, now);
+  const swS = schedule({ active: 'qwen', next: 'glm', queue: [{ model: 'glm', interests: 2, score: 200 }], interests: [interest('oi_1', 'glm', 3000)] });
+  assert.equal(dueFor(swS, running, known, 0, null, 0), null, 'a tenure running: nothing due');
+  assert.deepEqual(nextChoice(swS, running, null), { kind: 'switch', model: 'glm', label: 'switch to glm', detail: "at its tenure's end, in 12 m; asked for more than qwen", late: null });
+  const keep = nextChoice(schedule({ active: 'qwen', next: 'qwen', queue: [{ model: 'qwen', interests: 1, score: 90 }, { model: 'glm', interests: 1, score: 60 }] }), running, null);
   assert.equal(keep.kind, 'keep');
   assert.equal(keep.label, 'keep qwen');
   assert.match(keep.detail, /^for another tenure, at its tenure's end, in 12 m; no other model asked for more$/);
-  const hold = nextChoice(schedule({ active: 'qwen', next: 'qwen' }), running, now);
+  const hold = nextChoice(schedule({ active: 'qwen', next: 'qwen' }), running, null);
   assert.equal(hold.kind, 'hold');
   assert.equal(hold.label, 'leave qwen running');
-  assert.match(nextChoice(schedule({ active: 'qwen', next: 'glm', queue: [{ model: 'glm', interests: 1, score: 60 }] }), { state: 'over', overFor: 10, endedAt: now - 10_000 }, now).detail, /next tick: its tenure is over/);
+  assert.match(nextChoice(schedule({ active: 'qwen', next: 'glm', queue: [{ model: 'glm', interests: 1, score: 60 }] }), { state: 'over', overFor: 10, endedAt: now - 10_000 }, null).detail, /next tick: its tenure is over/);
 });
 
 test('the active model, its countdown and the next choice come from one read: a model just started with another asked for is kept to its tenure', () => {
@@ -121,31 +135,67 @@ test('the active model, its countdown and the next choice come from one read: a 
   const s = schedule({ active: 'qwen', active_since: ago(1), tenure_left: 3599, next: 'glm', queue: [{ model: 'glm', interests: 3, score: 200 }], interests: [interest('oi_1', 'glm', 5)] });
   const t = tenureNow(s, snap(), 0);
   assert.deepEqual(t, { state: 'running', left: 3599 });
-  const c = nextChoice(s, t, now);
+  const c = nextChoice(s, t, dueFor(s, t, snap(), 0, null, 0));
   assert.equal(c.kind, 'switch', 'never "start glm" on a node running qwen');
   assert.equal(c.detail, "at its tenure's end, in 59 m 59 s; asked for more than qwen");
   assert.equal(c.late, null);
 });
 
-test('a tenure over is late only from when demand is waiting too, past the limit', () => {
+test("on the api's clock, a tenure over is late only from when demand is waiting too, past the limit", () => {
   // over for an hour, nothing asked throughout, the first request for glm a second old: quiet
   const longOver = { state: 'over', overFor: 3600, endedAt: now - 3_600_000 };
   const firstAsked = (a) => schedule({ active: 'qwen', next: 'glm', queue: [{ model: 'glm', interests: 1, score: 60 }], interests: [interest('oi_1', 'glm', a)] });
-  assert.equal(nextChoice(firstAsked(1), longOver, now).late, null);
-  assert.equal(nextChoice(firstAsked(LATE_S), longOver, now).late, null);
-  assert.match(nextChoice(firstAsked(LATE_S + 30), longOver, now).late, /^a decision has been due for 2 m: /);
+  assert.equal(lateOf(firstAsked(1), longOver, known, 0, 0, 0), null);
+  assert.equal(lateOf(firstAsked(LATE_S), longOver, known, 0, 0, 0), null);
+  assert.match(lateOf(firstAsked(LATE_S + 30), longOver, known, 0, 0, 0), /^a decision has been due for 2 m: /);
   // demand waiting long, the tenure just over: timed from the tenure's end
-  const justOver = { state: 'over', overFor: 10, endedAt: now - 10_000 };
-  assert.equal(nextChoice(firstAsked(3000), justOver, now).late, null);
-  assert.match(nextChoice(firstAsked(3000), { state: 'over', overFor: 600, endedAt: now - 600_000 }, now).late, /^a decision has been due for 10 m: /);
+  assert.equal(lateOf(firstAsked(3000), { state: 'over', overFor: 10, endedAt: now - 10_000 }, known, 0, 0, 0), null);
+  assert.match(lateOf(firstAsked(3000), { state: 'over', overFor: 600, endedAt: now - 600_000 }, known, 0, 0, 0), /^a decision has been due for 10 m: /);
   // a keep is late the same way
   const keepDue = schedule({ active: 'qwen', next: 'qwen', queue: [{ model: 'qwen', interests: 1, score: 60 }], interests: [interest('oi_1', 'qwen', 400)] });
-  assert.match(nextChoice(keepDue, { state: 'over', overFor: 300, endedAt: now - 300_000 }, now).late, /due for 5 m/);
-  // a tenure running is never late, nor one over with nothing asked
-  assert.equal(nextChoice(firstAsked(3000), { state: 'running', left: 60 }, now).late, null);
-  assert.equal(nextChoice(schedule({ active: 'qwen', next: 'qwen' }), longOver, now).late, null);
-  // demand counted but none listed to time it by: never said late
-  assert.equal(nextChoice(schedule({ active: 'qwen', next: 'glm', queue: [{ model: 'glm', interests: 1, score: 60 }] }), longOver, now).late, null);
+  assert.match(lateOf(keepDue, { state: 'over', overFor: 300, endedAt: now - 300_000 }, known, 0, 0, 0), /due for 5 m/);
+  // nothing asked, its tenure long over: no decision is due, so never late
+  assert.equal(lateOf(schedule({ active: 'qwen', next: 'qwen' }), longOver, known, 0, 0, 0), null);
+});
+
+test('what the page watches: a decision due from when it first sees it due, forgotten once it is not', () => {
+  assert.equal(observe(null, true, 1000), 1000);
+  assert.equal(observe(1000, true, 5000), 1000, 'kept while it stays due');
+  assert.equal(observe(1000, false, 6000), null, 'forgotten when it is not');
+  assert.equal(observe(null, false, 7000), null);
+  const asked = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 60 }], interests: [interest('oi_1', 'glm', 1)] });
+  assert.equal(actionable(asked, { state: 'idle' }), true);
+  assert.equal(actionable(schedule({ active: 'qwen', next: 'glm', queue: asked.queue }), { state: 'running', left: 5 }), false);
+  assert.equal(actionable(schedule({ active: 'qwen', next: 'glm', queue: asked.queue }), { state: 'over', overFor: null, endedAt: null }), true);
+  assert.equal(actionable(schedule({ active: 'qwen', next: 'qwen' }), { state: 'over', overFor: null, endedAt: null }), false);
+});
+
+test("the reviewer's case: no tenure running, the browser three minutes ahead: quiet at a second, late only after 90 s watched", () => {
+  const clock = blind(180_000);
+  // an idle placement, a request a second old by the api's clock
+  const idle = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 61 }], interests: [interest('oi_1', 'glm', 1)] });
+  const t = tenureNow(idle, clock, 0);
+  const seen = observe(null, actionable(idle, t), 10_000);
+  assert.equal(lateOf(idle, t, clock, 1000, seen, 11_000), null, 'quiet at a second, whatever the browser clock says');
+  assert.equal(lateOf(idle, t, clock, 90_000, seen, 100_000), null);
+  assert.match(lateOf(idle, t, clock, 91_000, seen, 101_000), /^a decision has been due for at least 1 m 31 s \(as long as this page has watched\): /);
+  // a model whose tenure ended before the read, likewise
+  const ended = schedule({ active: 'qwen', active_since: ago(4000), tenure_left: 0, next: 'glm', queue: [{ model: 'glm', interests: 1, score: 61 }], interests: [interest('oi_1', 'glm', 1)] });
+  const t2 = tenureNow(ended, clock, 0);
+  const seen2 = observe(null, actionable(ended, t2), 0);
+  assert.equal(lateOf(ended, t2, clock, 1000, seen2, 1000), null);
+  assert.match(lateOf(ended, t2, clock, 91_000, seen2, 91_000), /due for at least 1 m 31 s/);
+});
+
+test('known limit: with no api time, a page opened on demand already old says it late only after watching it 90 s', () => {
+  const clock = blind();
+  const old = schedule({ next: 'glm', queue: [{ model: 'glm', interests: 1, score: 3660 }], interests: [interest('oi_1', 'glm', 3600)] });
+  const t = tenureNow(old, clock, 0);
+  const seen = observe(null, actionable(old, t), 0);
+  assert.equal(lateOf(old, t, clock, 0, seen, 0), null, 'an hour old, but only just seen');
+  assert.match(lateOf(old, t, clock, 120_000, seen, 120_000), /due for at least 2 m/);
+  // with the api's time known, the same demand is late at once
+  assert.match(lateOf(old, t, known, 0, seen, 0), /^a decision has been due for 1 h: /);
 });
 
 const change = (id, before, after, over = {}) => ({ id, at: ago(60), principal: 'scheduler', target: 'placements/models-on-node-a', before: { active: before }, after: { active: after }, ...over });

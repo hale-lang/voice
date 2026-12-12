@@ -1,0 +1,364 @@
+// The scheduler (schedule.hl): what it decides for a dynamic placement, as
+// pure functions of the placement, the live interests and the time, and a
+// placement driven through it end to end on the api in memory.
+//
+// An idle placement with interest starts the model most asked for; with a
+// tenure running, nothing, whatever else is asked; at the tenure's end, a
+// switch to a model asked for more, else the active model kept for another
+// tenure, answering what asks for it, else, nothing asked, left as it is;
+// each placement decided at most once every 30 s. Then the api: a request
+// for a model a dynamic placement runs on demand is told to wait and
+// leaves interest; the decision made from it, called as the brain calls
+// it, makes the model active; and, its seat up, the next request is
+// admitted to a seat.
+import ".." as brain;
+import "../../api" as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+fn models(ids: String) -> work::ModelIds {
+    let mut out = work::ModelIds { };
+    let mut rest = ids;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        out.items.push(rest[0..nl]) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return out;
+}
+
+/// `scores` with model `model`'s summed interest `score` added.
+fn scored(scores: work::ModelScores, model: String, score: Int) -> work::ModelScores {
+    let mut out = scores;
+    out.items.push(work::ModelScore { model: model, interests: 1, score: score }) or discard;
+    return out;
+}
+
+/// The decisions, as pure functions.
+fn decisions() {
+    let now = 1000000;
+    let idle = brain::Dynamic {
+        id: "flex",
+        models: models("small\nmedium\n"),
+        tenure: 3600,
+        revision: 4,
+    };
+    // flex's models' summed interest: medium more asked for than small
+    let asks = scored(scored(work::ModelScores { }, "small", 70), "medium", 90);
+
+    // idle, with interest: the model most asked for
+    let mut started = brain::decide(idle, asks, now);
+    std::test::assert_eq_str(started.act, "start", "an idle placement with interest starts");
+    std::test::assert_eq_str(started.model, "medium", "the model most asked for");
+    std::test::assert_eq_int(started.revision, 4, "on the revision it read");
+    std::test::assert(brain::calls(started), "a call to make");
+    // the call, answering the demand it read through its last interest,
+    // listing none
+    let read = "{\"model\": \"medium\", \"interests\": 2, \"score\": 90, \"through\": 41}\n{\"model\": \"small\", \"interests\": 1, \"score\": 70, \"through\": 40}\n";
+    std::test::assert_eq_int(
+        brain::through_of(read, "medium"),
+        41,
+        "the model's last interest read",
+    );
+    std::test::assert_eq_int(brain::through_of(read, "large"), 0, "none for a model not read");
+    started.asked_through = brain::through_of(read, started.model);
+    std::test::assert_eq_str(
+        brain::decision_json(started),
+        "{\"model\": \"medium\", \"revision\": 4, \"asked_through\": 41}",
+        "the call's body",
+    );
+
+    // idle, nothing asked: left
+    let quiet = brain::decide(idle, work::ModelScores { }, now);
+    std::test::assert_eq_str(quiet.act, "leave", "nothing asked: nothing done");
+    std::test::assert(!brain::calls(quiet), "no call");
+
+    // active, its tenure running: nothing, whatever else is asked
+    let mut running = idle;
+    running.active = "small";
+    running.since = now - 600;
+    let held = brain::decide(running, asks, now);
+    std::test::assert_eq_str(held.act, "wait", "a tenure is never cut short");
+    std::test::assert(!brain::calls(held), "no call while it runs");
+
+    // the tenure over, another model asked for more: switch
+    let mut ended = running;
+    ended.since = now - 3600;
+    let switched = brain::decide(ended, asks, now);
+    std::test::assert_eq_str(switched.act, "switch", "at its end, the model most asked for");
+    std::test::assert_eq_str(switched.model, "medium", "medium");
+
+    // the tenure over, the active model asked for more: keep it
+    let kept = brain::decide(ended, scored(work::ModelScores { }, "small", 70), now);
+    std::test::assert_eq_str(kept.act, "keep", "no other model asked for more: kept");
+    std::test::assert_eq_str(kept.model, "small", "small, for another tenure");
+
+    // a placement's own scores, as PLACEMENT_SCORES reads them
+    let mine = brain::scores_of("{\"model\": \"small\", \"interests\": 1, \"score\": 70}\n");
+    std::test::assert(
+        mine.items.count() == 1 && (mine.items.at(0) or work::ModelScore { }).score == 70,
+        "read",
+    );
+    std::test::assert_eq_str(brain::decide(ended, mine, now).act, "keep", "and kept on them");
+    std::test::assert(brain::holding(running, now), "a tenure running: nothing read for it");
+    std::test::assert(!brain::holding(ended, now) && !brain::holding(idle, now), "else, read");
+
+    // the tenure over, medium active, small (listed first) asked for as much:
+    // medium kept, no model asked for more
+    let mut medium_on = ended;
+    medium_on.active = "medium";
+    let tied = brain::decide(
+        medium_on,
+        scored(scored(work::ModelScores { }, "small", 70), "medium", 70),
+        now,
+    );
+    std::test::assert_eq_str(tied.act, "keep", "a tie keeps the active model: " + tied.model);
+    std::test::assert_eq_str(tied.model, "medium", "medium, for another tenure");
+
+    // the scan goes on past the placement it last called for, round to it
+    let rows = "{\"id\": \"a\"}\n{\"id\": \"b\"}\n{\"id\": \"c\"}\n";
+    std::test::assert_eq_str(
+        brain::from_cursor(rows, ""),
+        rows,
+        "no call made yet: in order",
+    );
+    std::test::assert_eq_str(
+        brain::from_cursor(rows, "b"),
+        "{\"id\": \"c\"}\n{\"id\": \"a\"}\n{\"id\": \"b\"}\n",
+        "after b: c, then round to a and b",
+    );
+    std::test::assert_eq_str(brain::from_cursor(rows, "c"), rows, "after the last: from the first");
+    std::test::assert_eq_str(
+        brain::from_cursor(rows, "bb"),
+        "{\"id\": \"c\"}\n{\"id\": \"a\"}\n{\"id\": \"b\"}\n",
+        "after one removed since: from the next",
+    );
+
+    // the tenure over, nothing asked at all: left as it is
+    let left = brain::decide(ended, work::ModelScores { }, now);
+    std::test::assert_eq_str(left.act, "leave", "nothing asked: left running, not stopped");
+    std::test::assert_eq_str(left.model, "small", "what it runs");
+
+    // at most one decision a placement every 30 s
+    std::test::assert(brain::due(0, now), "never decided: due");
+    std::test::assert(!brain::due(now - 29, now), "29 s since: not yet");
+    std::test::assert(brain::due(now - 30, now), "30 s since: due");
+    let decided = brain::with_decided("", "flex\nflex-b\n", "flex", now);
+    std::test::assert_eq_int(brain::last_decided(decided, "flex"), now, "flex decided now");
+    let both = brain::with_decided(decided, "flex\nflex-b\n", "flex-b", now + 5);
+    std::test::assert(
+        brain::last_decided(both, "flex") == now && brain::last_decided(both, "flex-b") == now + 5,
+        "each its own",
+    );
+    let gone = brain::with_decided(both, "flex-b\n", "flex-b", now + 40);
+    std::test::assert_eq_int(brain::last_decided(gone, "flex"), 0, "a removed placement forgotten");
+
+    // the rows as the brain reads them
+    let row = brain::dynamic_of(
+        "{\"id\": \"flex\", \"body\": {\"kind\": \"dynamic\", \"models\": [{\"model\": \"small\"}, {\"model\": \"medium\"}], \"tenure\": 1800, \"active\": {\"model\": \"small\", \"since\": \"1970-01-12T13:46:40Z\", \"why\": \"started\"}, \"revision\": 7}, \"now\": 1000000}",
+    );
+    std::test::assert(
+        row.id == "flex" && row.models.items.count() == 2 && row.active == "small"
+            && row.since == 1000000 && row.tenure == 1800 && row.revision == 7,
+        "a dynamic placement read",
+    );
+    std::test::assert_eq_str(
+        brain::refusal_of("{\"Conflict\": {\"code\": \"conflict\", \"message\": \"stale\"}}"),
+        "stale",
+        "a row's refusal said",
+    );
+}
+
+// ---- end to end, on the api in memory ----------------------------------
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+/// Node `id` as it registered, keeping seats on standby, having applied
+/// assignment `applied` (-1 for none).
+fn node_state(store: st::Store, id: String, applied: Int) {
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": "
+                + GB10 + ", \"disk_free_bytes\": 3500000000000}}",
+            local: "{\"paused\": false, \"paused_seats\": [], \"reason\": null}",
+            applied_version: applied,
+            protocol: 3,
+            features: "[\"standby\"]",
+            present: true,
+        },
+    ) or discard;
+}
+
+fn model(recipes: api::Recipes, catalog: api::Catalog, id: String, c: String, bytes: Int) {
+    let text = "[{\"id\": \"q4\", \"format\": \"gguf\", \"quantization\": \"q4_k_m\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \""
+        + id + ".gguf\", \"bytes\": " + to_string(bytes) + ", \"sha256\": \""
+        + std::str::repeat(c, 64)
+        + "\"}], \"memory_bytes\": " + to_string(bytes + 2000000000) + "}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(api::CatalogModelCreate { id: id, has_recipe: true, recipe: id }) or discard;
+}
+
+fn request(e: api::DataPlane, secret: String, model: String) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: "POST",
+            path: "/v1/responses",
+            headers: "Authorization: Bearer " + secret,
+            body: "{\"model\": \"" + model + "\", \"input\": \"hi\"}",
+        },
+    );
+}
+
+fn code_of(r: std::http::Response) -> String {
+    return std::json::find_string_field(std::json::find_field_raw(r.body, "error"), "code");
+}
+
+fn end_to_end() {
+    let e = api::DataPlane { };
+    let store = e.store;
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let shipped = api::shipped_runtimes(fixtures("runtimes/ok"));
+    std::test::assert(
+        len(shipped) > 0,
+        "the runtime fixtures are read (spec/validate/runtimes/ok, beside the brain's tests)",
+    );
+    let runtimes = api::Runtimes { store: store, shipped: shipped };
+    let seats = api::Seats { store: store, link: e.link };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+    };
+    let accounts = api::Accounts { store: store };
+    accounts.create(api::AccountCreate { id: "local", name: "Local" }) or discard;
+    model(recipes, catalog, "small", "a", 4000000000);
+    model(recipes, catalog, "medium", "b", 18000000000);
+    store.insert_node(
+        st::NodeRow { id: "node-a", name: "node-a", created_at: api::now_seconds() },
+        api::change("create", "nodes/node-a", "", "{}"),
+    ) or discard;
+    node_state(store, "node-a", -1);
+    let mut c = api::PlacementCreate {
+        id: "flex",
+        kind: api::PlacementKind::dynamic,
+        account: "local",
+    };
+    c.nodes.push("node-a") or discard;
+    c.models.push(api::PlacementModelCreate { model: "small" }) or discard;
+    c.models.push(api::PlacementModelCreate { model: "medium" }) or discard;
+    let flex = placements.create(c) or api::Placement { };
+    std::test::assert_eq_str(flex.id, "flex", "a dynamic placement made");
+    let projects = api::Projects { store: store };
+    let mut p = api::ProjectCreate { id: "work", name: "work", has_accounts: true };
+    p.accounts.push("local") or discard;
+    projects.create(p) or discard;
+    let keys = api::Keys { store: store };
+    let key = keys.create(
+        api::KeyCreate { project: "work", name: "k" },
+    ) or api::Key { status: api::KeyStatus::revoked };
+    std::test::assert(key.has_secret, "a key");
+
+    // a request for small: told to wait, its interest kept
+    let first = request(e, key.secret, "small");
+    std::test::assert_eq_int(first.status, 503, "small is not loaded: " + first.body);
+    std::test::assert_eq_str(code_of(first), "model_not_loaded", first.body);
+
+    // the brain's decision, from the store as it reads it
+    let now = api::now_seconds();
+    let row = store.placement("flex") or st::PlacementRow { };
+    let line = "{\"id\": \"flex\", \"body\": " + row.body + ", \"now\": "
+        + to_string(std::time::unix(now)) + "}";
+    let mut scores = work::ModelScores { };
+    let summed = store.interest_scores(now) or st::InterestScores { };
+    for r in summed.rows {
+        if r.placement == "flex" {
+            scores.items.push(
+                work::ModelScore { model: r.model, interests: r.interests, score: r.score },
+            ) or discard;
+        }
+    }
+    let d = brain::decide(brain::dynamic_of(line), scores, std::time::unix(now));
+    std::test::assert_eq_str(d.act, "start", "the brain starts it");
+    std::test::assert_eq_str(d.model, "small", "small");
+
+    // called as the brain calls it, answering the demand it read
+    let mut through = 0;
+    let named = store.interests_for("flex", d.model, now) or st::InterestRows { };
+    for r in named.rows {
+        if r.seq > through { through = r.seq; }
+    }
+    let call = api::ScheduleDecision {
+        placement: "flex",
+        model: d.model,
+        revision: d.revision,
+        asked_through: through,
+    };
+    let active = placements.schedule(call) or {
+        std::test::assert(false, "scheduled: " + api::ctl_message(err));
+        api::Placement { }
+    };
+    std::test::assert(active.has_active && active.active.model == "small", "small active");
+    std::test::assert_eq_int(
+        (store.interests("", api::now_seconds()) or st::InterestRows { }).rows.count(),
+        0,
+        "its interest claimed",
+    );
+
+    // the node applies it and small's seat comes up
+    let n = store.node("node-a") or st::NodeRow { };
+    node_state(store, "node-a", n.assignment_version);
+    store.put_beat("node-a", api::now_seconds(), 0) or discard;
+    // reported up under the assignment it applied (`status_for`)
+    let mut report = st::SeatStateRows { };
+    report.rows.push(
+        st::SeatStateRow {
+            ref: "node-a/flex-1",
+            node: "node-a",
+            seat: "flex-1",
+            status: "up",
+            since: api::now_seconds(),
+        },
+    ) or discard;
+    std::test::assert(
+        store.put_seat_report("node-a", n.assignment_version, report) or false,
+        "the node's report taken",
+    );
+
+    // the next request is admitted: past every seat's rule, to the work
+    // queue, which this api in memory has none of
+    let next = request(e, key.secret, "small");
+    std::test::assert_eq_str(code_of(next), "no_capacity", "admitted to a seat: " + next.body);
+    std::test::assert(
+        std::str::contains(next.body, "the work queue is not reachable"),
+        "refused only for want of a queue: " + next.body,
+    );
+    std::test::assert_eq_int(
+        (store.interests("", api::now_seconds()) or st::InterestRows { }).rows.count(),
+        0,
+        "and it leaves no interest",
+    );
+}
+
+fn main() {
+    decisions();
+    end_to_end();
+}

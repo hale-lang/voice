@@ -20,7 +20,9 @@
 // and each node's plan; the keeper keeps the work stream and a consumer per
 // queue, publishes the plans, and reads the queues back for the next
 // tick's board. A standby hands it nothing. Per-tick work runs in a method,
-// so each tick's memory is reclaimed. It needs Postgres 14 or newer
+// so each tick's memory is reclaimed. Given the api's address, it also
+// schedules each dynamic placement (schedule.hl), calling the api with the
+// scheduler token its vault keeps. It needs Postgres 14 or newer
 // (`idle_session_timeout`), and says so and stops on an older one.
 
 import "../lib/logfmt" as logfmt;
@@ -34,6 +36,7 @@ import "../lib/pond/realtime/nats" as nats;
 // voice's constitution (docs/constitution.md), which hale.toml binds to
 // this program
 import "../lib/law" as law;
+import "../lib/scheduler_client" as sc;
 
 /// The lock every brain asks for: one key for voice's one brain.
 const BRAIN_LOCK: String = "SELECT pg_try_advisory_lock(hashtext('voice.brain'))";
@@ -81,6 +84,19 @@ main locus Brain {
         // when this brain last swept lapsed interests (Unix seconds; 0 for
         // never), which it does each `SWEEP_EVERY_S`
         swept_at: Int = 0;
+        // the api the scheduler calls (`--api`; "" schedules nothing), the
+        // client that calls it with the scheduler token (schedule.hl), when
+        // each dynamic placement's last decision applied (`<id>\t<Unix s>`,
+        // a line each), and the scheduler's last refusal and last trouble,
+        // each said once
+        api: String = "";
+        scheduler: sc::SchedulerClient = sc::SchedulerClient { };
+        decided: String = "";
+        // the placement the scheduler last called for, past which its next
+        // scan begins
+        tried: String = "";
+        refused: String = "";
+        schedule_trouble: String = "";
         // keeps the work stream and its consumers, on its own thread with
         // its own connection, from the queues each tick hands it (work.hl)
         keeper: WorkKeeper = WorkKeeper { };
@@ -210,6 +226,11 @@ main locus Brain {
                 log_info("swept lapsed interests", std::log::kv("count", to_string(swept)));
             }
         }
+        // each dynamic placement's model, decided and driven through the api
+        if len(self.api) > 0 && !self.schedule_pass() {
+            self.drop("the connection, reading dynamic placements");
+            return;
+        }
         let w = write_tick(
             self.conn,
             self.root,
@@ -288,6 +309,123 @@ main locus Brain {
                 );
             }
         }
+    }
+
+    /// One pass of the scheduler (schedule.hl): every dynamic placement
+    /// and the live interest summed read, each placement due decided, and the first
+    /// decision that calls made through the api, one call a tick. A
+    /// decision applied starts the placement's wait (`due`); one refused,
+    /// or not answered, is made again at the next tick, from what is there
+    /// then. False when the connection is lost; any other trouble is said
+    /// once.
+    @unbounded
+    fn schedule_pass() -> Bool {
+        let none = db::Args { };
+        let rows = self.conn.query_params(st::DYNAMIC_PLACEMENTS, none);
+        if !rows.ok {
+            if rows.err.kind == "io" { return false; }
+            self.schedule_trouble_is("reading dynamic placements: " + rows.err.detail);
+            return true;
+        }
+        if len(std::str::trim(rows.csv)) == 0 { return true; }
+        if !self.scheduler.ready() {
+            self.schedule_trouble_is(
+                "the vault holds no scheduler token under " + self.scheduler.vault
+                    + ": dynamic placements are not scheduled until it does (voice-api scheduler-token)",
+            );
+            return true;
+        }
+        let v = std::str::bytes_view(rows.csv);
+        let mut ids = "";
+        let mut start = 0;
+        while start < v.n {
+            let nl = st::line_end(v, start);
+            let line = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(line) > 0 { ids = ids + std::json::find_string_field(line, "id") + "\n"; }
+        }
+        // past the placement last called for, so each in turn gets its call
+        let ordered = from_cursor(rows.csv, self.tried);
+        let o = std::str::bytes_view(ordered);
+        start = 0;
+        while start < o.n {
+            let nl = st::line_end(o, start);
+            let line = std::str::trim(std::str::slice(o, start, nl));
+            start = nl + 1;
+            if len(line) == 0 { continue; }
+            let p = dynamic_of(line);
+            let now = std::json::find_int_field(line, "now");
+            if !due(last_decided(self.decided, p.id), now) { continue; }
+            if holding(p, now) { continue; }
+            // its models' summed interest, at the store's clock of the read
+            let at = db::Args { };
+            at.add(to_string(now));
+            at.add(std::json::find_string_field(line, "at"));
+            at.add(p.id);
+            let summed = self.conn.query_params(st::PLACEMENT_SCORES, at);
+            if !summed.ok {
+                if summed.err.kind == "io" { return false; }
+                self.schedule_trouble_is("reading live interest: " + summed.err.detail);
+                return true;
+            }
+            let mut d = decide(p, scores_of(summed.csv), now);
+            if !calls(d) { continue; }
+            // what it answers: the demand it read, through its last interest
+            d.asked_through = through_of(summed.csv, d.model);
+            self.tried = p.id;
+            if self.scheduled(p.id, d, self.scheduler.schedule(p.id, decision_json(d))) {
+                self.decided = with_decided(self.decided, ids, p.id, now);
+            }
+            return true;
+        }
+        return true;
+    }
+
+    /// Say what became of decision `d` for placement `placement`: applied
+    /// (true), refused for what changed since (`409`, said once while it
+    /// repeats), or not answered or refused otherwise (trouble).
+    fn scheduled(placement: String, d: Decision, a: sc::Answer) -> Bool {
+        let fields = fields2(
+            fields2(std::log::kv("placement", placement), std::log::kv("model", d.model)),
+            fields2(std::log::kv("act", d.act), std::log::kv("why", d.why)),
+        );
+        if a.status >= 200 && a.status < 300 {
+            self.schedule_trouble_is("");
+            self.refused = "";
+            log_info("a dynamic placement's model is scheduled", fields);
+            return true;
+        }
+        if a.status == 409 {
+            self.schedule_trouble_is("");
+            let why = refusal_of(a.body);
+            if why != self.refused {
+                log_info(
+                    "the api refused a decision made from what has changed since: deciding again",
+                    fields2(fields, std::log::kv("refusal", why)),
+                );
+                self.refused = why;
+            }
+            return false;
+        }
+        if a.status == 0 {
+            self.schedule_trouble_is("the api did not answer at " + self.api + ": " + a.failure);
+            return false;
+        }
+        self.schedule_trouble_is(
+            "the api answered " + to_string(a.status) + " to a decision: " + refusal_of(a.body),
+        );
+        return false;
+    }
+
+    /// Say the scheduler's trouble, or its end, once each time it changes.
+    fn schedule_trouble_is(what: String) {
+        if what == self.schedule_trouble { return; }
+        if len(what) > 0 {
+            log_warn("dynamic placements are not scheduled: " + what, "");
+        } else if len(self.schedule_trouble) > 0 {
+            log_info("dynamic placements are scheduled again", "");
+        }
+        self.schedule_trouble = what;
     }
 
     /// Say trouble writing the board, or its end, once each time it
@@ -605,9 +743,13 @@ fn reclaim_step(i: Int) -> String {
     return "DELETE FROM api_instance WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM request WHERE instance = $1)";
 }
 
-/// `brain --database URL [--nats URL]`; `--database` may come as
-/// VOICE_DATABASE_URL, and, grafted, is the habitat's database when neither
-/// is given.
+/// `brain --database URL [--nats URL] [--api URL] [--scheduler-token
+/// ENTRY]`; `--database` may come as VOICE_DATABASE_URL, and, grafted, is
+/// the habitat's database when neither is given. `--api` is the api the
+/// scheduler calls (schedule.hl; none: dynamic placements are not
+/// scheduled), with the scheduler token the vault keeps under `ENTRY`
+/// (`scheduler-token`; `voice-api scheduler-token` writes it there, and,
+/// grafted, the habitat draws it).
 fn main() {
     // the one sink: every logger's lines are written here (log.hl)
     let sink = logfmt::RecordSink { };
@@ -617,6 +759,16 @@ fn main() {
         ""
     };
     let mut nats = "nats://127.0.0.1:4222";
+    let mut api = "";
+    // grafted, the entry the habitat drew the scheduler token into
+    // (hale.toml [dna.secrets.scheduler-token]); standalone the one
+    // `voice-api scheduler-token` writes
+    let mut entry = if std::env::var_exists("HALE_SECRET_SCHEDULER_TOKEN")
+        && len(std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"))) > 0 {
+            std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"))
+        } else {
+            "scheduler-token"
+        };
     let mut i = 1;
     while i + 1 < std::env::args_count() {
         let flag = std::env::arg(i);
@@ -625,6 +777,10 @@ fn main() {
             database = value;
         } else if flag == "--nats" {
             nats = value;
+        } else if flag == "--api" {
+            api = value;
+        } else if flag == "--scheduler-token" {
+            entry = value;
         }
         i = i + 2;
     }
@@ -684,10 +840,28 @@ fn main() {
             fields2(std::log::kv("user", b.user), std::log::kv("subjects", b.root + ".>")),
         );
     }
+    // the scheduler's api and its token (schedule.hl)
+    let scheduler = sc::SchedulerClient { api: api, vault: entry };
+    if len(api) == 0 {
+        log_info("no --api: dynamic placements are not scheduled", "");
+    } else {
+        log_info(
+            "the scheduler calls the api",
+            fields2(std::log::kv("api", api), std::log::kv("token_entry", entry)),
+        );
+        if !scheduler.ready() {
+            log_warn(
+                "the vault holds no scheduler token yet: dynamic placements are scheduled once it does (voice-api scheduler-token)",
+                std::log::kv("entry", entry),
+            );
+        }
+    }
     Brain {
         database: database,
         nats: b.url,
         root: b.root,
+        api: api,
+        scheduler: scheduler,
         keeper: WorkKeeper {
             database: database,
             url: b.url,

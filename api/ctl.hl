@@ -177,11 +177,15 @@ fn ctl_response(e: CtlError) -> std::http::Response {
 }
 
 /// Who the admin plane's callers are: a request whose bearer is the
-/// operator token (operator.hl) is the operator, and every other is
-/// nobody, refused `unauthenticated` by the exposure (and, on the event
-/// stream and the board, by the data plane). The token is read from
-/// the store once, at the front's birth or at the first request, and only
-/// its digest is held.
+/// operator token (operator.hl) is the operator; one whose bearer is the
+/// scheduler token (scheduler.hl) is the scheduler, which holds the one
+/// role a single row requires; and every other is nobody, refused
+/// `unauthenticated` by the exposure (and, on the event stream and the
+/// board, by the data plane, which admits the operator alone). The
+/// operator token is read from the store once, at the front's birth or at
+/// the first request, and only its digest is held; the scheduler token's
+/// digest is read at each request that presents one, so a token issued on
+/// any api instance stops the one before on every instance at once.
 locus AdminBearer {
     params {
         gate: st::Lock = st::Lock { };
@@ -193,6 +197,12 @@ locus AdminBearer {
         // and never minted here; "" standalone
         granted_entry: String = granted_operator_entry();
         granted: std::secret::Credential = std::secret::Credential { vault: self.granted_entry };
+        // grafted, the vault entry the habitat drew the scheduler token
+        // into (scheduler.hl), compared there; "" standalone
+        scheduler_entry: String = granted_scheduler_entry();
+        scheduler: std::secret::Credential = std::secret::Credential {
+            vault: self.scheduler_entry,
+        };
     }
 
     /// Read the operator token from the store, minting it when none is
@@ -219,9 +229,25 @@ locus AdminBearer {
         return self.load() && operator_matches(self.digest, token);
     }
 
+    /// True when `token` is the scheduler token: the habitat's, grafted,
+    /// compared on the sealed side; else the one the store keeps.
+    fn schedules(token: String) -> Bool {
+        if !std::str::starts_with(token, SCHEDULER_PREFIX) { return false; }
+        if len(self.scheduler_entry) > 0 {
+            return self.scheduler.matches(std::bytes::from_string(token));
+        }
+        self.gate.enter();
+        let kept = scheduler_matches(self.store, token);
+        self.gate.leave();
+        return kept;
+    }
+
     fn principal(token: String) -> std::api::Principal {
         if self.holds(token) {
             return std::api::Principal { mode: "bearer", name: "operator" };
+        }
+        if self.schedules(token) {
+            return std::api::Principal { mode: "bearer", name: "scheduler" };
         }
         return std::api::Principal { mode: "bearer", name: "" };
     }
@@ -234,9 +260,11 @@ locus AdminBearer {
     }
 }
 
-/// What the admin plane's callers hold: the operator holds `admin`.
+/// What the admin plane's callers hold: the operator holds `admin`, and
+/// the scheduler `scheduler`, which only the schedule row requires.
 locus AdminRoles {
     fn holds(p: std::api::Principal, r: String) -> Bool {
-        return r == "admin" && p.name == "operator";
+        return (r == "admin" && p.name == "operator")
+            || (r == "scheduler" && p.name == "scheduler");
     }
 }

@@ -317,6 +317,9 @@ type ChangeRow {
     seq: Int = 0;
     id: String = "";
     at: Time = `1970-01-01T00:00:00Z`;
+    // who made it: "" for the operator's (the admin plane names no person
+    // yet), `scheduler` for the scheduler's decisions (placements.hl)
+    principal: String = "";
     // create | update | delete | archive | revoke | rotate
     action: String = "";
     // the resource's path under /admin/v1
@@ -501,6 +504,10 @@ type InterestRow {
     first_at: Time = `1970-01-01T00:00:00Z`;
     last_at: Time = `1970-01-01T00:00:00Z`;
     lease_until: Time = `1970-01-01T00:00:00Z`;
+    // when it was recorded, in order (migration 58): a renewal keeps it, a
+    // lapsed one asked anew takes another; a scheduler's decision answers
+    // those through the last it read
+    seq: Int = 0;
     present: Bool = false;
 }
 
@@ -624,6 +631,85 @@ fn score_added(s: InterestScores, placement: String, model: String, score: Int) 
         }) or discard;
     }
     return out;
+}
+
+/// The scheduler token (migration 58; api/scheduler.hl): its digest,
+/// never the token, and when it was issued.
+type SchedulerTokenRow {
+    digest: String = "";
+    issued_at: Time = `1970-01-01T00:00:00Z`;
+    present: Bool = false;
+}
+
+/// A dynamic placement's decision, as `schedule_placement` applies it
+/// (docs/design/dynamic-placement.md, "The scheduler"): the placement's new
+/// body (`placement`, at `revision + 1`, its active model `model`), the
+/// revision it was decided on, the demand it answers (every interest live
+/// at `now` in `model` that names the placement and was recorded through
+/// `asked_through`, the last its scheduler read: one recorded since, even
+/// in the same second, is not one it saw), whether it
+/// was made for demand (a start or a switch, which commits only when it
+/// claims one), and when. The seats on node `node`: `seat`, the model's,
+/// which must still be there, this placement's and this model's (its
+/// config's `placement` and `model`), and is taken out of standby where it
+/// is on it, with its change `seat_change`; and `off`, the seat of the
+/// model it replaces, `off_model` ("" for none), put back on standby with
+/// `off_change` only while it is still this placement's seat for that
+/// model. `change` is the placement's.
+type ScheduleWrite {
+    placement: PlacementRow = PlacementRow { };
+    revision: Int = 0;
+    model: String = "";
+    asked_through: Int = 0;
+    demand: Bool = false;
+    now: Time = `1970-01-01T00:00:00Z`;
+    node: String = "";
+    seat: String = "";
+    seat_change: ChangeRow = ChangeRow { };
+    off: String = "";
+    off_model: String = "";
+    off_change: ChangeRow = ChangeRow { };
+    change: ChangeRow = ChangeRow { };
+}
+
+/// What `schedule_placement` made of a decision: `applied`; `stale`, the
+/// placement removed or no longer at the revision it was decided on;
+/// `seat`, the model's seat gone, or no longer this placement's and this
+/// model's; or `unclaimed`, a decision for demand none of whose interests
+/// was still live, naming this placement and its model. Nothing is written
+/// but when it is `applied`; `claimed` is how many interests it claimed,
+/// and deleted, and `turned` whether a seat was turned (the node's
+/// assignment raised with it).
+type Scheduled { outcome: String = ""; claimed: Int = 0; turned: Bool = false; }
+
+/// True when seat config `config` is placement `placement`'s seat for model
+/// `model` (`managed_config`'s `placement` and `model`).
+fn seat_of(config: String, placement: String, model: String) -> Bool {
+    return std::json::find_string_field(config, "placement") == placement
+        && std::json::find_string_field(config, "model") == model;
+}
+
+/// True when interest `r` is one decision `w` answers: live at `w.now`, in
+/// `w.model`, naming `w.placement`, recorded through `w.asked_through`.
+fn answers(w: ScheduleWrite, r: InterestRow) -> Bool {
+    return r.present && interest_live(r, w.now) && r.model == w.model
+        && r.seq <= w.asked_through && names_placement(r.placements, w.placement.id);
+}
+
+/// Seat config `config` (a JSON object) with `standby` set, or with it
+/// left out (`standby` false): a dynamic placement's seat its scheduler
+/// turns (lib/work `seat_standby`), every other member as it was.
+fn with_standby(config: String, standby: Bool) -> String {
+    let c = std::str::trim(config);
+    let out = JsonList { };
+    let mut it = std::json::object_first(c);
+    while !it.done {
+        let key = std::json::obj_key_string(it, c);
+        if key != "standby" { out.add(jq(key) + ": " + std::json::obj_value_raw(it, c)); }
+        it = std::json::object_next(it, c);
+    }
+    if standby { out.add("\"standby\": true"); }
+    return "{" + out.text() + "}";
 }
 
 /// Which changes, newest first: under `target` (all when ""), in
@@ -1349,6 +1435,19 @@ interface Store {
         revision: Int,
         change: ChangeRow
     ) -> Bool fallible(StoreError);
+    /// Apply a dynamic placement's decision (`ScheduleWrite`) in one
+    /// write: the body at `w.revision` only, as `revise_placement` writes
+    /// it (`stale` otherwise); the model's seat `w.seat` still there and
+    /// still the placement's and the model's (`seat` otherwise); the
+    /// interests it answers (`answers`: every one, however many) claimed,
+    /// those still live at `w.now` that name the placement and `w.model`,
+    /// and deleted, a decision for demand refused when none was
+    /// (`unclaimed`), nothing written; then the seats turned
+    /// (`with_standby`), each change written, and the node's assignment
+    /// raised when a seat turned. Compared and claimed in the write
+    /// itself, so of two api instances, or two placements answering one
+    /// interest, only one applies.
+    fn schedule_placement(w: ScheduleWrite) -> Scheduled fallible(StoreError);
 
     fn project(id: String) -> ProjectRow fallible(StoreError);
     fn projects() -> ProjectRows fallible(StoreError);
@@ -1460,6 +1559,20 @@ interface Store {
     /// store answers to the same token. "" when none is kept and `fresh` is
     /// "".
     fn operator_token(fresh: String) -> String fallible(StoreError);
+
+    /// The scheduler token as kept (api/scheduler.hl): its digest and
+    /// when it was issued; `present` false when none was.
+    fn scheduler_token() -> SchedulerTokenRow fallible(StoreError);
+    /// Keep `row` as the scheduler token, in place of the one in force,
+    /// which admits nothing from then: only while the one in force has
+    /// digest `held` ("" for none kept), compared in the write itself, so
+    /// of two rotations that read one token only one replaces it; false,
+    /// and nothing written, when another has since.
+    fn replace_scheduler_token(
+        row: SchedulerTokenRow,
+        held: String,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError);
 
     /// The habitat grant voice 0.1 kept (migration 13), as its JSON; "" when
     /// none was set. Read once, to give the habitat's project its accounts
@@ -1759,6 +1872,8 @@ locus MemoryStore {
         // the operator token: a standalone api's is kept in its state
         // directory and handed in here (api/operator.hl)
         operator: String = "";
+        // the scheduler token, none until one is issued
+        scheduler: SchedulerTokenRow = SchedulerTokenRow { };
         habitat_grant: String = "";
         // the hosted tools' settings, "" for none set
         tool_settings: String = "";
@@ -1772,6 +1887,9 @@ locus MemoryStore {
         // swept by each write
         interest_rows: InterestTable = InterestTable { };
         interest_order: IdOrder = IdOrder { };
+        // the last interest's `seq` given: one write at a time, so in
+        // commit order, as Postgres's counter row gives them
+        interest_seq: Int = 0;
     }
 
     fn kind() -> String { return "memory"; }
@@ -1978,6 +2096,89 @@ locus MemoryStore {
         if !r.present || r.removed || body_revision(r.body) != revision { return false; }
         r.body = row.body;
         self.placement_rows.set(r);
+        self.append(change);
+        return true;
+    }
+
+    @unbounded
+    fn schedule_placement(w: ScheduleWrite) -> Scheduled fallible(StoreError) {
+        revised_at(w.placement.body, w.revision) or raise;
+        let mut r = self.placement_rows.get(w.placement.id) or PlacementRow { };
+        if !r.present || r.removed || body_revision(r.body) != w.revision {
+            return Scheduled { outcome: "stale" };
+        }
+        let target = self.seat_rows.get(w.node + "/" + w.seat) or SeatRow { };
+        if !target.present || !seat_of(target.config, w.placement.id, w.model) {
+            return Scheduled { outcome: "seat" };
+        }
+        let mut claimed = 0;
+        let mut i = 0;
+        while i < self.interest_order.len() {
+            let held = self.interest_rows.get(self.interest_order.get(i) or "") or InterestRow { };
+            i = i + 1;
+            if answers(w, held) { claimed = claimed + 1; }
+        }
+        if w.demand && claimed == 0 { return Scheduled { outcome: "unclaimed" }; }
+        // the claimed gone: each removed from the table, the order closed up
+        let mut kept = 0;
+        i = 0;
+        while i < self.interest_order.len() {
+            let id = self.interest_order.get(i) or "";
+            let held = self.interest_rows.get(id) or InterestRow { };
+            i = i + 1;
+            if answers(w, held) {
+                self.interest_rows.remove(id) or discard;
+            } else {
+                self.interest_order.set(kept, id) or discard;
+                kept = kept + 1;
+            }
+        }
+        while self.interest_order.len() > kept {
+            self.interest_order.pop() or discard;
+        }
+        r.body = w.placement.body;
+        self.placement_rows.set(r);
+        self.append(w.change);
+        let turned_on = std::json::find_bool_field(target.config, "standby")
+            && self.turn(w.node, w.seat, false, w.seat_change);
+        let outgoing = self.seat_rows.get(w.node + "/" + w.off) or SeatRow { };
+        let turned_off = len(w.off) > 0 && outgoing.present
+            && seat_of(outgoing.config, w.placement.id, w.off_model)
+            && self.turn(w.node, w.off, true, w.off_change);
+        if turned_on || turned_off {
+            // a seat turned is changed in the node's new assignment: not
+            // ready until the node reports under it (`status_for`)
+            self.bump(w.node);
+            if turned_on { self.stamp(w.node, w.seat); }
+            if turned_off { self.stamp(w.node, w.off); }
+        }
+        return Scheduled {
+            outcome: "applied",
+            claimed: claimed,
+            turned: turned_on || turned_off,
+        };
+    }
+
+    /// Seat `id` on `node` stamped with the node's assignment version, just
+    /// bumped: the version that carries it as it now is
+    /// (`SeatRow.config_version`).
+    @unbounded
+    fn stamp(node: String, id: String) {
+        let mut s = self.seat_rows.get(node + "/" + id) or SeatRow { };
+        if !s.present { return; }
+        s.config_version = (self.node_rows.get(node) or NodeRow { }).assignment_version;
+        self.seat_rows.set(s);
+    }
+
+    /// Seat `id` on `node` set on standby or out of it (`with_standby`),
+    /// its change written; false when there is no such seat ("" for none).
+    @unbounded
+    fn turn(node: String, id: String, standby: Bool, change: ChangeRow) -> Bool {
+        if len(id) == 0 { return false; }
+        let mut s = self.seat_rows.get(node + "/" + id) or SeatRow { };
+        if !s.present { return false; }
+        s.config = with_standby(s.config, standby);
+        self.seat_rows.set(s);
         self.append(change);
         return true;
     }
@@ -2730,6 +2931,22 @@ locus MemoryStore {
         return self.operator;
     }
 
+    fn scheduler_token() -> SchedulerTokenRow fallible(StoreError) { return self.scheduler; }
+
+    fn replace_scheduler_token(
+        row: SchedulerTokenRow,
+        held: String,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError) {
+        let now_held = if self.scheduler.present { self.scheduler.digest } else { "" };
+        if now_held != held { return false; }
+        let mut r = row;
+        r.present = true;
+        self.scheduler = r;
+        self.append(change);
+        return true;
+    }
+
     fn habitat_grant() -> String fallible(StoreError) { return self.habitat_grant; }
 
     fn tool_settings() -> String fallible(StoreError) { return self.tool_settings; }
@@ -3191,6 +3408,8 @@ locus MemoryStore {
         let mut out = row;
         out.first_at = row.last_at;
         out.present = true;
+        self.interest_seq = self.interest_seq + 1;
+        out.seq = self.interest_seq;
         self.interest_rows.set(out);
         // first asked first, by id within a second, as Postgres reads them:
         // its id moved back past those asked after it

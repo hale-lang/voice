@@ -1,0 +1,264 @@
+// The scheduler (docs/design/dynamic-placement.md, "The scheduler"): which
+// of a dynamic placement's models runs on its node, and when, decided by
+// the working brain from what callers ask for, and driven through the
+// api's admin plane as any client drives it.
+//
+// Each tick it reads every dynamic placement (its models, its active model
+// since when, its tenure and its revision) and the live interest summed by
+// placement and model, every interest counted (store `DYNAMIC_PLACEMENTS`,
+// and `PLACEMENT_SCORES` for a placement whose tenure is not running),
+// and decides (`decide`), each placement at most one
+// decision applied every `DECIDE_EVERY_S`:
+//
+// - with no model active, it starts the one most asked for (lib/work
+//   `next_of`, the choice the admin plane shows), when anything is;
+// - with a model active, nothing while its tenure runs: interest that
+//   comes during one changes only the next choice;
+// - at the tenure's end, it switches to the model most asked for; with
+//   none asked for more than the active one (a tie keeps it), it keeps it
+//   for another
+//   tenure, answering what asks for it; with nothing asked at all, it
+//   leaves it as it is (not stopped: nothing wants the memory).
+//
+// It acts by calling `POST /admin/v1/placements/{id}/schedule` with the
+// model, the revision it decided on, and the last interest it read for
+// that model there (`asked_through`, its `seq`): the api answers every
+// live interest in the model naming the placement recorded through that
+// one, however many, so demand one start answers never starts the model on
+// a second placement, and none recorded after the read, which it never saw,
+// through lib/scheduler_client, which presents the scheduler token from the
+// vault (lib/law: the brain's own code holds no secret). One call a tick at
+// most, bounded well inside the ten seconds Postgres waits on the brain's
+// silent session, and the next tick's scan begins past the placement it
+// called for (`from_cursor`), so one that keeps failing never holds back
+// the placements after it. A decision applied starts the placement's wait; a refusal
+// (`409`: the placement changed, or the interests went meanwhile) is said,
+// and the placement decided again at the next tick from what is there
+// then; so is an api that did not answer.
+
+/// The least time between two decisions applied to one dynamic placement,
+/// in seconds.
+const DECIDE_EVERY_S: Int = 30;
+
+/// A dynamic placement as the scheduler reads it (`dynamic_of`): its id,
+/// its models in its order, the model it runs ("" for none) since when
+/// (Unix seconds), its tenure (seconds) and its revision.
+type Dynamic {
+    id: String = "";
+    models: work::ModelIds = work::ModelIds { };
+    active: String = "";
+    since: Int = 0;
+    tenure: Int = 0;
+    revision: Int = 1;
+}
+
+/// What the scheduler decides for one dynamic placement (`decide`): `act`
+/// is `start`, `switch` or `keep`, each a call to make, or `wait` (its
+/// tenure runs) or `leave` (nothing asked for it), neither of which calls;
+/// the model to run, the revision it was decided on, the last interest in
+/// that model it read (`asked_through`, its `seq`), and why, said in the
+/// brain's log.
+type Decision {
+    act: String = "";
+    model: String = "";
+    revision: Int = 0;
+    asked_through: Int = 0;
+    why: String = "";
+}
+
+/// True when a decision for a placement last decided at `last` (Unix
+/// seconds; 0 for never) may be made at `now`.
+fn due(last: Int, now: Int) -> Bool {
+    return last <= 0 || now - last >= DECIDE_EVERY_S;
+}
+
+/// True when the call decision `d` asks for is one to make.
+fn calls(d: Decision) -> Bool {
+    return d.act == "start" || d.act == "switch" || d.act == "keep";
+}
+
+/// What dynamic placement `p` should run at `now` (Unix seconds), by its
+/// models' summed live interest `scores`: the rule above, its choice lib/work
+/// `next_of`'s. The interests it answers are read when it calls.
+@bounded_by(scores)
+fn decide(p: Dynamic, scores: work::ModelScores, now: Int) -> Decision {
+    let running = len(p.active) > 0;
+    if running && now < p.since + p.tenure {
+        return Decision {
+            act: "wait",
+            model: p.active,
+            revision: p.revision,
+            why: "its tenure runs " + to_string(p.since + p.tenure - now) + " s more",
+        };
+    }
+    let next = work::next_of(p.models, p.active, scores);
+    if !next.asked {
+        return Decision {
+            act: "leave",
+            model: p.active,
+            revision: p.revision,
+            why: if running {
+                "nothing is asked for; it keeps what it runs"
+            } else {
+                "nothing is asked for"
+            },
+        };
+    }
+    return Decision {
+        act: if !running { "start" } else if next.model == p.active { "keep" } else { "switch" },
+        model: next.model,
+        revision: p.revision,
+        why: "most asked for, score " + to_string(next.score),
+    };
+}
+
+/// A placement's `PLACEMENT_SCORES` rows (`csv`, one a line): its models'
+/// summed interest, as the choice weighs it.
+@bounded_by(csv)
+fn scores_of(csv: String) -> work::ModelScores {
+    let mut out = work::ModelScores { };
+    let v = std::str::bytes_view(csv);
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) == 0 { continue; }
+        out.items.push(
+            work::ModelScore {
+                model: std::json::find_string_field(line, "model"),
+                interests: std::json::find_int_field(line, "interests"),
+                score: std::json::find_int_field(line, "score"),
+            },
+        ) or discard;
+    }
+    return out;
+}
+
+/// The last interest in `model` a placement's `PLACEMENT_SCORES` rows
+/// (`csv`) counted (`through`, its `seq`); 0 for none.
+@bounded_by(csv)
+fn through_of(csv: String, model: String) -> Int {
+    let v = std::str::bytes_view(csv);
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) > 0 && std::json::find_string_field(line, "model") == model {
+            return std::json::find_int_field(line, "through");
+        }
+    }
+    return 0;
+}
+
+/// True when placement `p`'s tenure runs at `now`: nothing is decided for
+/// it, and its interest is not read.
+fn holding(p: Dynamic, now: Int) -> Bool {
+    return len(p.active) > 0 && now < p.since + p.tenure;
+}
+
+/// The body of the call decision `d` makes (`ScheduleDecision`).
+fn decision_json(d: Decision) -> String {
+    return "{\"model\": " + st::jq(d.model) + ", \"revision\": " + to_string(d.revision)
+        + ", \"asked_through\": " + to_string(d.asked_through) + "}";
+}
+
+/// A `DYNAMIC_PLACEMENTS` row as the scheduler reads it.
+@bounded_by(line)
+fn dynamic_of(line: String) -> Dynamic {
+    let body = std::json::find_field_raw(line, "body");
+    let mut out = Dynamic {
+        id: std::json::find_string_field(line, "id"),
+        tenure: std::json::find_int_field(body, "tenure"),
+        revision: st::body_revision(body),
+    };
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "models"));
+    while !it.done {
+        out.models.items.push(std::json::find_string_field(it.element, "model")) or discard;
+        it = std::json::array_next(it);
+    }
+    let active = std::str::trim(std::json::find_field_raw(body, "active"));
+    if std::json::valid_object(active) {
+        out.active = std::json::find_string_field(active, "model");
+        let since = std::time::parse_time(std::json::find_string_field(active, "since")) or {
+            `1970-01-01T00:00:00Z`
+        };
+        out.since = std::time::unix(since);
+    }
+    return out;
+}
+
+/// The `DYNAMIC_PLACEMENTS` rows (`csv`, one a line, in the order of their
+/// ids) in the order the scan takes them: those past placement `after`
+/// (the one last called for; "" for none), then, round again, the rest.
+@bounded_by(csv)
+fn from_cursor(csv: String, after: String) -> String {
+    let v = std::str::bytes_view(csv);
+    let mut past = "";
+    let mut rest = "";
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let line = std::str::slice(v, start, nl);
+        start = nl + 1;
+        if len(std::str::trim(line)) == 0 { continue; }
+        if std::json::find_string_field(line, "id") > after {
+            past = past + line + "\n";
+        } else {
+            rest = rest + line + "\n";
+        }
+    }
+    return past + rest;
+}
+
+/// When `decided` (`<placement>\t<Unix seconds>`, a line each) last
+/// decided for `placement`; 0 for never.
+@bounded_by(decided)
+fn last_decided(decided: String, placement: String) -> Int {
+    let v = std::str::bytes_view(decided);
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let line = std::str::slice(v, start, nl);
+        start = nl + 1;
+        if tab_field(line, 0) == placement {
+            return std::str::parse_int(tab_field(line, 1)) or 0;
+        }
+    }
+    return 0;
+}
+
+/// `decided` with `placement` decided at `at`, and only the placements of
+/// `ids` (a line each) kept: a removed one is forgotten.
+@bounded_by(decided)
+fn with_decided(decided: String, ids: String, placement: String, at: Int) -> String {
+    let mut out = placement + "\t" + to_string(at) + "\n";
+    let v = std::str::bytes_view(decided);
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let line = std::str::slice(v, start, nl);
+        start = nl + 1;
+        let id = tab_field(line, 0);
+        if len(id) > 0 && id != placement && std::str::contains("\n" + ids, "\n" + id + "\n") {
+            out = out + line + "\n";
+        }
+    }
+    return out;
+}
+
+/// What an api's refusal says: a row's (`{"Conflict": {"message": ...}}`),
+/// or the exposure's (`{"refusal": {"reason": ...}}`); the body itself
+/// when it is neither.
+fn refusal_of(body: String) -> String {
+    let b = std::str::trim(body);
+    let refusal = std::str::trim(std::json::find_field_raw(b, "refusal"));
+    if len(refusal) > 0 { return std::json::find_string_field(refusal, "reason"); }
+    let it = std::json::object_first(b);
+    if !it.done {
+        let said = std::json::find_string_field(std::json::obj_value_raw(it, b), "message");
+        if len(said) > 0 { return said; }
+    }
+    return b;
+}

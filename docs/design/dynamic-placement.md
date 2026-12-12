@@ -163,7 +163,10 @@ runs next.
 of live interest **that names this placement**, each interest counting its
 `weight` times one plus the minutes it has waited, so an old request is
 not starved by a busy newer model. An interest that names several
-placements counts for each; the first to start its model consumes it. With no live interest for any other model, the active model
+placements counts for each; the first to start its model consumes it.
+On a tie the active model stays, when it is one of those tied, so equal
+demand never unloads what runs; else the first of the placement's models
+is chosen. With no live interest for any other model, the active model
 keeps the node for another tenure, or, with none for it either, is left
 as it is (not stopped: nothing wants the memory).
 
@@ -171,12 +174,15 @@ It reads what it decides from as it reads the fleet today, from Postgres
 (the live interests, the seats and their states, the load times, and the
 placement with its **revision**, a number every change to the placement
 raises). It acts by calling `POST /admin/v1/placements/{id}/schedule`
-with the model to run, the interests that choice answers, and the
-revision it decided on. The api takes it as any placement change: it
+with the model to run, the revision it decided on, and when it read
+what it decided from. The api takes it as any placement change: it
 checks the placement is dynamic and the model one of its own, and then,
 in one Postgres transaction, compares the revision (a stale one is
-refused `409`), claims the submitted interests that are still live and
-name this placement and model, and, for a start or switch made for
+refused `409`), claims every interest still live that names this
+placement and model and was recorded through the last the scheduler read
+(however many: demand one start answers is left to no other placement,
+and none recorded since is taken in place of what it read),
+and, for a start or switch made for
 demand, commits only if it claimed at least one (none left, withdrawn or
 consumed by another placement meanwhile: refused `409`, the revision and
 the tenure untouched, and the brain chooses again); then it sets the new
@@ -196,6 +202,19 @@ vault, handed to the HTTP client and never read by the brain's own code
 (lib/law `brain_holds_no_secret`, which allows a secret inside a driver).
 The api issues it as it issues a node's enrollment token, and the
 operator can rotate it.
+
+As built: the one call is lib/scheduler_client's, which reads the token
+from the vault and reveals it there alone, into the request's header, as
+pond's Postgres driver reveals its password; the law names the library
+among its `drivers` (approved by the operator, 2026-12-11;
+docs/constitution.md), since a sealed `BodyReader { bearer }` counts as
+the brain's own code. The token is `vs-...`, kept as its digest (migration
+58); `POST /admin/v1/scheduler/token` answers a new one once, and
+`voice-api scheduler-token` writes one into the vault directory the brain
+reads (compose's `scheduler-vault`). Grafted, the habitat draws it
+(`[dna.secrets.scheduler-token]`) into the vault it hands the api and the
+brain, and the api issues none. Every change the scheduler makes is
+written under the principal `scheduler`.
 
 ### Load times and the estimate
 

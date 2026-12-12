@@ -186,6 +186,73 @@ fn main() {
         "the live one kept",
     );
     std::test::assert_eq_int(brain::sweep_interests(c2, std::time::current()), 0, "once");
+
+    // the scheduler's reads (schedule.hl): dynamic placements and the live
+    // interests, as it decides from them
+    run(
+        c2,
+        "INSERT INTO placement (id, model, body) VALUES ('flex', '', '{\"id\": \"flex\", \"kind\": \"dynamic\", \"models\": [{\"model\": \"small\"}, {\"model\": \"medium\"}], \"tenure\": 3600, \"active\": null, \"revision\": 3}'), ('pinned', 'small', '{\"id\": \"pinned\", \"kind\": \"pinned\"}')",
+    );
+    let read = c2.query_params(st::DYNAMIC_PLACEMENTS, db::Args { });
+    std::test::assert(read.ok, "dynamic placements read: " + read.err.detail);
+    let line = std::str::trim(read.csv);
+    std::test::assert(!std::str::contains(line, "pinned"), "a pinned placement is not one");
+    let flex = brain::dynamic_of(line);
+    std::test::assert(
+        flex.id == "flex" && flex.models.items.count() == 2 && flex.revision == 3
+            && flex.active == "" && flex.tenure == 3600,
+        "read as the scheduler decides from it: " + line,
+    );
+    let at = db::Args { };
+    at.add(to_string(std::json::find_int_field(line, "now")));
+    at.add(std::json::find_string_field(line, "at"));
+    at.add("flex");
+    let summed = c2.query_params(st::PLACEMENT_SCORES, at);
+    std::test::assert(summed.ok, "live interest summed: " + summed.err.detail);
+    let scores = brain::scores_of(summed.csv);
+    std::test::assert_eq_str(
+        to_string(brain::through_of(summed.csv, "small")),
+        one(c2, "SELECT seq FROM interest WHERE id = 'oi_live'"),
+        "the last interest read, its seq",
+    );
+    let only = scores.items.at(0) or work::ModelScore { };
+    std::test::assert(
+        scores.items.count() == 1 && only.model == "small" && only.interests == 1
+            && only.score >= 60,
+        "the live one alone, summed: " + summed.csv,
+    );
+    let now = std::json::find_int_field(line, "now");
+    let d = brain::decide(flex, scores, now);
+    std::test::assert(
+        d.act == "start" && d.model == "small" && d.revision == 3,
+        "and decided: start small, at revision 3",
+    );
+    // behind more older interests than one read of rows answers, all of
+    // another placement's: flex's own still counts, and starts its model
+    run(
+        c2,
+        "INSERT INTO placement (id, model, body) VALUES ('other', '', '{\"id\": \"other\", \"kind\": \"dynamic\", \"models\": [{\"model\": \"small\"}], \"tenure\": 3600, \"active\": null, \"revision\": 1}')",
+    );
+    run(
+        c2,
+        "INSERT INTO interest (id, model, project, key, placements, placements_key, first_at, last_at, lease_until) SELECT 'oi_old_' || n, 'small', 'work', 'k_old_' || n, '[\"other\"]', repeat('b', 64), now() - interval '1 hour', now(), now() + interval '10 minutes' FROM generate_series(1, 1100) n",
+    );
+    std::test::assert_eq_str(
+        one(
+            c2,
+            "SELECT count(*) FROM (SELECT id FROM interest WHERE lease_until > now() ORDER BY first_at, id LIMIT 1024) t WHERE id = 'oi_live'",
+        ),
+        "0",
+        "the oldest 1024 live interests leave flex's out",
+    );
+    let crowded = c2.query_params(st::PLACEMENT_SCORES, at);
+    std::test::assert(crowded.ok, "summed again: " + crowded.err.detail);
+    let behind = brain::decide(flex, brain::scores_of(crowded.csv), now);
+    std::test::assert(
+        behind.act == "start" && behind.model == "small",
+        "flex still starts small: " + behind.act,
+    );
+    run(c2, "DELETE FROM placement");
     run(c2, "DELETE FROM interest");
 
     // an instance that beats again between the read and its reclaim keeps

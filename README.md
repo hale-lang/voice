@@ -89,6 +89,14 @@ docker compose exec api voice-api admin-token
 
 The UI asks for it once and keeps it in the browser.
 
+A dynamic placement's models are run by the brain's scheduler, which calls
+the api with a token of its own. Issue it once (and again to rotate it):
+it is written into the vault the brain reads, never printed.
+
+```sh
+docker compose exec api voice-api scheduler-token
+```
+
 ## Nightly builds
 
 Releases (`v*` tags) are what to run. A nightly is for a fix needed before

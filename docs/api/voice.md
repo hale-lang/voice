@@ -46,7 +46,10 @@ same `voice` extension and `metadata`.
 The admin plane takes the operator token, `Authorization: Bearer va-...`:
 the api mints it on its first start and keeps it in its store, and
 `voice-api admin-token` prints it. A request without it is refused
-(`401`, or `403` for one with no credential at all). OIDC principals drop
+(`401`, or `403` for one with no credential at all). One operation takes
+another credential and refuses the operator's: a dynamic placement's
+schedule (`schedulePlacement`), which voice's brain calls with the
+scheduler token, `vs-...`, taken nowhere else. OIDC principals drop
 in later with no change to these endpoints. Project keys on the caller
 plane and nodes' enrollment tokens are enforced from the MVP on.
 
@@ -211,7 +214,7 @@ client can pace itself instead of discovering the wall by failing.
 - [models](#tag-models) (5)
 - [recipes](#tag-recipes) (5)
 - [runtimes](#tag-runtimes) (4)
-- [placements](#tag-placements) (4)
+- [placements](#tag-placements) (6)
 - [arrangements](#tag-arrangements) (8)
 - [accounts](#tag-accounts) (5)
 - [nodes](#tag-nodes) (14)
@@ -227,6 +230,7 @@ client can pace itself instead of discovering the wall by failing.
 
 - **projectKey** (http, bearer): A project key, presented as `Authorization: Bearer vk-...`; or, from an organism of voice's habitat, the key the habitat drew for it, which voice makes a project of its own, `tenant-<organism>`, a child of the habitat's project, `habitat-<name>`, that inherits its accounts.
 - **enrollmentToken** (http, bearer): A node's enrollment token, presented as `Authorization: Bearer vn-...` on the node plane.
+- **schedulerToken** (http, bearer): The scheduler token, presented as `Authorization: Bearer vs-...` by voice's brain on `schedulePlacement`, and taken nowhere else. `rotateSchedulerToken` and `voice-api scheduler-token` issue it; grafted, the habitat draws it.
 - **operatorToken** (http, bearer): The operator token, presented as `Authorization: Bearer va-...` on the admin plane, and on the caller plane with `Voice-Project` naming the project the request is charged to. The api mints it on its first start and keeps it in its store; `voice-api admin-token` prints it.
 
 ## Servers
@@ -879,8 +883,9 @@ model its scheduler would choose if it chose now (`next`): of its
 models, the one with the most weight of live interest naming this
 placement, each interest counting its `weight` times one plus the
 minutes it has waited (an interest naming several placements counts
-for each); the first of its models on a tie; with none asked, the
-model it runs (`null` when it runs none). The choice is the one the
+for each); on a tie the model it runs, when it is one of those
+tied, else the first of its models; with none asked, the model it
+runs (`null` when it runs none). The choice is the one the
 scheduler makes (lib/work `next_model`), and a tenure is never cut
 short: `next` is what runs once the tenure ends. An interest
 appears under each placement it names. `queue` and `next` are summed
@@ -2249,6 +2254,96 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. `Hale-Error-Class: not_found`. | `application/json` [AdminNotFound](#schema-adminnotfound) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/admin/v1/placements/{placement}/schedule`
+
+**Run a dynamic placement's model, as its scheduler decided** · `schedulePlacement`
+
+Authentication: schedulerToken
+
+The scheduler's call (voice's brain), with the scheduler token,
+which no other operation takes; the operator token is refused here
+(`403`). The model is one of the placement's `models`; the revision
+is the placement's the decision was made on; `asked_through` is the
+last interest in the model the scheduler read there.
+
+In one transaction: the revision is compared (a placement changed
+since is `409`, and so is a decision retried after it applied); the
+model's seat must still be there, this placement's seat for the
+model (`409` otherwise); every interest still live in the model
+that names this placement and was recorded through `asked_through`
+is claimed and deleted, however many, so demand one start answers
+is left to no other placement, and none recorded after the
+scheduler's read is taken in place of what it saw; a start or a
+switch, made for demand, is `409` when it claims none (withdrawn,
+lapsed, or claimed by another placement meanwhile), nothing
+changed. Then the model's seat
+leaves standby and the one it replaces goes back to it while it is
+still this placement's seat for that model (one of that id made
+since for another is left as it is), `active` says the model, since
+now and why, the revision is raised, each change is written under
+the principal `scheduler`, and the node is sent its new assignment;
+the changes go out on the admin event stream.
+
+The model already active keeps the node for another tenure: it
+answers whatever asks for it, it may be asked for by none, and no
+seat is turned. The api does not judge the tenure: the scheduler never
+cuts one short.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `placement` | path | string | yes |  |
+
+Request body
+
+`application/json`
+
+Schema: [ScheduleDecision](#schema-scheduledecision)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | The model to run, one of the placement's `models`; the one active to keep it for another tenure. |  |
+| `revision` | integer | yes | The placement's `revision` the decision was made on. | ≥ 1 |
+| `asked_through` | integer | yes | The last interest in the model the scheduler read for the placement, by the order interests are recorded in (each gets the next as it is recorded; a renewal keeps its own, one lapsed and asked anew takes another). The decision answers every live interest in the model that names the placement recorded through it, however many; one recorded since, even in the same second, is left for the next decision. | ≥ 0 |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The placement as the decision left it. | `application/json` [Placement](#schema-placement) |
+| 400 | The transport refuses the request before the handler sees it: a body that is not the request's JSON, a field missing or of the wrong type (`reason` names it), a path or query value that is not the field's type. The control plane is served by `http::Rest` from the surface's routes; its refusals are `{"refusal": {"kind", "reason"}}`. | `application/json` [Refusal](#schema-refusal) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. `Hale-Error-Class: not_found`. | `application/json` [AdminNotFound](#schema-adminnotfound) |
+| 409 | The placement is pinned; it changed since the revision the decision names; its seat for the model is gone or no longer its own; or, for a start or a switch, no interest it names still asks this placement for the model. Nothing changed: decide again from what is there now. | `application/json` [AdminConflict](#schema-adminconflict) |
+| 422 | The request is well formed and the handler judged it invalid. The body is the variant `Invalid` with its problem; `Hale-Error-Class: invalid` names the class. | `application/json` [AdminInvalid](#schema-admininvalid) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/admin/v1/scheduler/token`
+
+**Issue the scheduler a new token** · `rotateSchedulerToken`
+
+Authentication: operatorToken
+
+The scheduler token is the credential voice's brain presents to
+schedule dynamic placements (`schedulePlacement`), and on nothing
+else. It is kept as its digest and returned once, in this response
+only; the one before stops admitting at once. `voice-api
+scheduler-token` issues one the same way and writes it into the
+vault directory the brain reads. Grafted into a habitat, the habitat
+draws it (`[dna.secrets.scheduler-token]`) and this is `409`.
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The new token. | `application/json` [SchedulerToken](#schema-schedulertoken) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 409 | Grafted, the habitat holds the scheduler token; it is rotated there. | `application/json` [AdminConflict](#schema-adminconflict) |
 | 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-arrangements"></a>
@@ -5141,6 +5236,33 @@ Type: object
 | `reserved_bytes` | integer | yes | What is reserved for its seat of the node's memory for models, as a pinned placement's `reserved_bytes`. | ≥ 1 |
 | `held_bytes` | integer | yes | What its seat holds of the node's memory for models once it runs, as a pinned placement's `held_bytes`. | ≥ 1 |
 
+<a id="schema-scheduledecision"></a>
+
+### ScheduleDecision
+
+A dynamic placement's scheduler's decision (`schedulePlacement`).
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | The model to run, one of the placement's `models`; the one active to keep it for another tenure. |  |
+| `revision` | integer | yes | The placement's `revision` the decision was made on. | ≥ 1 |
+| `asked_through` | integer | yes | The last interest in the model the scheduler read for the placement, by the order interests are recorded in (each gets the next as it is recorded; a renewal keeps its own, one lapsed and asked anew takes another). The decision answers every live interest in the model that names the placement recorded through it, however many; one recorded since, even in the same second, is left for the next decision. | ≥ 0 |
+
+<a id="schema-schedulertoken"></a>
+
+### SchedulerToken
+
+The scheduler token, as it is issued (`rotateSchedulerToken`).
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `token` | string | yes | `vs-` and 64 hex digits; shown once, here. |  |
+| `issued_at` | string (date-time) | yes |  |  |
+
 <a id="schema-placementactive"></a>
 
 ### PlacementActive
@@ -6098,7 +6220,7 @@ Type: object
 |---|---|---|---|---|
 | `id` | string | yes |  |  |
 | `at` | string (date-time) | yes |  |  |
-| `principal` | string \| null |  | Who made it. Null while admin authentication is off, as in the MVP. |  |
+| `principal` | string \| null |  | Who made it. `scheduler` for a dynamic placement's scheduler's decisions (`schedulePlacement`); null for the operator's, whose token names no person. |  |
 | `action` | string, one of `create`, `update`, `delete`, `archive`, `revoke`, `rotate` | yes |  |  |
 | `target` | string | yes | The resource's path under `/admin/v1`. |  |
 

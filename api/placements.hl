@@ -1304,6 +1304,97 @@ locus Placements {
         return placement_of(row) or raise;
     }
 
+    /// `schedulePlacement`: the scheduler's decision for dynamic placement
+    /// `d.placement` (schedule.hl), applied in one write, the node told.
+    fn schedule(d: ScheduleDecision) -> Placement fallible(CtlError) {
+        self.gate.enter();
+        let gated = self.schedule_in_gate(d) or {
+            self.gate.leave();
+            fail err;
+        };
+        self.gate.leave();
+        return gated;
+    }
+
+    fn schedule_in_gate(d: ScheduleDecision) -> Placement fallible(CtlError) {
+        let row = self.store.placement(d.placement) or fail store_down(err);
+        if !row.present || row.removed { fail missing("no placement " + d.placement); }
+        if !dynamic_body(row.body) {
+            fail clash(
+                "placement " + d.placement
+                    + " is pinned: only a dynamic placement's model is chosen by the scheduler",
+            );
+        }
+        if d.revision < 1 { fail bad("`revision` is the placement's, 1 or more", "revision"); }
+        let p = placement_of(row) or raise;
+        // stale as read: refused here; stale since, by the store's write
+        if d.revision != p.revision { fail stale_schedule(p.id, d.revision); }
+        let mut seat = "";
+        for pm in p.models {
+            if pm.model == d.model { seat = pm.seat; }
+        }
+        if len(seat) == 0 {
+            fail bad(
+                "model " + d.model + " is not one of placement " + p.id + "'s models",
+                "model"
+            );
+        }
+        let active = if p.has_active { p.active.model } else { "" };
+        let mut old_seat = "";
+        for pm in p.models {
+            if len(active) > 0 && pm.model == active && active != d.model { old_seat = pm.seat; }
+        }
+        let n = self.store.node(p.leader) or fail store_down(err);
+        if !n.present { fail clash("placement " + p.id + "'s node " + p.leader + " is gone"); }
+        let on = model_seat(self.store, n, seat, p.id, d.model) or raise;
+        let off = seat_turn(self.store, n, old_seat, p.id, active, true) or raise;
+        let mut next = p;
+        next.has_active = true;
+        next.active = PlacementActive {
+            model: d.model,
+            since: now_seconds(),
+            why: schedule_why(d.model, active),
+        };
+        next.revision = p.revision + 1;
+        let body = placement_json(next);
+        let mut c = checked_change(
+            "update",
+            "placements/" + p.id,
+            placement_json(p),
+            body,
+        ) or raise;
+        c.principal = SCHEDULER_PRINCIPAL;
+        let mut w = st::ScheduleWrite {
+            placement: st::PlacementRow { id: p.id, body: body },
+            revision: d.revision,
+            model: d.model,
+            asked_through: d.asked_through,
+            demand: active != d.model,
+            now: now_seconds(),
+            node: p.leader,
+            seat: on.id,
+            seat_change: on.change,
+            off: off.id,
+            off_model: active,
+            off_change: off.change,
+            change: c,
+        };
+        let done = self.store.schedule_placement(w) or fail store_down(err);
+        if done.outcome == "stale" { fail stale_schedule(p.id, d.revision); }
+        if done.outcome == "unclaimed" {
+            fail clash(
+                "no interest the decision read still asks placement " + p.id
+                    + " for model "
+                    + d.model + ": decide again from what is asked now",
+            );
+        }
+        if done.outcome == "seat" { fail seat_gone(p.id, d.model); }
+        if done.turned {
+            tell_assignment(self.store, self.seats.link, p.leader) or fail store_down(err);
+        }
+        return next;
+    }
+
     /// `removePlacement`.
     fn remove(r: PlacementRef) -> Placement fallible(CtlError) {
         self.gate.enter();

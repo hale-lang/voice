@@ -2261,6 +2261,8 @@ fn main() {
     let shared = st::MemoryStore { };
     claims(shared, shared, "memory");
     interests(st::MemoryStore { }, "memory");
+    schedules(st::MemoryStore { }, "memory");
+    scheduler_tokens(st::MemoryStore { }, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2314,8 +2316,29 @@ fn main() {
     recreated(pg, "postgres");
     reverified(pg, "postgres");
 
-    // two reports of one node at once, on two connections (`Race`)
+    pg.conn.exec("TRUNCATE placement_claim, placement");
+    revisions(pg, "postgres");
+    pg.conn.exec("TRUNCATE placement_claim, placement");
+    claims(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
+    shared_before(pg);
+    pg.conn.exec("TRUNCATE placement_claim, placement, interest");
+    interests(pg, "postgres");
+    pg.conn.exec(
+        "TRUNCATE interest, placement, seat_state, seat, node, account RESTART IDENTITY CASCADE",
+    );
+    schedules(pg, "postgres");
+    pg.conn.exec("TRUNCATE scheduler_token");
+    pg.conn.exec("DELETE FROM change WHERE target = 'scheduler/token'");
+    scheduler_tokens(pg, "postgres");
+    // two reports of one node at once, on two connections (`Race`), and
+    // then two callers' interests at once (`interest_races`), each on a
+    // connection and thread of its own; last, where the store's accounts
+    // have room again, its seat's account made here
     let at = t("2026-12-12T00:00:00Z");
+    pg.insert_account(
+        st::AccountRow { id: "a0", name: "A", billing: "none", created_at: at },
+        ch("create", "accounts/a0"),
+    ) or discard;
     let added = pg.insert_node(
         st::NodeRow { id: "racer", name: "Racer", token_digest: "abcd", created_at: at },
         ch("create", "nodes/racer"),
@@ -2354,13 +2377,6 @@ fn main() {
         third: Holder { url: url, dir: dir, name: "third", deletes: true },
     };
     std::process::run("rm\n-rf\n" + dir) or discard;
-    pg.conn.exec("TRUNCATE placement_claim, placement");
-    revisions(pg, "postgres");
-    pg.conn.exec("TRUNCATE placement_claim, placement");
-    claims(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
-    shared_before(pg);
-    pg.conn.exec("TRUNCATE placement_claim, placement, interest");
-    interests(pg, "postgres");
 }
 
 /// Migration 56 over placements two api instances placed at once before
@@ -2490,11 +2506,22 @@ main locus Race {
         first: Holder = Holder { };
         second: Holder = Holder { };
         third: Holder = Holder { };
+        // the interests' races' two callers (`interest_races`)
+        a: RaceWriter = RaceWriter { url: self.url, who: "a" };
+        b: RaceWriter = RaceWriter { url: self.url, who: "b" };
+        wrote_a: Int = -1;
+        wrote_b: Int = -1;
+    }
+    bus {
+        publish "race.go" of type RaceGo;
+        subscribe "race.wrote" as on_wrote of type RaceWrote;
     }
     placement {
         first: pinned;
         second: pinned;
         third: pinned;
+        a: pinned;
+        b: pinned;
     }
     run() {
         let pg = st::PgStore { url: self.url };
@@ -2541,6 +2568,104 @@ main locus Race {
             " at 5",
             "postgres: an unversioned up that waited on a seat's deletion makes no row again",
         );
+        self.interest_races();
+    }
+
+    /// The interests' races (`round`): two callers at once, A written by
+    /// this release and then by an api from before migration 58, and the
+    /// review's case in order.
+    fn interest_races() {
+        let pg = st::PgStore { url: self.url };
+        std::test::assert(pg.ready(), "postgres: the race's store answers");
+        let at = t("2026-12-11T09:00:00Z");
+        pg.insert_account(
+            st::AccountRow { id: "sched", name: "Sched", billing: "none", created_at: at },
+            ch("create", "accounts/sched"),
+        ) or discard;
+        pg.insert_node(
+            st::NodeRow { id: "node-s", name: "node-s", token_digest: "abcd", created_at: at },
+            ch("create", "nodes/node-s"),
+        ) or discard;
+        self.round(pg, "", false);
+        self.round(pg, "-legacy", true);
+        legacy_after_the_read(pg);
+    }
+
+    /// One race, in round `tag`, A written by an older api when `legacy`.
+    fn round(pg: st::PgStore, tag: String, legacy: Bool) {
+        let label = "postgres" + (if legacy { ", A an older api's" } else { "" }) + ": ";
+        let at = t("2026-12-11T09:00:00Z");
+        self.wrote_a = -1;
+        self.wrote_b = -1;
+        let placement = "qx" + tag;
+        pg.insert_placement(
+            st::PlacementRow {
+                id: placement,
+                model: "",
+                body: std::str::replace(
+                    placed_body(placement, 1, ""),
+                    "\"node-b\"",
+                    "\"node-race" + tag + "\"",
+                ),
+                created_at: at,
+            },
+            ch("create", "placements/" + placement),
+        ) or discard;
+        placed_seat(pg, placement, placement + "-1", "m-1");
+        // A's interest, lapsed by the time it asks again
+        let mut lapsing = race_ask("a", tag, 0, 60);
+        lapsing.id = "oi_race_a_old" + tag;
+        pg.renew_interest(lapsing, false) or { st::InterestRow { } };
+        // another session holds A's old row: A's write waits on it
+        let hold = st::PgStore { url: self.url };
+        std::test::assert(hold.ready(), label + "the holding session answers");
+        hold.conn.exec("BEGIN");
+        hold.conn.query_one("SELECT id FROM interest WHERE key = 'k-race-a" + tag + "' FOR UPDATE");
+        "race.go" <- RaceGo { who: "a", tag: tag, legacy: legacy };
+        std::time::sleep(500ms);
+        "race.go" <- RaceGo { who: "b", tag: tag, legacy: false };
+        std::time::sleep(500ms);
+        // the scheduler reads, while A's write waits
+        let read = st::PgStore { url: self.url };
+        std::test::assert(read.ready(), label + "the scheduler's session answers");
+        let args = db::Args { };
+        args.add(to_string(std::time::unix(past_ten(100))));
+        args.add(std::time::iso8601(past_ten(100)));
+        args.add(placement);
+        let summed = read.conn.query_params(st::PLACEMENT_SCORES, args);
+        std::test::assert(summed.ok, label + "the scheduler reads: " + summed.err.detail);
+        let line = std::str::trim(summed.csv);
+        let through = if len(line) > 0 { std::json::find_int_field(line, "through") } else { 0 };
+        // A's write lands, then B's, and B withdraws
+        hold.conn.exec("COMMIT");
+        let mut i = 0;
+        while (self.wrote_a < 0 || self.wrote_b < 0) && i < 1000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.wrote_a > 0 && self.wrote_b > 0, label + "both callers recorded");
+        std::test::assert(
+            pg.withdraw_interest("oi_race_b" + tag, "k-race-b" + tag, past_ten(100)) or false,
+            label + "B withdraws",
+        );
+        std::test::assert_eq_str(
+            outcome(pg, decided(placement, 1, "m-1", through, true, placement + "-1", "")),
+            "unclaimed",
+            label + "the decision whose demand went claims none it did not read",
+        );
+        std::test::assert(
+            (pg.interest("oi_race_a" + tag, past_ten(100)) or st::InterestRow { }).present,
+            label + "A's interest kept for the next decision",
+        );
+        std::test::assert(
+            self.wrote_a > through,
+            label + "A's seq (" + to_string(self.wrote_a) + ") past what the scheduler read ("
+                + to_string(through) + ")",
+        );
+    }
+
+    fn on_wrote(w: RaceWrote) {
+        if w.who == "a" { self.wrote_a = w.seq; } else { self.wrote_b = w.seq; }
     }
 }
 
@@ -3991,5 +4116,570 @@ fn reverified(s: st::Store, label: String) {
         verifier_verified(s, "kit"),
         k,
         label + ": a report of the new assignment names them",
+    );
+}
+
+/// A dynamic placement's seat `id` on node-s, on standby.
+fn standby_seat(s: st::Store, id: String, model: String) {
+    placed_seat(s, "flex", id, model);
+}
+
+/// Placement `placement`'s seat `id` for `model` on node-s, on standby.
+fn placed_seat(s: st::Store, placement: String, id: String, model: String) {
+    let mut seat = st::SeatRow {
+        node: "node-s",
+        id: id,
+        engine: "managed",
+        account: "sched",
+        data_classes: names("internal", ""),
+        config: "{\"placement\": \"" + placement + "\", \"model\": \"" + model
+            + "\", \"standby\": true}",
+    };
+    seat.serves.items.push(st::SeatModel { model: model }) or discard;
+    s.insert_seat(seat, ch("create", "nodes/node-s/seats/" + id)) or discard;
+}
+
+fn on_standby(s: st::Store, id: String) -> Bool {
+    let seat = s.seat("node-s", id) or st::SeatRow { };
+    std::test::assert(seat.present, "seat " + id);
+    return std::json::find_bool_field(seat.config, "standby");
+}
+
+/// A decision for placement `id`: `model` on its revision `revision`,
+/// answering the interests recorded through `asked_through` (their `seq`),
+/// turning seats `on` and `off` of
+/// node-s (`off` the seat of flex's other model).
+fn decided(
+    id: String,
+    revision: Int,
+    model: String,
+    asked_through: Int,
+    demand: Bool,
+    on: String,
+    off: String
+) -> st::ScheduleWrite {
+    let mut c = ch("update", "placements/" + id);
+    c.principal = "scheduler";
+    let mut on_c = ch("update", "nodes/node-s/seats/" + on);
+    on_c.principal = "scheduler";
+    let mut off_c = ch("update", "nodes/node-s/seats/" + off);
+    off_c.principal = "scheduler";
+    return st::ScheduleWrite {
+        placement: st::PlacementRow {
+            id: id,
+            body: placed_body(id, revision + 1, model),
+        },
+        revision: revision,
+        model: model,
+        asked_through: asked_through,
+        demand: demand,
+        now: past_ten(100),
+        node: "node-s",
+        seat: on,
+        seat_change: on_c,
+        off: off,
+        off_model: if model == "m-1" { "m-2" } else { "m-1" },
+        off_change: off_c,
+        change: c,
+    };
+}
+
+/// Dynamic placement `id`'s body (`dynamic_body`) at `revision`, running
+/// `active`: flex's on node-a, another's on node-b, since a node's model is
+/// one placement's (migration 56).
+fn placed_body(id: String, revision: Int, active: String) -> String {
+    let body = std::str::replace(dynamic_body(revision, active), "\"flex\"", "\"" + id + "\"");
+    return if id == "flex" { body } else { std::str::replace(body, "\"node-a\"", "\"node-b\"") };
+}
+
+fn outcome(s: st::Store, w: st::ScheduleWrite) -> String {
+    let done = s.schedule_placement(w) or st::Scheduled { outcome: "failed: " + err.message };
+    return done.outcome;
+}
+
+fn assignment(s: st::Store) -> Int {
+    return (s.node("node-s") or st::NodeRow { }).assignment_version;
+}
+
+/// A dynamic placement's decision in one write (`schedule_placement`):
+/// refused at a stale revision or a removed placement, and, made for
+/// demand, when none of its interests is still live for the placement and
+/// the model, nothing written either way; applied, its interests claimed
+/// and deleted (another model's, a lapsed one, left), its body at the next
+/// revision, its seats turned and their changes and the placement's
+/// written under the principal they carry, the node's assignment raised;
+/// of two placements answering one interest, the second claims nothing;
+/// a keep answers none and turns no seat.
+fn schedules(s: st::Store, label: String) {
+    let at = t("2026-12-11T09:00:00Z");
+    s.insert_account(
+        st::AccountRow { id: "sched", name: "Sched", billing: "none", created_at: at },
+        ch("create", "accounts/sched"),
+    ) or discard;
+    s.insert_node(
+        st::NodeRow { id: "node-s", name: "node-s", token_digest: "abcd", created_at: at },
+        ch("create", "nodes/node-s"),
+    ) or discard;
+    standby_seat(s, "flex-1", "m-1");
+    standby_seat(s, "flex-2", "m-2");
+    placed_seat(s, "flex-b", "flex-b-2", "m-2");
+    for id in ["flex", "flex-b"] {
+        s.insert_placement(
+            st::PlacementRow {
+                id: id,
+                model: "",
+                body: placed_body(id, 1, ""),
+                created_at: at,
+            },
+            ch("create", "placements/" + id),
+        ) or discard;
+    }
+    let both = "[\"flex\", \"flex-b\"]";
+    s.renew_interest(asked("oi_a", "k1", "m-1", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
+    s.renew_interest(asked("oi_c", "k3", "m-2", both, 1, 0, 600, "{}"), false) or discard;
+    // the last the decisions below read
+    let read = (
+        s.renew_interest(asked("oi_old", "k4", "m-1", "[\"flex\"]", 1, 0, 60, "{}"), false) or {
+            st::InterestRow { }
+        }
+    ).seq;
+    std::test::assert(read >= 3, label + ": interests recorded in order: " + to_string(read));
+    // recorded after the decisions below read what they answer
+    s.renew_interest(asked("oi_b", "k2", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
+    let first = assignment(s);
+
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-1", read, true, "flex-1", "")),
+        "stale",
+        label + ": a decision on a revision the placement is not at",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 1, "m-1", 0, true, "flex-1", "")),
+        "unclaimed",
+        label + ": for demand, a decision made before any interest was asked claims none",
+    );
+    std::test::assert(
+        st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 1
+            && on_standby(s, "flex-1") && assignment(s) == first,
+        label + ": and nothing is written",
+    );
+
+    let applied = s.schedule_placement(
+        decided("flex", 1, "m-1", read, true, "flex-1", ""),
+    ) or st::Scheduled { };
+    std::test::assert(
+        applied.outcome == "applied" && applied.claimed == 1,
+        label + ": applied, claiming the live interest asked by then in its model alone: "
+            + applied.outcome,
+    );
+    let now = past_ten(100);
+    std::test::assert(
+        !(s.interest("oi_a", now) or st::InterestRow { }).present
+            && (s.interest("oi_b", now) or st::InterestRow { }).present,
+        label + ": the claimed interest deleted, one asked since in another model kept",
+    );
+    let body = (s.placement("flex") or st::PlacementRow { }).body;
+    std::test::assert(
+        st::body_revision(body) == 2
+            && std::json::find_string_field(std::json::find_field_raw(body, "active"), "model")
+            == "m-1",
+        label + ": its body at the next revision, m-1 active",
+    );
+    std::test::assert(
+        !on_standby(s, "flex-1") && on_standby(s, "flex-2"),
+        label + ": m-1's seat out of standby, m-2's on it",
+    );
+    let seat = s.seat("node-s", "flex-1") or st::SeatRow { };
+    std::test::assert_eq_str(
+        std::json::find_string_field(seat.config, "placement"),
+        "flex",
+        label + ": the seat's config else as it was",
+    );
+    std::test::assert(assignment(s) > first, label + ": node-s's assignment raised");
+    // the seat taken out of standby is changed in that assignment: a report
+    // from before it says nothing of it ready (`status_for`)
+    let turned_seat = s.seat("node-s", "flex-1") or st::SeatRow { };
+    std::test::assert_eq_int(
+        turned_seat.config_version,
+        assignment(s),
+        label + ": the seat stamped with the new assignment",
+    );
+    std::test::assert_eq_str(
+        st::status_for(st::SeatStateRow { status: "up", report_version: first }, turned_seat),
+        "",
+        label + ": up under the assignment before is not ready",
+    );
+    std::test::assert_eq_str(
+        st::status_for(
+            st::SeatStateRow { status: "up", report_version: assignment(s) },
+            turned_seat,
+        ),
+        "up",
+        label + ": up under the new one is",
+    );
+    let changed = s.changes(st::ChangeQuery { target: "placements/flex", limit: 1 }) or {
+        st::ChangeRows { }
+    };
+    let c = changed.rows.at(0) or st::ChangeRow { };
+    std::test::assert_eq_str(c.principal, "scheduler", label + ": its change, the scheduler's");
+    let turned = s.changes(st::ChangeQuery { target: "nodes/node-s/seats/flex-1", limit: 1 }) or {
+        st::ChangeRows { }
+    };
+    std::test::assert_eq_str(
+        (turned.rows.at(0) or st::ChangeRow { }).principal,
+        "scheduler",
+        label + ": the seat's too",
+    );
+    std::test::assert_eq_str(
+        (s.change(c.id) or st::ChangeRow { }).principal,
+        "scheduler",
+        label + ": read whole, the same",
+    );
+    let created = s.changes(st::ChangeQuery { target: "placements/flex-b", limit: 1 }) or {
+        st::ChangeRows { }
+    };
+    std::test::assert_eq_str(
+        (created.rows.at(0) or st::ChangeRow { }).principal,
+        "",
+        label + ": the operator's change names nobody",
+    );
+
+    // two placements answer one interest: the first claims it
+    std::test::assert_eq_str(
+        outcome(s, decided("flex-b", 1, "m-2", read, true, "flex-b-2", "")),
+        "applied",
+        label + ": flex-b claims the shared interest",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", read, true, "flex-2", "flex-1")),
+        "unclaimed",
+        label + ": flex finds it claimed",
+    );
+    std::test::assert(!on_standby(s, "flex-1"), label + ": and turns no seat");
+
+    // a seat gone, or not the placement's and the model's: refused, the
+    // interest and the revision as they were
+    let read_d = (
+        s.renew_interest(asked("oi_d", "k5", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or {
+            st::InterestRow { }
+        }
+    ).seq;
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-9", "flex-1")),
+        "seat",
+        label + ": a seat that is not there",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-b-2", "flex-1")),
+        "seat",
+        label + ": another placement's seat",
+    );
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-1", "flex-1")),
+        "seat",
+        label + ": its seat for another model",
+    );
+    std::test::assert(
+        (s.interest("oi_d", now) or st::InterestRow { }).present
+            && st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 2
+            && !on_standby(s, "flex-1"),
+        label + ": nothing written",
+    );
+
+    // a switch whose outgoing seat is another placement's now: left running
+    std::test::assert_eq_str(
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-2", "flex-b-2")),
+        "applied",
+        label + ": flex switches to m-2",
+    );
+    std::test::assert(
+        !on_standby(s, "flex-2") && !on_standby(s, "flex-b-2"),
+        label + ": its seat out of standby, flex-b's seat of that id left running",
+    );
+
+    // kept: no interest, its seat already out of standby, no new assignment
+    let before = assignment(s);
+    let kept = s.schedule_placement(
+        decided("flex", 3, "m-2", 0, false, "flex-2", ""),
+    ) or {
+        st::Scheduled { }
+    };
+    std::test::assert(
+        kept.outcome == "applied" && kept.claimed == 0 && !kept.turned && assignment(s) == before
+            && st::body_revision((s.placement("flex") or st::PlacementRow { }).body) == 4,
+        label + ": a keep answers nothing and raises the revision alone",
+    );
+    s.remove_placement(
+        st::PlacementRow { id: "flex-b", removed_at: at },
+        ch("delete", "placements/flex-b"),
+    ) or discard;
+    std::test::assert_eq_str(
+        outcome(s, decided("flex-b", 2, "m-2", 0, false, "", "")),
+        "stale",
+        label + ": a removed placement",
+    );
+
+    // demand one start answers, however much, is left to no other placement
+    s.insert_placement(
+        st::PlacementRow { id: "qa", model: "", body: placed_body("qa", 1, ""), created_at: at },
+        ch("create", "placements/qa"),
+    ) or discard;
+    s.insert_placement(
+        st::PlacementRow {
+            id: "qb",
+            model: "",
+            body: std::str::replace(placed_body("qb", 1, ""), "\"node-b\"", "\"node-c\""),
+            created_at: at,
+        },
+        ch("create", "placements/qb"),
+    ) or discard;
+    placed_seat(s, "qa", "qa-1", "m-1");
+    let mut i = 0;
+    let mut last = 0;
+    while i < 1025 {
+        last = (s.renew_interest(
+            asked(
+                "oi_q" + to_string(i),
+                "kq" + to_string(i),
+                "m-1",
+                "[\"qa\", \"qb\"]",
+                1,
+                0,
+                600,
+                "{}",
+            ),
+            false,
+        ) or st::InterestRow { }).seq;
+        i = i + 1;
+    }
+    let all = s.schedule_placement(decided("qa", 1, "m-1", last, true, "qa-1", "")) or {
+        st::Scheduled { }
+    };
+    std::test::assert(
+        all.outcome == "applied" && all.claimed == 1025,
+        label + ": qa's start claims all 1025: " + to_string(all.claimed),
+    );
+    std::test::assert_eq_int(
+        (s.interests_for("qb", "m-1", now) or st::InterestRows { }).rows.count(),
+        0,
+        label + ": none left to start m-1 on qb",
+    );
+
+    // the demand a decision read withdrawn, and another caller's recorded
+    // since in the same second: unclaimed, the newer kept
+    s.insert_placement(
+        st::PlacementRow {
+            id: "qc",
+            model: "",
+            body: std::str::replace(placed_body("qc", 1, ""), "\"node-b\"", "\"node-d\""),
+            created_at: at,
+        },
+        ch("create", "placements/qc"),
+    ) or discard;
+    placed_seat(s, "qc", "qc-1", "m-1");
+    let seen = s.renew_interest(
+        asked("oi_seen", "ks", "m-1", "[\"qc\"]", 1, 0, 600, "{}"),
+        false,
+    ) or {
+        st::InterestRow { }
+    };
+    std::test::assert(
+        s.withdraw_interest("oi_seen", "ks", now) or false,
+        label + ": the interest read withdrawn",
+    );
+    let late = s.renew_interest(
+        asked("oi_late", "kl", "m-1", "[\"qc\"]", 1, 0, 600, "{}"),
+        false,
+    ) or {
+        st::InterestRow { }
+    };
+    std::test::assert(late.seq > seen.seq, label + ": the newer after it");
+    std::test::assert_eq_str(
+        outcome(s, decided("qc", 1, "m-1", seen.seq, true, "qc-1", "")),
+        "unclaimed",
+        label + ": a decision whose demand went claims none of what came since",
+    );
+    std::test::assert(
+        (s.interest("oi_late", now) or st::InterestRow { }).present,
+        label + ": the newer interest kept",
+    );
+    // renewed, an interest keeps its seq
+    let renewed = s.renew_interest(
+        asked("oi_ignored", "kl", "m-1", "[\"qc\"]", 1, 30, 600, "{}"),
+        false,
+    ) or {
+        st::InterestRow { }
+    };
+    std::test::assert(
+        renewed.id == "oi_late" && renewed.seq == late.seq,
+        label + ": a renewal keeps the seq a decision read: " + to_string(renewed.seq),
+    );
+}
+
+/// The scheduler token (migration 58): none, then the one kept, replaced
+/// by the next, each write a change.
+fn scheduler_tokens(s: st::Store, label: String) {
+    std::test::assert(
+        !(s.scheduler_token() or st::SchedulerTokenRow { present: true }).present,
+        label + ": none issued yet",
+    );
+    let d1 = st::SchedulerTokenRow { digest: "d1", issued_at: t("2026-12-11T10:00:00Z") };
+    let d2 = st::SchedulerTokenRow { digest: "d2", issued_at: t("2026-12-11T11:00:00Z") };
+    let d3 = st::SchedulerTokenRow { digest: "d3", issued_at: t("2026-12-11T12:00:00Z") };
+    std::test::assert(
+        !(s.replace_scheduler_token(d1, "d0", ch("create", "scheduler/token")) or true),
+        label + ": none kept: one that expects another refused",
+    );
+    std::test::assert(
+        s.replace_scheduler_token(d1, "", ch("create", "scheduler/token")) or false,
+        label + ": the first kept",
+    );
+    std::test::assert(
+        !(s.replace_scheduler_token(d2, "", ch("create", "scheduler/token")) or true),
+        label + ": a second first refused",
+    );
+    std::test::assert(
+        s.replace_scheduler_token(d2, "d1", ch("rotate", "scheduler/token")) or false,
+        label + ": rotated from the one in force",
+    );
+    std::test::assert(
+        !(s.replace_scheduler_token(d3, "d1", ch("rotate", "scheduler/token")) or true),
+        label + ": a rotation from one replaced meanwhile refused",
+    );
+    let kept = s.scheduler_token() or st::SchedulerTokenRow { };
+    std::test::assert(
+        kept.present && kept.digest == "d2"
+            && std::time::iso8601(kept.issued_at) == "2026-12-11T11:00:00Z",
+        label + ": the last issued kept",
+    );
+    let changes = s.changes(st::ChangeQuery { target: "scheduler/token" }) or st::ChangeRows { };
+    std::test::assert_eq_int(changes.rows.count(), 2, label + ": each a change");
+}
+
+// ---- two callers at once, on Postgres -------------------------------------
+//
+// A scheduler's decision claims the interests recorded through the last it
+// read (`asked_through`). Caller A asks again after its interest lapsed; its
+// write waits on the old row's lock, which another session holds. Caller B
+// records an interest meanwhile. The scheduler reads, then A's write lands
+// and B withdraws. A `seq` given in commit order is never below one the
+// scheduler read, so its decision claims nothing it did not see: unclaimed,
+// A's interest kept. (A `seq` given at the write, a sequence's, landed
+// below B's, and the decision claimed A.) Run twice: A written by this
+// release, and A written by an api from before migration 58, which names
+// no `seq` (`BASE_RENEW_INTEREST`, its statement verbatim): the database
+// gives it one in commit order all the same.
+
+/// The interest write of an api from before migration 58 (d9cd357's
+/// `RENEW_INTEREST`), verbatim: it names no `seq`.
+const BASE_RENEW_INTEREST: String = "WITH w AS (INSERT INTO interest AS i (id, model, project, key, placements, placements_key, weight, metadata, first_at, last_at, lease_until) VALUES ($1, $2, $3, $4, $5::jsonb, $11, $6::int, $7::jsonb, $8::timestamptz, $8::timestamptz, $9::timestamptz) ON CONFLICT (key, model, placements_key) DO UPDATE SET id = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.id ELSE i.id END, first_at = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.first_at ELSE i.first_at END, weight = CASE WHEN i.lease_until <= excluded.last_at OR $10::boolean THEN excluded.weight ELSE i.weight END, project = excluded.project, metadata = excluded.metadata, last_at = excluded.last_at, lease_until = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.lease_until ELSE greatest(i.lease_until, excluded.lease_until) END RETURNING i.id, i.model, i.project, i.key, i.placements, i.weight, i.metadata, i.first_at, i.last_at, i.lease_until) SELECT row_to_json(w) FROM w";
+
+type RaceGo { who: String; tag: String; legacy: Bool; }
+type RaceWrote { who: String; seq: Int; }
+
+/// Interest of caller `who` in round `tag`, asked at `at`, leased `lease`.
+fn race_ask(who: String, tag: String, at: Int, lease: Int) -> st::InterestRow {
+    return asked(
+        "oi_race_" + who + tag,
+        "k-race-" + who + tag,
+        "m-1",
+        "[\"qx" + tag + "\"]",
+        1,
+        at,
+        lease,
+        "{}",
+    );
+}
+
+/// One caller's interest write, on a thread and a connection of its own:
+/// this release's (`renew_interest`), or, `legacy`, an older api's.
+locus RaceWriter {
+    params {
+        url: String = "";
+        who: String = "";
+        store: st::PgStore = st::PgStore { url: self.url };
+    }
+    bus {
+        publish "race.wrote" of type RaceWrote;
+        subscribe "race.go" as on_go of type RaceGo;
+    }
+    fn on_go(g: RaceGo) {
+        if g.who != self.who { return; }
+        let row = race_ask(self.who, g.tag, 100, 600);
+        if g.legacy {
+            "race.wrote" <- RaceWrote { who: self.who, seq: legacy_write(self.store, row) };
+            return;
+        }
+        let r = self.store.renew_interest(row, false) or st::InterestRow { };
+        "race.wrote" <- RaceWrote { who: self.who, seq: r.seq };
+    }
+}
+
+/// Interest `row` written as an api from before migration 58 writes it,
+/// on `pg`'s connection: its `seq` as the database gave it (-1 when the
+/// write failed).
+fn legacy_write(pg: st::PgStore, row: st::InterestRow) -> Int {
+    std::test::assert(pg.ready(), "postgres: the older api's connection answers");
+    let a = db::Args { };
+    a.add(row.id);
+    a.add(row.model);
+    a.add(row.project);
+    a.add(row.key);
+    a.add(row.placements);
+    a.add(to_string(row.weight));
+    a.add(row.metadata);
+    a.add(std::time::iso8601(row.last_at));
+    a.add(std::time::iso8601(row.lease_until));
+    a.add("false");
+    a.add(st::placements_key(row.placements));
+    let w = pg.conn.query_params(BASE_RENEW_INTEREST, a);
+    std::test::assert(w.ok, "postgres: the older api's write: " + w.err.detail);
+    if !w.ok { return -1; }
+    let id = std::json::find_string_field(std::str::trim(w.csv), "id");
+    let got = pg.conn.query_one("SELECT seq FROM interest WHERE id = '" + id + "'");
+    return std::str::parse_int(std::str::trim(got.data)) or - 1;
+}
+
+/// The reviewer's case, in order: the scheduler reads one interest, its
+/// caller withdraws, and an api from before migration 58 records another
+/// caller's: its `seq` comes after the read, and the decision through what
+/// was read claims nothing, the later interest kept.
+fn legacy_after_the_read(pg: st::PgStore) {
+    let at = t("2026-12-11T09:00:00Z");
+    pg.insert_placement(
+        st::PlacementRow {
+            id: "qy",
+            model: "",
+            body: std::str::replace(placed_body("qy", 1, ""), "\"node-b\"", "\"node-qy\""),
+            created_at: at,
+        },
+        ch("create", "placements/qy"),
+    ) or discard;
+    placed_seat(pg, "qy", "qy-1", "m-1");
+    let seen = pg.renew_interest(
+        asked("oi_qy_seen", "k-qy-seen", "m-1", "[\"qy\"]", 1, 100, 600, "{}"),
+        false,
+    ) or st::InterestRow { };
+    std::test::assert(
+        pg.withdraw_interest("oi_qy_seen", "k-qy-seen", past_ten(100)) or false,
+        "postgres: the interest read withdrawn",
+    );
+    let older = st::PgStore { url: pg.url };
+    let late = legacy_write(
+        older,
+        asked("oi_qy_late", "k-qy-late", "m-1", "[\"qy\"]", 1, 100, 600, "{}"),
+    );
+    std::test::assert(
+        late > seen.seq,
+        "postgres: an older api's interest takes a seq after the read: " + to_string(late),
+    );
+    std::test::assert_eq_str(
+        outcome(pg, decided("qy", 1, "m-1", seen.seq, true, "qy-1", "")),
+        "unclaimed",
+        "postgres: a decision through what was read claims none an older api recorded since",
+    );
+    std::test::assert(
+        (pg.interest("oi_qy_late", past_ten(100)) or st::InterestRow { }).present,
+        "postgres: the later caller's interest kept for the next decision",
     );
 }

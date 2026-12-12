@@ -465,6 +465,59 @@ update placement set body = $body
    and coalesce((body->>'revision')::bigint, 1) = $read;  -- $body's revision is $read + 1
 ```
 
+### A dynamic placement's schedule
+
+The scheduler's decision (`POST /admin/v1/placements/{id}/schedule`;
+docs/design/dynamic-placement.md, The scheduler) is one transaction
+(`Store.schedule_placement`): the placement's body written at the revision
+the decision was made on, as above, which also holds the placement's row
+until the commit, so its decisions apply one at a time; then the model's
+seat, read and locked to the commit, which must still be there and still
+name the placement and the model in its config, else the write is rolled
+back; then every interest still live in the model that names the
+placement and was recorded through the decision's `asked_through` (the
+`seq` of the last its scheduler read, migration 58) claimed by deleting
+it, however many, so demand one start answers is left to no other
+placement, and one recorded after the read, even in the same second, is
+never taken in place of what was read. A start or a switch, made for demand, is rolled
+back when it deleted none: nothing is written, the revision and the tenure
+stand. Of two placements naming one interest, the second one's delete
+waits on the first's row lock and, once the first commits, finds the row
+gone. Then the model's seat leaves standby and the one it replaces goes
+back to it, while it is still this placement's seat for the model it
+ran (a seat of that id made since for another is left as it is), each in
+the database's own JSON, so an operator's change to
+another member of the seat's config stands; the node's assignment is
+raised when a seat turned (Assignment, above), and each seat turned
+stamped with it (`config_version`), as any seat change is, so a seat
+taken out of standby is not ready (`status_for`) until its node reports
+under the assignment that carries it; and the placement's change
+and each seat's are written with `principal` `scheduler`. A keep (the
+active model again) may answer none and turns no seat.
+
+```sql
+update placement set body = $body
+ where id = $id and removed_at is null
+   and coalesce((body->>'revision')::bigint, 1) = $read;           -- none: stale, rolled back
+select coalesce((config->>'standby')::boolean, false) from seat
+ where node = $node and id = $seat
+   and config->>'placement' = $id and config->>'model' = $model for update;  -- none: rolled back
+delete from interest
+ where seq <= $asked_through and lease_until > $now and model = $model
+   and placements @> jsonb_build_array($id);                        -- none, for demand: rolled back
+update seat set config = config - 'standby' where node = $node and id = $seat;  -- where on standby
+update seat set config = config || '{"standby": true}'
+ where node = $node and id = $off
+   and config->>'placement' = $id and config->>'model' = $off_model;
+update node set assignment_version = assignment_version + 1 where id = $node;
+update seat s set config_version = n.assignment_version from node n
+ where n.id = s.node and s.node = $node and s.id in ($seat, $off);  -- each one turned
+insert into change (at, principal, action, target, before, after) values (..., 'scheduler', 'update', ...);
+```
+
+`change.principal` is who made a change: `scheduler` for these, null for
+the operator's (the operator token names no person).
+
 ## The brain's read
 
 Each tick, the brain judges each seat from `seat`, `seat_state`, `node`,
@@ -472,7 +525,12 @@ Each tick, the brain judges each seat from `seat`, `seat_state`, `node`,
 reported `up`, on a node that is `up`, for an account that is active and
 not exhausted, is held. It writes the board, with node liveness, in one
 transaction (The board, below), and reclaims dead api instances (Reclaim,
-above).
+above). Its scheduler reads every dynamic placement (`placement` whose
+body's `kind` is `dynamic`, not removed) and the live interest summed by
+placement and model (the aggregate `interest_scores` is), at the store's
+clock; for a decision it makes, the ids of the live interests that name
+the placement and the model; and acts only through the api (A dynamic
+placement's schedule, above).
 
 ### The board
 
@@ -2028,4 +2086,75 @@ create table interest (
 );
 create unique index interest_once on interest (key, model, placements_key);
 create index interest_by_model on interest (model, lease_until);
+```
+
+### Migration 58: the scheduler token, and the order interests are recorded in
+
+Dynamic placement's step 6 (docs/design/dynamic-placement.md, Its
+credential): the token the brain presents on a dynamic placement's
+schedule, and on nothing else. One row, as the operator token's (migration
+7), but its digest, never the token, as a node's enrollment token and a
+key are kept: the api answers the token once as it issues it (`POST
+/admin/v1/scheduler/token`, or `voice-api scheduler-token`, which writes it
+into the brain's vault), and issuing another replaces the row, so the one
+before admits nothing from then, on every api instance (each reads the
+digest as it checks a `vs-` bearer). A replacement is written only while
+the digest it read is still the one kept (`replace_scheduler_token`:
+`update ... where digest = $held`, or an insert with none kept), so of
+two rotations at once one is refused, and a rotation put back where its
+token never reached the brain is put back only over its own. Grafted, the habitat draws the token
+and the row is never written.
+
+The same migration gives each interest its place in the order interests
+are recorded (`seq`): a scheduler's decision names the last it read
+(`asked_through`) and claims those through it, so a decision whose
+demand went never takes an interest recorded since in its place, however
+close in time. A `seq` is given in commit order, not in the order writes
+begin: the database gives it (`interest_seq_given`, a trigger before
+every insert and every update of `interest`), from the one counter row
+(`interest_seq`, `update ... set n = n + 1 returning n`), whose lock the
+write's transaction holds to its commit, so no interest commits with a
+`seq` below one already visible, and a scheduler that read `through`
+never claims one it could not see (a Postgres sequence gives its number
+at the write, and an earlier write that commits later would land below
+it). The trigger gives one to every insert and to an update that
+replaces a row lapsed at the asking (its lease not past the new
+`last_at`), whatever the writer supplied: an api from before this
+migration, which names no `seq`, takes one in commit order too during a
+rolling upgrade. An update of a live row, a renewal, keeps its `seq` and
+takes no lock. The lock serialises only the writes that record a new
+interest; interests are written at the rate callers are refused a model,
+low. A renewal keeps the row's `seq` (it is the same
+want, which a decision that read it must still answer: a caller retrying
+on its `Retry-After` renews it while the scheduler decides); a row lapsed
+and asked again takes the next, as it takes a new id.
+
+```sql
+create table scheduler_token (
+  id        boolean primary key default true check (id),
+  digest    text not null,           -- the scheduler token's sha256, hex; never the token
+  issued_at timestamptz not null     -- when it was issued; the one before admits nothing from then
+);
+alter table interest add column seq bigint not null default 0;  -- when it was recorded, in commit order: a scheduler's decision answers those through the one it read last; a renewal keeps it, a lapsed one asked anew takes another
+create table interest_seq (
+  id boolean primary key default true check (id),
+  n  bigint not null                -- the last `interest.seq` given: taken with its row lock held to the commit, so seqs are given in commit order
+);
+insert into interest_seq (n) values (0);
+-- every write that records an interest takes its seq here, whatever it
+-- supplies, whichever release of voice made it: an insert, and an update
+-- that replaces a row lapsed at the asking (its lease past the new
+-- `last_at`); an update of a live row (a renewal) keeps its seq and takes
+-- no lock
+create function interest_seq_given() returns trigger language plpgsql as '
+begin
+  if tg_op = ''INSERT'' or old.lease_until <= new.last_at then
+    update interest_seq set n = n + 1 returning n into new.seq;
+  else
+    new.seq := old.seq;
+  end if;
+  return new;
+end';
+create trigger interest_seq_given before insert or update on interest
+  for each row execute function interest_seq_given();
 ```

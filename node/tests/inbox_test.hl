@@ -68,7 +68,7 @@ fn main() {
     let inboxes = "inbox\t" + inbox + "\n";
     std::test::assert_eq_str(
         node::inbox_state(data),
-        "{\"waiting\": [], \"originals\": [], \"adopted\": []}",
+        "{\"waiting\": [], \"originals\": [], \"adopted\": [], \"overflow\": 0}",
         "nothing held or taken yet",
     );
     let a = "8ed676019450990c1925393e276cf3aa6b3bfcabb018f4219bb42e5ac817b0d5";
@@ -97,7 +97,7 @@ fn main() {
     std::test::assert_eq_str(l.candidates, "", "no longer a candidate");
     std::test::assert(std::io::fs::file_exists(inbox + "/chat.jsonl"), "the original stays");
     std::test::assert(
-        !std::io::fs::file_exists(data + "/blobs/" + a + ".inbox"),
+        !std::io::fs::file_exists(data + "/blobs/" + a + ".inbox.inbox"),
         "nothing left where the copy was hashed",
     );
     let mode = std::str::trim(
@@ -217,13 +217,13 @@ fn main() {
     // a copy that does not hash to the digest named is not kept
     std::io::fs::write_file(inbox + "/odd.jsonl", "{\"g\": 7}\n") or discard;
     std::test::assert_eq_str(
-        node::adopt_file(data, inbox + "/odd.jsonl", old, os),
+        node::adopt_file(data, "inbox", inbox + "/odd.jsonl", old, os),
         "changed",
         "the copy does not match",
     );
     std::test::assert(
         !std::io::fs::file_exists(data + "/blobs/" + old)
-            && !std::io::fs::file_exists(data + "/blobs/" + old + ".inbox"),
+            && !std::io::fs::file_exists(data + "/blobs/" + old + ".inbox.inbox"),
         "nothing kept, no copy left",
     );
     std::test::assert(std::io::fs::file_exists(inbox + "/odd.jsonl"), "the file left as it is");
@@ -331,6 +331,88 @@ fn main() {
         node::rotation("a\nb\n", "b", 3),
         "a\nb\n",
         "a look takes every name when there are few",
+    );
+
+    // two sources offering one digest, both named: each copy its own, the
+    // first kept, the second found held; no copy left behind
+    let pair = data + "/pair";
+    std::io::fs::mkdir(pair) or discard;
+    std::io::fs::mkdir(pair + "/one") or discard;
+    std::io::fs::mkdir(pair + "/two") or discard;
+    let both = "one\t" + pair + "/one\ntwo\t" + pair + "/two\n";
+    std::io::fs::write_file(pair + "/one/same.jsonl", "{\"s\": 1}\n") or discard;
+    std::io::fs::write_file(pair + "/two/same.jsonl", "{\"s\": 1}\n") or discard;
+    let mut p2 = look(pair, both, os, "", node::InboxLook { });
+    p2 = look(pair, both, os, "", p2);
+    std::test::assert_eq_int(len(p2.candidates), 67, "one digest, reported once: " + p2.candidates);
+    let same = p2.candidates[0..64];
+    p2 = look(pair, both, os, same + "\n", p2);
+    std::test::assert_eq_str(p2.kept, same + "\n" + same + "\n", "both taken, and told");
+    std::test::assert_eq_str(
+        std::io::fs::read_file(pair + "/blobs/" + same) or "",
+        "{\"s\": 1}\n",
+        "the store holds it once",
+    );
+    std::test::assert_eq_int(
+        std::io::fs::list_dir_count(pair + "/blobs") or 0,
+        1,
+        "and no copy is left behind",
+    );
+    std::test::assert_eq_int(count(pair, "originals"), 2, "each source's file an original");
+    let firsts = std::json::array_first(
+        std::json::find_field_raw(node::inbox_state(pair), "adopted"),
+    );
+    std::test::assert(
+        std::json::find_string_field(firsts.element, "source") == "two"
+            && std::json::find_string_field(firsts.element, "outcome") == "held"
+            && std::json::find_string_field(std::json::array_next(firsts).element, "source")
+            == "one"
+            && std::json::find_string_field(std::json::array_next(firsts).element, "outcome")
+            == "kept",
+        "the first source's kept, the second's held",
+    );
+
+    // more files than the node considers: the first 512 by name are, every
+    // one reported once hashed; the rest are counted, and wait
+    let big = data + "/big";
+    std::io::fs::mkdir(big) or discard;
+    let mut q = 0;
+    while q < 513 {
+        let n = std::str::pad_left(to_string(q), 3, "0");
+        std::io::fs::write_file(big + "/d" + n + ".jsonl", "{\"d\": " + to_string(q) + "}\n")
+        or discard;
+        q = q + 1;
+    }
+    let bigs = "big\t" + big + "\n";
+    let mut g = node::InboxLook { };
+    let mut r = 0;
+    while r < 17 {
+        g = look(big, bigs, os, "", g);
+        r = r + 1;
+    }
+    std::test::assert_eq_int(node::lines_in(g.candidates), 512, "all 512 considered reported");
+    std::test::assert_eq_int(g.overflow, 1, "the one past them counted");
+    std::test::assert_eq_int(count(big, "waiting"), 512, "the status lists 512, its most");
+    std::test::assert_eq_int(
+        std::json::find_int_field(node::inbox_state(big), "overflow"),
+        1,
+        "and says one more waits",
+    );
+    std::test::assert(
+        !std::str::contains(std::json::find_field_raw(node::inbox_state(big), "waiting"), "d512"),
+        "the last by name is the one past",
+    );
+    std::io::fs::unlink(big + "/d000.jsonl") or discard;
+    r = 0;
+    while r < 17 {
+        g = look(big, bigs, os, "", g);
+        r = r + 1;
+    }
+    std::test::assert_eq_int(g.overflow, 0, "one removed: none past");
+    std::test::assert_eq_int(node::lines_in(g.candidates), 512, "still 512 reported");
+    std::test::assert(
+        std::str::contains(std::json::find_field_raw(node::inbox_state(big), "waiting"), "d512"),
+        "the 513th considered, and reported",
     );
 
     // the newest `INBOX_RECENT` adoptions kept

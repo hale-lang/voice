@@ -129,7 +129,9 @@ ssh node-a mv .voice/node-data/inbox/.chat.jsonl .voice/node-data/inbox/chat.jso
 ```
 
 `/node/v1/status` on the machine lists what the inbox holds and took
-lately, each file's name with its digest. A file under `originals` has its
+lately, each file's name with its digest. The node considers at most 512
+files across its inboxes; `overflow` counts any more, which wait until the
+files taken are cleared. A file under `originals` has its
 digest in the store; whether you finished sending it is yours to know. Install keeps the `sources` you
 wrote.
 

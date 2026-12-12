@@ -119,7 +119,11 @@ Every 10 s the node looks at each inbox, at most 64 files a look, the
 next in name order each time, so an inbox of more is seen whole across
 looks: a regular file at its top whose name ends `.jsonl` and does not
 begin with `.`, never a link or a directory, and none another name
-links to. A file is known by its inode, device, size, mtime and ctime;
+links to. It considers at most 512 such names across all its inboxes
+(the first in the sources' order, and by name within each), every one
+of which it can report; any more are counted
+(`/node/v1/status`, `inbox.overflow`, and a warning in the log) and wait
+until there is room, which clearing the files taken makes. A file is known by its inode, device, size, mtime and ctime;
 once one stayed the same from one look at it to the next, the node
 hashes it, once, reports it with its store (protocol `Inventory.inbox`),
 and leaves it where it is: a plain scp that paused holds still too.
@@ -322,6 +326,7 @@ Type: object
 | `inbox.waiting` | array of [InboxFile](#schema-inboxfile) | yes | The files the inboxes hold, hashed and reported as candidates, not yet taken into the store. | items ≤ 512 |
 | `inbox.originals` | array of [InboxOriginal](#schema-inboxoriginal) | yes | The files taken into the store (or whose digest the store held already) and still in their inbox, as they were taken. For each, its digest is in the store; whether its sender has finished writing it is the sender's to know. The node never removes one: its sender or the operator does. One that changes leaves this list, a new file. | items ≤ 512 |
 | `inbox.adopted` | array of [InboxAdoption](#schema-inboxadoption) | yes | What the inboxes took lately, the newest first. | items ≤ 16 |
+| `inbox.overflow` | integer |  | How many eligible files the inboxes hold past the 512 the node considers, all its sources together: they are not hashed or reported until there is room (removing the `originals` makes it). 0 when there are none. | ≥ 0 |
 
 <a id="schema-inboxfile"></a>
 

@@ -2,8 +2,9 @@
 // (sources.hl, docs/design/fine-tuning.md "The inbox"). The node looks at
 // each inbox every `INBOX_SCAN_MS`, on a thread of its own, at most
 // `INBOX_SCAN_FILES` files a look, taken in name order from where the look
-// before stopped, so every file is looked at in turn however many there
-// are. A file is known by what one `stat` says of it: its inode and
+// before stopped, so every file is looked at in turn. It considers at most
+// `INBOX_FILES_MAX` files across its inboxes, every one of which it can
+// report; the rest are counted, and wait. A file is known by what one `stat` says of it: its inode and
 // device, size, mtime and ctime. One that stayed the same from one look at
 // it to the next is hashed, once (its digest kept with that identity, so
 // any change, a file replaced by another of the same size and mtime among
@@ -21,9 +22,10 @@
 // that paused holds the file open, and a rename would move its inode,
 // writer and all, into the store. (B is A's lines and one more; a paused
 // scp of B hashes as A, and then appends B's last line to whatever the
-// inode is now called.) So the file is copied to `blobs/<sha256>.inbox` (a
-// clone of its blocks where the filesystem makes one: `cp --reflink=auto`
-// on Linux, `cp -c`, clonefile(2), on macOS, else a plain copy), the copy
+// inode is now called.) So the file is copied to
+// `blobs/<sha256>.inbox.<source>` (a clone of its blocks where the
+// filesystem makes one: `cp --reflink=auto` on Linux, `cp -c`,
+// clonefile(2), on macOS, else a plain copy), the copy
 // is hashed, and only a copy that hashes to the digest becomes
 // `blobs/<sha256>`, read-only (`chmod a-w`); a copy that does not is
 // removed and the file is hashed afresh. A writer's descriptor never
@@ -66,12 +68,14 @@ const INBOX_FILE_MAX: Int = 4294967296;
 /// the next ones, in name order, and so on round.
 const INBOX_SCAN_FILES: Int = 64;
 
-/// The most names of one inbox the node keeps track of; past them, the
-/// rest (in name order) wait until the inbox holds fewer.
-const INBOX_NAMES_MAX: Int = 4096;
-
-/// The most candidates the node reports (protocol.yaml `Inventory.inbox`).
-const INBOX_CANDIDATES_MAX: Int = 512;
+/// The most files the node's inboxes hold, all its sources together, that
+/// it considers: the first eligible names in the sources' order, and in
+/// name order within each. The rotation runs within them, and every one
+/// hashed is reported, so what the node considers is what it can report
+/// (protocol.yaml `Inventory.inbox`, at most 512). The rest are counted
+/// (`NodeStatus.inbox.overflow`) and wait until the inboxes hold fewer:
+/// the originals taken, cleared, make room.
+const INBOX_FILES_MAX: Int = 512;
 
 /// The most digests an assignment names to adopt (protocol.yaml
 /// `Assignment.adopt`).
@@ -101,8 +105,9 @@ topic InboxSeen { payload: InboxCandidates; }
 /// the originals taken and still there (`original_line`, one a line); the
 /// name each inbox's rotation stopped at, `<source>\t<name>` a line; the
 /// problems told, one key a line, so each is logged once; the digests the
-/// store took or found held, one a line, for the plane to report; and the
-/// candidates, `<sha256> <bytes>` a line, by sha256, each once.
+/// store took or found held, one a line, for the plane to report; the
+/// candidates, `<sha256> <bytes>` a line, by sha256, each once; and how
+/// many eligible files the inboxes hold past `INBOX_FILES_MAX`.
 type InboxLook {
     seen: String = "";
     originals: String = "";
@@ -110,6 +115,7 @@ type InboxLook {
     told: String = "";
     kept: String = "";
     candidates: String = "";
+    overflow: Int = 0;
 }
 
 /// The digests an assignment names to adopt (`Assignment.adopt`), one a
@@ -154,17 +160,23 @@ fn inbox_look(
     } else {
         original_lines(inbox_state(data))
     };
+    // the files the node considers, `INBOX_FILES_MAX` across its sources
+    let mut room = INBOX_FILES_MAX;
     let mut rest = inboxes;
     while len(rest) > 0 {
         let nl = std::str::index_of(rest, "\n");
         let line = rest[0..nl];
         rest = rest[(nl + 1)..len(rest)];
         let tab = std::str::index_of(line, "\t");
+        let listed = inbox_names(line[(tab + 1)..len(line)], room);
+        room = room - lines_in(listed.names);
+        out.overflow = out.overflow + listed.past;
         out = look_at(
             InboxAt {
                 data: data,
                 source: line[0..tab],
                 dir: line[(tab + 1)..len(line)],
+                names: listed.names,
                 os: os,
                 adopt: adopt,
                 seen: before.seen,
@@ -176,18 +188,20 @@ fn inbox_look(
     }
     let waiting = waiting_of(out.seen);
     out.candidates = waiting.candidates;
-    write_looked(data, waiting.files, out.originals);
+    write_looked(data, waiting.files, out.originals, out.overflow);
     return out;
 }
 
 /// What a look at one inbox goes by: the data directory, the inbox's
-/// source name and directory, how `stat` and `cp` are asked, the digests
-/// to adopt, what the look before saw, the originals taken and still
-/// there, and the name its rotation stopped at.
+/// source name and directory, the names of it the node considers
+/// (`inbox_names`), how `stat` and `cp` are asked, the digests to adopt,
+/// what the look before saw, the originals taken and still there, and the
+/// name its rotation stopped at.
 type InboxAt {
     data: String = "";
     source: String = "";
     dir: String = "";
+    names: String = "";
     os: String = "linux";
     adopt: String = "";
     seen: String = "";
@@ -195,16 +209,16 @@ type InboxAt {
     cursor: String = "";
 }
 
-/// `out` with what one inbox holds: the next `INBOX_SCAN_FILES` of its
-/// names after the one the look before stopped at, each judged against
-/// how it was last seen; what was seen of its other files, still there,
-/// kept as it was.
+/// `out` with what one inbox holds: the next `INBOX_SCAN_FILES` of the
+/// names the node considers after the one the look before stopped at, each
+/// judged against how it was last seen; what was seen of its other files,
+/// still considered, kept as it was.
 @unbounded
 fn look_at(at: InboxAt, out: InboxLook) -> InboxLook {
     let source = at.source;
     let dir = at.dir;
     let mut next = out;
-    let names = inbox_names(dir);
+    let names = at.names;
     let batch = rotation(names, at.cursor, INBOX_SCAN_FILES);
     if len(batch) > 0 {
         next.cursors = next.cursors + source + "\t" + last_name(batch) + "\n";
@@ -276,7 +290,7 @@ fn look_at(at: InboxAt, out: InboxLook) -> InboxLook {
             next.seen = next.seen + key + "\t" + sha + "\n";
             continue;
         }
-        let outcome = adopt_file(at.data, path, sha, at.os);
+        let outcome = adopt_file(at.data, source, path, sha, at.os);
         if std::str::starts_with(outcome, "!") {
             next.told = tell_once(next.told, key, outcome[1..len(outcome)], source, f.name);
             next.seen = next.seen + key + "\t" + sha + "\n";
@@ -400,7 +414,8 @@ fn unlooked(lines: String, source: String, names: String, batch: String) -> Stri
 
 /// The files waiting, as `inbox.json` lists them (`InboxFile`s, one a
 /// line), and the candidates (`<sha256> <bytes>` a line, by digest, each
-/// once, at most `INBOX_CANDIDATES_MAX`): every file seen that was hashed.
+/// once): every file considered that was hashed, so at most
+/// `INBOX_FILES_MAX`.
 type Waiting { files: String = ""; candidates: String = ""; }
 
 @unbounded
@@ -427,7 +442,7 @@ fn waiting_of(seen: String) -> Waiting {
     }
     return Waiting {
         files: std::str::from_bytes(files.snapshot() or b""),
-        candidates: sorted_once(shas, INBOX_CANDIDATES_MAX),
+        candidates: sorted_once(shas, INBOX_FILES_MAX),
     };
 }
 
@@ -568,19 +583,21 @@ fn originals_json(lines: String) -> String {
     return std::str::from_bytes(out.snapshot() or b"[]");
 }
 
-/// The file at `path` in an inbox, which hashed to `sha` and the
+/// The file at `path` in `source`'s inbox, which hashed to `sha` and the
 /// coordinator names to adopt, taken into the store by copy: copied to
-/// `blobs/<sha>.inbox` (never a name the inventory reports; `copy_file`),
-/// the copy hashed, and kept as `blobs/<sha>`, read-only, only when that
-/// matches. The file itself is never moved, changed or removed. `kept`
-/// when it was; `held` when the store already held the digest (nothing
-/// copied); `changed` when the copy does not hash to `sha` (it is
-/// removed); `!<why>` when it could not be copied or kept.
+/// `blobs/<sha>.inbox.<source>` (never a name the inventory reports, and
+/// each source's own, so two sources offering one digest never share a
+/// copy; the one inbox thread takes them one after the other besides;
+/// `copy_file`), the copy hashed, and kept as `blobs/<sha>`, read-only,
+/// only when that matches. The file itself is never moved, changed or
+/// removed. `kept` when it was; `held` when the store already held the
+/// digest (nothing copied); `changed` when the copy does not hash to `sha`
+/// (it is removed); `!<why>` when it could not be copied or kept.
 @unbounded
-fn adopt_file(data: String, path: String, sha: String, os: String) -> String {
+fn adopt_file(data: String, source: String, path: String, sha: String, os: String) -> String {
     let blobs = data + "/blobs";
     let blob = blobs + "/" + sha;
-    let staged = blob + ".inbox";
+    let staged = blob + ".inbox." + source;
     if std::io::fs::file_exists(blob) { return "held"; }
     if !std::io::fs::file_exists(blobs) { std::io::fs::mkdir(blobs) or discard; }
     std::io::fs::unlink(staged) or discard;
@@ -721,12 +738,17 @@ fn field_at(lines: String, i: Int) -> String {
     return if nl >= 0 { rest[0..nl] } else { rest };
 }
 
-/// The names in `dir` that could be datasets, sorted, one a line, at most
-/// `INBOX_NAMES_MAX` (the first by name): ending `.jsonl`, never beginning
-/// with `.`, without a control character, at most 255 bytes. What each is
-/// (a file, a link, a directory) is `inbox_stat`'s to say.
+/// The names of an inbox the node considers, sorted, one a line, and how
+/// many eligible ones it holds past them.
+type InboxNames { names: String = ""; past: Int = 0; }
+
+/// The names in `dir` that could be datasets, sorted, at most `room` of
+/// them (the first by name), and how many more there are: ending `.jsonl`,
+/// never beginning with `.`, without a control character, at most 255
+/// bytes. What each is (a file, a link, a directory) is `inbox_stat`'s to
+/// say.
 @unbounded
-fn inbox_names(dir: String) -> String {
+fn inbox_names(dir: String, room: Int) -> InboxNames {
     let n = std::io::fs::list_dir_count(dir) or 0;
     let sorted = InventoryLines { };
     let mut i = 0;
@@ -738,11 +760,14 @@ fn inbox_names(dir: String) -> String {
     sorted.sort();
     let out = std::bytes::BytesBuilder { initial_cap: 256 };
     let mut k = 0;
-    while k < sorted.len() && k < INBOX_NAMES_MAX {
+    while k < sorted.len() && k < room {
         out.append_str((sorted.get(k) or "") + "\n");
         k = k + 1;
     }
-    return std::str::from_bytes(out.snapshot() or b"");
+    return InboxNames {
+        names: std::str::from_bytes(out.snapshot() or b""),
+        past: sorted.len() - k,
+    };
 }
 
 /// A name a dataset may have in an inbox.
@@ -832,20 +857,27 @@ fn lines_in(s: String) -> Int {
 }
 
 /// `inbox.json` with its `waiting` replaced by `files` (`InboxFile`s, one
-/// a line) and its `originals` by `originals` (`original_line`s), its
-/// `adopted` as they were; written only when either changed, so a look
-/// every 10 s writes nothing new.
+/// a line), its `originals` by `originals` (`original_line`s) and its
+/// `overflow` by `overflow`, its `adopted` as they were; written only when
+/// one of them changed, so a look every 10 s writes nothing new.
 @unbounded
-fn write_looked(data: String, files: String, originals: String) {
+fn write_looked(data: String, files: String, originals: String, overflow: Int) {
     let state = inbox_state(data);
     let waiting = list_of_lines(files);
     let held = originals_json(originals);
     if waiting == std::str::trim(std::json::find_field_raw(state, "waiting"))
         && held == std::str::trim(std::json::find_field_raw(state, "originals"))
+        && overflow == std::json::find_int_field(state, "overflow")
     {
         return;
     }
-    write_state(data, waiting, held, std::str::trim(std::json::find_field_raw(state, "adopted")));
+    write_state(
+        data,
+        waiting,
+        held,
+        std::str::trim(std::json::find_field_raw(state, "adopted")),
+        overflow,
+    );
 }
 
 /// One adoption put first in `inbox.json`'s `adopted`, the newest
@@ -880,13 +912,14 @@ fn record_adoption(
         std::str::trim(std::json::find_field_raw(state, "waiting")),
         std::str::trim(std::json::find_field_raw(state, "originals")),
         std::str::from_bytes(out.snapshot() or b"[]"),
+        std::json::find_int_field(state, "overflow"),
     );
 }
 
 /// `inbox.json` written whole beside and renamed over, so the local API
 /// never reads half of it.
 @unbounded
-fn write_state(data: String, waiting: String, originals: String, adopted: String) {
+fn write_state(data: String, waiting: String, originals: String, adopted: String, overflow: Int) {
     let file = data + "/inbox.json";
     std::io::fs::write_file(
         file + ".part",
@@ -894,7 +927,7 @@ fn write_state(data: String, waiting: String, originals: String, adopted: String
             + ", \"originals\": "
             + (if std::str::starts_with(originals, "[") { originals } else { "[]" })
             + ", \"adopted\": " + (if std::str::starts_with(adopted, "[") { adopted } else { "[]" })
-            + "}",
+            + ", \"overflow\": " + to_string(if overflow > 0 { overflow } else { 0 }) + "}",
     )
     or discard;
     std::io::fs::rename(file + ".part", file) or discard;
@@ -916,7 +949,7 @@ fn inbox_state(data: String) -> String {
     return if std::json::valid_object(raw) {
         raw
     } else {
-        "{\"waiting\": [], \"originals\": [], \"adopted\": []}"
+        "{\"waiting\": [], \"originals\": [], \"adopted\": [], \"overflow\": 0}"
     };
 }
 
@@ -939,6 +972,8 @@ locus Inbox {
         cursors: String = "";
         told: String = "";
         candidates: String = "";
+        // the files past `INBOX_FILES_MAX` last told
+        overflow: Int = 0;
         // monotonic ns
         next: Int = 0;
     }
@@ -985,6 +1020,18 @@ locus Inbox {
         self.originals = l.originals;
         self.cursors = l.cursors;
         self.told = l.told;
+        if l.overflow != self.overflow {
+            self.overflow = l.overflow;
+            if l.overflow > 0 {
+                log_warn(
+                    "the inboxes hold more files than the node considers: the rest wait, unhashed, until the files taken are cleared (inbox.originals in /node/v1/status)",
+                    fields2(
+                        std::log::kv("past", to_string(l.overflow)),
+                        std::log::kv("considered", to_string(INBOX_FILES_MAX)),
+                    ),
+                );
+            }
+        }
         if l.candidates != self.candidates {
             self.candidates = l.candidates;
             InboxSeen <- InboxCandidates { lines: l.candidates };

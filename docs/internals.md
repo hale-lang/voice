@@ -1242,7 +1242,11 @@ credential) to itself. The one kind read now is `inbox`, a directory
 is.
 `Inbox` ([`node/inbox.hl`](../node/inbox.hl), a thread of its own) looks
 at each inbox every 10 s: the names ending `.jsonl` and not beginning with
-`.` (at most 4096 of an inbox, in name order), 64 a look, the next 64 each
+`.`, at most 512 of them across all its inboxes (`INBOX_FILES_MAX`: the
+first in the sources' order, and by name within each; every one of them
+it can report, as `Inventory.inbox` holds 512, and the rest are counted as
+`inbox.overflow` in `/node/v1/status`, with a warning logged when the
+count changes, and wait for room), 64 an inbox a look, the next 64 each
 time and round to the start, so an inbox of more is seen whole across
 looks; what a look saw of a file is kept until the file is looked at again
 or is gone, so its stillness is judged, and a candidate reported, across
@@ -1263,7 +1267,8 @@ a look holds still as a whole file does, so holding still never makes a
 file a dataset. The node takes a file only when its assignment names the
 digest (`Assignment.adopt`, the session hands the list to the inbox as
 `AdoptWanted`, and the inbox looks at once): the file is copied to
-`blobs/<sha256>.inbox`, a name the inventory never reports (`cp
+`blobs/<sha256>.inbox.<source>`, a name the inventory never reports and
+each source's own, so two sources offering one digest never share a copy (`cp
 --reflink=auto` on Linux; `cp -c`, clonefile(2), on macOS, then a plain
 `cp` when the clone is refused; a clone shares the file's blocks, so an
 inbox on a cloning filesystem such as APFS, btrfs or XFS costs its bytes

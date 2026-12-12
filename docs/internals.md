@@ -609,8 +609,100 @@ configuration was written. Nothing depends on a write and its follow-up both
 happening: a request that stopped between them is healed by the next
 reconcile, its own retry included, and a report that repeats the last one
 still reconciles. Datasets are the callers', never in the change log;
-removing one leaves what a node adopted in its store. Jobs, which will name
-datasets by id, come later, and a dataset a job names will not be removed.
+removing one leaves what a node adopted in its store. A dataset a
+fine-tuning job that has not ended names is not removed (`409`): its node
+takes the file in only while a dataset declares it.
+
+### Fine-tuning jobs
+
+A project's key asks for a fine-tuning job on the caller plane
+([`api/jobs.hl`](../api/jobs.hl); docs/design/fine-tuning.md, "Caller
+API"): OpenAI's `/v1/fine_tuning/jobs`, extended only by the `voice`
+object, and every project's for the operator
+(`/admin/v1/fine-tuning/jobs`, a job and its events). Like datasets, none
+is a row of the surface: the data plane parses their paths in one method
+(`DataPlane.fine_tuning`), as below. A job is admitted on what the api can
+judge without the bytes, each refusal naming its field: its base a catalog
+model the key sees, made from a published recipe whose safetensors variant
+carries a training figure, which a training placement lists; its datasets
+the project's and of the format its method trains on (`chat` for
+`supervised`; `dpo` is refused until a later release trains it); its
+hyperparameters in OpenAI's ranges; the account it names one the key and
+the project may spend, and some placement for the base spending one it may.
+Made, it is a row (`fine_tuning_job`, migration 61, its datasets kept by
+id, sha256 and size), `queued`, and answered at once as OpenAI's object.
+
+**Assignment** ([`api/training.hl`](../api/training.hl)) runs after any
+write that may let a placement take a job, once it has committed: a job
+made, a run ended (and a job cancelled), a training placement made, a node
+registered, a node's inventory report that changes its store or its inbox,
+and a training seat's report in which its `verified` newly matches the
+key of the config it was assigned, or whose node now applies an assignment
+it had not (fleet.hl `put_states`): a placement made where its base and the
+file were on disk already, which fetches nothing and reports no new
+inventory, takes its job on its seat's first verified report, and a seat
+whose run ended takes the next once its node applied the assignment that
+took the run out. Each free training placement (none of its seats carries
+a run) takes the oldest queued job it may take, by the order jobs were
+made (`seq`): its base among the placement's, that base's seat ready for a
+run as the UI judges it (its node registered `training`, and
+api/inference.hl `training_unready`: enabled, its account active, its node
+up and not draining, the assignment applied, no hold, `standby`, its
+config's inputs verified), an account the job may spend, and the node's
+last inventory holding the job's files at their sizes. A job no free placement can take
+never holds back one behind it. The job is claimed in one transaction
+(`Store.claim_job`, store.md migration 61): the placement's advisory lock,
+no seat of it carrying a run, `UPDATE ... WHERE status = 'queued'
+RETURNING`, the run written into the base's seat's config
+(`ManagedConfig.run`, stage `validate`, `standby: false`) with the node's
+assignment moved on, and the event; the node is told its assignment as any
+seat change tells it. Of two api instances that pick one job for two
+placements, one gets the row and the other nothing: it writes no run and
+takes the next (`scripts/race.sh` races two over Postgres; the memory store
+makes the same compare-and-set in one call). The jobs left queued, the
+oldest 200, are told what they wait for (`voice.waiting`, written only when
+it changes, each change an event): a placement that lists their base; the
+placements whose node holds their files, each saying why it is not free
+(running a job, its base seat not ready for a run, its node down); their file in a
+training node's inbox, being taken in; or which file to `scp` into the
+inbox of which training nodes.
+
+**A run's reports** (`PUT /node/v1/runs/{id}`, `RunReport`) carry the
+trainer's progress lines from the first the job does not hold, each kept
+once as an event (its `line`), a step as its training loss (`metrics`, as
+OpenAI's events say it), a validation as its loss on the validation file,
+a checkpoint as one (`/checkpoints`) with the losses measured at it, and
+the tokens trained so far as the latest step says. `validated`: the
+training file's count, its epochs resolved as the trainer resolves "auto",
+its budget reserved for its tokens times its epochs at its base's training
+price (`ModelPrice.training_per_mtok_micros`), checked against what its
+project's budget leaves in its window (the ledger's spend there and the
+other jobs' reservations), and its stage set to `train`, the node told; or
+the job failed (`budget_exhausted`). `done`: the adapter's two files, in
+the node's store; the trained recipe made (`origin: trained`, its id the
+job's, over the base's variant, the run and node that trained it; a
+trained variant keeps no training figure, so no trained recipe is a base)
+and a catalog model of it (`ft:<base>[:<suffix>]:<8 hex>`, priced to serve
+as its base), the job `succeeded`. `failed`: the trainer's exit code
+classed (`invalid_training_file`, `invalid_base_model`,
+`invalid_trainer_config`, `training_failed`, `run_failed`). A run the api
+no longer holds as that seat's is answered `held: false`. Each end
+(`end_job`) is one write at the status its writer read: the job, the run
+taken out of its seat (on standby again, its node told), the events; then
+its usage, recorded once (`usage.trained_tokens`, its id the job's): the
+tokens trained, charged at the training price when it succeeded or was
+cancelled, nothing when it failed; then the placement it leaves free is
+handed the next job. A cancel ends a job the same way; removing a training
+placement fails its job (`run_lost`); a dataset a job that has not ended
+names is not removed (`409`).
+
+The api is held to its constitution by a walk of everything its
+declarations reach (`hale check`, lib/law), which hale stops at 20,000
+steps, and each call of the standard library is a step of its own: with
+fine-tuning the api is within a few dozen steps of that ceiling, so the
+fine-tuning code calls the standard library through a few helpers of its
+own (training.hl), and parses its paths itself. Anything the api gains
+next needs hale's ceiling raised, or the api's reach cut.
 
 ## The node
 

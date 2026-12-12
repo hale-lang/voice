@@ -1109,6 +1109,19 @@ locus Placements {
             if memory < 0 || room < memory { memory = room; }
         }
         self.still_room(c.id, now, node, memory) or raise;
+        // a training placement made: a queued job it may take is handed to
+        // it once its seat says its base is verified, which it may say at
+        // once when its files are on disk already; and what the queue
+        // waits for changes now (training.hl)
+        if training {
+            assign_runs(self.store, self.seats.link) or {
+                log_warn(
+                    "handing out training runs after placement " + c.id + " failed",
+                    std::log::kv("detail", err.message),
+                );
+                0
+            };
+        }
         return out;
     }
 
@@ -1448,6 +1461,26 @@ locus Placements {
             st::PlacementRow { id: id, removed: true, removed_at: now_seconds() },
             checked_change("delete", "placements/" + id, placement_json(v), "") or raise,
         ) or fail store_down(err);
+        // a training placement's run goes with its seat: its job fails,
+        // saying so, once the placement is gone, so no run is handed to it
+        // again (training.hl)
+        if v.kind == PlacementKind::training {
+            let active = self.store.active_jobs(id) or fail store_down(err);
+            for j in active.rows {
+                end_job(
+                    self.store,
+                    self.seats.link,
+                    j,
+                    JobEnd {
+                        status: "failed",
+                        code: "run_lost",
+                        error: "its training placement " + id + " was removed",
+                        message: "Fine-tuning job failed: its training placement " + id
+                            + " was removed",
+                    },
+                ) or fail store_down(err);
+            }
+        }
         return v;
     }
 

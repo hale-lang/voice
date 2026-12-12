@@ -212,6 +212,8 @@ tags:
     description: Caller plane. What the presented key may do, and how much is left.
   - name: datasets
     description: Caller plane. Files a project trains on, each declared by its sha256; and every project's, for the operator.
+  - name: fine-tuning
+    description: Caller plane. OpenAI's fine-tuning jobs, each a project's, which train on its datasets; and every project's, for the operator.
   - name: projects
     description: Admin plane. Projects, their budgets and their limits.
   - name: keys
@@ -1041,6 +1043,269 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/fine_tuning/jobs:
+    post:
+      tags: [fine-tuning]
+      operationId: createFineTuningJob
+      summary: Fine-tune a base on a dataset
+      description: |
+        OpenAI's fine-tuning job, a compatibility surface extended only by
+        the `voice` object (docs/design/fine-tuning.md). The job trains a
+        LoRA adapter over `model`, a base: a catalog model the key sees,
+        made from a published recipe whose safetensors variant carries a
+        training figure (`RecipeVariant.training`), which a training
+        placement lists (`PlacementCreate.kind: training`). Its datasets
+        (`training_file`, `validation_file`) are the project's, by id
+        (`/v1/datasets`), of the format its method trains on: `chat` for
+        `supervised`. `method.type: dpo` is refused until a later release
+        trains it.
+
+        Refused at once for what voice can judge without the bytes: a
+        model that is not in the catalog or is no base, a dataset not of
+        the project or of another format, a hyperparameter out of OpenAI's
+        range (`400 invalid_request`, naming it); a model the key may not
+        use, or an account it may not spend, or no training placement for
+        the base that spends one it may (`403`); no training placement that
+        lists the base (`400`).
+
+        Made, it is `queued` and answered as it is (`200`): voice
+        validates its files where their bytes are, once a training
+        placement takes it, so its status goes `queued`, `validating_files`
+        (its node checks each line and counts its tokens), `running` (the
+        budget reserved for its tokens times its epochs), and one of
+        `succeeded`, `failed` or `cancelled`. A client that waits for a
+        final status sees no difference from OpenAI's order. A queued job
+        says what it waits for (`voice.waiting`): a training placement, its
+        file on a node (with the nodes to `scp` it into the inbox of), its
+        file being taken in from an inbox, or the placement that holds its
+        file to be free. Succeeded, `fine_tuned_model` names the catalog
+        model voice made of its trained recipe (`ft:<base>[:<suffix>]:<id>`),
+        which serves once the operator places it.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/VoiceProject'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FineTuningJobCreate'
+      responses:
+        '200':
+          description: The job, made now.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJob'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    get:
+      tags: [fine-tuning]
+      operationId: listPaginatedFineTuningJobs
+      summary: This project's fine-tuning jobs
+      description: |
+        The project's jobs, the newest first, a page at a time: `limit`
+        (1 to 100, 20 unless it says) and `after`, the id of the last job
+        of the page before; `has_more` when another follows. An `after`
+        that names no job of the project is a `400`.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningLimit'
+        - $ref: '#/components/parameters/FineTuningAfter'
+        - $ref: '#/components/parameters/VoiceProject'
+      responses:
+        '200':
+          description: A page of the project's jobs.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJobList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/fine_tuning/jobs/{job}:
+    get:
+      tags: [fine-tuning]
+      operationId: retrieveFineTuningJob
+      summary: One of this project's fine-tuning jobs
+      description: The job as it is now. Another project's is `404 not_found`.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningJobId'
+        - $ref: '#/components/parameters/VoiceProject'
+      responses:
+        '200':
+          description: The job.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJob'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/fine_tuning/jobs/{job}/events:
+    get:
+      tags: [fine-tuning]
+      operationId: listFineTuningEvents
+      summary: A fine-tuning job's events
+      description: |
+        The job's events, the newest first, a page at a time (`limit`, 20
+        unless it says, and `after`, an event's id): voice's own messages
+        (made, what it waits for each time that changes, taken, validated,
+        started, ended) and its trainer's progress, each line once: a step
+        as its training loss and a validation as its loss (`type:
+        metrics`, with `data`), a checkpoint, a resume after its node
+        restarted.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningJobId'
+        - $ref: '#/components/parameters/FineTuningLimit'
+        - $ref: '#/components/parameters/FineTuningAfter'
+        - $ref: '#/components/parameters/VoiceProject'
+      responses:
+        '200':
+          description: A page of the job's events.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJobEventList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/fine_tuning/jobs/{job}/checkpoints:
+    get:
+      tags: [fine-tuning]
+      operationId: listFineTuningJobCheckpoints
+      summary: The steps a fine-tuning job's trainer saved
+      description: |
+        The steps the job's trainer checkpointed, the latest first, a page
+        at a time (`limit`, 10 unless it says, and `after`, a checkpoint's
+        id), each with what was measured there. A checkpoint holds the
+        trainer's state, which never leaves its run's directory on its
+        node, so none is a model: `fine_tuned_model_checkpoint` is null.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningJobId'
+        - $ref: '#/components/parameters/FineTuningLimit'
+        - $ref: '#/components/parameters/FineTuningAfter'
+        - $ref: '#/components/parameters/VoiceProject'
+      responses:
+        '200':
+          description: A page of the job's checkpoints.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJobCheckpointList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/fine_tuning/jobs/{job}/cancel:
+    post:
+      tags: [fine-tuning]
+      operationId: cancelFineTuningJob
+      summary: Cancel a fine-tuning job
+      description: |
+        The job ends `cancelled`. One with a run has it taken out of its
+        seat's assignment, so its node stops the trainer, and its usage
+        recorded: the tokens it trained so far, charged as OpenAI charges
+        a cancelled job's. A job that has ended is a `400`.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningJobId'
+        - $ref: '#/components/parameters/VoiceProject'
+      responses:
+        '200':
+          description: The job, cancelled.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJob'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The job changed three times while it was cancelled; ask again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '503':
           $ref: '#/components/responses/Unavailable'
 
@@ -3544,6 +3809,96 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
 
+  /admin/v1/fine-tuning/jobs:
+    get:
+      tags: [fine-tuning]
+      operationId: listAllFineTuningJobs
+      summary: Every project's fine-tuning jobs
+      description: |
+        Every project's jobs, paged as a project's are
+        (`listPaginatedFineTuningJobs`), the newest first, served beside the
+        caller plane's, whose shapes they share. A training placement's
+        inspector reads its run and the jobs waiting for it here.
+      security:
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningLimit'
+        - $ref: '#/components/parameters/FineTuningAfter'
+      responses:
+        '200':
+          description: A page of every project's jobs.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJobList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /admin/v1/fine-tuning/jobs/{job}:
+    get:
+      tags: [fine-tuning]
+      operationId: getAnyFineTuningJob
+      summary: Any project's fine-tuning job
+      security:
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningJobId'
+      responses:
+        '200':
+          description: The job.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJob'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /admin/v1/fine-tuning/jobs/{job}/events:
+    get:
+      tags: [fine-tuning]
+      operationId: listAnyFineTuningEvents
+      summary: Any project's fine-tuning job's events
+      description: Its events, paged as `listFineTuningEvents` pages them.
+      security:
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/FineTuningJobId'
+        - $ref: '#/components/parameters/FineTuningLimit'
+        - $ref: '#/components/parameters/FineTuningAfter'
+      responses:
+        '200':
+          description: A page of the job's events.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FineTuningJobEventList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
   /admin/v1/events:
     get:
       tags: [events]
@@ -3899,6 +4254,52 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /node/v1/runs/{run}:
+    put:
+      tags: [node]
+      operationId: reportRun
+      summary: How a training seat's run is going
+      description: |
+        A run's report (docs/design/fine-tuning.md, "A run on the node"):
+        the run is a fine-tuning job's, in a training seat's config
+        (`ManagedConfig.run`), `{run}` its id. Its stage, its state, its
+        trainer's progress lines from the first the coordinator does not
+        hold yet, and, as the stage ends, the training file's count, the
+        adapter's files or why it failed. Sent at each change of state and
+        at most every 10 s between. The answer says whether the coordinator
+        still holds the run as this seat's (`held`; a cancelled job's run
+        is not, and the node lets it go) and the progress line it expects
+        next.
+      security:
+        - enrollmentToken: []
+      parameters:
+        - name: run
+          in: path
+          required: true
+          description: The run's id, its job's (`FineTuningJob.id`).
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './protocol.yaml#/components/schemas/RunReport'
+      responses:
+        '200':
+          description: Received.
+          content:
+            application/json:
+              schema:
+                $ref: './protocol.yaml#/components/schemas/RunAck'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/NodeRevoked'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /node/v1/inventory:
     put:
       tags: [node]
@@ -4136,6 +4537,22 @@ components:
       name: model
       in: path
       required: true
+      schema: { type: string }
+    FineTuningJobId:
+      name: job
+      in: path
+      required: true
+      description: A fine-tuning job's id (`FineTuningJob.id`).
+      schema: { type: string }
+    FineTuningLimit:
+      name: limit
+      in: query
+      description: The most a page holds, 1 to 100; 20 unless it says (10 for checkpoints).
+      schema: { type: integer, minimum: 1, maximum: 100 }
+    FineTuningAfter:
+      name: after
+      in: query
+      description: The id of the last of the page before; the first page when left out.
       schema: { type: string }
     DatasetId:
       name: dataset
@@ -5238,6 +5655,15 @@ components:
           default: 0
           description: Per image made, for an image model.
         currency: { type: string, default: USD }
+        training_per_mtok_micros:
+          type: integer
+          minimum: 0
+          default: 0
+          description: |
+            Per million tokens trained, for a generative model a fine-tuning
+            job trains (`FineTuningJob`), beside its own unit: a job's tokens
+            times its epochs are reserved at it, and the tokens it trained
+            charged. No other model is trained, so no other says it.
 
     Model:
       type: object
@@ -5430,6 +5856,331 @@ components:
         next_cursor:
           type: [string, 'null']
           description: The `cursor` of the page after this one; `null` when this is the last.
+
+    # ---- fine-tuning ------------------------------------------------------
+
+    FineTuningHyperparameters:
+      type: object
+      description: |
+        OpenAI's, each `"auto"` (the default) or a number in its range.
+        Voice's method is fixed (QLoRA, a rank-16 adapter), so these are the
+        only knobs: `"auto"` resolves as the trainer resolves it against
+        the training file's examples *n*: three epochs, unless that trains
+        on fewer than 100 or more than 25,000 examples in all (then
+        ⌈100/*n*⌉, at most 25, or ⌊25,000/*n*⌋, at least 1), a batch of 0.2%
+        of *n* (1 to 256), a multiplier of 1. A job answers them resolved
+        once its node has counted its file.
+      additionalProperties: false
+      properties:
+        n_epochs:
+          oneOf:
+            - { type: string, const: auto }
+            - { type: integer, minimum: 1, maximum: 50 }
+        batch_size:
+          oneOf:
+            - { type: string, const: auto }
+            - { type: integer, minimum: 1, maximum: 256 }
+        learning_rate_multiplier:
+          oneOf:
+            - { type: string, const: auto }
+            - { type: number, exclusiveMinimum: 0, maximum: 10 }
+
+    FineTuningMethod:
+      type: object
+      description: |
+        How the base is trained: `supervised` (SFT, on a `chat` dataset), a
+        LoRA adapter. `dpo` is reserved, refused until a later release
+        trains it.
+      required: [type]
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [supervised, dpo]
+        supervised:
+          type: object
+          additionalProperties: false
+          properties:
+            hyperparameters:
+              $ref: '#/components/schemas/FineTuningHyperparameters'
+        dpo:
+          type: object
+          description: Reserved.
+
+    FineTuningJobCreate:
+      type: object
+      required: [model, training_file]
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+          description: |
+            The base: a catalog model made from a published recipe whose
+            safetensors variant carries a training figure, which a training
+            placement lists.
+        training_file:
+          type: string
+          description: A dataset of the project (`Dataset.id`), `chat` for a supervised job.
+        validation_file:
+          type: [string, 'null']
+          description: A second dataset of the project, evaluated at each checkpoint and at the end.
+        method:
+          $ref: '#/components/schemas/FineTuningMethod'
+        hyperparameters:
+          $ref: '#/components/schemas/FineTuningHyperparameters'
+        suffix:
+          type: [string, 'null']
+          maxLength: 64
+          pattern: '^[A-Za-z0-9._-]*$'
+          description: Added to `fine_tuned_model`'s name. The whole name is at most 128 characters.
+        seed:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 2147483647
+          description: The trainer's seed; drawn when left out.
+        metadata:
+          oneOf:
+            - $ref: '#/components/schemas/Metadata'
+            - type: 'null'
+        integrations:
+          type: [array, 'null']
+          maxItems: 0
+          description: Voice runs no integrations.
+        voice:
+          type: object
+          additionalProperties: false
+          properties:
+            account:
+              type: [string, 'null']
+              description: |
+                The account its run spends, which the key and the project may
+                spend; left out, any of theirs that a training placement for
+                the base spends.
+
+    FineTuningJobError:
+      type: object
+      required: [code, message, param]
+      properties:
+        code:
+          type: string
+          description: |
+            Why it failed: `invalid_training_file` (its node refused the
+            dataset: a line it named), `invalid_base_model`,
+            `invalid_trainer_config`, `training_failed`, `run_failed` (the
+            trainer ended otherwise), `budget_exhausted` (its project's
+            budget does not cover its tokens times its epochs),
+            `run_lost` (its training placement was removed, or its node
+            revoked, while it ran), `trained_recipe_refused`.
+        message: { type: string }
+        param: { type: [string, 'null'] }
+
+    FineTuningJobWaiting:
+      type: object
+      description: |
+        What a queued job waits for: `placement`, a training placement that
+        lists its base and spends an account it may; `busy`, the placements
+        whose node holds its files to be free, each saying why it is not
+        (running another job, its base being fetched, its node down);
+        `adopting`, its file in a node's inbox, which the node is taking
+        into its store; `dataset`, its file on a training node, which none
+        holds (`held_by` the nodes that do, `scp_to` the training nodes to
+        copy it into the inbox of). Each change of it is an event.
+      required: [reason, message, file, sha256, held_by, inbox, scp_to]
+      properties:
+        reason:
+          type: string
+          enum: [placement, busy, adopting, dataset]
+        message: { type: string }
+        file:
+          type: [string, 'null']
+          description: The dataset it waits for, its training or validation file.
+        sha256: { type: [string, 'null'] }
+        held_by:
+          type: array
+          items: { type: string }
+        inbox:
+          type: array
+          items: { type: string }
+        scp_to:
+          type: array
+          items: { type: string }
+
+    FineTuningJobVoice:
+      type: object
+      description: Voice's own, beside OpenAI's fields.
+      required: [account, waiting, placement, node, seat, examples, tokens, epochs, reserved_micros, result]
+      properties:
+        account: { type: [string, 'null'], description: The account it named. }
+        waiting:
+          oneOf:
+            - $ref: '#/components/schemas/FineTuningJobWaiting'
+            - type: 'null'
+        placement: { type: [string, 'null'], description: The training placement that took it. }
+        node: { type: [string, 'null'] }
+        seat: { type: [string, 'null'], description: '`<node>/<seat>`, its base''s seat there.' }
+        examples:
+          type: [integer, 'null']
+          description: The training file's lines, as its node counted them.
+        tokens:
+          type: [integer, 'null']
+          description: Their tokens, an epoch's.
+        epochs: { type: [integer, 'null'] }
+        reserved_micros:
+          type: integer
+          description: The budget reserved for its tokens times its epochs, at its base's training price.
+        result:
+          description: Once it succeeded, its trained recipe (`Recipe.origin` `trained`) and its adapter's files, each pinned.
+          oneOf:
+            - type: object
+              required: [recipe, adapter]
+              properties:
+                recipe: { type: string }
+                adapter:
+                  type: array
+                  items:
+                    type: object
+                    required: [path, bytes, sha256]
+                    properties:
+                      path: { type: string }
+                      bytes: { type: integer }
+                      sha256: { type: string }
+            - type: 'null'
+
+    FineTuningJob:
+      type: object
+      description: OpenAI's fine-tuning job, and voice's `voice` object.
+      required: [object, id, model, created_at, finished_at, fine_tuned_model, organization_id, result_files, status, validation_file, training_file, hyperparameters, trained_tokens, error, seed, method, voice]
+      properties:
+        object: { type: string, const: fine_tuning.job }
+        id:
+          type: string
+          pattern: '^ftjob-[0-9a-f]{24}$'
+        model: { type: string, description: The base. }
+        created_at: { type: integer, description: Unix seconds. }
+        finished_at: { type: [integer, 'null'] }
+        fine_tuned_model:
+          type: [string, 'null']
+          description: |
+            The catalog model voice made of its trained recipe once it
+            succeeded, `ft:<base>[:<suffix>]:<the first 8 hex digits of its
+            id>`, served once the operator places it.
+        organization_id: { type: string, description: Its project. }
+        result_files:
+          type: array
+          maxItems: 0
+          description: None; its adapter is a recipe's (`voice.result`).
+        status:
+          type: string
+          enum: [validating_files, queued, running, succeeded, failed, cancelled]
+          description: |
+            `queued`, then `validating_files` (a placement took it; its node
+            validates its files), `running`, and one of `succeeded`,
+            `failed`, `cancelled`.
+        validation_file: { type: [string, 'null'] }
+        training_file: { type: string }
+        hyperparameters:
+          $ref: '#/components/schemas/FineTuningHyperparameters'
+        trained_tokens:
+          type: [integer, 'null']
+          description: The tokens trained so far, across epochs, as its last report said.
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/FineTuningJobError'
+            - type: 'null'
+        seed: { type: integer }
+        estimated_finish: { type: 'null' }
+        integrations:
+          type: array
+          maxItems: 0
+        metadata:
+          oneOf:
+            - $ref: '#/components/schemas/Metadata'
+            - type: 'null'
+        method:
+          $ref: '#/components/schemas/FineTuningMethod'
+        user_provided_suffix: { type: [string, 'null'] }
+        voice:
+          $ref: '#/components/schemas/FineTuningJobVoice'
+
+    FineTuningJobList:
+      type: object
+      required: [object, data, has_more]
+      properties:
+        object: { type: string, const: list }
+        data:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/FineTuningJob'
+        has_more: { type: boolean }
+
+    FineTuningJobEvent:
+      type: object
+      required: [object, id, created_at, level, message, data, type]
+      properties:
+        object: { type: string, const: fine_tuning.job.event }
+        id: { type: string }
+        created_at: { type: integer }
+        level:
+          type: string
+          enum: [info, warn, error]
+        message: { type: string }
+        data:
+          type: [object, 'null']
+          description: |
+            A `metrics` event's measures: a step's `step`, `total_steps`,
+            `train_loss` and `trained_tokens`; a validation's `step` and
+            `valid_loss`.
+        type:
+          type: string
+          enum: [message, metrics]
+
+    FineTuningJobEventList:
+      type: object
+      required: [object, data, has_more]
+      properties:
+        object: { type: string, const: list }
+        data:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/FineTuningJobEvent'
+        has_more: { type: boolean }
+
+    FineTuningJobCheckpoint:
+      type: object
+      required: [object, id, created_at, fine_tuned_model_checkpoint, fine_tuning_job_id, metrics, step_number]
+      properties:
+        object: { type: string, const: fine_tuning.job.checkpoint }
+        id: { type: string }
+        created_at: { type: integer }
+        fine_tuned_model_checkpoint:
+          type: 'null'
+          description: None is a model.
+        fine_tuning_job_id: { type: string }
+        metrics:
+          type: object
+          description: What was measured at the step, `train_loss` and `valid_loss` where it was.
+          required: [step]
+          properties:
+            step: { type: integer }
+            train_loss: { type: number }
+            valid_loss: { type: number }
+        step_number: { type: integer }
+
+    FineTuningJobCheckpointList:
+      type: object
+      required: [object, data, has_more, first_id, last_id]
+      properties:
+        object: { type: string, const: list }
+        data:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/FineTuningJobCheckpoint'
+        has_more: { type: boolean }
+        first_id: { type: [string, 'null'] }
+        last_id: { type: [string, 'null'] }
 
     Capabilities:
       type: object
@@ -5974,7 +6725,7 @@ components:
           description: The account the request named in `voice.account`, if any.
         endpoint:
           type: string
-          enum: [responses, chat.completions, audio.transcriptions, images.generations, attempt]
+          enum: [responses, chat.completions, audio.transcriptions, images.generations, fine_tuning.jobs, attempt]
           description: |
             `audio.transcriptions` and `images.generations`: a transcription
             model's and an image model's requests, once those endpoints are
@@ -6038,6 +6789,16 @@ components:
         images:
           type: integer
           description: Images made; 0 for any other request.
+        trained_tokens:
+          type: integer
+          description: |
+            A fine-tuning job's tokens trained, across its epochs, as its
+            node's last report gave them; 0 for any other record. A job's
+            record is written once, as it ends (`endpoint`
+            `fine_tuning.jobs`, its id the job's): `served` once it trained
+            its adapter, else as it ended, and charged at its base's
+            training price when it succeeded or was cancelled, nothing when
+            it failed.
         price_micros: { type: integer }
         currency: { type: string }
         timing:
@@ -6160,7 +6921,7 @@ components:
         requested_account: { type: [string, 'null'] }
         endpoint:
           type: string
-          enum: [responses, chat.completions, audio.transcriptions, images.generations, attempt]
+          enum: [responses, chat.completions, audio.transcriptions, images.generations, fine_tuning.jobs, attempt]
           description: As `UsageRecord.endpoint`.
         status:
           type: string
@@ -6293,6 +7054,9 @@ components:
               last_request:
                 type: string
                 description: The latest request's id, as `getUsage` reads it.
+              trained_tokens:
+                type: integer
+                description: Tokens its fine-tuning jobs trained.
 
     UsageTotals:
       type: object
@@ -6349,6 +7113,9 @@ components:
           type: integer
           description: Images the image requests made.
         price_micros: { type: integer }
+        trained_tokens:
+          type: integer
+          description: Tokens the fine-tuning jobs trained.
 
     # ---- admin plane: catalog --------------------------------------------
 

@@ -90,6 +90,13 @@ info:
          no longer uses stays there, so the coordinator can tell which
          models a node has on disk, and that placing one again is a reload
          rather than a download.
+       - The node reports a training seat's run (`ManagedConfig.run`, a
+         fine-tuning job's) as it goes (`PUT /node/v1/runs/{id}`,
+         `RunReport`): at each change of its state and at most every 10 s
+         between, with the trainer's progress lines from the first the
+         coordinator does not hold. The coordinator turns each into the
+         job's events and status, and moves the run's stage on by the
+         assignment.
        - Before a deliberate shutdown the node posts `draining`. The
          coordinator sends it no new requests, and the node exits once every
          in-flight request has its result.
@@ -833,6 +840,155 @@ components:
             from before, which would start it, the seat is assigned
             disabled. A training seat (`contract: training`) stands by
             whatever this says.
+        run:
+          $ref: '#/components/schemas/ManagedRun'
+
+    ManagedRun:
+      type: object
+      description: |
+        A fine-tuning job's run (docs/design/fine-tuning.md, "A run on the
+        node"), in a training seat's config (`contract: training`) alone,
+        which then says `standby: false`. The coordinator writes it when a
+        training placement takes the job and sets its `stage`; the node
+        runs the stage, which it takes up again from the run's directory
+        when it restarts, and reports it (`PUT /node/v1/runs/{id}`,
+        `RunReport`). A run that leaves the assignment (its job cancelled,
+        failed or ended) has its trainer stopped and its directory removed,
+        the adapter it trained kept in the node's store.
+
+        Its stages: `validate`, the training file (and the validation file)
+        checked against its digest and its format, line by line, and its
+        tokens counted with the base's tokenizer (the trainer's
+        `--validate`, with no GPU); then `train`, which the coordinator sets
+        once it has reserved the job's budget on that count: the trainer
+        started on the base, its datasets mounted read-only by digest from
+        the node's store, its progress tailed, and, when it ends, the
+        adapter's two files hashed into the store. The trainer is the seat's
+        runtime (`unsloth`), run by digest under `--network none`, as the
+        node's own account, its one writable directory the run's (under
+        the node's data directory, `train/<id>/`), which keeps its
+        checkpoints, so a run resumes from its last after a restart.
+      required: [id, stage, method, hyperparameters, seed, training_file]
+      properties:
+        id:
+          type: string
+          description: The run's id, its job's.
+        stage:
+          type: string
+          enum: [validate, train]
+        method:
+          type: string
+          enum: [supervised]
+        hyperparameters:
+          type: object
+          description: |
+            The job's (`n_epochs`, `batch_size`, `learning_rate_multiplier`),
+            each `"auto"` or a number, which the trainer resolves.
+        seed:
+          type: integer
+        training_file:
+          $ref: '#/components/schemas/RunFile'
+        validation_file:
+          $ref: '#/components/schemas/RunFile'
+
+    RunFile:
+      type: object
+      description: A dataset of a run, by its digest and size, which the node's store holds (`Inventory.blobs`).
+      required: [sha256, bytes]
+      properties:
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        bytes: { type: integer, minimum: 1 }
+
+    RunReport:
+      type: object
+      description: |
+        How a run is going (`PUT /node/v1/runs/{id}`): the seat that runs
+        it, its stage, its state, the trainer's progress lines the
+        coordinator does not hold yet, and what the stage made of it.
+        `validated` (stage `validate` done): `validation`, the training
+        file's count; `done` (stage `train` done): `adapter`, its files in
+        the node's store; `failed`: `error` and the trainer's `exit_code`
+        (2 its config refused, 3 the dataset refused, 4 the base refused,
+        1 training failed; runtimes/README.md, `unsloth`). `running`:
+        progress alone.
+      required: [seat, stage, state]
+      additionalProperties: false
+      properties:
+        seat: { type: string }
+        stage:
+          type: string
+          enum: [validate, train]
+        state:
+          type: string
+          enum: [running, validated, done, failed]
+        lines:
+          type: array
+          maxItems: 200
+          description: |
+            The trainer's progress lines (its `progress.jsonl`), in order,
+            from the first the coordinator does not hold (`RunAck.next_line`);
+            each counted from 0, the run's first. A line sent again is
+            taken once.
+          items:
+            $ref: '#/components/schemas/RunLine'
+        validation:
+          $ref: '#/components/schemas/RunValidation'
+        adapter:
+          type: array
+          minItems: 2
+          maxItems: 2
+          description: The adapter's two files, as PEFT writes them, each as its node's store holds it.
+          items:
+            type: object
+            required: [path, bytes, sha256]
+            properties:
+              path:
+                type: string
+                enum: [adapter_model.safetensors, adapter_config.json]
+              bytes: { type: integer, minimum: 1 }
+              sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        error: { type: string }
+        exit_code: { type: integer }
+
+    RunLine:
+      type: object
+      required: [line, event]
+      properties:
+        line: { type: integer, minimum: 0 }
+        event:
+          type: object
+          description: |
+            The trainer's event as it wrote it: `validated`, `resumed`,
+            `step` (its loss and trained tokens), `eval`, `checkpoint`,
+            `done` or `failed`.
+          required: [type]
+          properties:
+            type: { type: string }
+
+    RunValidation:
+      type: object
+      description: The training file as the `validate` stage counted it (the trainer's `validation.json`).
+      required: [examples, tokens]
+      properties:
+        examples: { type: integer, minimum: 1 }
+        sequences: { type: integer }
+        tokens: { type: integer, minimum: 1 }
+        truncated: { type: integer }
+
+    RunAck:
+      type: object
+      required: [held, next_line]
+      properties:
+        held:
+          type: boolean
+          description: |
+            Whether the coordinator still holds the run as this seat's. A
+            run it does not (its job cancelled, or ended) is let go: its
+            trainer stopped, its directory removed when it leaves the
+            assignment.
+        next_line:
+          type: integer
+          description: The progress line the coordinator expects next.
 
     ClusterPart:
       type: object
@@ -1978,7 +2134,8 @@ components:
             ready, and does not start it (`ManagedConfig.standby`).
             `training`: it keeps a training seat (`ManagedConfig.contract:
             training`), a training placement's base, fetched and ready on
-            standby, and starts no server for it; the coordinator assigns
+            standby, and starts no server for it, and runs the run its
+            config carries (`ManagedConfig.run`); the coordinator assigns
             one to a node that did not say so disabled. `adapters`: it
             serves a trained recipe's variant with its LoRA adapter, taken
             from its own store (openapi.yaml `RecipeVariant.adapter`); a

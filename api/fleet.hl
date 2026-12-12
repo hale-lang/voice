@@ -359,6 +359,9 @@ locus NodePlane {
             },
         ) or fail store_failed(err);
         self.store.put_beat(n.id, now, 0) or fail store_failed(err);
+        // a node with a training placement, registered: a run may be handed
+        // to it (training.hl)
+        self.assign_runs_after("its registration");
         // what it is to adopt, made current before its assignment is read:
         // the answer carries it, at the version it moved on to
         self.store.reconcile_adopt(n.id) or fail store_failed(err);
@@ -463,6 +466,7 @@ locus NodePlane {
     /// and so does a list a crash left unsent, whatever this report changed.
     fn inventory(i: InventoryText, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
+        let was = self.store.inventory(n.id) or fail store_failed(err);
         self.store.put_inventory(
             st::InventoryRow {
                 node: n.id,
@@ -474,6 +478,25 @@ locus NodePlane {
             },
         ) or fail store_failed(err);
         reconciled(self.store, self.link, n.id) or fail store_failed(err);
+        // its store holds what it did not (a dataset adopted, an adapter
+        // trained): a job waiting for a digest there may be handed to it;
+        // or its inbox does: what a job waits for changes
+        if i.blobs != was.blobs || i.inbox != was.inbox {
+            self.assign_runs_after("its store's report");
+        }
+    }
+
+    /// Hand out training runs (training.hl `assign_runs`) after a node's
+    /// report committed (`what` it was); a store that fails it is logged,
+    /// and the report stands.
+    fn assign_runs_after(what: String) {
+        assign_runs(self.store, self.link) or {
+            log_warn(
+                "handing out training runs after " + what + " failed",
+                std::log::kv("detail", err.message),
+            );
+            0
+        };
     }
 
     /// `reportQuota`: the windows of the account the seat spends.
@@ -541,10 +564,30 @@ locus NodePlane {
         version: Int
     ) -> Bool fallible(ApiError) {
         let at = now_seconds();
+        // the inputs each seat's node said it verified, and the assignment
+        // it had applied, before this report: what may let a training
+        // placement take a job (training.hl)
+        let before = self.store.seat_states(node) or fail store_failed(err);
+        let applied = (self.store.fleet(node) or fail store_failed(err)).applied_version;
+        let mut training = false;
+        let mut newly = false;
         let mut rows = st::SeatStateRows { };
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
             if !configured.present { continue; }
+            // a training seat whose node now says it verified the inputs of
+            // the config it is assigned, which it did not say before: a
+            // placement made where its base and the dataset were on disk
+            // already fetches nothing, and this is the report that makes it
+            // eligible for a run
+            if work::seat_trains(configured.config) {
+                training = true;
+                if work::inputs_verified(st.verified, configured.config)
+                    && verified_before(before, st.id) != st.verified
+                {
+                    newly = true;
+                }
+            }
             rows.rows.push(st::SeatStateRow {
                 ref: node + "/" + st.id,
                 node: node,
@@ -582,6 +625,12 @@ locus NodePlane {
                 ) or fail store_failed(err);
             }
         }
+        // a training seat's inputs newly verified, or its node now applying
+        // an assignment it had not (a claim, a stage, a run's end): a seat
+        // is ready for a run only on the assignment its node applied
+        if taken && training && (newly || version > applied) {
+            self.assign_runs_after("a training seat's report");
+        }
         return taken;
     }
 
@@ -602,6 +651,16 @@ locus NodePlane {
             fields2(std::log::kv("node", node), std::log::kv("seat", st.id)),
         );
     }
+}
+
+/// The inputs seat `seat`'s state in `rows` says its node verified, "" for
+/// none or no state.
+@bounded_by(rows)
+fn verified_before(rows: st::SeatStateRows, seat: String) -> String {
+    for r in rows.rows {
+        if r.seat == seat { return r.verified; }
+    }
+    return "";
 }
 
 fn is_seat_status(s: String) -> Bool {

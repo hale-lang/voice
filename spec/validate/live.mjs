@@ -14,7 +14,7 @@ const [bundlePath, base, tokenFile] = process.argv.slice(2);
 const operator = { authorization: `Bearer ${fs.readFileSync(tokenFile, 'utf8').trim()}` };
 const spec = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
 const ajv = new Ajv2020({ strict: false, allErrors: true }); addFormats(ajv); ajv.addKeyword('discriminator');
-const sample = { project: 'work', key: 'k_ci', model: 'echo-1', account: 'claude-work', node: 'laptop', peer: 'laptop', seat: 'static', request_id: 'resp_01j8z3q4v7m2k9x0', recipe: 'live-sample', placement: 'live-sample', runtime: 'live-sample', arrangement: 'live-sample', dataset: 'ds_none' };
+const sample = { project: 'work', key: 'k_ci', model: 'echo-1', account: 'claude-work', node: 'laptop', peer: 'laptop', seat: 'static', request_id: 'resp_01j8z3q4v7m2k9x0', recipe: 'live-sample', placement: 'live-sample', runtime: 'live-sample', arrangement: 'live-sample', dataset: 'ds_none', job: 'ftjob-none', run: 'ftjob-none' };
 let fails = 0, n = 0;
 const fail = (l, m) => { fails++; console.log('FAIL', l, m); };
 const strip = s => { const c = structuredClone(s); delete c.$schema; return c; };
@@ -50,12 +50,19 @@ sample.key = key.id;
 // (the one the delete withdraws); a second model is left for the create
 const hardware = { os: 'linux', arch: 'arm64', memory_bytes: 137438953472, model_memory_bytes: 120000000000, accelerators: [{ kind: 'cuda', name: 'NVIDIA GB10', memory_bytes: 137438953472, unified: true }], disk_free_bytes: 3500000000000 };
 {
-  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware, sources: [{ name: 'inbox', kind: 'inbox' }] }, local: { paused: false, paused_seats: [], reason: null } }) });
+  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware, sources: [{ name: 'inbox', kind: 'inbox' }] }, features: ['standby', 'training'], local: { paused: false, paused_seats: [], reason: null } }) });
   if (r.status !== 200) { console.log('FAIL setup register', r.status, (await r.text()).slice(0, 200)); process.exit(1); }
 }
 await setup('/admin/v1/recipes', recipe('live-placed'));
 await setup('/admin/v1/models', { id: 'live-local', recipe: 'live-placed' });
 await setup('/admin/v1/models', { id: 'live-local-2', recipe: 'live-placed' });
+// a base a training placement lists, its recipe's safetensors variant
+// carrying a training figure, priced to train; voice's trainer, allowed as
+// an operator's runtime (no runtime file pins it yet)
+await setup('/admin/v1/recipes', { id: 'live-trainable', license: { name: 'apache-2.0', url: 'https://www.apache.org/licenses/LICENSE-2.0' }, variants: [{ id: 'safetensors-bf16', format: 'safetensors', quantization: 'bf16', source: { hub: 'huggingface', repo: 'example/live-trainable', revision: '0123456789abcdef0123456789abcdef01234567' }, files: [{ path: 'model.safetensors', bytes: 1500000000, sha256: 'c'.repeat(64) }], memory_bytes: 2000000000, training: { memory_bytes: 6000000000, max_seq_len: 2048 } }] });
+await setup('/admin/v1/models', { id: 'live-base', recipe: 'live-trainable', price: { input_per_mtok_micros: 100000, output_per_mtok_micros: 300000, training_per_mtok_micros: 2000000, currency: 'USD' } });
+await setup('/admin/v1/runtimes', { id: 'live-unsloth', license: { name: 'apache-2.0', url: 'https://github.com/unslothai/unsloth/blob/main/LICENSE' }, server: 'unsloth', formats: ['safetensors'], accelerator: 'cuda', platforms: [{ os: 'linux', arch: 'arm64' }], artifact: { kind: 'container', image: 'ghcr.io/hale-lang/voice-trainer', digest: 'sha256:' + '7'.repeat(64) } });
+await setup('/admin/v1/placements', { id: 'live-tune', kind: 'training', models: [{ model: 'live-base' }], nodes: ['laptop'], account: 'claude-work' });
 await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', nodes: ['laptop'], account: 'claude-work', runtime: 'llama-server-b12977-cuda' });
 // an arrangement kept (a PUT, so not `setup`'s POST), which the reads and the re-plan name
 {
@@ -77,6 +84,19 @@ const auth = { authorization: `Bearer ${key.secret}` };
   const text = await r.text();
   if (r.status !== 201) { console.log('FAIL setup dataset', r.status, text.slice(0, 200)); process.exit(1); }
   sample.dataset = JSON.parse(text).id;
+}
+// a second dataset, which the create's job trains on
+const other = await (await fetch(base + '/v1/datasets', { method: 'POST', body: JSON.stringify({ format: 'chat', sha256: 'e'.repeat(64), bytes: 2048, source: { kind: 'inbox' } }), headers: { 'content-type': 'application/json', ...auth } })).json();
+// a fine-tuning job, which the reads, the run's report and the cancel name:
+// queued, as no node holds its file
+{
+  const r = await fetch(base + '/v1/fine_tuning/jobs', { method: 'POST', body: JSON.stringify({ model: 'live-base', training_file: sample.dataset, suffix: 'live' }), headers: { 'content-type': 'application/json', ...auth } });
+  const text = await r.text();
+  if (r.status !== 200) { console.log('FAIL setup fine-tuning job', r.status, text.slice(0, 300)); process.exit(1); }
+  const job = JSON.parse(text);
+  if (job.status !== 'queued' || job.voice?.waiting?.reason !== 'dataset') { console.log('FAIL setup fine-tuning job: not waiting for its file', text.slice(0, 300)); process.exit(1); }
+  sample.job = job.id;
+  sample.run = job.id;
 }
 
 // the bodies the real handlers take; anything else gets the generic one
@@ -107,6 +127,7 @@ const bodies = {
   // the setup's dataset again: answered as the one there (200; the setup
   // made it, 201)
   createDataset: { format: 'chat', sha256: 'd'.repeat(64), bytes: 1024, source: { kind: 'inbox' }, metadata: { team: 'live' } },
+  createFineTuningJob: { model: 'live-base', training_file: other.id, method: { type: 'supervised', supervised: { hyperparameters: { n_epochs: 2 } } }, seed: 7 },
   setToolSettings: { web_fetch: { enabled: true, max_calls: 4, denylist: ['192.0.2.0/24', 'admin.example.com'] } },
 };
 
@@ -128,6 +149,8 @@ const nodeBodies = {
   // no check holds a rank of this node's: what it reports is dropped
   reportLinkCheck: { id: 'lc-live', ok: true, bus_bytes_per_second: 0 },
   nodeDraining: { reason: 'live check' },
+  // the job is queued, so no seat holds its run: the report is not held
+  reportRun: { seat: 'live-tune-1', stage: 'validate', state: 'running', lines: [] },
 };
 
 // what an endpoint answers instead of its success, while it cannot succeed:
@@ -158,6 +181,20 @@ const transcriptionForm = () => {
   form.append('file', new Blob([new Uint8Array([0x49, 0x44, 0x33, 0x00, 0xff, 0x0d, 0x0a, 0x00, 0x2d, 0x2d])], { type: 'audio/mpeg' }), 'talk.mp3');
   return form;
 };
+
+// a fine-tuning job refused for what voice judges without the bytes, each
+// as the contract says, while the key is live
+for (const [body, status, says] of [
+  [{ model: 'live-base', training_file: sample.dataset, method: { type: 'dpo' } }, 400, 'method dpo is not trained yet'],
+  [{ model: 'live-local', training_file: sample.dataset }, 400, 'carries no training figure'],
+  [{ model: 'live-base', training_file: 'ds_none' }, 400, 'no dataset ds_none in this project'],
+  [{ model: 'live-base', training_file: sample.dataset, hyperparameters: { batch_size: 257 } }, 400, 'batch_size'],
+  [{ model: 'live-base', training_file: sample.dataset, voice: { account: 'nobody' } }, 403, 'may not spend account nobody'],
+]) {
+  const r = await fetch(base + '/v1/fine_tuning/jobs', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...auth } }); n++;
+  const b = await r.json().catch(() => null);
+  if (r.status !== status || !b?.error?.message?.includes(says)) fail('a fine-tuning job refused: ' + says, `${r.status} ${JSON.stringify(b)}`);
+}
 
 // a transcription that is not a form is refused, saying what to send (asked
 // here, while the key is live: the deletes below revoke it and archive its project)

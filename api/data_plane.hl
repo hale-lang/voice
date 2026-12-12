@@ -68,6 +68,17 @@ locus DataPlane {
         node_plane: NodePlane = NodePlane { store: self.store, link: self.link };
         // fine-tuning's datasets, by digest (datasets.hl)
         datasets: Datasets = Datasets { store: self.store, link: self.link };
+        // the recipes and the catalog a fine-tuning job's success adds to:
+        // the admin plane's, behind its gate, when the front builds it
+        recipes: Recipes = Recipes { store: self.store };
+        catalog: Catalog = Catalog { store: self.store, recipes: self.recipes };
+        // fine-tuning's jobs and their runs' reports (jobs.hl, training.hl)
+        jobs: Jobs = Jobs {
+            store: self.store,
+            link: self.link,
+            recipes: self.recipes,
+            catalog: self.catalog,
+        };
         // grafted, the nodes' account on the habitat's broker (lib/broker),
         // handed to a node in its registration's answer; "" standalone
         node_user: String = "";
@@ -252,6 +263,14 @@ locus DataPlane {
             self.datasets.delete(std::http::path_param(c.params, "dataset"), ctx) or raise;
             return no_content();
         }
+        // fine-tuning (jobs.hl): its jobs on the caller plane, every
+        // project's on the admin plane, and its runs' reports on the node
+        // plane, each path under one of the three
+        if begins(req.path, "/v1/fine_tuning/") || begins(req.path, "/admin/v1/fine-tuning/")
+            || begins(req.path, "/node/v1/runs/")
+        {
+            return self.fine_tuning(req) or raise;
+        }
 
         // the hub: what the admin UI follows live (hub.hl), the admin events
         // among it when this api has a database (`AdminFeed`)
@@ -326,7 +345,6 @@ locus DataPlane {
             }
             return json_answer(200, self.datasets.list_all(req.path) or raise);
         }
-
         // node plane
         if std::http::is_route(c, "POST", "/node/v1/register") {
             let ctx = self.node_ctx(req) or raise;
@@ -419,6 +437,48 @@ locus DataPlane {
             return serve_static(self.ui, req);
         }
         return no_route(req);
+    }
+
+    /// A fine-tuning path (jobs.hl): `/v1/fine_tuning/jobs[...]` under the
+    /// caller's project key (OpenAI's paths), `/admin/v1/fine-tuning/jobs`
+    /// under the operator token (every project's; a job and its events),
+    /// `PUT /node/v1/runs/{run}` under a node's enrollment token, which has
+    /// registered. One method, its path parsed here, as each route matched
+    /// apart is a step more of the walk the constitution's check takes of
+    /// the api (training.hl).
+    fn fine_tuning(req: std::http::Request) -> std::http::Response fallible(ApiError) {
+        let q = index_in(req.path, "?");
+        let path = if q < 0 { req.path } else { req.path[0..q] };
+        if begins(path, "/node/v1/runs/") && req.method == "PUT" {
+            let ctx = self.node_ctx(req) or raise;
+            let n = self.node_plane.registered(ctx) or raise;
+            return json_answer(200, self.jobs.report(path[14..len(path)], req.body, n.id) or raise);
+        }
+        if begins(path, "/admin/v1/fine-tuning/jobs") && req.method == "GET" {
+            if !self.operator.admits(std::http::header(req, "Authorization")) {
+                return operator_refusal();
+            }
+            let what = path[26..len(path)];
+            if (len(what) > 0 && !begins(what, "/")) || has_text(what, "/checkpoints") {
+                return no_route(req);
+            }
+            return json_answer(200, self.jobs.read("", what, req.path) or raise);
+        }
+        if !begins(path, "/v1/fine_tuning/jobs") { return no_route(req); }
+        let what = path[20..len(path)];
+        if len(what) > 0 && !begins(what, "/") { return no_route(req); }
+        let ctx = self.caller(req) or raise;
+        let k = self.jobs.key_of(ctx) or raise;
+        if req.method == "POST" && len(what) == 0 {
+            return caller_json(self.jobs.create(read_job_ask(req.body) or raise, ctx) or raise);
+        }
+        if req.method == "POST" && begins(what, "/") && len(what) > 8
+            && what[(len(what) - 7)..len(what)] == "/cancel"
+        {
+            return caller_json(self.jobs.cancel(what[1..(len(what) - 7)], k.project) or raise);
+        }
+        if req.method != "GET" { return no_route(req); }
+        return caller_json(self.jobs.read(k.project, what, req.path) or raise);
     }
 
     /// The caller of a caller-plane request: its project key, or the

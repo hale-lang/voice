@@ -1,0 +1,879 @@
+// Fine-tuning jobs (docs/design/fine-tuning.md, "Caller API", "Training
+// placement"), end to end on the api over the memory store, a node's
+// reports made by hand. A job is refused for what the api can judge
+// without the bytes (its base, its datasets, its method and
+// hyperparameters, the account, a placement for its base), and answered
+// as OpenAI's object with voice's own. Queued, it says what it waits for:
+// a placement, its file (scp it into a training node's inbox), its file
+// taken in from an inbox, the base fetched. A free training placement takes
+// the oldest job it may take, its seat verified and its node holding the
+// job's files, never held back by one it may not, on each trigger: a job
+// made, a placement made, a node registered, its store holding a file it
+// did not, its seat's verified inputs, and a run ended; with everything on
+// disk already, the seat's first verified report alone hands the job out.
+// Its run's reports move it on: the count validated, the budget reserved
+// (or refused), the stage set to train, progress as events and
+// checkpoints, the adapter trained as a trained recipe and a catalog
+// model, or a failure as the trainer's exit code classes it; its usage is
+// recorded once. A cancel takes the run out of its seat. Of two api
+// instances over one store, one claims a job.
+import ".." as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+/// A link that keeps what it was asked to publish.
+locus Recorder {
+    params { assigned: Int = 0; last: String = ""; }
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn queues() -> Int { return 0; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return Lost { };
+    }
+    fn assign(node: String, body: String) -> Bool {
+        self.assigned = self.assigned + 1;
+        self.last = node + " " + body;
+        return true;
+    }
+}
+
+/// An attempt no seat answers.
+locus Lost {
+    fn next(wait: Duration) -> api::LinkMsg { return api::LinkMsg { kind: "lost" }; }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
+        return "no_stream";
+    }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+fn call(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    secret: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + secret,
+            body: body,
+        },
+    );
+}
+
+fn expect(r: std::http::Response, status: Int, what: String) {
+    std::test::assert_eq_int(r.status, status, what + ": " + r.body);
+}
+
+fn error_of(r: std::http::Response) -> String {
+    return std::json::find_string_field(std::json::find_field_raw(r.body, "error"), "message");
+}
+
+fn key_of(keys: api::Keys, project: String) -> String {
+    let made = keys.create(api::KeyCreate { project: project, name: "ci" }) or {
+        api::Key { status: api::KeyStatus::revoked }
+    };
+    std::test::assert(made.has_secret, "a key for " + project);
+    return made.secret;
+}
+
+fn token_of(nodes: api::Nodes, id: String) -> String {
+    let made = nodes.create(api::NodeCreate { id: id }) or {
+        api::Node { status: api::NodeStatus::down }
+    };
+    std::test::assert(made.has_enrollment_token, "a token for " + id);
+    return made.enrollment_token;
+}
+
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+/// A registration of a training node with an inbox.
+fn registration() -> String {
+    return "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\", \"training\"], \"capabilities\": {\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": "
+        + GB10
+        + ", \"disk_free_bytes\": 3500000000000}, \"sources\": [{\"name\": \"drop\", \"kind\": \"inbox\"}]}, \"local\": {\"paused\": false, \"paused_seats\": [], \"reason\": null}}";
+}
+
+/// An inventory: `blobs` and `inbox`, each `<sha256> <bytes>` a line.
+fn inventory(blobs: String, inbox: String) -> String {
+    return "{\"blobs\": [" + listed(blobs) + "], \"inbox\": [" + listed(inbox) + "]}";
+}
+
+fn listed(lines: String) -> String {
+    let mut out = "";
+    let mut rest = lines;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        out = out + (if len(out) > 0 { ", " } else { "" }) + "{\"sha256\": \"" + line[0..64]
+            + "\", \"bytes\": " + line[65..len(line)] + "}";
+    }
+    return out;
+}
+
+/// Recipe `id` of a base, its safetensors variant `bf16` carrying a
+/// training figure when `trainable`, and catalog model `id` of it, priced
+/// to train at 2 USD a million tokens.
+fn base(recipes: api::Recipes, catalog: api::Catalog, id: String, c: String, trainable: Bool) {
+    let text = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 1500000000, \"sha256\": \""
+        + std::str::repeat(c, 64) + "\"}], \"memory_bytes\": 2000000000"
+        + (
+            if trainable {
+                ", \"training\": {\"memory_bytes\": 6000000000, \"max_seq_len\": 2048}"
+            } else {
+                ""
+            }
+        ) + "}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(
+        api::CatalogModelCreate {
+            id: id,
+            has_recipe: true,
+            recipe: id,
+            has_price: true,
+            price: st::ModelPrice {
+                input_per_mtok_micros: 100000,
+                output_per_mtok_micros: 300000,
+                training_per_mtok_micros: 2000000,
+            },
+        },
+    ) or discard;
+}
+
+/// A training placement `id` of `model` on `node`.
+fn training(id: String, node: String, model: String) -> api::PlacementCreate {
+    let mut c = api::PlacementCreate {
+        id: id,
+        kind: api::PlacementKind::training,
+        account: "local",
+    };
+    c.nodes.push(node) or discard;
+    c.models.push(api::PlacementModelCreate { model: model }) or discard;
+    return c;
+}
+
+/// A job's create body over dataset `ds`, with `more` members (`, ...`).
+fn ask(model: String, ds: String, more: String) -> String {
+    return "{\"model\": " + api::jq(model) + ", \"training_file\": " + api::jq(ds) + more + "}";
+}
+
+/// The dataset id of a create's answer.
+fn dataset(e: api::DataPlane, key: String, format: String, c: String, bytes: Int) -> String {
+    let r = call(
+        e,
+        "POST",
+        "/v1/datasets",
+        key,
+        "{\"format\": " + api::jq(format) + ", \"sha256\": \"" + std::str::repeat(c, 64)
+            + "\", \"bytes\": " + to_string(bytes) + ", \"source\": {\"kind\": \"inbox\"}}",
+    );
+    std::test::assert(r.status == 201 || r.status == 200, "a dataset: " + r.body);
+    return std::json::find_string_field(r.body, "id");
+}
+
+fn job_of(store: st::Store, id: String) -> st::JobRow {
+    return store.job(id) or st::JobRow { };
+}
+
+/// The node's report that seat `seat` verified the inputs of its config
+/// as the store holds it now.
+fn verified(e: api::DataPlane, token: String, seat: String) {
+    let s = e.store.seat("node-a", seat) or st::SeatRow { };
+    let version = (e.store.node("node-a") or st::NodeRow { }).assignment_version;
+    expect(
+        call(
+            e,
+            "POST",
+            "/node/v1/seats",
+            token,
+            "{\"assignment_version\": " + to_string(version) + ", \"seats\": [{\"id\": \"" + seat
+                + "\", \"status\": \"standby\", \"in_flight\": 0, \"verified\": \""
+                + work::inputs_key(s.config) + "\"}]}",
+        ),
+        204,
+        "seat " + seat + " reported verified",
+    );
+}
+
+/// A run report of job `job` on seat `seat`.
+fn report(
+    e: api::DataPlane,
+    token: String,
+    job: String,
+    seat: String,
+    stage: String,
+    state: String,
+    more: String
+) -> std::http::Response {
+    return call(
+        e,
+        "PUT",
+        "/node/v1/runs/" + job,
+        token,
+        "{\"seat\": " + api::jq(seat) + ", \"stage\": " + api::jq(stage) + ", \"state\": "
+            + api::jq(state) + more + "}",
+    );
+}
+
+fn run_stage(store: st::Store, seat: String) -> String {
+    let s = store.seat("node-a", seat) or st::SeatRow { };
+    return std::json::find_string_field(std::json::find_field_raw(s.config, "run"), "stage");
+}
+
+/// The jobs' answers' ids, comma-separated.
+fn ids_of(body: String) -> String {
+    let mut out = "";
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "data"));
+    while !it.done {
+        out = out + std::json::find_string_field(it.element, "id") + ",";
+        it = std::json::array_next(it);
+    }
+    return out;
+}
+
+fn main() {
+    exercise(st::MemoryStore { }, "memory");
+    if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+    let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
+    std::test::assert(pg.ready(), "the test database answers");
+    pg.conn.exec(
+        "TRUNCATE fine_tuning_checkpoint, fine_tuning_event, fine_tuning_job, dataset, node_inventory, seat_state, seat, node_state, node, placement_claim, placement, recipe, catalog_model, api_key, project, account, usage, usage_hourly, budget, \"limit\", change RESTART IDENTITY CASCADE",
+    );
+    exercise(pg, "postgres");
+}
+
+/// The whole of it, over `store` (`label` says which).
+fn exercise(store: st::Store, label: String) {
+    let link = Recorder { };
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let e = api::DataPlane { link: link, store: store, recipes: recipes, catalog: catalog };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seats = api::Seats { store: store, link: link };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+    };
+    api::Accounts { store: store }.create(
+        api::AccountCreate { id: "local", name: "Local" },
+    ) or discard;
+    api::Accounts { store: store }.create(api::AccountCreate { id: "other", name: "Other" })
+    or discard;
+    let projects = api::Projects { store: store };
+    let keys = api::Keys { store: store };
+    let nodes = api::Nodes { store: store, link: link };
+    projects.create(api::ProjectCreate { id: "work", name: "Work" }) or discard;
+    projects.create(api::ProjectCreate { id: "play", name: "Play" }) or discard;
+    let work = key_of(keys, "work");
+    let play = key_of(keys, "play");
+    let token = token_of(nodes, "node-a");
+    expect(call(e, "POST", "/node/v1/register", token, registration()), 200, "node-a registers");
+    base(recipes, catalog, "small", "a", true);
+    base(recipes, catalog, "medium", "b", true);
+    base(recipes, catalog, "plain", "c", false);
+    let chat = dataset(e, work, "chat", "1", 100);
+    let pairs = dataset(e, work, "preference", "2", 100);
+    let theirs = dataset(e, play, "chat", "3", 100);
+    let file = std::str::repeat("1", 64) + " 100";
+
+    // ---- refused for what the api can judge without the bytes
+    let refusals = [
+        ask("small", chat, "") + "|400|no training placement lists base small",
+        ask("none", chat, "") + "|400|no model none in the catalog",
+        ask("plain", chat, "") + "|400|carries no training figure",
+        ask("small", theirs, "") + "|400|no dataset " + theirs + " in this project",
+        ask("small", pairs, "") + "|400|a supervised job trains on chat",
+        ask("small", chat, ", \"method\": {\"type\": \"dpo\"}")
+            + "|400|method dpo is not trained yet",
+        ask(
+            "small",
+            chat,
+            ", \"method\": {\"type\": \"supervised\", \"supervised\": {\"hyperparameters\": {\"n_epochs\": 51}}}",
+        )
+            + "|400|n_epochs",
+        ask("small", chat, ", \"hyperparameters\": {\"learning_rate_multiplier\": 0}")
+            + "|400|learning_rate_multiplier",
+        ask("small", chat, ", \"hyperparameters\": {\"warmup\": 3}") + "|400|n_epochs, batch_size",
+        ask("small", chat, ", \"suffix\": \"no spaces\"") + "|400|suffix",
+        ask("small", chat, ", \"seed\": -1") + "|400|seed",
+        ask("small", chat, ", \"prompt\": \"x\"") + "|400|no field `prompt`",
+        ask("small", chat, ", \"voice\": {\"account\": \"nobody\"}")
+            + "|403|may not spend account nobody",
+    ];
+    // the first, before any training placement lists the base
+    for r in refusals {
+        let bar = std::str::index_of(r, "|");
+        let rest = r[(bar + 1)..len(r)];
+        let bar2 = std::str::index_of(rest, "|");
+        let status = std::str::parse_int(rest[0..bar2]) or 0;
+        let said = rest[(bar2 + 1)..len(rest)];
+        let got = call(e, "POST", "/v1/fine_tuning/jobs", work, r[0..bar]);
+        if said == "no training placement lists base small" {
+            expect(got, status, "refused: " + said);
+            std::test::assert(std::str::contains(error_of(got), said), said + ": " + got.body);
+            placements.create(training("tune", "node-a", "small")) or {
+                std::test::assert(
+                    false,
+                    "the training placement: " + api::ctl_problem(err).message,
+                );
+                api::Placement { }
+            };
+            continue;
+        }
+        expect(got, status, "refused: " + said);
+        std::test::assert(std::str::contains(got.body, said), said + ": " + got.body);
+    }
+    // a placement that spends an account this job may not
+    std::test::assert(
+        !std::str::contains(
+            call(e, "POST", "/v1/fine_tuning/jobs", work, ask("medium", chat, "")).body,
+            "\"id\": \"ftjob-",
+        ),
+        "a base no placement lists is refused",
+    );
+
+    // ---- made: OpenAI's object, queued, saying to scp its file
+    let made = call(
+        e,
+        "POST",
+        "/v1/fine_tuning/jobs",
+        work,
+        ask(
+            "small",
+            chat,
+            ", \"suffix\": \"care\", \"seed\": 42, \"metadata\": {\"team\": \"support\"}",
+        ),
+    );
+    expect(made, 200, "a job is made");
+    let first = std::json::find_string_field(made.body, "id");
+    let body = made.body;
+    std::test::assert(
+        std::str::starts_with(first, "ftjob-") && len(first) == 30,
+        "its id: " + first,
+    );
+    std::test::assert(
+        std::json::find_string_field(body, "object") == "fine_tuning.job"
+            && std::json::find_string_field(body, "status") == "queued"
+            && std::json::find_string_field(body, "model") == "small"
+            && std::json::find_string_field(body, "training_file") == chat
+            && std::json::find_string_field(body, "organization_id") == "work"
+            && std::json::find_int_field(body, "seed") == 42
+            && std::str::trim(std::json::find_field_raw(body, "fine_tuned_model")) == "null"
+            && std::str::trim(std::json::find_field_raw(body, "finished_at")) == "null"
+            && std::str::trim(std::json::find_field_raw(body, "validation_file")) == "null"
+            && std::str::trim(std::json::find_field_raw(body, "trained_tokens")) == "null"
+            && std::str::trim(std::json::find_field_raw(body, "error")) == "null"
+            && std::str::trim(std::json::find_field_raw(body, "result_files")) == "[]"
+            && std::json::find_string_field(body, "user_provided_suffix") == "care",
+        "OpenAI's job object: " + body,
+    );
+    std::test::assert_eq_str(
+        std::str::trim(std::json::find_field_raw(body, "hyperparameters")),
+        "{\"n_epochs\": \"auto\", \"batch_size\": \"auto\", \"learning_rate_multiplier\": \"auto\"}",
+        "its hyperparameters, auto until counted",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(body, "method"), "type"),
+        "supervised",
+        "its method",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(body, "metadata"), "team"),
+        "support",
+        "its metadata",
+    );
+    let voice = std::json::find_field_raw(body, "voice");
+    let waiting = std::json::find_field_raw(voice, "waiting");
+    std::test::assert(
+        std::json::find_string_field(waiting, "reason") == "dataset"
+            && std::str::contains(
+                std::json::find_string_field(waiting, "message"),
+                "scp it into the inbox of node node-a",
+            )
+            && std::json::find_string_field(waiting, "sha256") == std::str::repeat("1", 64)
+            && std::str::trim(std::json::find_field_raw(waiting, "scp_to")) == "[\"node-a\"]",
+        "it waits for its file, saying where to scp it: " + voice,
+    );
+    let events = call(e, "GET", "/v1/fine_tuning/jobs/" + first + "/events", work, "");
+    expect(events, 200, "its events");
+    std::test::assert(
+        std::str::contains(events.body, "Created fine-tuning job: " + first)
+            && std::str::contains(events.body, "scp it into the inbox")
+            && std::str::contains(events.body, "\"object\": \"fine_tuning.job.event\""),
+        "made, and what it waits for: " + events.body,
+    );
+    expect(call(e, "GET", "/v1/fine_tuning/jobs/" + first, play, ""), 404, "another project's");
+
+    // its file comes into the inbox: it is being taken in
+    expect(
+        call(e, "PUT", "/node/v1/inventory", token, inventory("", file + "\n")),
+        204,
+        "the inbox holds its file",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(job_of(store, first).waiting, "reason"),
+        "adopting",
+        "taken in from the inbox: " + job_of(store, first).waiting,
+    );
+    // adopted: its file is on the node, its base still being fetched
+    let assigned_before = link.assigned;
+    expect(
+        call(e, "PUT", "/node/v1/inventory", token, inventory(file + "\n", "")),
+        204,
+        "the store holds its file",
+    );
+    std::test::assert(
+        job_of(store, first).status == "queued"
+            && std::json::find_string_field(job_of(store, first).waiting, "reason") == "busy",
+        "held, the job waits for the base: " + job_of(store, first).waiting,
+    );
+    // a second job of the same base, after it, and one whose file no node
+    // holds, after that
+    let second = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
+        "id",
+    );
+    let elsewhere = dataset(e, work, "chat", "4", 200);
+    let third = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", elsewhere, "")).body,
+        "id",
+    );
+
+    // ---- the base verified: the oldest job it may take is claimed
+    verified(e, token, "tune-1");
+    let taken = job_of(store, first);
+    std::test::assert(
+        taken.status == "validating_files" && taken.placement == "tune" && taken.node == "node-a"
+            && taken.seat == "tune-1" && taken.waiting == "",
+        "the oldest job is claimed: " + taken.status + " " + taken.waiting,
+    );
+    std::test::assert(link.assigned > assigned_before, "and its node told");
+    std::test::assert_eq_str(run_stage(store, "tune-1"), "validate", "its run's first stage");
+    let seat = store.seat("node-a", "tune-1") or st::SeatRow { };
+    let run = std::json::find_field_raw(seat.config, "run");
+    std::test::assert(
+        std::json::find_string_field(run, "id") == first
+            && std::json::find_string_field(
+                std::json::find_field_raw(run, "training_file"),
+                "sha256",
+            )
+            == std::str::repeat("1", 64)
+            && std::json::find_int_field(run, "seed") == 42
+            && !std::json::find_bool_field(seat.config, "standby")
+            && work::inputs_key(seat.config) != ""
+            && std::json::find_string_field(run, "method") == "supervised",
+        "the run in its seat's config: " + seat.config,
+    );
+    std::test::assert(
+        job_of(store, second).status == "queued"
+            && std::str::contains(job_of(store, second).waiting, "runs " + first),
+        "the next waits for the placement: " + job_of(store, second).waiting,
+    );
+    let got = call(e, "GET", "/v1/fine_tuning/jobs/" + first, work, "");
+    std::test::assert(
+        std::json::find_string_field(std::json::find_field_raw(got.body, "voice"), "seat")
+            == "node-a/tune-1",
+        "voice says where it runs: " + got.body,
+    );
+    // a dataset a job names is not removed
+    expect(call(e, "DELETE", "/v1/datasets/" + chat, work, ""), 409, "a dataset in use");
+
+    // ---- a report of another node's, or another seat's, is not held
+    std::test::assert(
+        std::str::contains(
+            report(e, token, first, "tune-2", "validate", "running", "").body,
+            "\"held\": false",
+        ),
+        "another seat's report is not this run's",
+    );
+
+    // ---- validated: the budget reserved for its tokens times its epochs,
+    // its stage moved on
+    let validated = report(
+        e,
+        token,
+        first,
+        "tune-1",
+        "validate",
+        "validated",
+        ", \"lines\": [{\"line\": 0, \"event\": {\"type\": \"validated\", \"examples\": 10, \"tokens\": 5000}}], \"validation\": {\"examples\": 10, \"sequences\": 10, \"tokens\": 5000, \"truncated\": 0}",
+    );
+    expect(validated, 200, "a validated report");
+    std::test::assert(
+        std::str::contains(validated.body, "\"held\": true")
+            && std::str::contains(validated.body, "\"next_line\": 1"),
+        "held, its next line: " + validated.body,
+    );
+    let running = job_of(store, first);
+    // auto: 10 examples trains fewer than 100 three times, so ⌈100/10⌉
+    std::test::assert(
+        running.status == "running" && running.examples == 10 && running.tokens == 5000
+            && running.epochs == 10 && running.reserved_micros == 100000,
+        "running, its budget reserved: " + to_string(running.epochs) + " epochs, "
+            + to_string(running.reserved_micros),
+    );
+    std::test::assert_eq_str(run_stage(store, "tune-1"), "train", "its run's stage moved on");
+    let resolved = call(e, "GET", "/v1/fine_tuning/jobs/" + first, work, "");
+    std::test::assert_eq_str(
+        std::str::trim(std::json::find_field_raw(resolved.body, "hyperparameters")),
+        "{\"n_epochs\": 10, \"batch_size\": 1, \"learning_rate_multiplier\": 1}",
+        "its hyperparameters as it runs them",
+    );
+
+    // ---- progress: each line once, steps as metrics, checkpoints
+    let progress = ", \"lines\": [{\"line\": 1, \"event\": {\"type\": \"step\", \"step\": 1, \"total_steps\": 100, \"loss\": 2.5, \"trained_tokens\": 500, \"epoch\": 0.1}}, {\"line\": 2, \"event\": {\"type\": \"step\", \"step\": 10, \"total_steps\": 100, \"loss\": 1.25, \"trained_tokens\": 5000, \"epoch\": 1}}, {\"line\": 3, \"event\": {\"type\": \"checkpoint\", \"step\": 10}}]";
+    let ack = report(e, token, first, "tune-1", "train", "running", progress);
+    std::test::assert(std::str::contains(ack.body, "\"next_line\": 4"), "lines taken: " + ack.body);
+    report(e, token, first, "tune-1", "train", "running", progress);
+    let lines = call(e, "GET", "/v1/fine_tuning/jobs/" + first + "/events?limit=100", work, "");
+    std::test::assert(
+        std::str::contains(lines.body, "Step 10/100: training loss=1.25")
+            && std::str::contains(lines.body, "\"type\": \"metrics\"")
+            && std::str::contains(lines.body, "Checkpoint saved at step 10"),
+        "its steps and checkpoint as events: " + lines.body,
+    );
+    let mut steps = 0;
+    let mut from = 0;
+    while std::str::index_of(lines.body[from..len(lines.body)], "Step 1/100") >= 0 {
+        from = from + std::str::index_of(lines.body[from..len(lines.body)], "Step 1/100") + 1;
+        steps = steps + 1;
+    }
+    std::test::assert_eq_int(steps, 1, "a line sent again is one event");
+    let paged = call(e, "GET", "/v1/fine_tuning/jobs/" + first + "/events?limit=2", work, "");
+    std::test::assert(
+        std::str::contains(paged.body, "\"has_more\": true"),
+        "events a page at a time: " + paged.body,
+    );
+    let checkpoints = call(e, "GET", "/v1/fine_tuning/jobs/" + first + "/checkpoints", work, "");
+    expect(checkpoints, 200, "its checkpoints");
+    std::test::assert(
+        std::str::contains(checkpoints.body, "\"step_number\": 10")
+            && std::str::contains(checkpoints.body, "\"train_loss\": 1.25")
+            && std::str::contains(checkpoints.body, "\"fine_tuned_model_checkpoint\": null")
+            && std::str::contains(checkpoints.body, "\"first_id\": \"ftckpt-"),
+        "a checkpoint with what was measured at it: " + checkpoints.body,
+    );
+    std::test::assert(
+        job_of(store, first).has_trained_tokens && job_of(store, first).trained_tokens == 5000,
+        "its trained tokens, as its latest step says",
+    );
+
+    // ---- done: the trained recipe and its catalog model, the job succeeded,
+    // its usage recorded once, its placement free for the next
+    let adapter = ", \"lines\": [{\"line\": 4, \"event\": {\"type\": \"done\", \"adapter\": [\"adapter_model.safetensors\", \"adapter_config.json\"]}}], \"adapter\": [{\"path\": \"adapter_model.safetensors\", \"bytes\": 40000000, \"sha256\": \""
+        + std::str::repeat("e", 64)
+        + "\"}, {\"path\": \"adapter_config.json\", \"bytes\": 900, \"sha256\": \""
+        + std::str::repeat("f", 64) + "\"}]";
+    expect(report(e, token, first, "tune-1", "train", "done", adapter), 200, "the done report");
+    let done = job_of(store, first);
+    let name = "ft:small:care:" + first[6..14];
+    std::test::assert(
+        done.status == "succeeded" && done.fine_tuned_model == name && done.has_finished
+            && std::str::contains(done.result, std::str::repeat("e", 64)),
+        "succeeded, its model " + done.fine_tuned_model + ": " + done.status + " " + done.error,
+    );
+    let model = store.model(name) or st::ModelRow { };
+    std::test::assert(
+        model.present && model.recipe == first && model.priced
+            && model.price.training_per_mtok_micros == 0
+            && model.price.input_per_mtok_micros == 100000,
+        "a catalog model of its trained recipe, priced as its base to serve",
+    );
+    let recipe = recipes.get(api::RecipeRef { recipe: first }) or api::Recipe { };
+    std::test::assert(
+        recipe.has_base && recipe.base.recipe == "small" && recipe.base.variant == "bf16"
+            && recipe.has_trained && recipe.trained.run == first && recipe.trained.node == "node-a"
+            && api::training_variants(recipe.variants.text) == "[]",
+        "its trained recipe over the base's variant, what trained it, and no training figure: "
+            + recipe.variants.text,
+    );
+    let usage = store.usage(first) or st::UsageRow { };
+    std::test::assert(
+        usage.present && std::str::contains(usage.record, "\"trained_tokens\": 5000")
+            && std::str::contains(usage.record, "\"endpoint\": \"fine_tuning.jobs\"")
+            && std::str::contains(usage.record, "\"price_micros\": 10000")
+            && std::str::contains(usage.record, "\"status\": \"served\""),
+        "its usage recorded: " + usage.record,
+    );
+    std::test::assert(
+        std::str::contains(
+            report(e, token, first, "tune-1", "train", "done", adapter).body,
+            "\"held\": false",
+        ),
+        "a done report again is not held",
+    );
+    // its node applies the assignment the run's end moved on, and says so:
+    // a seat is ready for a run only on the assignment its node applied
+    verified(e, token, "tune-1");
+    let seat_now = store.seat("node-a", "tune-1") or st::SeatRow { };
+    let next = job_of(store, second);
+    std::test::assert(
+        next.status == "validating_files" && st::run_of(seat_now.config) == second,
+        "the run's end hands its placement the next job: " + next.status,
+    );
+    std::test::assert(
+        job_of(store, third).status == "queued"
+            && std::str::contains(job_of(store, third).waiting, "scp it"),
+        "the job no node holds the file of still waits: " + job_of(store, third).waiting,
+    );
+
+    // ---- failed: the trainer's exit code classes it; charged nothing
+    let refused = report(
+        e,
+        token,
+        second,
+        "tune-1",
+        "validate",
+        "failed",
+        ", \"lines\": [{\"line\": 0, \"event\": {\"type\": \"failed\", \"error\": \"line 3: an example with no assistant message\"}}], \"exit_code\": 3, \"error\": \"line 3: an example with no assistant message\"",
+    );
+    expect(refused, 200, "a failed report");
+    let failed = job_of(store, second);
+    std::test::assert(
+        failed.status == "failed"
+            && std::json::find_string_field(failed.error, "code") == "invalid_training_file"
+            && std::json::find_string_field(failed.error, "param") == "training_file"
+            && std::str::contains(std::json::find_string_field(failed.error, "message"), "line 3"),
+        "failed, as its exit code says: " + failed.error,
+    );
+    let failed_usage = store.usage(second) or st::UsageRow { };
+    std::test::assert(
+        failed_usage.present && std::str::contains(failed_usage.record, "\"status\": \"failed\"")
+            && std::str::contains(failed_usage.record, "\"price_micros\": 0,"),
+        "recorded, charged nothing",
+    );
+    std::test::assert(
+        !st::carries_run((store.seat("node-a", "tune-1") or st::SeatRow { }).config),
+        "its seat on standby again, none left to take",
+    );
+    for code in [2, 4, 1, 9] {
+        verified(e, token, "tune-1");
+        let j = std::json::find_string_field(
+            call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
+            "id",
+        );
+        std::test::assert_eq_str(job_of(store, j).status, "validating_files", "taken at once");
+        report(e, token, j, "tune-1", "validate", "failed", ", \"exit_code\": " + to_string(code));
+        let want = if code == 2 {
+            "invalid_trainer_config"
+        } else if code == 4 {
+            "invalid_base_model"
+        } else if code == 1 {
+            "training_failed"
+        } else {
+            "run_failed"
+        };
+        std::test::assert_eq_str(
+            std::json::find_string_field(job_of(store, j).error, "code"),
+            want,
+            "exit " + to_string(code),
+        );
+    }
+
+    // ---- a budget that cannot cover a job's tokens fails it
+    projects.set_budget(
+        api::BudgetRequest {
+            project: "work",
+            allowance_micros: 50,
+            period: st::Period::month,
+        },
+    ) or discard;
+    verified(e, token, "tune-1");
+    let poor = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
+        "id",
+    );
+    report(
+        e,
+        token,
+        poor,
+        "tune-1",
+        "validate",
+        "validated",
+        ", \"validation\": {\"examples\": 10, \"tokens\": 5000}",
+    );
+    let past = job_of(store, poor);
+    std::test::assert(
+        past.status == "failed"
+            && std::json::find_string_field(past.error, "code") == "budget_exhausted",
+        "past its budget, it fails: " + past.error,
+    );
+    std::test::assert(
+        std::str::contains(
+            (store.usage(poor) or st::UsageRow { }).record,
+            "\"status\": \"budget_exhausted\"",
+        ),
+        "recorded as such",
+    );
+    projects.set_budget(
+        api::BudgetRequest {
+            project: "work",
+            allowance_micros: 100000000,
+            period: st::Period::month,
+        },
+    ) or discard;
+
+    // ---- cancelled: a running job's run leaves its seat; an ended one is
+    // a 400
+    verified(e, token, "tune-1");
+    let cancelled = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
+        "id",
+    );
+    report(
+        e,
+        token,
+        cancelled,
+        "tune-1",
+        "validate",
+        "validated",
+        ", \"validation\": {\"examples\": 300, \"tokens\": 9000}",
+    );
+    report(
+        e,
+        token,
+        cancelled,
+        "tune-1",
+        "train",
+        "running",
+        ", \"lines\": [{\"line\": 1, \"event\": {\"type\": \"step\", \"step\": 1, \"total_steps\": 9, \"loss\": 3, \"trained_tokens\": 1000, \"epoch\": 0.1}}]",
+    );
+    let told = link.assigned;
+    let c = call(e, "POST", "/v1/fine_tuning/jobs/" + cancelled + "/cancel", work, "");
+    expect(c, 200, "cancelled");
+    std::test::assert_eq_str(
+        std::json::find_string_field(c.body, "status"),
+        "cancelled",
+        "says so",
+    );
+    std::test::assert(
+        !st::carries_run((store.seat("node-a", "tune-1") or st::SeatRow { }).config)
+            && link.assigned > told,
+        "its run out of its seat, its node told",
+    );
+    std::test::assert(
+        std::str::contains(
+            (store.usage(cancelled) or st::UsageRow { }).record,
+            "\"trained_tokens\": 1000",
+        ),
+        "charged the tokens it trained",
+    );
+    expect(
+        call(e, "POST", "/v1/fine_tuning/jobs/" + cancelled + "/cancel", work, ""),
+        400,
+        "an ended job",
+    );
+    let queued = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", elsewhere, "")).body,
+        "id",
+    );
+    expect(call(e, "POST", "/v1/fine_tuning/jobs/" + queued + "/cancel", work, ""), 200, "queued");
+    std::test::assert_eq_str(job_of(store, queued).status, "cancelled", "a queued job ends");
+
+    // ---- listed, the newest first, a page at a time; and the operator's
+    let page = call(e, "GET", "/v1/fine_tuning/jobs?limit=2", work, "");
+    expect(page, 200, "listed");
+    std::test::assert(
+        std::str::contains(page.body, "\"object\": \"list\"")
+            && std::str::contains(page.body, "\"has_more\": true")
+            && std::str::starts_with(ids_of(page.body), queued + ","),
+        "the newest first: " + ids_of(page.body),
+    );
+    let last = ids_of(page.body)[31..61];
+    let after = call(e, "GET", "/v1/fine_tuning/jobs?limit=100&after=" + last, work, "");
+    std::test::assert(
+        !std::str::contains(ids_of(after.body), queued)
+            && std::str::contains(ids_of(after.body), first),
+        "then those before it: " + ids_of(after.body),
+    );
+    std::test::assert(
+        !std::str::contains(
+            call(e, "GET", "/v1/fine_tuning/jobs", play, "").body,
+            first,
+        ),
+        "another project's are not listed",
+    );
+
+    // ---- the placement removed with a run: its job fails, saying so
+    verified(e, token, "tune-1");
+    let lost = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
+        "id",
+    );
+    std::test::assert_eq_str(job_of(store, lost).status, "validating_files", "taken");
+    placements.remove(api::PlacementRef { placement: "tune" }) or discard;
+    std::test::assert(
+        job_of(store, lost).status == "failed"
+            && std::json::find_string_field(job_of(store, lost).error, "code") == "run_lost",
+        "its run lost with its placement: " + job_of(store, lost).error,
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(job_of(store, third).waiting, "reason"),
+        "placement",
+        "and a queued job waits for a placement again",
+    );
+
+    // ---- everything on disk already: a placement made where the base and
+    // the file are, its seat's first verified report hands the job out
+    // with no inventory report
+    placements.create(training("again", "node-a", "small")) or discard;
+    let on_disk = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
+        "id",
+    );
+    std::test::assert(
+        job_of(store, on_disk).present && job_of(store, on_disk).status == "queued"
+            && std::json::find_string_field(job_of(store, on_disk).waiting, "reason") == "busy",
+        "its file on the node, the job waits for its base: " + job_of(store, on_disk).waiting,
+    );
+    verified(e, token, "again-1");
+    std::test::assert_eq_str(
+        job_of(store, on_disk).status,
+        "validating_files",
+        "its seat's verified report alone hands the job out: " + job_of(store, on_disk).waiting,
+    );
+
+    // ---- the operator's view
+    let admin_token = store.operator_token("va-test") or "";
+    let all = call(e, "GET", "/admin/v1/fine-tuning/jobs?limit=100", admin_token, "");
+    expect(all, 200, "every project's");
+    std::test::assert(std::str::contains(all.body, first), "listed for the operator");
+    expect(
+        call(e, "GET", "/admin/v1/fine-tuning/jobs/" + first + "/events", admin_token, ""),
+        200,
+        "its events for the operator",
+    );
+    let refused_admin = call(e, "GET", "/admin/v1/fine-tuning/jobs", work, "");
+    std::test::assert(
+        refused_admin.status == 401 || refused_admin.status == 403,
+        "the operator's alone: " + to_string(refused_admin.status),
+    );
+}

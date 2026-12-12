@@ -1,0 +1,929 @@
+// Fine-tuning jobs on the caller plane (docs/design/fine-tuning.md,
+// "Caller API"): OpenAI's `/v1/fine_tuning/jobs`, a compatibility surface
+// extended only by the `voice` object, each job its key's project's; every
+// project's for the operator (`/admin/v1/fine-tuning/jobs`); and the node
+// plane's report of a run (`PUT /node/v1/runs/{run}`), which the api turns
+// into the job's events, status, trained tokens and checkpoints.
+//
+// A job is admitted on what the api can judge without the bytes: its base a
+// catalog model a training placement lists, whose recipe carries a training
+// figure; its datasets the project's, of the format its method takes; an
+// account it may spend that such a placement spends. It is `queued` until a
+// training placement takes it (training.hl `assign_runs`), then
+// `validating_files` while its node runs the `validate` stage, and
+// `running` once the api has reserved its budget on the count the node
+// reported (its tokens times its epochs) and set the stage to `train`; it
+// ends `succeeded`, with a trained recipe and a catalog model made for it
+// (`fine_tuned_model`), `failed` or `cancelled`. Its usage is recorded once,
+// as it ends (training.hl `record_job_usage`).
+
+/// `FineTuningJobCreate`, read: its base, its datasets (`validation_file`
+/// "" for none), its method's hyperparameters as JSON values (`"auto"` or a
+/// number's text), its suffix, its seed (-1 when it names none), its
+/// metadata ("" for none) and the account it names ("" for none). Its
+/// method is `supervised`: `dpo` is refused until a release trains it.
+type JobAsk {
+    model: String = "";
+    training_file: String = "";
+    validation_file: String = "";
+    n_epochs: String = "\"auto\"";
+    batch_size: String = "\"auto\"";
+    learning_rate_multiplier: String = "\"auto\"";
+    suffix: String = "";
+    seed: Int = -1;
+    metadata: String = "";
+    account: String = "";
+}
+
+/// `FineTuningJobCreate` from `raw`, or a 400.
+fn read_job_ask(raw: String) -> JobAsk fallible(ApiError) {
+    let body = trimmed(raw);
+    object_body(body) or raise;
+    let extra = only_keys(
+        body,
+        ",model,training_file,validation_file,method,hyperparameters,suffix,seed,metadata,integrations,voice,",
+    );
+    if len(extra) > 0 { fail invalid("a fine-tuning job has no field `" + extra + "`", extra); }
+    let mut a = JobAsk {
+        model: required_string(body, "model") or raise,
+        training_file: required_string(body, "training_file") or raise,
+        validation_file: nullable_string(body, "validation_file") or raise,
+        suffix: nullable_string(body, "suffix") or raise,
+    };
+    // the method, and its hyperparameters; a body with no method may name
+    // them at the top (OpenAI's older form), and then trains supervised
+    let method = jmember(body, "method");
+    let top = jmember(body, "hyperparameters");
+    let mut hp = top;
+    let mut at = "hyperparameters";
+    if len(method) > 0 && method != "null" {
+        if len(top) > 0 && top != "null" {
+            fail invalid(
+                "`hyperparameters` goes in `method`: name it once, in `method.supervised.hyperparameters`",
+                "hyperparameters",
+            );
+        }
+        if len(only_keys(method, ",type,supervised,dpo,")) > 0
+            || kind_of(body, "method") != "object"
+        {
+            fail invalid("`method` is an object of `type` and `supervised`", "method");
+        }
+        let kind = jtext(method, "type");
+        if kind == "dpo" {
+            fail invalid(
+                "method dpo is not trained yet: this release trains `supervised` alone",
+                "method",
+            );
+        }
+        if kind != "supervised" {
+            fail invalid("`method.type` is supervised (dpo comes with a later release)", "method");
+        }
+        let s = jmember(method, "supervised");
+        if len(s) > 0 && s != "null" && len(only_keys(s, ",hyperparameters,")) > 0 {
+            fail invalid("`method.supervised` names its `hyperparameters` alone", "method");
+        }
+        hp = jmember(s, "hyperparameters");
+        at = "method.supervised.hyperparameters";
+    }
+    if len(hp) > 0 && hp != "null" {
+        if len(only_keys(hp, ",n_epochs,batch_size,learning_rate_multiplier,")) > 0
+            || !begins(hp, "{")
+        {
+            fail invalid(
+                "`" + at + "` is an object of n_epochs, batch_size and learning_rate_multiplier",
+                at,
+            );
+        }
+        a.n_epochs = count_or_auto(hp, "n_epochs", 50, at) or raise;
+        a.batch_size = count_or_auto(hp, "batch_size", 256, at) or raise;
+        let lr = jmember(hp, "learning_rate_multiplier");
+        if len(lr) > 0 && lr != "null" && lr != "\"auto\"" {
+            let x = std::str::parse_float(lr) or - 1.0;
+            if begins(lr, "\"") || x <= 0.0 || x > 10.0 {
+                fail invalid(
+                    "`" + at
+                        + ".learning_rate_multiplier` is \"auto\" or a number above 0, at most 10",
+                    at,
+                );
+            }
+            a.learning_rate_multiplier = lr;
+        }
+    }
+    if len(a.suffix) > 64 || !suffix_ok(a.suffix) {
+        fail invalid(
+            "`suffix` is at most 64 letters, digits, dots, dashes and underscores",
+            "suffix",
+        );
+    }
+    let seed = jmember(body, "seed");
+    if len(seed) > 0 && seed != "null" {
+        a.seed = number_or(seed, -1);
+        if a.seed < 0 || a.seed > 2147483647 {
+            fail invalid("`seed` is a whole number from 0 to 2147483647", "seed");
+        }
+    }
+    let meta = jmember(body, "metadata");
+    if len(meta) > 0 && meta != "null" { a.metadata = read_dataset_metadata(body) or raise; }
+    let integrations = jmember(body, "integrations");
+    if len(integrations) > 0 && integrations != "null" && integrations != "[]" {
+        fail invalid("voice runs no integrations: `integrations` is empty or null", "integrations");
+    }
+    let voice = jmember(body, "voice");
+    if len(voice) > 0 && voice != "null" {
+        if !begins(voice, "{") || len(only_keys(voice, ",account,")) > 0 {
+            fail invalid("`voice` is an object of `account`", "voice");
+        }
+        a.account = nullable_string(voice, "account") or raise;
+    }
+    return a;
+}
+
+/// `obj`'s `name` as a JSON value: `"auto"`, absent or null included, or a
+/// whole number from 1 to `most`.
+fn count_or_auto(obj: String, name: String, most: Int, at: String) -> String fallible(ApiError) {
+    let raw = jmember(obj, name);
+    if len(raw) == 0 || raw == "null" || raw == "\"auto\"" { return "\"auto\""; }
+    let n = number_or(raw, 0);
+    if n < 1 || n > most {
+        fail invalid(
+            "`" + at + "." + name + "` is \"auto\" or a whole number from 1 to " + to_string(most),
+            at,
+        );
+    }
+    return to_string(n);
+}
+
+/// True when `s` is letters, digits, dots, dashes and underscores alone.
+fn suffix_ok(s: String) -> Bool {
+    let mut i = 0;
+    while i < len(s) {
+        let c = s[i..(i + 1)];
+        if !has_text("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_", c) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The hyperparameters a job's `method` keeps.
+fn hyperparameters_of(method: String) -> String {
+    let hp = jmember(jmember(method, jtext(method, "type")), "hyperparameters");
+    return if len(hp) > 0 { hp } else { "{}" };
+}
+
+/// A job's hyperparameters as it runs them: once its node counted its
+/// training file, "auto" resolved as the trainer resolves it; before, as
+/// it asked them.
+fn resolved_hyperparameters(j: st::JobRow) -> String {
+    let hp = hyperparameters_of(j.method);
+    if j.examples <= 0 || j.epochs <= 0 { return hp; }
+    let lr = jmember(hp, "learning_rate_multiplier");
+    return "{\"n_epochs\": " + to_string(j.epochs) + ", \"batch_size\": "
+        + to_string(resolved_batch(jmember(hp, "batch_size"), j.examples))
+        + ", \"learning_rate_multiplier\": "
+        + (if len(lr) == 0 || lr == "\"auto\"" { "1" } else { lr }) + "}";
+}
+
+/// The hex of job id `id` (`ftjob-<hex>`).
+fn job_hex(id: String) -> String {
+    return if begins(id, "ftjob-") { id[6..len(id)] } else { id };
+}
+
+/// The catalog model voice makes for job `j`'s trained recipe, OpenAI's
+/// `ft:<base>[:<suffix>]:<short id>`, `<short id>` the first 8 hex digits
+/// of the job's (`whole`: all of them).
+fn fine_tuned_name(j: st::JobRow, whole: Bool) -> String {
+    let hex = job_hex(j.id);
+    return "ft:" + j.model + (if len(j.suffix) > 0 { ":" + j.suffix } else { "" }) + ":"
+        + (if whole || len(hex) < 8 { hex } else { hex[0..8] });
+}
+
+/// A page's `limit` (1 to 100, `default` when it names none) and `after`
+/// in `path`'s query.
+type JobPageAsk { limit: Int = 20; after: String = ""; }
+
+fn page_ask(path: String, default: Int) -> JobPageAsk fallible(ApiError) {
+    let limits = query_all(path, "limit");
+    let mut a = JobPageAsk { limit: default, after: query_all(path, "after").items.at(0) or "" };
+    if limits.items.count() > 0 {
+        a.limit = number_or(limits.items.at(0) or "", 0);
+        if a.limit < 1 || a.limit > st::JOB_PAGE { fail invalid("`limit` is 1 to 100", "limit"); }
+    }
+    return a;
+}
+
+// ---- the objects ---------------------------------------------------------
+
+/// `FineTuningJob`: OpenAI's job object, and voice's own (`voice`): the
+/// account it names, what it waits for while queued, the placement, node
+/// and seat that took it, its validated count, its epochs, the budget
+/// reserved for it, and its trained recipe and adapter once it has them.
+fn job_json(j: st::JobRow) -> String {
+    let hp = resolved_hyperparameters(j);
+    let kind = jtext(j.method, "type");
+    let ran = len(j.node) > 0;
+    let counted = j.examples > 0;
+    return "{\"object\": \"fine_tuning.job\", \"id\": " + jq(j.id) + ", \"model\": " + jq(j.model)
+        + ", \"created_at\": " + to_string(unix_secs(j.created_at)) + ", \"finished_at\": "
+        + (if j.has_finished { to_string(unix_secs(j.finished_at)) } else { "null" })
+        + ", \"fine_tuned_model\": "
+        + jstring_or_null(len(j.fine_tuned_model) > 0, j.fine_tuned_model)
+        + ", \"organization_id\": " + jq(j.project) + ", \"result_files\": [], \"status\": "
+        + jq(j.status) + ", \"validation_file\": "
+        + jstring_or_null(len(j.validation_file) > 0, j.validation_file)
+        + ", \"training_file\": " + jq(j.training_file) + ", \"hyperparameters\": " + hp
+        + ", \"trained_tokens\": "
+        + (if j.has_trained_tokens { to_string(j.trained_tokens) } else { "null" })
+        + ", \"error\": " + (if len(j.error) > 0 { j.error } else { "null" }) + ", \"seed\": "
+        + to_string(j.seed) + ", \"estimated_finish\": null, \"integrations\": [], \"metadata\": "
+        + (if len(j.metadata) > 0 { j.metadata } else { "null" }) + ", \"method\": {\"type\": "
+        + jq(kind) + ", " + jq(kind) + ": {\"hyperparameters\": " + hp + "}}"
+        + ", \"user_provided_suffix\": " + jstring_or_null(len(j.suffix) > 0, j.suffix)
+        + ", \"voice\": {\"account\": " + jstring_or_null(len(j.account) > 0, j.account)
+        + ", \"waiting\": " + (if len(j.waiting) > 0 { j.waiting } else { "null" })
+        + ", \"placement\": " + jstring_or_null(ran, j.placement) + ", \"node\": "
+        + jstring_or_null(ran, j.node) + ", \"seat\": "
+        + jstring_or_null(ran, j.node + "/" + j.seat)
+        + ", \"examples\": " + (if counted { to_string(j.examples) } else { "null" })
+        + ", \"tokens\": " + (if counted { to_string(j.tokens) } else { "null" })
+        + ", \"epochs\": " + (if j.epochs > 0 { to_string(j.epochs) } else { "null" })
+        + ", \"reserved_micros\": " + to_string(j.reserved_micros) + ", \"result\": "
+        + (if len(j.result) > 0 { j.result } else { "null" }) + "}}";
+}
+
+/// A list of OpenAI's objects (`data`, entries joined), `has_more` when
+/// another page follows.
+fn object_list(data: String, more: Bool) -> String {
+    return "{\"object\": \"list\", \"data\": [" + data + "], \"has_more\": " + jbool(more) + "}";
+}
+
+/// The jobs of the caller plane (`/v1/fine_tuning/jobs`, each a project's,
+/// seen by its keys alone), the admin plane's view of them all, and a run's
+/// reports from its node.
+locus Jobs {
+    params {
+        store: st::Store;
+        link: Link;
+        // the trained recipe and the catalog model a job's success makes
+        // (recipes.hl, catalog.hl)
+        recipes: Recipes = Recipes { store: self.store };
+        catalog: Catalog = Catalog { store: self.store, recipes: self.recipes };
+    }
+
+    /// The key `ctx` names.
+    fn key_of(ctx: std::api::Context) -> st::KeyRow fallible(ApiError) {
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { fail invalid_key(); }
+        return k;
+    }
+
+    /// Job `id`: of `project` (any project's when ""); another project's is
+    /// not found.
+    fn job_of(id: String, project: String) -> st::JobRow fallible(ApiError) {
+        let j = self.store.job(id) or fail metering_failed(err);
+        if !j.present || (len(project) > 0 && j.project != project) {
+            fail not_found("no fine-tuning job " + id);
+        }
+        return j;
+    }
+
+    /// Hand out runs (training.hl `assign_runs`) after a write that may let
+    /// a placement take a job; a store that fails it is logged, and the
+    /// write that caused it stands: the next try takes it up.
+    fn assign() {
+        assign_runs(self.store, self.link) or {
+            log_warn("handing out training runs failed", std::log::kv("detail", err.message));
+            0
+        };
+    }
+
+    /// `createFineTuningJob`: admitted on what the api can judge without
+    /// the bytes, then `queued`, and handed to a training placement at once
+    /// when one may take it.
+    fn create(a: JobAsk, ctx: std::api::Context) -> String fallible(ApiError) {
+        let k = self.key_of(ctx) or raise;
+        let p = as_in_force(
+            self.store,
+            self.store.project(k.project) or fail metering_failed(err),
+        ) or fail metering_failed(err);
+        // its base: a catalog model the key sees, made from a published
+        // recipe that carries a training figure, a model that answers text
+        let m = self.store.model(a.model) or fail metering_failed(err);
+        if !m.present || m.removed {
+            fail invalid("no model " + a.model + " in the catalog", "model");
+        }
+        if !visible(p, k, a.model) {
+            fail refused("this key may not use model " + a.model, "model");
+        }
+        let recipe = if len(m.recipe) > 0 && m.contract == "generative" {
+            self.recipes.get(RecipeRef { recipe: m.recipe }) or Recipe { }
+        } else {
+            Recipe { }
+        };
+        if training_variants(recipe.variants.text) == "[]" || recipe.has_base {
+            fail invalid(
+                "model " + a.model
+                    + " is no base: its recipe carries no training figure (`RecipeVariant.training`)",
+                "model",
+            );
+        }
+        // its datasets: the project's, of the format its method takes
+        let train = self.dataset_of(a.training_file, k.project, "training_file") or raise;
+        let validation = if len(a.validation_file) > 0 {
+            self.dataset_of(a.validation_file, k.project, "validation_file") or raise
+        } else {
+            st::DatasetRow { }
+        };
+        // the account it names, which the key and the project may spend;
+        // and a training placement that lists the base and spends an
+        // account the job may
+        if len(a.account) > 0 {
+            let acc = self.store.account(a.account) or fail metering_failed(err);
+            if !acc.present || acc.archived || !allows(p.accounts, a.account)
+                || !allows(k.accounts, a.account)
+            {
+                fail refused("this key may not spend account " + a.account, "voice.account");
+            }
+        }
+        let spends = spends_of(p, k);
+        let placed = self.store.placements() or fail metering_failed(err);
+        let mut listing = "";
+        let mut spendable = false;
+        for r in placed.rows {
+            if r.removed || !training_kind(r.body) || len(base_seat(r, a.model)) == 0 { continue; }
+            let acc = jtext(r.body, "account");
+            listing = with_line(listing, acc);
+            if (len(a.account) > 0 && acc == a.account)
+                || (len(a.account) == 0 && allows(spends, acc))
+            {
+                spendable = true;
+            }
+        }
+        if len(listing) == 0 {
+            fail invalid(
+                "no training placement lists base " + a.model
+                    + ": a job runs on a training placement the operator makes for its base",
+                "model",
+            );
+        }
+        if !spendable {
+            fail refused(
+                "no training placement for base " + a.model
+                    + " spends an account this key may spend (they spend " + and_said(listing)
+                    + ")",
+                "voice.account",
+            );
+        }
+        let id = "ftjob-" + (random_hex(12) or fail entropy_failed(err.message));
+        let row = st::JobRow {
+            id: id,
+            project: k.project,
+            key: k.id,
+            model: a.model,
+            account: a.account,
+            training_file: train.id,
+            training_sha256: train.sha256,
+            training_bytes: train.bytes,
+            validation_file: validation.id,
+            validation_sha256: validation.sha256,
+            validation_bytes: validation.bytes,
+            method: "{\"type\": \"supervised\", \"supervised\": {\"hyperparameters\": {\"n_epochs\": "
+                + a.n_epochs + ", \"batch_size\": " + a.batch_size
+                + ", \"learning_rate_multiplier\": " + a.learning_rate_multiplier + "}}}",
+            suffix: a.suffix,
+            seed: if a.seed >= 0 { a.seed } else { number_or(id[6..12], 0) % 2147483648 },
+            metadata: a.metadata,
+            status: st::JOB_QUEUED,
+            created_at: now_seconds(),
+        };
+        if len(fine_tuned_name(row, true)) > 128 {
+            fail invalid(
+                "`suffix` makes the fine-tuned model's id longer than 128 characters with base "
+                    + a.model,
+                "suffix",
+            );
+        }
+        let added = self.store.insert_job(row, job_event("info", "Created fine-tuning job: " + id))
+        or fail metering_failed(err);
+        if !added { fail entropy_failed("a fine-tuning job's id was drawn twice"); }
+        self.assign();
+        return job_json(self.job_of(id, "") or raise);
+    }
+
+    /// Dataset `id` of `project`, of the chat format a supervised job
+    /// trains on, for field `param`; or a 400 naming it.
+    fn dataset_of(id: String, project: String, param: String) -> st::DatasetRow fallible(ApiError) {
+        let d = self.store.dataset(id) or fail metering_failed(err);
+        if !d.present || d.project != project {
+            fail invalid("no dataset " + id + " in this project", param);
+        }
+        if d.format != "chat" {
+            fail invalid(
+                "dataset " + id + " is " + d.format
+                    + ": a supervised job trains on chat (a `messages` array a line)",
+                param,
+            );
+        }
+        return d;
+    }
+
+    /// The jobs of the project of the key `ctx` names, or every project's
+    /// for the operator (`ctx` none, its project ""): `listFineTuningJobs`,
+    /// the newest first, a page at a time (`limit`, 20 unless it says, and
+    /// `after`, the last job of the page before), `getFineTuningJob`, its
+    /// events (`listFineTuningEvents`, the newest first) and its
+    /// checkpoints (`listFineTuningCheckpoints`, the latest step first);
+    /// `what` the path below `/jobs` (`""`, `/<id>`, `/<id>/events` or
+    /// `/<id>/checkpoints`).
+    fn read(project: String, what: String, path: String) -> String fallible(ApiError) {
+        if len(what) == 0 {
+            let a = page_ask(path, 20) or raise;
+            if len(a.after) > 0 { self.job_of(a.after, project) or raise; }
+            let page = self.store.job_page(project, a.after, a.limit) or fail metering_failed(err);
+            let out = st::JsonList { };
+            for j in page.rows {
+                out.add(job_json(j));
+            }
+            return object_list(out.text(), page.more);
+        }
+        let slash = index_in(what[1..len(what)], "/");
+        let id = if slash < 0 { what[1..len(what)] } else { what[1..(slash + 1)] };
+        let tail = if slash < 0 { "" } else { what[(slash + 2)..len(what)] };
+        let j = self.job_of(id, project) or raise;
+        let hex = job_hex(j.id);
+        if tail == "events" {
+            let a = page_ask(path, 20) or raise;
+            let before = if len(a.after) > 0 {
+                number_or(a.after[(len(hex) + 9)..len(a.after)], -1)
+            } else {
+                0
+            };
+            if len(a.after) > 0 && (!begins(a.after, "ftevent-" + hex + "-") || before < 1) {
+                fail invalid("`after` names no event of this job", "after");
+            }
+            let page = self.store.job_events(j.id, before, a.limit) or fail metering_failed(err);
+            let out = st::JsonList { };
+            for e in page.rows {
+                out.add(
+                    "{\"object\": \"fine_tuning.job.event\", \"id\": "
+                        + jq("ftevent-" + hex + "-" + to_string(e.n)) + ", \"created_at\": "
+                        + to_string(unix_secs(e.created_at)) + ", \"level\": " + jq(e.level)
+                        + ", \"message\": " + jq(e.message) + ", \"data\": "
+                        + (if len(e.data) > 0 { e.data } else { "null" }) + ", \"type\": "
+                        + jq(e.kind) + "}",
+                );
+            }
+            return object_list(out.text(), page.more);
+        }
+        if tail == "checkpoints" {
+            let a = page_ask(path, 10) or raise;
+            let before = if len(a.after) > 0 {
+                number_or(a.after[(len(hex) + 8)..len(a.after)], -1)
+            } else {
+                    -1
+            };
+            if len(a.after) > 0 && (!begins(a.after, "ftckpt-" + hex + "-") || before < 0) {
+                fail invalid("`after` names no checkpoint of this job", "after");
+            }
+            let page = self.store.job_checkpoints(j.id, before, a.limit)
+            or fail metering_failed(err);
+            let out = st::JsonList { };
+            let mut first = "";
+            let mut last = "";
+            for c in page.rows {
+                last = "ftckpt-" + hex + "-" + to_string(c.step);
+                if len(first) == 0 { first = last; }
+                out.add(
+                    "{\"object\": \"fine_tuning.job.checkpoint\", \"id\": " + jq(last)
+                        + ", \"created_at\": " + to_string(unix_secs(c.created_at))
+                        + ", \"fine_tuned_model_checkpoint\": null, \"fine_tuning_job_id\": "
+                        + jq(j.id) + ", \"metrics\": " + c.metrics + ", \"step_number\": "
+                        + to_string(c.step) + "}",
+                );
+            }
+            let list = object_list(out.text(), page.more);
+            return list[0..(len(list) - 1)] + ", \"first_id\": "
+                + jstring_or_null(len(first) > 0, first) + ", \"last_id\": "
+                + jstring_or_null(len(last) > 0, last) + "}";
+        }
+        if len(tail) > 0 { fail not_found("no fine-tuning job path " + what); }
+        return job_json(j);
+    }
+
+    /// `cancelFineTuningJob`: a queued job ends `cancelled`; one with a run
+    /// too, its run out of its seat, so its node stops the trainer, and its
+    /// usage recorded. A job that has ended is a 400.
+    fn cancel(id: String, project: String) -> String fallible(ApiError) {
+        let mut tries = 0;
+        while tries < 3 {
+            let j = self.job_of(id, project) or raise;
+            if st::job_ended(j.status) {
+                fail invalid(
+                    "fine-tuning job " + id + " has " + j.status
+                        + " already: only one that has not ended is cancelled",
+                    "",
+                );
+            }
+            if end_job(
+                self.store,
+                self.link,
+                j,
+                JobEnd { status: "cancelled", message: "Fine-tuning job cancelled" },
+            ) or fail metering_failed(err) {
+                return job_json(self.job_of(id, project) or raise);
+            }
+            tries = tries + 1;
+        }
+        fail conflict("fine-tuning job " + id + " changed while it was cancelled: ask again");
+    }
+
+    // ---- a run's reports, from its node
+
+    /// `reportRun`: run `id`'s report from node `node` (protocol.yaml
+    /// `RunReport`): its progress lines added to the job's events, each
+    /// once; then what its state says: the count validated (the budget
+    /// reserved and the stage moved on to `train`, or the job failed past
+    /// its budget), the adapter trained (the trained recipe and its catalog
+    /// model made, the job `succeeded`), or the run failed, as the trainer's
+    /// exit code classes it. A run the api no longer holds as this node's
+    /// is answered `held: false`, and the node lets it go.
+    fn report(id: String, raw: String, node: String) -> String fallible(ApiError) {
+        let body = trimmed(raw);
+        object_body(body) or raise;
+        if len(only_keys(body, ",seat,stage,state,lines,validation,adapter,error,exit_code,")) > 0 {
+            fail invalid("a run report has no such field", "");
+        }
+        let seat = required_string(body, "seat") or raise;
+        let stage = required_string(body, "stage") or raise;
+        let state = required_string(body, "state") or raise;
+        if !has_text(",validate,train,", "," + stage + ",")
+            || !has_text(",running,validated,done,failed,", "," + state + ",")
+        {
+            fail invalid(
+                "`stage` is validate or train, `state` running, validated, done or failed",
+                "state",
+            );
+        }
+        let j = self.store.job(id) or fail metering_failed(err);
+        if !j.present || j.node != node || j.seat != seat || !st::job_active(j.status) {
+            return "{\"held\": false, \"next_line\": 0}";
+        }
+        let read = read_run_lines(jmember(body, "lines")) or raise;
+        let next = self.store.add_job_progress(j.id, read.events, read.checkpoints)
+        or fail metering_failed(err);
+        let mut row = j;
+        if read.trained_tokens >= 0 {
+            row.has_trained_tokens = true;
+            row.trained_tokens = read.trained_tokens;
+        }
+        if state == "validated" && stage == "validate" && j.status == st::JOB_VALIDATING {
+            self.validated(row, jmember(body, "validation")) or raise;
+        } else if state == "done" && stage == "train" && j.status == st::JOB_RUNNING {
+            self.trained(row, adapter_files_of(jmember(body, "adapter"))) or raise;
+        } else if state == "failed" {
+            let code = jint(body, "exit_code");
+            let said = jtext(body, "error");
+            let why = if len(said) > 0 {
+                said
+            } else {
+                "its trainer ended with " + to_string(code)
+            };
+            end_job(
+                self.store,
+                self.link,
+                row,
+                JobEnd {
+                    status: "failed",
+                    // the trainer's exit codes (runtimes/README.md, `unsloth`)
+                    code: if code == 3 {
+                        "invalid_training_file"
+                    } else if code == 4 {
+                        "invalid_base_model"
+                    } else if code == 2 {
+                        "invalid_trainer_config"
+                    } else if code == 1 {
+                        "training_failed"
+                    } else {
+                        "run_failed"
+                    },
+                    error: why,
+                    param: if code == 3 {
+                        "training_file"
+                    } else if code == 4 {
+                        "model"
+                    } else {
+                        ""
+                    },
+                    message: "Fine-tuning job failed: " + why,
+                },
+            ) or fail metering_failed(err);
+        } else if row.trained_tokens != j.trained_tokens
+            || row.has_trained_tokens != j.has_trained_tokens
+        {
+            self.store.write_job(row, j.status, st::SeatRow { }, st::JobEvents { })
+            or fail metering_failed(err);
+        }
+        return "{\"held\": true, \"next_line\": " + to_string(next) + "}";
+    }
+
+    /// The `validate` stage counted the training file (`v`, its
+    /// `RunValidation`): its epochs resolved, the budget reserved for its
+    /// tokens times them, and the stage moved on to `train`; or the job
+    /// failed, its budget unable to cover them.
+    fn validated(j: st::JobRow, v: String) fallible(ApiError) {
+        let examples = jint(v, "examples");
+        let tokens = jint(v, "tokens");
+        if examples < 1 || tokens < 1 {
+            fail invalid(
+                "a validated report says its `validation`: the training file's examples and tokens, each at least 1",
+                "validation",
+            );
+        }
+        let mut row = j;
+        row.examples = examples;
+        row.tokens = tokens;
+        row.epochs = resolved_epochs(jmember(hyperparameters_of(j.method), "n_epochs"), examples);
+        let m = self.store.model(j.model) or fail metering_failed(err);
+        let reserve = training_price(m, tokens * row.epochs);
+        let left = budget_left(self.store, j.project, j.id) or fail metering_failed(err);
+        if left >= 0 && reserve > left {
+            end_job(
+                self.store,
+                self.link,
+                row,
+                JobEnd {
+                    status: "failed",
+                    code: "budget_exhausted",
+                    error: "training " + to_string(tokens) + " tokens " + to_string(row.epochs)
+                        + " times costs " + to_string(reserve) + " micros, past what project "
+                        + j.project + "'s budget leaves (" + to_string(left) + ")",
+                    message: "Fine-tuning job failed: its project's budget does not cover its tokens",
+                },
+            ) or fail metering_failed(err);
+            return;
+        }
+        row.status = st::JOB_RUNNING;
+        row.reserved_micros = reserve;
+        let s = self.store.seat(j.node, j.seat) or fail metering_failed(err);
+        let mut seat = st::SeatRow { };
+        if s.present && st::run_of(s.config) == j.id {
+            seat = s;
+            seat.config = config_of(s.config, j, "train");
+        }
+        let mut events = st::JobEvents { };
+        events.rows.push(job_event(
+            "info",
+            "Files validated: " + to_string(examples) + " examples, " + to_string(tokens)
+                + " tokens an epoch",
+        )) or discard;
+        events.rows.push(job_event(
+            "info",
+            "Fine-tuning job started: " + to_string(row.epochs) + " epochs, "
+                + to_string(tokens * row.epochs) + " tokens reserved (" + to_string(reserve)
+                + " micros)",
+        )) or discard;
+        if (
+            self.store.write_job(row, st::JOB_VALIDATING, seat, events) or fail metering_failed(err)
+        )
+            && seat.present
+        {
+            tell_assignment(self.store, self.link, j.node) or fail metering_failed(err);
+        }
+    }
+
+    /// The `train` stage trained the adapter (`files`, its two files, each
+    /// pinned, as a JSON list; "" when the report named no such two), in the
+    /// node's store: the trained recipe over the base's variant made, with a
+    /// catalog model for it (`fine_tuned_model`), and the job `succeeded`. A
+    /// recipe or model the api cannot make fails the job, saying why.
+    fn trained(j: st::JobRow, files: String) fallible(ApiError) {
+        if len(files) == 0 {
+            fail invalid(
+                "a done report says its `adapter`: adapter_model.safetensors and adapter_config.json, each by its sha256 and size",
+                "adapter",
+            );
+        }
+        let made = self.made_model(j, files) or raise;
+        let refused = begins(made, "!");
+        end_job(
+            self.store,
+            self.link,
+            j,
+            JobEnd {
+                status: if refused { "failed" } else { "succeeded" },
+                code: if refused { "trained_recipe_refused" } else { "" },
+                error: if refused { made[1..len(made)] } else { "" },
+                fine_tuned_model: if refused { "" } else { made },
+                result: if refused {
+                    ""
+                } else {
+                    "{\"recipe\": " + jq(j.id) + ", \"adapter\": " + files + "}"
+                },
+                message: if refused {
+                    "Fine-tuning job failed: " + made[1..len(made)]
+                } else {
+                    "The job has successfully completed: " + made
+                },
+            },
+        ) or fail metering_failed(err);
+    }
+
+    /// The trained recipe (its id the job's: `origin: trained`, over the
+    /// base's variant its seat trained, its adapter's files pinned, the run
+    /// and node that trained it) and the catalog model of it (OpenAI's `ft:`
+    /// name, priced as its base is to serve): the model's id; or `!` and why
+    /// neither could be made.
+    fn made_model(j: st::JobRow, files: String) -> String fallible(ApiError) {
+        let m = self.store.model(j.model) or fail metering_failed(err);
+        let s = self.store.seat(j.node, j.seat) or fail metering_failed(err);
+        let variant = jtext(jmember(s.config, "variant"), "id");
+        if !m.present || len(m.recipe) == 0 || len(variant) == 0 {
+            return "!its base " + j.model + " or its seat's variant is gone";
+        }
+        if !(self.store.recipe(j.id) or fail metering_failed(err)).present {
+            self.recipes.create(
+                RecipeCreate {
+                    id: j.id,
+                    has_origin: true,
+                    origin: RecipeMade::trained,
+                    has_base: true,
+                    base: RecipeBase { recipe: m.recipe, variant: variant },
+                    adapter: std::json::Value::parse("{\"files\": " + files + "}")
+                    or std::json::Value::null(),
+                    has_trained: true,
+                    trained: TrainedBy { has_run: true, run: j.id, node: j.node },
+                },
+            ) or {
+                return "!its trained recipe was refused: " + ctl_problem(err).message;
+            };
+        }
+        let mut price = m.price;
+        price.training_per_mtok_micros = 0;
+        // OpenAI's name; the whole id where the short one is another's
+        let mut name = fine_tuned_name(j, false);
+        let there = self.store.model(name) or fail metering_failed(err);
+        if there.present && there.recipe != j.id { name = fine_tuned_name(j, true); }
+        let again = self.store.model(name) or fail metering_failed(err);
+        if again.present {
+            return if again.recipe == j.id { name } else { "!model " + name + " is another's" };
+        }
+        let made = self.catalog.create(
+            CatalogModelCreate {
+                id: name,
+                has_price: m.priced,
+                price: price,
+                has_recipe: true,
+                recipe: j.id,
+            },
+        ) or {
+            return "!its catalog model " + name + " was refused: " + ctl_problem(err).message;
+        };
+        return made.id;
+    }
+}
+
+/// A 403 `permission_error` refusing `what` on parameter `param`: a model
+/// the key may not use, or an account it may not spend.
+fn refused(message: String, param: String) -> ApiError {
+    return ApiError {
+        status: 403,
+        kind: "permission_error",
+        code: if param == "model" {
+            ErrorCode::model_not_permitted
+        } else {
+            ErrorCode::account_not_permitted
+        },
+        message: message,
+        has_param: true,
+        param: param,
+    };
+}
+
+/// What a run report's progress lines are as a job's: its events (each
+/// line's), the checkpoints among them with what was measured at them, and
+/// the tokens trained so far as its latest step says (-1 for none).
+type RunLines {
+    events: st::JobEvents = st::JobEvents { };
+    checkpoints: st::JobCheckpoints = st::JobCheckpoints { };
+    trained_tokens: Int = -1;
+}
+
+/// A run report's `lines` (each `{"line", "event"}`, a progress line of the
+/// trainer's, at most 200; runtimes/README.md, `unsloth`), read as the job's
+/// events: a step as its training loss (`metrics`), an evaluation as its
+/// loss on the validation file, a checkpoint as one with the losses
+/// measured at it.
+fn read_run_lines(lines: String) -> RunLines fallible(ApiError) {
+    let mut out = RunLines { };
+    // the latest step's loss, and the latest validation's, each with its
+    // step: what a checkpoint at that step says it measured
+    let mut loss = "";
+    let mut loss_step = "";
+    let mut eval = "";
+    let mut eval_step = "";
+    let mut n = 0;
+    let mut it = first_item(lines);
+    while !it.done {
+        let item = it.element;
+        it = next_item(it);
+        n = n + 1;
+        let e = jmember(item, "event");
+        let line = number_or(jmember(item, "line"), -1);
+        if n > 200 || line < 0 || !begins(e, "{") {
+            fail invalid(
+                "`lines` holds at most 200 progress lines, each its `line` and its `event`",
+                "lines",
+            );
+        }
+        let t = jtext(e, "type");
+        let step = to_string(jint(e, "step"));
+        let mut ev = st::JobEventRow { line: line, created_at: now_seconds() };
+        if t == "step" || t == "eval" {
+            let x = jmember(e, if t == "step" { "loss" } else { "eval_loss" });
+            let field = if t == "step" { "train_loss" } else { "valid_loss" };
+            ev.kind = "metrics";
+            ev.message = "Step " + step
+                + (
+                    if t == "step" {
+                        "/" + to_string(jint(e, "total_steps")) + ": training loss=" + x
+                    } else {
+                        ": validation loss=" + x
+                    }
+                );
+            ev.data = "{\"step\": " + step + ", \"" + field + "\": " + x
+                + (
+                    if t == "step" {
+                        ", \"total_steps\": " + to_string(jint(e, "total_steps"))
+                            + ", \"trained_tokens\": " + to_string(jint(e, "trained_tokens"))
+                    } else {
+                        ""
+                    }
+                ) + "}";
+            if t == "step" {
+                loss = x;
+                loss_step = step;
+                out.trained_tokens = jint(e, "trained_tokens");
+            } else {
+                eval = x;
+                eval_step = step;
+            }
+        } else if t == "checkpoint" {
+            ev.message = "Checkpoint saved at step " + step;
+            out.checkpoints.rows.push(st::JobCheckpointRow {
+                step: jint(e, "step"),
+                created_at: ev.created_at,
+                metrics: "{\"step\": " + step
+                    + (if loss_step == step { ", \"train_loss\": " + loss } else { "" })
+                    + (if eval_step == step { ", \"valid_loss\": " + eval } else { "" }) + "}",
+            }) or discard;
+        } else if t == "validated" {
+            ev.message = "Validated: " + to_string(jint(e, "examples")) + " examples, "
+                + to_string(jint(e, "tokens")) + " tokens";
+        } else if t == "resumed" {
+            ev.level = "warn";
+            ev.message = "Resumed from its checkpoint at step " + step;
+        } else if t == "done" {
+            ev.message = "Trained its adapter";
+        } else if t == "failed" {
+            ev.level = "error";
+            ev.message = "The trainer failed: " + jtext(e, "error");
+        } else {
+            ev.message = "The trainer said: " + e;
+        }
+        out.events.rows.push(ev) or discard;
+    }
+    return out;
+}
+
+/// A done report's adapter files (`adapter`, a list of `{path, sha256,
+/// bytes}`), as a JSON list of the two PEFT writes, each pinned; "" when it
+/// is not those two.
+fn adapter_files_of(list: String) -> String {
+    let out = st::JsonList { };
+    let mut weights = 0;
+    let mut settings = 0;
+    let mut it = first_item(list);
+    while !it.done {
+        let f = it.element;
+        it = next_item(it);
+        let path = jtext(f, "path");
+        let sha = jtext(f, "sha256");
+        let bytes = jint(f, "bytes");
+        if !hex(sha, 64) || bytes < 1 { return ""; }
+        if path == "adapter_model.safetensors" {
+            weights = weights + 1;
+        } else if path == "adapter_config.json" {
+            settings = settings + 1;
+        } else {
+            return "";
+        }
+        out.add(
+            "{\"path\": " + jq(path) + ", \"bytes\": " + to_string(bytes) + ", \"sha256\": "
+                + jq(sha)
+                + "}",
+        );
+    }
+    if weights != 1 || settings != 1 { return ""; }
+    return "[" + out.text() + "]";
+}

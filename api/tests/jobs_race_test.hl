@@ -1,0 +1,237 @@
+// Two placements, one job (docs/design/fine-tuning.md, "Verification"): two
+// training placements on two nodes are free for the same oldest job, and two
+// api instances over one memory store each hand out runs at once, each
+// having read the job queued: exactly one claims it and writes a run into
+// its seat; the other claims nothing, and its seat carries no run. The next
+// job goes to the placement left free. (Over Postgres, scripts/race.sh races
+// two api processes the same way.)
+import ".." as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+/// A link that keeps how often it was asked to publish an assignment.
+locus Recorder {
+    params { assigned: Int = 0; }
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn queues() -> Int { return 0; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return Lost { };
+    }
+    fn assign(node: String, body: String) -> Bool {
+        self.assigned = self.assigned + 1;
+        return true;
+    }
+}
+
+locus Lost {
+    fn next(wait: Duration) -> api::LinkMsg { return api::LinkMsg { kind: "lost" }; }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
+        return "no_stream";
+    }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+fn call(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    secret: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + secret,
+            body: body,
+        },
+    );
+}
+
+const REGISTRATION: String = "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\", \"training\"], \"capabilities\": {\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}], \"disk_free_bytes\": 3500000000000}, \"sources\": [{\"name\": \"drop\", \"kind\": \"inbox\"}]}, \"local\": {\"paused\": false, \"paused_seats\": [], \"reason\": null}}";
+
+/// Node `node`'s seat `seat` reported verified, through instance `e`.
+fn verified(e: api::DataPlane, token: String, node: String, seat: String) {
+    let s = e.store.seat(node, seat) or st::SeatRow { };
+    let version = (e.store.node(node) or st::NodeRow { }).assignment_version;
+    let r = call(
+        e,
+        "POST",
+        "/node/v1/seats",
+        token,
+        "{\"assignment_version\": " + to_string(version) + ", \"seats\": [{\"id\": \"" + seat
+            + "\", \"status\": \"standby\", \"in_flight\": 0, \"verified\": \""
+            + work::inputs_key(s.config) + "\"}]}",
+    );
+    std::test::assert_eq_int(r.status, 204, seat + " verified: " + r.body);
+}
+
+fn runs(store: st::Store) -> String {
+    let a = st::run_of((store.seat("node-a", "tune-a-1") or st::SeatRow { }).config);
+    let b = st::run_of((store.seat("node-b", "tune-b-1") or st::SeatRow { }).config);
+    return "a=" + a + " b=" + b;
+}
+
+fn main() {
+    let store = st::MemoryStore { };
+    let la = Recorder { };
+    let lb = Recorder { };
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    // two api instances over the one store
+    let a = api::DataPlane { link: la, store: store, recipes: recipes, catalog: catalog };
+    let b = api::DataPlane { link: lb, store: store, recipes: recipes, catalog: catalog };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: api::Runtimes {
+            store: store,
+            shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+        },
+        seats: api::Seats { store: store, link: la },
+    };
+    api::Accounts { store: store }.create(api::AccountCreate { id: "local", name: "Local" })
+    or discard;
+    api::Projects { store: store }.create(api::ProjectCreate { id: "work", name: "Work" })
+    or discard;
+    let key = (api::Keys { store: store }.create(api::KeyCreate { project: "work", name: "ci" })
+        or api::Key { status: api::KeyStatus::revoked }).secret;
+    let nodes = api::Nodes { store: store, link: la };
+    let ta = (nodes.create(api::NodeCreate { id: "node-a" }) or api::Node {
+        status: api::NodeStatus::down
+    }).enrollment_token;
+    let tb = (nodes.create(api::NodeCreate { id: "node-b" }) or api::Node {
+        status: api::NodeStatus::down
+    }).enrollment_token;
+    std::test::assert_eq_int(
+        call(a, "POST", "/node/v1/register", ta, REGISTRATION).status,
+        200,
+        "a",
+    );
+    std::test::assert_eq_int(
+        call(b, "POST", "/node/v1/register", tb, REGISTRATION).status,
+        200,
+        "b",
+    );
+    recipes.create(
+        api::RecipeCreate {
+            id: "small",
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(
+                "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/small\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 1500000000, \"sha256\": \""
+                    + std::str::repeat("a", 64)
+                    + "\"}], \"memory_bytes\": 2000000000, \"training\": {\"memory_bytes\": 6000000000, \"max_seq_len\": 2048}}]",
+            ) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(api::CatalogModelCreate { id: "small", has_recipe: true, recipe: "small" })
+    or discard;
+    let ds = std::json::find_string_field(
+        call(
+            a,
+            "POST",
+            "/v1/datasets",
+            key,
+            "{\"format\": \"chat\", \"sha256\": \"" + std::str::repeat("1", 64)
+                + "\", \"bytes\": 100, \"source\": {\"kind\": \"inbox\"}}",
+        ).body,
+        "id",
+    );
+    for p in ["a", "b"] {
+        let mut c = api::PlacementCreate {
+            id: "tune-" + p,
+            kind: api::PlacementKind::training,
+            account: "local",
+        };
+        c.nodes.push("node-" + p) or discard;
+        c.models.push(api::PlacementModelCreate { model: "small" }) or discard;
+        placements.create(c) or {
+            std::test::assert(false, "placement " + p + ": " + api::ctl_problem(err).message);
+            api::Placement { }
+        };
+    }
+    verified(a, ta, "node-a", "tune-a-1");
+    verified(b, tb, "node-b", "tune-b-1");
+    // a job neither node holds the file of yet: queued
+    let job = std::json::find_string_field(
+        call(
+            a,
+            "POST",
+            "/v1/fine_tuning/jobs",
+            key,
+            "{\"model\": \"small\", \"training_file\": " + api::jq(ds) + "}",
+        ).body,
+        "id",
+    );
+    std::test::assert_eq_str((store.job(job) or st::JobRow { }).status, "queued", "queued");
+    // both nodes take the file in; their reports' tries reach each instance
+    // with the job queued, as two at once would
+    let held = "{\"blobs\": [{\"sha256\": \"" + std::str::repeat("1", 64) + "\", \"bytes\": 100}]}";
+    store.put_inventory(
+        st::InventoryRow {
+            node: "node-a",
+            blobs: std::str::repeat("1", 64) + " 100\n",
+            files: 1,
+            bytes: 100,
+        },
+    )
+    or discard;
+    store.put_inventory(
+        st::InventoryRow {
+            node: "node-b",
+            blobs: std::str::repeat("1", 64) + " 100\n",
+            files: 1,
+            bytes: 100,
+        },
+    )
+    or discard;
+    let first = api::assign_runs(a.store, la) or - 1;
+    let second = api::assign_runs(b.store, lb) or - 1;
+    std::test::assert_eq_int(first + second, 1, "exactly one instance claims it: " + runs(store));
+    let ra = st::run_of((store.seat("node-a", "tune-a-1") or st::SeatRow { }).config);
+    let rb = st::run_of((store.seat("node-b", "tune-b-1") or st::SeatRow { }).config);
+    std::test::assert(
+        (ra == job && rb == "") || (ra == "" && rb == job),
+        "exactly one seat carries its run: " + runs(store),
+    );
+    let next = std::json::find_string_field(
+        call(
+            a,
+            "POST",
+            "/v1/fine_tuning/jobs",
+            key,
+            "{\"model\": \"small\", \"training_file\": " + api::jq(ds) + "}",
+        ).body,
+        "id",
+    );
+    std::test::assert_eq_str(
+        (store.job(next) or st::JobRow { }).status,
+        "validating_files",
+        "the next goes to the placement left free: " + runs(store),
+    );
+    std::test::assert(
+        std::str::contains(runs(store), job) && std::str::contains(runs(store), next),
+        "each placement one run: " + runs(store),
+    );
+    // the inventory report itself, through the node plane, hands out nothing
+    // more: both placements run one
+    std::test::assert_eq_int(
+        call(a, "PUT", "/node/v1/inventory", ta, held).status,
+        204,
+        "a report while both run",
+    );
+    std::test::assert_eq_int(api::assign_runs(b.store, lb) or - 1, 0, "nothing to hand out");
+}

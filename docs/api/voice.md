@@ -2052,7 +2052,7 @@ Schema: [RecipeCreate](#schema-recipecreate)
 | `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). A generative recipe's: a `transcription` or `image` recipe has no context and names none. | ≥ 1; ≤ 16777216 |
 | `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). A generative recipe's, as the variant's KV, parser and tokenizer fields are a generative variant's: a `transcription` or `image` recipe keeps no KV cache and names none. | ≥ 1; ≤ 16777216 |
 | `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes |  | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
 | `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
 | `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
 
@@ -5270,7 +5270,7 @@ Type: object
 | `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). A generative recipe's: a `transcription` or `image` recipe has no context and names none. | ≥ 1; ≤ 16777216 |
 | `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). A generative recipe's, as the variant's KV, parser and tokenizer fields are a generative variant's: a `transcription` or `image` recipe keeps no KV cache and names none. | ≥ 1; ≤ 16777216 |
 | `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes |  | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
 | `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
 | `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
 
@@ -5324,6 +5324,7 @@ Type: object
 | `file_count` | integer | yes | How many files it pins, its file sets' among them (a set pinned by a manifest counts the manifest). | ≥ 1 |
 | `total_bytes` | integer | yes | Its files' bytes together, its file sets' among them, what a node fetches. | ≥ 1 |
 | `memory_bytes` | integer | yes |  | ≥ 1 |
+| `training` | [RecipeVariantTraining](#schema-recipevarianttraining) |  | What training it takes, when it carries a figure for it (`RecipeVariant.training`); left out when it is never trained. |  |
 
 <a id="schema-recipevariant"></a>
 
@@ -5380,6 +5381,27 @@ Type: object
 | `prepared[].bytes` | integer | yes |  | ≥ 1 |
 | `prepared[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 | `prepared[].rank` | integer |  |  | ≥ 0; ≤ 1 |
+| `training` | [RecipeVariantTraining](#schema-recipevarianttraining) |  |  |  |
+
+<a id="schema-recipevarianttraining"></a>
+
+### RecipeVariantTraining
+
+What training the variant takes with voice's one method (QLoRA,
+rank 16, at `max_seq_len`), measured by hand on the trainer as
+`memory_bytes` is for serving: a fact of the weights and the
+method, not a setting. A variant that carries it is one a training
+placement (`PlacementCreate.kind: training`) may name as a base; a
+variant without it is never trained. Only a safetensors variant of
+a `generative` recipe carries one: the trainer reads safetensors,
+and trains a model that answers text.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `memory_bytes` | integer | yes | What a run on it holds of its node's memory for models: its 4-bit weights, the adapter, its optimizer state and the activations of a batch at `max_seq_len`. What its training seat reserves (`PlacementModel.reserved_bytes`); with its process's own 2 GiB, what it holds (`held_bytes`). | ≥ 1 |
+| `max_seq_len` | integer | yes | The sequence length, in tokens, the figure was measured at, the longest a run on it trains. | ≥ 1; ≤ 16777216 |
 
 <a id="schema-runtimecreate"></a>
 

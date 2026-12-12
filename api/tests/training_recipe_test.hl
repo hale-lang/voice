@@ -1,0 +1,126 @@
+// A variant's training figure (`RecipeVariant.training`,
+// docs/design/fine-tuning.md "Training placement"): what voice's one
+// method takes of a safetensors variant of a generative recipe, kept as it
+// was written and listed with the variant; any other variant's, and a
+// block that is not two whole numbers at least 1, refused, naming why.
+import ".." as api;
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/recipes/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+fn license() -> api::License {
+    return api::License { name: "mit", url: "https://opensource.org/license/mit" };
+}
+
+/// One variant of `format`, its one file `path`, and `extra` members after
+/// its memory (", \"training\": {...}" or "").
+fn variant(format: String, path: String, extra: String) -> String {
+    return "[{\"id\": \"v\", \"format\": \"" + format
+        + "\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/m\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \""
+        + path + "\", \"bytes\": 1, \"sha256\": \"" + std::str::repeat("a", 64)
+        + "\"}], \"memory_bytes\": 2" + extra + "}]";
+}
+
+fn body(contract: String, variants: String) -> String {
+    return api::recipe_body("t", license(), 0, 0, contract, variants);
+}
+
+fn main() {
+    let every = api::shipped_recipes(fixtures("ok"));
+    std::test::assert(
+        std::str::contains(
+            every,
+            "\"training\": {\"memory_bytes\": 6000000000, \"max_seq_len\": 2048}",
+        ),
+        "a safetensors variant's training figure is taken as written",
+    );
+
+    let figure = ", \"training\": {\"memory_bytes\": 12000000000, \"max_seq_len\": 4096}";
+    let kept = body("", variant("safetensors", "m.safetensors", figure));
+    std::test::assert(
+        std::str::contains(
+            kept,
+            "\"training\": {\"memory_bytes\": 12000000000, \"max_seq_len\": 4096}",
+        ),
+        "kept with its variant: " + kept,
+    );
+    std::test::assert(
+        !std::str::contains(body("", variant("safetensors", "m.safetensors", "")), "training"),
+        "a variant without one keeps none",
+    );
+
+    // listed with its variant, and left out of one that carries none
+    let v = std::json::find_field_raw(kept, "variants");
+    let s = api::variant_summary(std::json::array_first(v).element);
+    std::test::assert(
+        s.has_training && s.training.memory_bytes == 12000000000 && s.training.max_seq_len == 4096,
+        "a recipe's list says what training a variant takes",
+    );
+    let none = api::variant_summary(
+        std::json::array_first(
+            std::json::find_field_raw(
+                body("", variant("safetensors", "m.safetensors", "")),
+                "variants",
+            ),
+        ).element,
+    );
+    std::test::assert(!none.has_training, "and says nothing of a variant never trained");
+
+    // the trainer reads safetensors, and trains a model that answers text
+    std::test::assert_eq_str(
+        body("", variant("gguf", "m.gguf", figure)),
+        "!variants\tvariants[0].training is a safetensors variant's, which the trainer reads",
+        "a GGUF variant carries none",
+    );
+    for contract in ["transcription", "decision"] {
+        std::test::assert_eq_str(
+            body(contract, variant("safetensors", "m.safetensors", figure)),
+            "!variants\tvariants[0].training is a generative recipe's: voice trains a model that answers text",
+            "a " + contract + " recipe's variant carries none",
+        );
+    }
+
+    // two whole numbers, at least 1, and nothing else
+    for bad in [
+        "{\"memory_bytes\": 0, \"max_seq_len\": 2048}",
+        "{\"memory_bytes\": -1, \"max_seq_len\": 2048}",
+        "{\"memory_bytes\": 1.5, \"max_seq_len\": 2048}",
+        "{\"max_seq_len\": 2048}",
+    ] {
+        std::test::assert_eq_str(
+            body("", variant("safetensors", "m.safetensors", ", \"training\": " + bad)),
+            "!variants\tvariants[0].training.memory_bytes is at least 1",
+            "a figure that is no whole number at least 1 is refused: " + bad,
+        );
+    }
+    for bad in [
+        "{\"memory_bytes\": 1, \"max_seq_len\": 0}",
+        "{\"memory_bytes\": 1}",
+        "{\"memory_bytes\": 1, \"max_seq_len\": 16777217}",
+    ] {
+        std::test::assert_eq_str(
+            body("", variant("safetensors", "m.safetensors", ", \"training\": " + bad)),
+            "!variants\tvariants[0].training.max_seq_len is 1 to 16777216 tokens",
+            "a sequence length out of range is refused: " + bad,
+        );
+    }
+    std::test::assert_eq_str(
+        body(
+            "",
+            variant(
+                "safetensors",
+                "m.safetensors",
+                ", \"training\": {\"memory_bytes\": 1, \"max_seq_len\": 2, \"rank\": 64}",
+            ),
+        ),
+        "!variants\tvariants[0].training has no field rank",
+        "the method is voice's: a block names no setting of it",
+    );
+    std::test::assert_eq_str(
+        body("", variant("safetensors", "m.safetensors", ", \"training\": true")),
+        "!variants\tvariants[0].training is an object: memory_bytes and max_seq_len",
+        "a block is an object",
+    );
+}

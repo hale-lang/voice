@@ -488,7 +488,10 @@ back to it, while it is still this placement's seat for the model it
 ran (a seat of that id made since for another is left as it is), each in
 the database's own JSON, so an operator's change to
 another member of the seat's config stands; the node's assignment is
-raised when a seat turned (Assignment, above); and the placement's change
+raised when a seat turned (Assignment, above), and each seat turned
+stamped with it (`config_version`), as any seat change is, so a seat
+taken out of standby is not ready (`status_for`) until its node reports
+under the assignment that carries it; and the placement's change
 and each seat's are written with `principal` `scheduler`. A keep (the
 active model again) may answer none and turns no seat.
 
@@ -507,6 +510,8 @@ update seat set config = config || '{"standby": true}'
  where node = $node and id = $off
    and config->>'placement' = $id and config->>'model' = $off_model;
 update node set assignment_version = assignment_version + 1 where id = $node;
+update seat s set config_version = n.assignment_version from node n
+ where n.id = s.node and s.node = $node and s.id in ($seat, $off);  -- each one turned
 insert into change (at, principal, action, target, before, after) values (..., 'scheduler', 'update', ...);
 ```
 

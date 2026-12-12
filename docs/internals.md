@@ -1105,8 +1105,10 @@ standby and the old one's back into it, while it is still this
 placement's seat for its model (one of that id made since for another
 is left as it is), in the database's own JSON
 (`config - 'standby'`, `config || '{"standby": true}'`), the node's
-assignment raised when a seat turned, and the placement's and each seat's
-change written under the principal `scheduler` (`change.principal`, null
+assignment raised when a seat turned and each seat turned stamped with
+it (`config_version`, as any seat change is: one taken out of standby is
+not ready until its node reports under that assignment, `status_for`),
+and the placement's and each seat's change written under the principal `scheduler` (`change.principal`, null
 for the operator's). Of two placements that name one interest, the second
 one's delete waits on the first's and finds the row gone. Applied, the
 node is told its assignment, and the changes reach the admin event stream

@@ -81,13 +81,21 @@ test('a dynamic placement with no model active: standby once its seats are ready
   assert.deepEqual(placementState({ ...flex, active: { model: 'medium' } }, at(seat('node-a/flex-1', 'standby'), seat('node-a/flex-2', 'up'))), { state: 'up', label: 'up', detail: 'medium' });
 });
 
-test('a training placement is ready once each base stands by, and serves no model', () => {
+test('a training placement is ready once each base stands by on inputs its node verified, and serves no model', () => {
   const tune = { kind: 'training', models: [{ model: 'small', seat: 'node-a/tune-1' }, { model: 'medium', seat: 'node-a/tune-2' }] };
+  const ok = { verified: true };
   assert.deepEqual(placementSeatRefs(tune), ['node-a/tune-1', 'node-a/tune-2']);
-  assert.deepEqual(placementState(tune, at(seat('node-a/tune-1', 'standby'), seat('node-a/tune-2', 'standby'))), { state: 'standby', label: 'ready', detail: '2 bases ready to train' });
-  const fetching = placementState(tune, at(seat('node-a/tune-1', 'standby'), seat('node-a/tune-2', 'fetching')));
+  assert.deepEqual(placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'standby', ok))), { state: 'standby', label: 'ready', detail: '2 bases ready to train' });
+  // standby is not ready while its node has not verified the inputs of its
+  // config now: it names none (a report with no key, the seat says nothing
+  // of it) or another config's (the api says false)
+  for (const unverified of [{}, { verified: false }]) {
+    const st = placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'standby', unverified)));
+    assert.deepEqual(st, { state: 'starting', label: 'starting', detail: '1 of 2 bases ready · node-a verifying its inputs' }, JSON.stringify(unverified));
+  }
+  const fetching = placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'fetching')));
   assert.deepEqual(fetching, { state: 'starting', label: 'starting', detail: '1 of 2 bases ready · node-a fetching' });
-  const disabled = placementState(tune, at(seat('node-a/tune-1', 'standby'), seat('node-a/tune-2', 'disabled')));
+  const disabled = placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'disabled')));
   assert.equal(disabled.state, 'stopped');
   assert.equal(disabled.detail, 'node-a/tune-2 disabled');
   // its base is not served by it: the model's state never reads it

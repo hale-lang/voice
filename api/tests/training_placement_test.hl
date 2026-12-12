@@ -264,6 +264,72 @@ fn main() {
         "its base is served by none of its seats",
     );
 
+    // ---- ready to train: on standby, and its node has verified the inputs
+    // of its config now, which its status alone never says
+    let applied = store.node("node-a") or st::NodeRow { };
+    let mut beating = store.fleet("node-a") or st::FleetRow { };
+    beating.applied_version = applied.assignment_version + 10;
+    store.put_fleet(beating) or discard;
+    store.put_beat("node-a", api::now_seconds(), 0) or discard;
+    let one = api::SeatRef { node: "node-a", seat: "tune-1" };
+    let others = work::inputs_key(s2.config);
+    let current = work::inputs_key(s1.config);
+    for said in ["", others, current] {
+        store.put_seat_state(
+            st::SeatStateRow {
+                ref: "node-a/tune-1",
+                node: "node-a",
+                seat: "tune-1",
+                report_version: applied.assignment_version,
+                report_version: applied.assignment_version,
+                status: "standby",
+                verified: said,
+            },
+        ) or discard;
+        let read = seats.get_read(one) or api::SeatRead { status: api::SeatStatus::offline };
+        let why = api::training_unready(store, s1) or "store down";
+        if said == current {
+            std::test::assert(
+                read.verified && len(why) == 0,
+                "on standby on the inputs of its config now, it is verified and ready: " + why,
+            );
+        } else {
+            std::test::assert(
+                !read.verified
+                    && std::str::starts_with(
+                        why,
+                        "seat tune-1's node has not verified the inputs of its config: ",
+                    ),
+                "on standby on " + (if len(said) == 0 { "no inputs" } else { "another config's" })
+                    + ", it is neither verified nor ready: " + why,
+            );
+        }
+    }
+    store.put_seat_state(
+        st::SeatStateRow {
+            ref: "node-a/tune-1",
+            node: "node-a",
+            seat: "tune-1",
+            report_version: applied.assignment_version,
+            status: "fetching",
+            verified: current,
+        },
+    ) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 is fetching",
+        "nor is it ready while its node fetches",
+    );
+    std::test::assert(
+        std::str::contains(
+            api::seat_summary_json(
+                seats.get_read(one) or api::SeatRead { status: api::SeatStatus::offline },
+            ),
+            "\"verified\": true",
+        ),
+        "a node's list says it verified",
+    );
+
     // ---- refused: a base with no figure, one that does not fit, named; and
     // the shapes
     std::test::assert_eq_str(

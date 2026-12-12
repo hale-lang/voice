@@ -6402,6 +6402,24 @@ Type: object
 | `prefill_rate` | [SeatPrefillRate](#schema-seatprefillrate) |  |  |  |
 | `load_ms` | [SeatLoadMs](#schema-seatloadms) |  |  |  |
 | `loads` | [SeatLoads](#schema-seatloads) |  |  |  |
+| `verified` | [SeatVerified](#schema-seatverified) |  |  |  |
+
+<a id="schema-seatverified"></a>
+
+### SeatVerified
+
+True when its node has said it verified every input of the seat's
+config now (protocol.yaml `SeatState.verified` is the key of this
+config's inputs, lib/work `inputs_key`): its variant's files, its
+runtime's archive or image, and what is readied from them, all on
+the node. False when the node names none, names the inputs of
+another config (a re-place's old ones, a report from before a
+change), or never does (a seat no node fetches for). Judged
+whatever its `status` says: a seat `up` on a re-place's old server,
+or `standby`, may be verified or not. A training placement's base is
+ready for a run only on `standby` and verified.
+
+Type: boolean
 
 <a id="schema-seatloadms"></a>
 
@@ -6499,6 +6517,7 @@ Type: [Seat](#schema-seat) & object
 | `prefill_rate` | [SeatPrefillRate](#schema-seatprefillrate) |  |  |  |
 | `load_ms` | [SeatLoadMs](#schema-seatloadms) |  |  |  |
 | `loads` | [SeatLoads](#schema-seatloads) |  |  |  |
+| `verified` | [SeatVerified](#schema-seatverified) |  |  |  |
 
 <a id="schema-hub"></a>
 

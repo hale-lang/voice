@@ -3435,6 +3435,50 @@ fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreEr
     return "seat " + s.id + " has no state from its node yet";
 }
 
+/// Why training seat `s` (lib/work `seat_trains`, a training placement's
+/// base) could not be given a run now, in a phrase naming the seat; "" when
+/// it could: it is enabled, its account is not archived, its node is up,
+/// not draining, has applied its assignment, holds it by no local control,
+/// reports it `standby`, its base's weights and the trainer fetched and
+/// ready, and has verified the inputs of its config now (lib/work
+/// `inputs_verified`). Its status alone never says so: a report of a
+/// standby seat may name no inputs, or those of a config it had before.
+/// A seat that is no training seat is never ready for a run.
+fn training_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreError) {
+    if !work::seat_trains(s.config) { return "seat " + s.id + " is no training seat"; }
+    if !s.enabled { return "seat " + s.id + " is disabled"; }
+    let a = store.account(s.account) or raise;
+    if !a.present || a.archived {
+        return "seat " + s.id + "'s account " + s.account + " is archived";
+    }
+    let n = store.node(s.node) or raise;
+    let of = "the node of seat " + s.id + " (" + s.node + ")";
+    if !n.present { return of + " is not registered"; }
+    let status = node_status(store, n, now_seconds()) or raise;
+    if status != "up" { return of + " is " + status; }
+    let f = store.fleet(n.id) or raise;
+    if f.draining { return of + " is draining"; }
+    if f.applied_version < n.assignment_version {
+        return of + " has not applied its assignment yet";
+    }
+    if locally_paused(f.local, s.id) {
+        return "seat " + s.id + " is held by a local control on its node";
+    }
+    let states = store.seat_states(n.id) or raise;
+    for st in states.rows {
+        if st.seat == s.id {
+            if st.status != "standby" { return "seat " + s.id + " is " + st.status; }
+            if !work::inputs_verified(st.verified, s.config) {
+                return "seat " + s.id
+                    + "'s node has not verified the inputs of its config: "
+                    + (if len(st.verified) == 0 { "it names none" } else { "it names another's" });
+            }
+            return "";
+        }
+    }
+    return "seat " + s.id + " has no state from its node yet";
+}
+
 /// True when seat `id` on node `node`, a follower's part, is up: reported
 /// `up` for its node's current assignment and its config as it is
 /// (store.hl `status_for`), its node up and not draining.

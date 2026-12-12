@@ -213,7 +213,9 @@ the job runs is decided when it is assigned:
   validation file's.
 - **A job no holder can take stays `queued`, and says why**
   (`voice.waiting.reason`): `placement`, no training placement lists its
-  base under an account it may spend; `busy`, the placements whose node
+  base under an account it may spend; `method`, no such placement's
+  trainer trains the job's method ("no training placement's trainer runs
+  dpo: place one on unsloth-0.2.0 or later"); `busy`, the placements whose node
   holds its files are not free (each saying why: another job, its base
   still fetched, its node down); `adopting`, its file is in a node's inbox
   and being taken into the store; `dataset`, no training node holds it,
@@ -289,6 +291,9 @@ order. For each free training placement it takes the first `queued` job by
 
 - the job's base is one of the placement's `models`, and that seat is
   verified;
+- the seat's runtime trains the job's method (`RuntimeCreate.methods`,
+  below): a seat that does not is skipped before the claim, so it never
+  takes a job its trainer would fail;
 - the placement's account is one the job may spend (its `voice.account`, or
   one of its project's accounts);
 - the node's inventory holds the job's digests;
@@ -374,14 +379,23 @@ assignment, its adapter already in the store.
 - **Runtime:** a new `SERVERS` entry, `unsloth`
   ([`api/runtimes.hl`](../../api/runtimes.hl)), that serves the `training`
   contract alone, and a runtime JSON per architecture.
+- **Methods:** a trainer runtime declares the methods it trains,
+  `RuntimeCreate.methods` (`supervised`, `dpo`): required for server
+  `unsloth`, and refused for any other. A training seat's methods are its
+  runtime's. Assignment takes a job only to a seat whose runtime trains
+  its method; a job whose method no placement's trainer trains waits
+  `queued`, with reason `method`. The operator moves a training placement
+  to a newer trainer by placing it again, as for any change of runtime:
+  publishing a newer trainer leaves every existing pin as it is.
 - **Entrypoint:** voice's own, in the image. It reads voice's config and
   writes progress JSONL. It loads safetensors with
   `trust_remote_code=False`. Voice sets no knobs beyond the OpenAI
   hyperparameters (epochs, learning rate multiplier, batch size, and DPO's
   beta).
-- **Versions:** SFT runs on the trainer image 0.1.0; DPO needs 0.2.0,
-  published once its slice merges and pinned by
-  `runtimes/unsloth-0.2.0-cuda.json`.
+- **Versions:** `unsloth-0.1.0-cuda` declares `[supervised]`; DPO needs
+  the trainer image 0.2.0, published once its slice merges and pinned by
+  `runtimes/unsloth-0.2.0-cuda.json`, which declares
+  `[supervised, dpo]`.
 
 ## DPO
 
@@ -396,10 +410,10 @@ DPO trains on the same job object as SFT: `method: {type: "dpo", dpo:
    "non_preferred_output": [{"role": "assistant", ...}]}
   ```
 
-  `tools` and `parallel_tool_calls` are optional. `input` ends on a user or a tool
-  message. Each output is exactly one assistant message, and a line whose
-  two outputs are the same is refused. There is no `weight`. The field
-  names are the ones OpenAI's guide uses (`_output`), not its
+  `tools` and `parallel_tool_calls` are optional. `input` ends on a user
+  or a tool message. Each output is exactly one assistant message, and a
+  line whose two outputs are the same is refused. There is no `weight`.
+  The field names are the ones OpenAI's guide uses (`_output`), not its
   specification's (`_completion`).
 - **Reference model.** The base with the adapter off: one model in memory,
   so the training figure holds. A fine-tuned model is refused as a base.
@@ -463,7 +477,7 @@ POST /v1/datasets
   placement takes the job. A client that waits for a terminal status sees
   no difference.
 - A `queued` job's `voice.waiting` says what it waits for (`placement`,
-  `busy`, `adopting` or `dataset`, above). Each change of it is a
+  `method`, `busy`, `adopting` or `dataset`, above). Each change of it is a
   `message` event too.
 - `fine_tuned_model` is the catalog model voice creates for the trained
   recipe, `ft:<base>[:<suffix>]:<the first 8 hex digits of the job's id>`
@@ -602,6 +616,11 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
     applied the assignment without the run, and that report assigns it;
     a trainer that ends on no known code is retried from its last
     checkpoint, three times at most (slice 6).
+  - *A mixed fleet.* A DPO job, with two free placements holding its base
+    and its files, one on `unsloth-0.1.0-cuda` and one on
+    `unsloth-0.2.0-cuda`, the first earlier in the order: only the second
+    claims it. With only the first, the job stays `queued`, waiting for
+    `method`, while supervised jobs behind it are taken (slice 8).
 - **End to end on a DGX Spark, after slice 7:**
   1. scp a small chat JSONL that teaches a distinctive fixed reply style
      into the node's inbox, and see its digest among the inventory's

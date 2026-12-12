@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Panel, Table, Status, Loading, Unavailable, Missing, Kv, Mono, Form, Field, TextInput, NumberInput, Select, Checkbox, Button, Confirm, when, bytes } from '@hale/components';
+import { Panel, Table, Status, Loading, Unavailable, Missing, Contained, Kv, Mono, Form, Field, TextInput, NumberInput, Select, Checkbox, Button, Confirm, when, bytes } from '@hale/components';
 import { useGet, useNodes, useRecipes, type Placement, type Schemas } from '../api/client';
 import { useWrite } from '../api/mutate';
 import type { ScreenProps } from '../App';
@@ -9,6 +9,7 @@ import { NodeMemory } from '../FleetMemory';
 import { isDynamic, isTraining, placementSeatRefs, placementState, type SeatReport } from './placement-state';
 import { EMPTY_FORM, MODELS_MAX, TENURE_MINUTES, kindOf, notReady, pick, placementBody, placementRow, trainableModels, type PlaceForm } from './place-form';
 import { sinceExact } from '../seat-since';
+import { ScheduleGlance, SchedulePanels, ScheduleSummary, useSchedules } from './PlacementSchedule';
 
 type PlacementModel = Schemas['PlacementModel'];
 
@@ -21,7 +22,10 @@ type PlacementModel = Schemas['PlacementModel'];
  * node the base models voice's jobs train there, a training seat on standby
  * each, one run at a time; it serves none. Each placement's seats are
  * shown as their nodes report them: up, starting and how far, on standby,
- * or why no seat serves it.
+ * or why no seat serves it. A dynamic one says the model it runs (or
+ * idle) and how many callers wait for its models; opened, its schedule:
+ * its tenure counting down, the scheduler's next choice, each model's
+ * queue, the interests waiting and the scheduler's recent decisions.
  */
 export function Placements({ route, setInspector }: ScreenProps) {
   const selected = route.parts[1];
@@ -30,6 +34,8 @@ export function Placements({ route, setInspector }: ScreenProps) {
   const placement = q.data?.data.find((p) => p.id === selected);
   const creating = selected === 'new';
   const seatAt = (ref: string) => { const [n] = (ref ?? '').split('/'); return nodes.data?.data.find((x) => x.id === n)?.seats.find((s) => s.ref === ref); };
+  // every dynamic placement's schedule, read only while one is listed
+  const schedules = useSchedules(q.data?.data.some(isDynamic) ?? false);
 
   useEffect(() => {
     setInspector(creating ? <PlacementForm /> : placement ? <PlacementInspector placement={placement} /> : null);
@@ -51,7 +57,7 @@ export function Placements({ route, setInspector }: ScreenProps) {
           columns={[
             { key: 'id', header: 'Placement', render: (p) => <Mono>{p.id}</Mono> },
             { key: 'kind', header: 'Kind', render: (p) => p.kind ?? 'pinned' },
-            { key: 'model', header: 'Model', render: (p) => <ModelsCell p={p} /> },
+            { key: 'model', header: 'Model', render: (p) => <ModelsCell p={p} schedules={schedules} /> },
             { key: 'nodes', header: 'Nodes', render: (p) => p.nodes.join(', ') },
             { key: 'variant', header: 'Variant · runtime', render: (p) => placementRow(p).form },
             { key: 'account', header: 'Account', render: (p) => <Mono>{p.account}</Mono> },
@@ -63,6 +69,11 @@ export function Placements({ route, setInspector }: ScreenProps) {
           <Button onClick={() => go('placements', 'new')} tone="primary">place a model</Button>
         </p>
       </Panel>
+      {placement && isDynamic(placement) && (
+        <Contained what={`The schedule of ${placement.id}`} resetKey={placement}>
+          <SchedulePanels p={placement} />
+        </Contained>
+      )}
     </>
   );
 }
@@ -88,13 +99,17 @@ export function Seats({ p, seatAt, ready = true }: { p: Placement; seatAt: (ref:
   );
 }
 
-/** A placement's model column: its models, a dynamic one's active model (none until its scheduler starts one), a training one's bases said so. */
-function ModelsCell({ p }: { p: Placement }) {
+/**
+ * A placement's model column: its models; a dynamic one's active model, or
+ * idle until its scheduler starts one, and how many callers wait; a
+ * training one's bases said so.
+ */
+function ModelsCell({ p, schedules }: { p: Placement; schedules: ReturnType<typeof useSchedules> }) {
   const row = placementRow(p);
   return (
     <>
       <Mono>{row.models.join(', ')}</Mono>
-      {row.dynamic && <span className="muted"> · active: {row.active ? <Mono>{row.active}</Mono> : 'none yet'}</span>}
+      {row.dynamic && <ScheduleGlance p={p} schedules={schedules} />}
       {row.training && <span className="muted"> · bases its jobs train</span>}
     </>
   );
@@ -117,8 +132,6 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
   ];
   const dynamicRows = !dynamic ? [] : [
     { k: 'kind', v: <>dynamic <span className="muted">· voice's scheduler runs one of its models at a time</span></> },
-    { k: 'active', v: p.active ? <><Mono>{p.active.model}</Mono> <span className="muted">· since {when(p.active.since)}: {p.active.why}</span></> : <span className="faint">none yet: every seat on standby</span> },
-    { k: 'tenure', v: p.tenure ? `${Math.round(p.tenure / 60)} minutes a model` : '–' },
     ...models.map((m) => ({ k: m.model, v: <><Mono>{m.variant}</Mono> under <a href={href('runtimes', m.runtime)}><Mono>{m.runtime}</Mono></a> <span className="muted">· {bytes(m.held_bytes)} · seat </span>{seatLink(m.seat)}</> })),
   ];
   const trainingRows = !training ? [] : [
@@ -148,6 +161,7 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
           { k: 'placed', v: when(p.created_at) },
         ]}
       />
+      {dynamic && <ScheduleSummary p={p} />}
       {(p.fit ?? []).length > 0 && (
         <>
           <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Fit on {p.nodes.join(' and ')}</h3>

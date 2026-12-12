@@ -131,6 +131,51 @@ export function useUsageRecords(ids: string[]) {
   });
 }
 
+/**
+ * The changes of `ids`, each read whole once and kept (`getChange`): a
+ * change never changes once it is applied.
+ */
+export function useChangesWhole(ids: string[]) {
+  return useQueries({
+    queries: ids.map((id) => {
+      const init = { params: { path: { change: id } } };
+      return {
+        queryKey: ['/admin/v1/changes/{change}', init, 'once'] as const,
+        queryFn: async () => {
+          const r = await api.GET('/admin/v1/changes/{change}', init);
+          if (r.error !== undefined || r.data === undefined) throw new Error(describe(r.error, r.response.status));
+          return r.data;
+        },
+        staleTime: Infinity,
+        refetchInterval: false as const,
+        retry: false,
+      };
+    }),
+  });
+}
+
+/**
+ * Every dynamic placement's schedule (`listInterestSchedules`): the model
+ * it runs, its interest weighed by model, and what it would run next. The
+ * admin events do not carry interest, and its weight grows as it waits, so
+ * while it is shown it is read every `every` ms whatever the events do; a
+ * placement's change (a scheduler's decision among them) reads it again
+ * too (fleet-reads.ts `changeReads`). Its key is `useGet`'s for the path;
+ * not `enabled`, it is not read at all.
+ */
+export function useInterestSchedules(every: number, enabled = true) {
+  return useQuery({
+    queryKey: ['/admin/v1/open-interest', null],
+    enabled,
+    refetchInterval: every,
+    queryFn: async () => {
+      const r = await api.GET('/admin/v1/open-interest');
+      if (r.error !== undefined || r.data === undefined) throw new Error(describe(r.error, r.response.status));
+      return r.data;
+    },
+  });
+}
+
 /** Turns of one conversation read at most, newest first. */
 const TURNS_MAX = 2000;
 

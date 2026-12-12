@@ -737,7 +737,10 @@ states the rule's feature conditions in SQL), so a pair whose follower's
 node went back to a release from before serves nothing on its `up` from
 before; it is ready only
 as any seat is, on a report for its config as it is (store.hl
-`status_for`). A trained recipe and the
+`status_for`). In a dynamic placement, no caller waits for a trained
+model's seat its node is told is disabled (interest.hl `would_take`), and
+the scheduler's decision to start it there is refused `409`, naming why
+(schedule.hl `model_seat`), its seat left on standby. A trained recipe and the
 removal of its base are serialized across api instances on the base's
 row (`FOR UPDATE`), each checking again inside its transaction, so a
 trained recipe never names a withdrawn base. The runner lays

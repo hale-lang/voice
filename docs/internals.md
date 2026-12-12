@@ -1241,14 +1241,20 @@ credential) to itself. The one kind read now is `inbox`, a directory
 0700; `git` and `s3` are reserved and refused at start, as any other kind
 is.
 `Inbox` ([`node/inbox.hl`](../node/inbox.hl), a thread of its own) looks
-at each inbox every 10 s: the names ending `.jsonl` and not beginning with
-`.`, at most 512 of them across all its inboxes (`INBOX_FILES_MAX`: the
-first in the sources' order, and by name within each; every one of them
-it can report, as `Inventory.inbox` holds 512, and the rest are counted as
-`inbox.overflow` in `/node/v1/status`, with a warning logged when the
-count changes, and wait for room), 64 an inbox a look, the next 64 each
-time and round to the start, so an inbox of more is seen whole across
-looks; what a look saw of a file is kept until the file is looked at again
+at each inbox every 10 s. Each look lists an inbox (its first
+`INBOX_LIST_MAX`, 16384, directory entries, in the directory's order; a
+warning is logged when one holds more) and describes the names ending
+`.jsonl` and not beginning with `.` by `stat`, 256 a call, so it knows
+which are eligible: a regular file, no other name linked to it, at most
+4 GiB. It considers at most 512 eligible files across all its inboxes
+(`INBOX_FILES_MAX`: the first in the sources' order, and by name within
+each; every one of them it can report, as `Inventory.inbox` holds 512, and
+any more eligible files are counted as `inbox.overflow` in
+`/node/v1/status`, with a warning logged when the count changes, and wait
+for room). A link, a directory or another entry takes no place and is
+never counted, so no number of them hides a dataset. Of the files
+considered it judges 64 an inbox a look, the next 64 each time and round
+to the start, so an inbox of more is seen whole across looks; what a look saw of a file is kept until the file is looked at again
 or is gone, so its stillness is judged, and a candidate reported, across
 the turns. One `stat` describes a look's files, never following a link
 (GNU's `-c` or BSD's `-f` spelling, by `uname`): a link, a directory and a

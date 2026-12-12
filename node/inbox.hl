@@ -2,14 +2,19 @@
 // (sources.hl, docs/design/fine-tuning.md "The inbox"). The node looks at
 // each inbox every `INBOX_SCAN_MS`, on a thread of its own, at most
 // `INBOX_SCAN_FILES` files a look, taken in name order from where the look
-// before stopped, so every file is looked at in turn. It considers at most
-// `INBOX_FILES_MAX` files across its inboxes, every one of which it can
-// report; the rest are counted, and wait. A file is known by what one `stat` says of it: its inode and
-// device, size, mtime and ctime. One that stayed the same from one look at
-// it to the next is hashed, once (its digest kept with that identity, so
-// any change, a file replaced by another of the same size and mtime among
-// them, is hashed afresh), and reported as a candidate, `{sha256, bytes}`
-// in the inventory's `inbox` (protocol.yaml `Inventory.inbox`), where it
+// before stopped, so every file is looked at in turn. It lists each inbox
+// whole (to `INBOX_LIST_MAX` entries) and judges each entry by `stat`, so
+// only an eligible file (a regular file, no other name linked to it, at
+// most `INBOX_FILE_MAX`) takes a place: it considers at most
+// `INBOX_FILES_MAX` of them across its inboxes, every one of which it can
+// report, and counts any more eligible ones; a link, a directory or
+// another entry takes none. A file is known by what one `stat` says of it:
+// its inode and device, size, mtime and ctime. One that stayed the same
+// from one look at it to the next is hashed, once (its digest kept with
+// that identity, so any change, a file replaced by another of the same
+// size and mtime among them, is hashed afresh), and reported as a
+// candidate, `{sha256, bytes}` in the inventory's `inbox` (protocol.yaml
+// `Inventory.inbox`), where it
 // stays: a plain scp that paused through a whole look holds still too, so
 // holding still never makes a file a dataset. What a look saw of a file is
 // kept until the file is looked at again, or is gone, so a candidate is
@@ -69,13 +74,25 @@ const INBOX_FILE_MAX: Int = 4294967296;
 const INBOX_SCAN_FILES: Int = 64;
 
 /// The most files the node's inboxes hold, all its sources together, that
-/// it considers: the first eligible names in the sources' order, and in
-/// name order within each. The rotation runs within them, and every one
+/// it considers: the first eligible files in the sources' order, and in
+/// name order within each. Eligible is what a look could take: a regular
+/// file, no other name linked to it, at most `INBOX_FILE_MAX`, its name a
+/// dataset's (`inbox_name`); a link, a directory or any other entry takes
+/// no place and is not counted. The rotation runs within them, and every one
 /// hashed is reported, so what the node considers is what it can report
 /// (protocol.yaml `Inventory.inbox`, at most 512). The rest are counted
 /// (`NodeStatus.inbox.overflow`) and wait until the inboxes hold fewer:
 /// the originals taken, cleared, make room.
 const INBOX_FILES_MAX: Int = 512;
+
+/// The most entries of one inbox's directory the node reads in a look, in
+/// the directory's own order: a directory of more is read that far, and
+/// the log says so. It bounds what a look costs (one `stat` for every 256
+/// of the entries whose names could be datasets).
+const INBOX_LIST_MAX: Int = 16384;
+
+/// The names one `stat` of a listing describes.
+const INBOX_STAT_CHUNK: Int = 256;
 
 /// The most digests an assignment names to adopt (protocol.yaml
 /// `Assignment.adopt`).
@@ -106,8 +123,10 @@ topic InboxSeen { payload: InboxCandidates; }
 /// name each inbox's rotation stopped at, `<source>\t<name>` a line; the
 /// problems told, one key a line, so each is logged once; the digests the
 /// store took or found held, one a line, for the plane to report; the
-/// candidates, `<sha256> <bytes>` a line, by sha256, each once; and how
-/// many eligible files the inboxes hold past `INBOX_FILES_MAX`.
+/// candidates, `<sha256> <bytes>` a line, by sha256, each once; how many
+/// eligible files the inboxes hold past `INBOX_FILES_MAX`; and the
+/// sources whose directory held more than `INBOX_LIST_MAX` entries, one a
+/// line.
 type InboxLook {
     seen: String = "";
     originals: String = "";
@@ -116,6 +135,7 @@ type InboxLook {
     kept: String = "";
     candidates: String = "";
     overflow: Int = 0;
+    unread: String = "";
 }
 
 /// The digests an assignment names to adopt (`Assignment.adopt`), one a
@@ -168,15 +188,18 @@ fn inbox_look(
         let line = rest[0..nl];
         rest = rest[(nl + 1)..len(rest)];
         let tab = std::str::index_of(line, "\t");
-        let listed = inbox_names(line[(tab + 1)..len(line)], room);
+        let listed = inbox_listing(line[(tab + 1)..len(line)], room, os);
         room = room - lines_in(listed.names);
         out.overflow = out.overflow + listed.past;
+        if listed.unread { out.unread = out.unread + line[0..tab] + "\n"; }
+        out.told = tell_refused(out.told, line[0..tab], listed.refused);
         out = look_at(
             InboxAt {
                 data: data,
                 source: line[0..tab],
                 dir: line[(tab + 1)..len(line)],
                 names: listed.names,
+                stats: listed.stats,
                 os: os,
                 adopt: adopt,
                 seen: before.seen,
@@ -193,15 +216,16 @@ fn inbox_look(
 }
 
 /// What a look at one inbox goes by: the data directory, the inbox's
-/// source name and directory, the names of it the node considers
-/// (`inbox_names`), how `stat` and `cp` are asked, the digests to adopt,
-/// what the look before saw, the originals taken and still there, and the
-/// name its rotation stopped at.
+/// source name and directory, the files of it the node considers and what
+/// `stat` said of each (`inbox_listing`), how `stat` and `cp` are asked,
+/// the digests to adopt, what the look before saw, the originals taken and
+/// still there, and the name its rotation stopped at.
 type InboxAt {
     data: String = "";
     source: String = "";
     dir: String = "";
     names: String = "";
+    stats: String = "";
     os: String = "linux";
     adopt: String = "";
     seen: String = "";
@@ -226,38 +250,20 @@ fn look_at(at: InboxAt, out: InboxLook) -> InboxLook {
     // what is known of the files not looked at this time, still there
     next.seen = next.seen + unlooked(at.seen, source, names, batch);
     next.originals = next.originals + unlooked(at.originals, source, names, batch);
-    let mut rest = inbox_stat(dir, batch, at.os);
+    // what the listing's `stat` said of this look's files: each eligible
+    let looked = "\n" + batch;
+    let mut rest = at.stats;
     while len(rest) > 0 {
         let nl = std::str::index_of(rest, "\n");
         let f = file_seen(rest[0..nl]);
         rest = rest[(nl + 1)..len(rest)];
-        if !f.regular { continue; }
+        if !std::str::contains(looked, "\n" + f.name + "\n") { continue; }
         let path = dir + "/" + f.name;
         let key = file_key(source, f);
         // a file taken, as it was taken: no candidate; changed, a new file
         let o = original_of(at.originals, source, f.name);
         if len(o.sha) > 0 && o.identity == identity_of(f) {
             next.originals = next.originals + original_line(o) + "\n";
-            continue;
-        }
-        if f.links != 1 {
-            next.told = tell_once(
-                next.told,
-                key,
-                "a file in the inbox has another name linked to it: it is not taken into the store (copy it in instead)",
-                source,
-                f.name,
-            );
-            continue;
-        }
-        if f.size > INBOX_FILE_MAX {
-            next.told = tell_once(
-                next.told,
-                key,
-                "a file in the inbox is over 4 GiB, the most the node takes: it stays there",
-                source,
-                f.name,
-            );
             continue;
         }
         // the same since it was last seen? Its digest, when it was hashed
@@ -738,36 +744,104 @@ fn field_at(lines: String, i: Int) -> String {
     return if nl >= 0 { rest[0..nl] } else { rest };
 }
 
-/// The names of an inbox the node considers, sorted, one a line, and how
-/// many eligible ones it holds past them.
-type InboxNames { names: String = ""; past: Int = 0; }
+/// An inbox as a look lists it: the names of the files the node considers,
+/// sorted, one a line, and what `stat` said of each (`inbox_stat`'s lines);
+/// how many eligible files it holds past them; the regular files that are
+/// not eligible (another name linked to them, or over `INBOX_FILE_MAX`),
+/// `stat`'s lines, to tell; and whether its directory held more entries
+/// than the look read (`INBOX_LIST_MAX`).
+type InboxListing {
+    names: String = "";
+    stats: String = "";
+    past: Int = 0;
+    refused: String = "";
+    unread: Bool = false;
+}
 
-/// The names in `dir` that could be datasets, sorted, at most `room` of
-/// them (the first by name), and how many more there are: ending `.jsonl`,
-/// never beginning with `.`, without a control character, at most 255
-/// bytes. What each is (a file, a link, a directory) is `inbox_stat`'s to
-/// say.
+/// `dir` listed: of its first `INBOX_LIST_MAX` entries, those whose name
+/// could be a dataset's (`inbox_name`), described by `stat` (never
+/// following a link) and judged by what it says, in name order; the first
+/// `room` eligible files considered, and the eligible ones past them
+/// counted. A link, a directory or another entry, and a file that is not
+/// eligible, takes no place.
 @unbounded
-fn inbox_names(dir: String, room: Int) -> InboxNames {
+fn inbox_listing(dir: String, room: Int, os: String) -> InboxListing {
     let n = std::io::fs::list_dir_count(dir) or 0;
     let sorted = InventoryLines { };
     let mut i = 0;
-    while i < n {
+    while i < n && i < INBOX_LIST_MAX {
         let name = std::io::fs::list_dir_at(dir, i) or "";
         i = i + 1;
         if inbox_name(name) { sorted.push(name); }
     }
     sorted.sort();
-    let out = std::bytes::BytesBuilder { initial_cap: 256 };
+    let names = std::bytes::BytesBuilder { initial_cap: 256 };
+    let stats = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let refused = std::bytes::BytesBuilder { initial_cap: 64 };
+    let mut taken = 0;
+    let mut past = 0;
     let mut k = 0;
-    while k < sorted.len() && k < room {
-        out.append_str((sorted.get(k) or "") + "\n");
-        k = k + 1;
+    while k < sorted.len() {
+        // a chunk of names, described by one `stat`, in their order
+        let chunk = std::bytes::BytesBuilder { initial_cap: 256 };
+        let mut c = 0;
+        while k < sorted.len() && c < INBOX_STAT_CHUNK {
+            chunk.append_str((sorted.get(k) or "") + "\n");
+            k = k + 1;
+            c = c + 1;
+        }
+        let mut rest = inbox_stat(dir, std::str::from_bytes(chunk.snapshot() or b""), os);
+        while len(rest) > 0 {
+            let nl = std::str::index_of(rest, "\n");
+            let line = rest[0..nl];
+            rest = rest[(nl + 1)..len(rest)];
+            let f = file_seen(line);
+            if !f.regular { continue; }
+            if f.links != 1 || f.size > INBOX_FILE_MAX {
+                refused.append_str(line + "\n");
+                continue;
+            }
+            if taken < room {
+                names.append_str(f.name + "\n");
+                stats.append_str(line + "\n");
+                taken = taken + 1;
+            } else {
+                past = past + 1;
+            }
+        }
     }
-    return InboxNames {
-        names: std::str::from_bytes(out.snapshot() or b""),
-        past: sorted.len() - k,
+    return InboxListing {
+        names: std::str::from_bytes(names.snapshot() or b""),
+        stats: std::str::from_bytes(stats.snapshot() or b""),
+        past: past,
+        refused: std::str::from_bytes(refused.snapshot() or b""),
+        unread: n > INBOX_LIST_MAX,
     };
+}
+
+/// `told` with each of `source`'s files that are not eligible (`stat`'s
+/// lines) told once, saying why.
+@unbounded
+fn tell_refused(told: String, source: String, refused: String) -> String {
+    let mut out = told;
+    let mut rest = refused;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let f = file_seen(rest[0..nl]);
+        rest = rest[(nl + 1)..len(rest)];
+        out = tell_once(
+            out,
+            file_key(source, f),
+            if f.links != 1 {
+                "a file in the inbox has another name linked to it: it is not taken into the store (copy it in instead)"
+            } else {
+                "a file in the inbox is over 4 GiB, the most the node takes: it stays there"
+            },
+            source,
+            f.name,
+        );
+    }
+    return out;
 }
 
 /// A name a dataset may have in an inbox.
@@ -972,8 +1046,10 @@ locus Inbox {
         cursors: String = "";
         told: String = "";
         candidates: String = "";
-        // the files past `INBOX_FILES_MAX` last told
+        // the files past `INBOX_FILES_MAX`, and the inboxes not read whole,
+        // last told
         overflow: Int = 0;
+        unread: String = "";
         // monotonic ns
         next: Int = 0;
     }
@@ -1028,6 +1104,21 @@ locus Inbox {
                     fields2(
                         std::log::kv("past", to_string(l.overflow)),
                         std::log::kv("considered", to_string(INBOX_FILES_MAX)),
+                    ),
+                );
+            }
+        }
+        if l.unread != self.unread {
+            self.unread = l.unread;
+            if len(l.unread) > 0 {
+                log_warn(
+                    "an inbox's directory holds more entries than a look reads: the rest are not looked at",
+                    fields2(
+                        std::log::kv(
+                            "sources",
+                            std::str::replace(std::str::trim(l.unread), "\n", ","),
+                        ),
+                        std::log::kv("read", to_string(INBOX_LIST_MAX)),
                     ),
                 );
             }

@@ -1719,6 +1719,12 @@ Each second the one that works:
   it into compose's `scheduler-vault` volume, which the brain mounts
   read-only as its vault; running it again rotates it. Grafted, the
   habitat draws it into the vault it hands both;
+- fails each fine-tuning job whose run no api instance saw end
+  ([`brain/runs.hl`](../brain/runs.hl)): a job with a run whose seat no
+  longer carries it, or whose node was revoked, fails (`run_lost`), with
+  its event and its usage (charged nothing), and a revoked node's seat
+  loses the run, its assignment moved on; one statement, so an api ending
+  the same job at once ends it or finds it ended;
 - in one transaction, writes each node's `up` or `down` from its heartbeat
   and the board (`board`, spec/store.md, "The board"; internal.yaml
   `Board`), its version from Postgres's clock and never below the one

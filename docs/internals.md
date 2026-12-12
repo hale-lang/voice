@@ -669,7 +669,11 @@ its assignment version (fleet.hl `beat`, `back_up`): a node back with the
 same assignment, its base verified and the file in its inventory, reports
 nothing else new. Each free training placement (none of its seats carries
 a run) takes the oldest queued job it may take, by the order jobs were
-made (`seq`): its base among the placement's, that base's seat ready for a
+made (`seq`): its base among the placement's, that base's seat's trainer
+training the job's method (the runtime's `methods`, carried in the seat's
+config; a runtime placed before runtimes named them trains `supervised`
+alone), so a dpo job passes over a free supervised-only trainer for one
+that runs dpo, that base's seat ready for a
 run as the UI judges it (its node registered `training`, and
 api/inference.hl `training_unready`: enabled, its account active, its node
 up and not draining, the assignment applied, no hold, `standby`, its
@@ -686,7 +690,9 @@ placements, one gets the row and the other nothing: it writes no run and
 takes the next (`scripts/race.sh` races two over Postgres; the memory store
 makes the same compare-and-set in one call). The jobs left queued, the
 oldest 200, are told what they wait for (`voice.waiting`, written only when
-it changes, each change an event): a placement that lists their base; the
+it changes, each change an event): a placement whose trainer runs their
+method, when every one that lists their base runs a trainer that does not
+(`method`: for dpo, one on unsloth-0.2.0 or later); a placement that lists their base; the
 placements whose node holds their files, each saying why it is not free
 (running a job, its base seat not ready for a run, its node down); their file in a
 training node's inbox, being taken in; or which file to `scp` into the

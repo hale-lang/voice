@@ -89,6 +89,7 @@ function RuntimeInspector({ runtime: r }: { runtime: Runtime }) {
               ]),
           { k: 'license', v: r.license.url ? <a href={r.license.url} target="_blank" rel="noreferrer">{r.license.name}</a> : r.license.name },
           { k: 'adapters', v: r.adapters ? 'loads a trained recipe\'s LoRA adapter' : 'none' },
+          ...(r.methods ? [{ k: 'trains', v: r.methods.join(', ') }] : []),
           { k: 'origin', v: r.origin === 'shipped' ? 'shipped with voice' : 'allowed by the operator' },
           ...(r.created_at ? [{ k: 'allowed', v: when(r.created_at) }] : []),
         ]}

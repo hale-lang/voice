@@ -240,6 +240,13 @@ the image runs under its own. It names compute capabilities 8.0, 8.6, 8.9,
 among them), so a placement chooses it on no other, and it needs a host
 driver of R580 or later (CUDA 13.0).
 
+A trainer runtime names the methods its image trains (`methods`, required
+of an `unsloth` runtime and of no other): `unsloth-0.1.0-cuda` trains
+`supervised` alone, and image 0.2.0 adds `dpo`. A job is handed only to a
+training seat whose runtime trains its method; a dpo job that only
+supervised trainers could take waits, saying to place one on
+unsloth-0.2.0 or later.
+
 `cuda-0.1.0` is 3.70 GB of layers on arm64 and 3.60 GB on x86_64 (the
 registry's manifests), 6.99 GB and 7.23 GB unpacked (`docker image
 inspect` in the workflow run that published it). A node pulls it into

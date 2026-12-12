@@ -118,9 +118,10 @@ The node makes `~/.voice/node-data/inbox` (or the absolute `path` the
 source names) and, once a file there held still for a 10 s look, hashes it
 and reports its digest. It copies the file into its store only when the
 coordinator asks for that digest, for a dataset pinned to it, and keeps the
-copy only when it hashes to that digest. The file itself is removed an hour
-later, once it stayed as it was. Copy to a dot-name and rename it whole, so
-no half-sent file is reported:
+copy only when it hashes to that digest. The node never removes the file:
+remove it yourself once you are done sending it and the dataset shows its
+digest held. Copy to a dot-name and rename it whole, so no half-sent file
+is reported:
 
 ```sh
 scp chat.jsonl node-a:.voice/node-data/inbox/.chat.jsonl
@@ -128,7 +129,8 @@ ssh node-a mv .voice/node-data/inbox/.chat.jsonl .voice/node-data/inbox/chat.jso
 ```
 
 `/node/v1/status` on the machine lists what the inbox holds and took
-lately, each file's name with its digest. Install keeps the `sources` you
+lately, each file's name with its digest. A file under `originals` has its
+digest in the store; whether you finished sending it is yours to know. Install keeps the `sources` you
 wrote.
 
 ### Cabled to another node

@@ -3365,6 +3365,237 @@ locus PgStore {
         }
     }
 
+    // ---- datasets
+
+    fn insert_dataset(row: DatasetRow) -> DatasetRow fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.insert_dataset_locked(row) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// One statement: the project, format and sha256 are unique
+    /// (`dataset_once`), so of two inserts at once one adds the row and the
+    /// other answers it. One that lost to a row its snapshot does not see
+    /// reads it again.
+    fn insert_dataset_locked(row: DatasetRow) -> DatasetRow fallible(StoreError) {
+        let a = db::Args { };
+        a.add(row.id);
+        a.add(row.project);
+        a.add(row.format);
+        a.add(row.sha256);
+        a.add(to_string(row.bytes));
+        a.add(row.source);
+        a.add(row.name);
+        a.add(row.metadata);
+        a.add(std::time::iso8601(row.created_at));
+        let line = self.row(
+            "WITH ins AS (INSERT INTO dataset (id, project, format, sha256, bytes, source, name, metadata, created_at) VALUES ($1, $2, $3, $4, $5::bigint, $6::jsonb, $7, $8::jsonb, $9::timestamptz) ON CONFLICT (project, format, sha256) DO NOTHING RETURNING "
+                + DATASET_COLUMNS
+                + ") SELECT row_to_json(t) FROM (SELECT * FROM ins UNION ALL SELECT "
+                + DATASET_COLUMNS
+                + " FROM dataset WHERE project = $2 AND format = $3 AND sha256 = $4 AND NOT EXISTS (SELECT 1 FROM ins)) t",
+            a,
+        ) or raise;
+        if len(line) > 0 { return dataset_row(line); }
+        let b = db::Args { };
+        b.add(row.project);
+        b.add(row.format);
+        b.add(row.sha256);
+        let again = self.row(
+            "SELECT row_to_json(t) FROM (SELECT " + DATASET_COLUMNS
+                + " FROM dataset WHERE project = $1 AND format = $2 AND sha256 = $3) t",
+            b,
+        ) or raise;
+        if len(again) == 0 { fail StoreError { message: "a dataset inserted answered no row" }; }
+        return dataset_row(again);
+    }
+
+    fn dataset(id: String) -> DatasetRow fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(id);
+        let line = self.row(
+            "SELECT row_to_json(t) FROM (SELECT " + DATASET_COLUMNS
+                + " FROM dataset WHERE id = $1) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        if len(line) == 0 { return DatasetRow { }; }
+        return dataset_row(line);
+    }
+
+    /// A keyset over (created_at, id), ids compared byte for byte (`COLLATE
+    /// "C"`) as the memory store compares them. `created_at` is kept to the
+    /// second, as the cursor names it.
+    fn dataset_page(
+        project: String,
+        after: DatasetAfter,
+        limit: Int
+    ) -> DatasetPage fallible(StoreError) {
+        let most = if limit < 1 || limit > DATASET_PAGE { DATASET_PAGE } else { limit };
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(project);
+        a.add(to_string(after.created_at));
+        a.add(after.id);
+        a.add(to_string(most + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT " + DATASET_COLUMNS
+                + " FROM dataset WHERE ($1 = '' OR project = $1) AND ($3 = '' OR (created_at, id COLLATE \"C\") > (to_timestamp($2::bigint), $3 COLLATE \"C\")) ORDER BY created_at, id COLLATE \"C\" LIMIT $4::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return dataset_page_of(all, most);
+    }
+
+    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(id);
+        a.add(project);
+        let line = self.row(
+            "WITH gone AS (DELETE FROM dataset WHERE id = $1 AND project = $2 RETURNING 1) SELECT row_to_json(t) FROM (SELECT count(*) AS n FROM gone) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return std::json::find_int_field(line, "n") > 0;
+    }
+
+    /// Read in Postgres, each file looked for in each report's text: a
+    /// report is `<sha256> <bytes>` a line, so a file's line with its
+    /// newline is found only where the report lists it at that size.
+    fn dataset_places(lines: String) -> String fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(lines);
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT c.l AS line, i.node, CASE WHEN strpos(i.blobs, c.l || E'\\n') > 0 THEN 'held' ELSE 'inbox' END AS place FROM unnest(string_to_array($1, E'\\n')) AS c(l) JOIN node_inventory i ON strpos(i.blobs, c.l || E'\\n') > 0 OR strpos(i.inbox, c.l || E'\\n') > 0 JOIN node n ON n.id = i.node AND n.status <> 'revoked' WHERE c.l <> '' ORDER BY c.l, i.node) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        let out = std::bytes::BytesBuilder { initial_cap: 256 };
+        let v = std::str::bytes_view(all);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let row = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(row) == 0 { continue; }
+            out.append_str(
+                pg_text(row, "line") + " " + pg_text(row, "node") + " " + pg_text(row, "place")
+                    + "\n",
+            );
+        }
+        return std::str::from_bytes(out.snapshot() or b"");
+    }
+
+    /// Joined in Postgres: the node's inbox files, each a dataset declares
+    /// at its size (`dataset_by_sha`) and its store does not list.
+    fn adopt_wanted(node: String) -> String fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(node);
+        a.add(to_string(ADOPT_MAX));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT DISTINCT d.sha256 FROM node_inventory i CROSS JOIN LATERAL unnest(string_to_array(i.inbox, E'\\n')) AS c(l) JOIN dataset d ON d.sha256 = left(c.l, 64) AND d.bytes::text = substr(c.l, 66) WHERE i.node = $1 AND c.l <> '' AND strpos(i.blobs, c.l || E'\\n') = 0 ORDER BY d.sha256 LIMIT $2::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        let out = std::bytes::BytesBuilder { initial_cap: 256 };
+        let v = std::str::bytes_view(all);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let row = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(row) > 0 { out.append_str(pg_text(row, "sha256") + "\n"); }
+        }
+        return std::str::from_bytes(out.snapshot() or b"");
+    }
+
+    fn adopt_sent(node: String) -> String fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(node);
+        let line = self.row(
+            "SELECT row_to_json(t) FROM (SELECT adopt_sent FROM node_state WHERE node = $1) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return pg_text(line, "adopt_sent");
+    }
+
+    fn reconcile_adopt(node: String) -> String fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.reconcile_adopt_locked(node) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// The nodes' state rows locked first, in order, then the lists read
+    /// and written by a statement of their own: under read committed it
+    /// reads what every write before the lock committed, so a reconcile
+    /// that waited on another's lock never records an older list over it,
+    /// and finds nothing left to move on when the other already did.
+    fn reconcile_adopt_locked(node: String) -> String fallible(StoreError) {
+        self.begin() or raise;
+        self.held = true;
+        let a = db::Args { };
+        a.add(node);
+        self.step(
+            "SELECT 1 FROM node_state WHERE ($1 = '' OR node = $1) ORDER BY node FOR UPDATE",
+            a,
+        ) or raise;
+        let b = db::Args { };
+        b.add(node);
+        b.add(to_string(ADOPT_MAX));
+        let all = self.rows(
+            "WITH want AS (SELECT ns.node, coalesce((SELECT string_agg(x.s, E'\\n' ORDER BY x.s) || E'\\n' FROM (SELECT DISTINCT d.sha256 AS s FROM node_inventory i CROSS JOIN LATERAL unnest(string_to_array(i.inbox, E'\\n')) AS c(l) JOIN dataset d ON d.sha256 = left(c.l, 64) AND d.bytes::text = substr(c.l, 66) WHERE i.node = ns.node AND c.l <> '' AND strpos(i.blobs, c.l || E'\\n') = 0 ORDER BY 1 LIMIT $2::int) x), '') AS list FROM node_state ns JOIN node n ON n.id = ns.node AND n.status <> 'revoked' WHERE ($1 = '' OR ns.node = $1)), sent AS (UPDATE node_state SET adopt_sent = want.list FROM want WHERE node_state.node = want.node AND node_state.adopt_sent <> want.list RETURNING node_state.node), moved AS (UPDATE node SET assignment_version = assignment_version + 1 WHERE id IN (SELECT node FROM sent) RETURNING id) SELECT row_to_json(t) FROM (SELECT id FROM moved ORDER BY id) t",
+            b,
+        ) or raise;
+        self.held = false;
+        let st = self.conn.commit();
+        if !st.ok {
+            self.conn.rollback();
+            fail StoreError { message: "commit: " + st.err.detail };
+        }
+        let out = std::bytes::BytesBuilder { initial_cap: 64 };
+        let v = std::str::bytes_view(all);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let row = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(row) > 0 { out.append_str(pg_text(row, "id") + "\n"); }
+        }
+        return std::str::from_bytes(out.snapshot() or b"");
+    }
+
     /// One statement on its own, over a fresh connection once when the
     /// first one is gone.
     fn write(sql: String, a: db::Args) fallible(StoreError) {
@@ -4129,6 +4360,48 @@ fn interest_rows_of(all: String) -> InterestRows {
             return out;
         }
         out.rows.push(interest_row(line)) or discard;
+    }
+    return out;
+}
+
+/// A `dataset` row's columns, as `row_to_json` names them.
+const DATASET_COLUMNS: String = "id, project, format, sha256, bytes, source, name, metadata, created_at";
+
+/// A `dataset` row as Postgres answers it (`row_to_json`).
+fn dataset_row(j: String) -> DatasetRow {
+    let source = std::str::trim(std::json::find_field_raw(j, "source"));
+    let metadata = std::str::trim(std::json::find_field_raw(j, "metadata"));
+    return DatasetRow {
+        id: pg_text(j, "id"),
+        project: pg_text(j, "project"),
+        format: pg_text(j, "format"),
+        sha256: pg_text(j, "sha256"),
+        bytes: std::json::find_int_field(j, "bytes"),
+        source: if std::json::valid_object(source) { source } else { "{}" },
+        name: pg_text(j, "name"),
+        metadata: if std::json::valid_object(metadata) { metadata } else { "{}" },
+        created_at: pg_time(pg_text(j, "created_at")),
+        present: true
+    };
+}
+
+/// A page of datasets, a row a line (`row_to_json`): the first `most`, and
+/// `more` when there was one past them.
+@bounded_by(all)
+fn dataset_page_of(all: String, most: Int) -> DatasetPage {
+    let mut out = DatasetPage { };
+    let v = std::str::bytes_view(all);
+    let mut start = 0;
+    while start < v.n {
+        let nl = line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) == 0 { continue; }
+        if out.rows.count() >= most {
+            out.more = true;
+            return out;
+        }
+        out.rows.push(dataset_row(line)) or discard;
     }
     return out;
 }

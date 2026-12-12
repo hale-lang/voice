@@ -10,6 +10,8 @@ export function toneOf(status: string): Tone {
     case 'draining':
     case 'incomplete':
     case 'connecting':
+    case 'adopting':
+    case 'waiting':
       return 'wait';
     case 'down':
     case 'refused':

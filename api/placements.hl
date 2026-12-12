@@ -702,13 +702,6 @@ locus Placements {
         }
         let hw = self.hardware_of(leader, lead) or raise;
         let hw_f = if parts == 2 { self.hardware_of(follower, follow) or raise } else { "" };
-        // a trained recipe's adapter, which a node takes only from its own
-        // store (trained.hl): on each of its nodes already
-        let adapted = adapted_variant(recipe.variants.text);
-        if len(adapted) > 0 {
-            let refused = self.adapter_refused(m.recipe, adapted, leader, follower) or raise;
-            if len(refused) > 0 { fail bad(refused, "nodes"); }
-        }
         let where = if parts == 2 {
             "nodes " + leader + " and " + follower
         } else {
@@ -755,6 +748,14 @@ locus Placements {
                 (self.store.inventory(follower) or fail store_down(err)).blobs,
                 self.readied_on(follower) or raise,
             );
+        }
+        // a trained recipe's adapter, which a node takes only from its own
+        // store (trained.hl): on each of its nodes already, as their stores
+        // last reported, read once with the rest
+        let adapted = adapted_variant(recipe.variants.text);
+        if len(adapted) > 0 {
+            let refused = self.adapter_refused(m.recipe, adapted, judging) or raise;
+            if len(refused) > 0 { fail bad(refused, "nodes"); }
         }
 
         let all = self.runtimes.usable_in_gate() or raise;
@@ -970,6 +971,13 @@ locus Placements {
                 );
             }
             let recipe = self.recipes.get_in_gate(m.recipe) or raise;
+            // a trained recipe only where the node serves adapters and
+            // holds its adapter, as for a pinned placement
+            let adapted = adapted_variant(recipe.variants.text);
+            if len(adapted) > 0 {
+                let refused = self.adapter_refused(m.recipe, adapted, judging) or raise;
+                if len(refused) > 0 { fail bad("model " + x.model + ": " + refused, "models"); }
+            }
             let contract = contract_of(m.contract);
             let chosen = choose_fit(
                 recipe,
@@ -1240,35 +1248,35 @@ locus Placements {
         return hw;
     }
 
-    /// Why trained variant `v` of recipe `recipe` is not placed on `leader`
-    /// and `follower` ("" for none), each of which must have registered
-    /// that it serves adapters, then hold this one (naming the nodes that
-    /// do); "" when they can take it.
-    fn adapter_refused(
-        recipe: String,
-        v: String,
-        leader: String,
-        follower: String
-    ) -> String fallible(CtlError) {
+    /// Why trained variant `v` of recipe `recipe` is not placed on the nodes
+    /// of `j` (a pinned placement's one or two, a dynamic placement's one,
+    /// with what each node's store last reported, `judging_store`), each of
+    /// which must have registered that it serves adapters, then hold this
+    /// one (naming the nodes that do); "" when they can take it. Each node's
+    /// files are read into a set of their own, at most two of them.
+    @unbounded
+    fn adapter_refused(recipe: String, v: String, j: Judging) -> String fallible(CtlError) {
         // each node serves adapters: one from before would serve the base
         // weights alone under the trained model's name
         let mut older = "";
-        for n in [leader, follower] {
-            if len(n) > 0
-                && !work::has_feature(
-                    (self.store.fleet(n) or fail store_down(err)).features,
-                    "adapters",
-                )
-            {
+        for n in j.names {
+            if !work::has_feature(
+                (self.store.fleet(n) or fail store_down(err)).features,
+                "adapters",
+            ) {
                 older = older + n + "\n";
             }
         }
         if len(older) > 0 { return predates_adapters(and_said(older)); }
+        // and holds it, as its store last reported (the judgment's, which
+        // its disk is judged by too), each file at its pinned size
         let mut missing = "";
-        for n in [leader, follower] {
-            if len(n) > 0 && !(self.holds_adapter_on(n, v) or raise) {
-                missing = missing + n + "\n";
-            }
+        let mut i = 0;
+        while i < j.names.count() {
+            let blobs = HeldBlobs { };
+            hold_blobs(blobs, j.stored.at(i) or "");
+            if !holds_adapter(v, blobs) { missing = missing + (j.names.at(i) or "") + "\n"; }
+            i = i + 1;
         }
         if len(missing) == 0 { return ""; }
         let all = self.store.nodes() or fail store_down(err);
@@ -2457,6 +2465,21 @@ fn unheld_bytes(v: String, held: HeldBlobs, counted: HeldBlobs, readied: String)
             }
         }
         it = std::json::array_next(it);
+    }
+    // a trained variant's adapter: held blobs like the rest, which a
+    // placement takes only where the store holds them at their pinned size
+    // (`adapter_refused`), so they add nothing there
+    let mut a = std::json::array_first(
+        std::json::find_field_raw(std::json::find_field_raw(v, "adapter"), "files"),
+    );
+    while !a.done {
+        size = size + not_held(
+            std::json::find_string_field(a.element, "sha256"),
+            std::json::find_int_field(a.element, "bytes"),
+            held,
+            counted,
+        );
+        a = std::json::array_next(a);
     }
     return size;
 }

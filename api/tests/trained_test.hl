@@ -89,7 +89,7 @@ fn refused(recipes: api::Recipes, c: api::RecipeCreate) -> String {
 /// A node that registered, declaring a GB10's hardware, its store holding
 /// `blobs` (`<sha256> <bytes>` a line; "" for none reported).
 fn node(store: st::Store, id: String, blobs: String) {
-    registered(store, id, blobs, "[\"adapters\"]");
+    registered(store, id, blobs, "[\"standby\", \"adapters\"]");
 }
 
 /// `node`, registered with `features` (`Registration.features`; "" for a
@@ -114,6 +114,18 @@ fn registered(store: st::Store, id: String, blobs: String, features: String) {
             st::InventoryRow { node: id, blobs: blobs, files: 2, reported_at: api::now_seconds() },
         ) or discard;
     }
+}
+
+/// A dynamic placement `id` on node `node` of model `model` alone.
+fn flex(id: String, node: String, model: String) -> api::PlacementCreate {
+    let mut c = api::PlacementCreate {
+        id: id,
+        account: "local",
+        kind: api::PlacementKind::dynamic,
+    };
+    c.nodes.push(node) or discard;
+    c.models.push(api::PlacementModelCreate { model: model }) or discard;
+    return c;
 }
 
 /// A vLLM runtime for the GB10, loading adapters when `adapters`.
@@ -556,6 +568,52 @@ fn exercise(store: st::Store, label: String, run: String) {
         if a.id == "home-" + run { enabled = a.enabled; }
     }
     std::test::assert(enabled, label + ": and enabled once it registers adapters again");
+
+    // ---- a dynamic placement's models: a trained one by the same rules -----------
+    let flex_model = "tuned-flex-" + run;
+    catalog.create(
+        api::CatalogModelCreate { id: flex_model, has_recipe: true, recipe: id },
+    ) or discard;
+    failed = "";
+    placements.create(flex("flex-away-" + run, other, flex_model)) or {
+        failed = api::ctl_problem(err).param + ": " + api::ctl_message(err);
+    };
+    std::test::assert(
+        std::str::starts_with(
+            failed,
+            "models: model " + flex_model + ": node " + other
+                + " does not hold the adapter of trained recipe " + id
+                + ", which a node takes only from its own store: ",
+        )
+            && std::str::contains(failed, trainer),
+        label
+            + ": a dynamic placement lists a trained recipe only on a node that holds its adapter: "
+            + failed,
+    );
+    failed = "";
+    placements.create(flex("flex-older-" + run, older, flex_model)) or {
+        failed = api::ctl_problem(err).param + ": " + api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        failed,
+        "models: model " + flex_model + ": node " + older + " predates adapters: upgrade its node",
+        label + ": and only on a node that registered adapters",
+    );
+    why = "";
+    let flexed = placements.create(flex("flex-home-" + run, trainer, flex_model)) or {
+        why = api::ctl_message(err);
+        api::Placement { }
+    };
+    std::test::assert(
+        flexed.id == "flex-home-" + run && flexed.models.count() == 1,
+        label + ": where both hold, a dynamic placement takes it: " + why,
+    );
+    let flex_seat = store.seat(trainer, "flex-home-" + run + "-1") or st::SeatRow { };
+    std::test::assert(
+        std::str::contains(flex_seat.config, "\"adapter\"")
+            && std::str::contains(flex_seat.config, "\"standby\": true"),
+        label + ": its seat on standby, the adapter pinned: " + flex_seat.config,
+    );
 
     // the fit page says the same (its first page, which the memory store
     // holds it on)

@@ -721,8 +721,10 @@ registered they serve adapters (`Registration.features`: `adapters`;
 "node X predates adapters: upgrade its node" otherwise) and whose last
 inventory holds every adapter file at its pinned size, and refuses
 another naming the nodes that do, or that none does (`placements.hl`
-`adapter_refused`; the fit page says the same); the base's files are
-fetched as any. A node from before reads past the adapter and would serve
+`adapter_refused`, for a pinned placement and for each trained model a
+dynamic placement lists, read from the same store reports its disk is
+judged by; the fit page says the same); the base's files are fetched as
+any, and the adapter's, held, take no disk. A node from before reads past the adapter and would serve
 the base weights alone under the trained model's name, so a trained seat
 is never put on one by hand either (nodes.hl `check_adapters`), and one
 already held is assigned disabled, with a problem said and never ready,

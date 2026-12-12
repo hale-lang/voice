@@ -1,0 +1,234 @@
+// A trained recipe and the removal of its base, from two api instances at
+// once, over two Postgres connections: each holds the base's row
+// (`FOR UPDATE`) and checks again inside its transaction, so of the two
+// the later sees the earlier. A second connection (another instance) holds
+// a transaction in flight, as `remove_recipe` and `insert_recipe_over` run
+// theirs, while this one runs the other: a trained recipe is refused over a
+// base whose removal committed while it waited, and a base is kept while a
+// trained recipe over it committed while its removal waited. Runs when
+// VOICE_TEST_DATABASE_URL names a database migrated to the head; ids carry
+// the run, so a database used before serves again.
+import "../../store" as st;
+
+type Go { url: String; sql: String; }
+type Held { ok: Bool; }
+type Done { ok: Bool; }
+
+/// The other api instance: a transaction of `sql` (statements a line),
+/// held open a second after its first statement took its locks, then
+/// committed.
+locus Other {
+    bus {
+        subscribe "race.go" as on_go of type Go;
+        publish "race.held" of type Held;
+        publish "race.done" of type Done;
+    }
+
+    fn on_go(g: Go) {
+        let pg = st::PgStore { url: g.url };
+        std::test::assert(pg.ready(), "the other connection answers");
+        pg.conn.exec("BEGIN");
+        let v = std::str::bytes_view(g.sql);
+        let mut from = 0;
+        while from < v.n {
+            let nl = std::str::index_of(g.sql[from..v.n], "\n");
+            let end = if nl < 0 { v.n } else { from + nl };
+            let line = std::str::slice(v, from, end);
+            from = end + 1;
+            if len(line) > 0 { pg.conn.exec(line); }
+        }
+        "race.held" <- Held { ok: true };
+        std::time::sleep(1000ms);
+        pg.conn.exec("COMMIT");
+        "race.done" <- Done { ok: true };
+    }
+}
+
+main locus App {
+    params {
+        other: Other = Other { };
+        held: Bool = false;
+        done: Bool = false;
+    }
+    bus {
+        subscribe "race.held" as on_held of type Held;
+        subscribe "race.done" as on_done of type Done;
+        publish "race.go" of type Go;
+    }
+    placement {
+        other: cooperative(pool = other) where async_io;
+    }
+
+    run() {
+        if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+        let url = std::env::var("VOICE_TEST_DATABASE_URL");
+        let pg = st::PgStore { url: url };
+        std::test::assert(pg.ready(), "the test database answers");
+        let run = to_string(std::time::nanos(std::time::current()) % 1000000000);
+        let at = std::time::current();
+
+        // ---- the base removed while a trained recipe over it waits --------------
+        let base = "race-base-" + run;
+        pg.insert_recipe(
+            st::RecipeRow { id: base, body: body(base, ""), created_at: at },
+            change("create", base),
+        ) or discard;
+        self.other_runs(
+            url,
+            "SELECT id FROM recipe WHERE id = '" + base
+                + "' FOR UPDATE\nUPDATE recipe SET removed_at = now() WHERE id = '"
+                + base + "'",
+        );
+        let trained = "race-trained-" + run;
+        let outcome = pg.insert_recipe_over(
+            st::RecipeRow { id: trained, body: body(trained, base), created_at: at },
+            base,
+            change("create", trained),
+        ) or "failed";
+        self.wait_done();
+        std::test::assert_eq_str(
+            outcome,
+            "base",
+            "a trained recipe over a base whose removal committed while it waited is refused",
+        );
+        std::test::assert(
+            !(pg.recipe(trained) or st::RecipeRow { }).present,
+            "and nothing of it is written",
+        );
+
+        // ---- a trained recipe written while the base's removal waits ------------
+        let kept = "race-kept-" + run;
+        let over = "race-over-" + run;
+        pg.insert_recipe(
+            st::RecipeRow { id: kept, body: body(kept, ""), created_at: at },
+            change("create", kept),
+        ) or discard;
+        self.other_runs(
+            url,
+            "SELECT id FROM recipe WHERE id = '" + kept
+                + "' FOR UPDATE\nINSERT INTO recipe (id, body, created_at) VALUES ('"
+                + over + "', '" + body(over, kept) + "'::jsonb, now())",
+        );
+        let named = pg.remove_recipe(
+            st::RecipeRow { id: kept, removed: true, removed_at: at },
+            change("delete", kept),
+        ) or "failed";
+        self.wait_done();
+        std::test::assert_eq_str(
+            named,
+            over,
+            "a base is kept while a trained recipe over it committed as its removal waited",
+        );
+        std::test::assert(
+            !(pg.recipe(kept) or st::RecipeRow { }).removed,
+            "and stays live under it",
+        );
+
+        // ---- and the memory store holds the same ------------------------------------
+        let m = st::MemoryStore { };
+        m.insert_recipe(
+            st::RecipeRow { id: "b", body: body("b", ""), created_at: at },
+            change("create", "b"),
+        )
+        or discard;
+        std::test::assert_eq_str(
+            m.insert_recipe_over(
+                st::RecipeRow { id: "t", body: body("t", "b"), created_at: at },
+                "b",
+                change("create", "t"),
+            ) or "failed",
+            "",
+            "memory: a trained recipe over a live base is added",
+        );
+        std::test::assert_eq_str(
+            m.remove_recipe(
+                st::RecipeRow { id: "b", removed: true, removed_at: at },
+                change("delete", "b"),
+            )
+            or "failed",
+            "t",
+            "memory: its base is kept",
+        );
+        m.remove_recipe(
+            st::RecipeRow { id: "t", removed: true, removed_at: at },
+            change("delete", "t"),
+        )
+        or discard;
+        std::test::assert_eq_str(
+            m.remove_recipe(
+                st::RecipeRow { id: "b", removed: true, removed_at: at },
+                change("delete", "b"),
+            )
+            or "failed",
+            "",
+            "memory: and removed once nothing is trained over it",
+        );
+        std::test::assert_eq_str(
+            m.insert_recipe_over(
+                st::RecipeRow { id: "t2", body: body("t2", "b"), created_at: at },
+                "b",
+                change("create", "t2"),
+            ) or "failed",
+            "base",
+            "memory: a trained recipe over a withdrawn base is refused",
+        );
+    }
+
+    /// The other instance's transaction of `sql`, begun and holding its
+    /// locks by the time this returns.
+    fn other_runs(url: String, sql: String) {
+        self.held = false;
+        self.done = false;
+        "race.go" <- Go { url: url, sql: sql };
+        let mut i = 0;
+        while !self.held && i < 1000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.held, "the other connection holds its transaction");
+    }
+
+    fn wait_done() {
+        let mut i = 0;
+        while !self.done && i < 1000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.done, "the other connection committed");
+    }
+
+    fn on_held(h: Held) {
+        self.held = h.ok;
+    }
+
+    fn on_done(d: Done) {
+        self.done = d.ok;
+    }
+}
+
+fn main() {
+    App { };
+}
+
+/// A recipe's body, trained over `base` when it is not "".
+fn body(id: String, base: String) -> String {
+    return "{\"id\": \"" + id + "\", \"variants\": []"
+        + (
+            if len(base) > 0 {
+                ", \"origin\": \"trained\", \"base\": {\"recipe\": \"" + base
+                    + "\", \"variant\": \"safetensors-bf16\"}"
+            } else {
+                ""
+            }
+        ) + "}";
+}
+
+fn change(action: String, id: String) -> st::ChangeRow {
+    return st::ChangeRow {
+        at: std::time::current(),
+        action: action,
+        target: "recipes/" + id,
+        before: "",
+        after: "",
+    };
+}

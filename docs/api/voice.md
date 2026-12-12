@@ -2265,18 +2265,20 @@ Authentication: schedulerToken
 The scheduler's call (voice's brain), with the scheduler token,
 which no other operation takes; the operator token is refused here
 (`403`). The model is one of the placement's `models`; the revision
-is the placement's the decision was made on; `asked_by` is when the
-scheduler read what it decided from.
+is the placement's the decision was made on; `asked_through` is the
+last interest in the model the scheduler read there.
 
 In one transaction: the revision is compared (a placement changed
 since is `409`, and so is a decision retried after it applied); the
 model's seat must still be there, this placement's seat for the
 model (`409` otherwise); every interest still live in the model
-that names this placement and was first asked by `asked_by` is
-claimed and deleted, however many, so demand one start answers is
-left to no other placement; a start or a switch, made for demand,
-is `409` when it claims none (withdrawn, lapsed, or claimed by
-another placement meanwhile), nothing changed. Then the model's seat
+that names this placement and was recorded through `asked_through`
+is claimed and deleted, however many, so demand one start answers
+is left to no other placement, and none recorded after the
+scheduler's read is taken in place of what it saw; a start or a
+switch, made for demand, is `409` when it claims none (withdrawn,
+lapsed, or claimed by another placement meanwhile), nothing
+changed. Then the model's seat
 leaves standby and the one it replaces goes back to it while it is
 still this placement's seat for that model (one of that id made
 since for another is left as it is), `active` says the model, since
@@ -2305,7 +2307,7 @@ Schema: [ScheduleDecision](#schema-scheduledecision)
 |---|---|---|---|---|
 | `model` | string | yes | The model to run, one of the placement's `models`; the one active to keep it for another tenure. |  |
 | `revision` | integer | yes | The placement's `revision` the decision was made on. | ≥ 1 |
-| `asked_by` | string (date-time) | yes | When the scheduler read what it decided from. The decision answers every live interest in the model that names the placement and was first asked by then, however many; one asked since is left for the next decision. |  |
+| `asked_through` | integer | yes | The last interest in the model the scheduler read for the placement, by the order interests are recorded in (each gets the next as it is recorded; a renewal keeps its own, one lapsed and asked anew takes another). The decision answers every live interest in the model that names the placement recorded through it, however many; one recorded since, even in the same second, is left for the next decision. | ≥ 0 |
 
 Responses:
 
@@ -5246,7 +5248,7 @@ Type: object
 |---|---|---|---|---|
 | `model` | string | yes | The model to run, one of the placement's `models`; the one active to keep it for another tenure. |  |
 | `revision` | integer | yes | The placement's `revision` the decision was made on. | ≥ 1 |
-| `asked_by` | string (date-time) | yes | When the scheduler read what it decided from. The decision answers every live interest in the model that names the placement and was first asked by then, however many; one asked since is left for the next decision. |  |
+| `asked_through` | integer | yes | The last interest in the model the scheduler read for the placement, by the order interests are recorded in (each gets the next as it is recorded; a renewal keeps its own, one lapsed and asked anew takes another). The decision answers every live interest in the model that names the placement recorded through it, however many; one recorded since, even in the same second, is left for the next decision. | ≥ 0 |
 
 <a id="schema-schedulertoken"></a>
 

@@ -179,8 +179,9 @@ what it decided from. The api takes it as any placement change: it
 checks the placement is dynamic and the model one of its own, and then,
 in one Postgres transaction, compares the revision (a stale one is
 refused `409`), claims every interest still live that names this
-placement and model and was first asked by when the scheduler read it
-(however many: demand one start answers is left to no other placement),
+placement and model and was recorded through the last the scheduler read
+(however many: demand one start answers is left to no other placement,
+and none recorded since is taken in place of what it read),
 and, for a start or switch made for
 demand, commits only if it claimed at least one (none left, withdrawn or
 consumed by another placement meanwhile: refused `409`, the revision and

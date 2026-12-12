@@ -761,7 +761,7 @@ locus PgStore {
             return Scheduled { outcome: "seat" };
         }
         let c = db::Args { };
-        c.add(std::time::iso8601(w.asked_by));
+        c.add(to_string(w.asked_through));
         c.add(std::time::iso8601(w.now));
         c.add(w.model);
         c.add(w.placement.id);
@@ -3975,22 +3975,22 @@ fn key_row(j: String) -> KeyRow {
 }
 
 /// An interest's columns, as its row reads.
-const INTEREST_COLUMNS: String = "id, model, project, key, placements, weight, metadata, first_at, last_at, lease_until";
+const INTEREST_COLUMNS: String = "id, model, project, key, placements, weight, metadata, first_at, last_at, lease_until, seq";
 
 /// An interest recorded, or renewed (`Store.renew_interest`): `$10` says
 /// whether a live row takes the new weight. A row lapsed at the asking
 /// (`$8`), not swept yet, is replaced whole: a new id, asked anew.
-const RENEW_INTEREST: String = "WITH w AS (INSERT INTO interest AS i (id, model, project, key, placements, placements_key, weight, metadata, first_at, last_at, lease_until) VALUES ($1, $2, $3, $4, $5::jsonb, $11, $6::int, $7::jsonb, $8::timestamptz, $8::timestamptz, $9::timestamptz) ON CONFLICT (key, model, placements_key) DO UPDATE SET id = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.id ELSE i.id END, first_at = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.first_at ELSE i.first_at END, weight = CASE WHEN i.lease_until <= excluded.last_at OR $10::boolean THEN excluded.weight ELSE i.weight END, project = excluded.project, metadata = excluded.metadata, last_at = excluded.last_at, lease_until = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.lease_until ELSE greatest(i.lease_until, excluded.lease_until) END RETURNING i.id, i.model, i.project, i.key, i.placements, i.weight, i.metadata, i.first_at, i.last_at, i.lease_until) SELECT row_to_json(w) FROM w";
+const RENEW_INTEREST: String = "WITH w AS (INSERT INTO interest AS i (id, model, project, key, placements, placements_key, weight, metadata, first_at, last_at, lease_until) VALUES ($1, $2, $3, $4, $5::jsonb, $11, $6::int, $7::jsonb, $8::timestamptz, $8::timestamptz, $9::timestamptz) ON CONFLICT (key, model, placements_key) DO UPDATE SET id = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.id ELSE i.id END, first_at = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.first_at ELSE i.first_at END, weight = CASE WHEN i.lease_until <= excluded.last_at OR $10::boolean THEN excluded.weight ELSE i.weight END, project = excluded.project, metadata = excluded.metadata, last_at = excluded.last_at, lease_until = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.lease_until ELSE greatest(i.lease_until, excluded.lease_until) END, seq = CASE WHEN i.lease_until <= excluded.last_at THEN excluded.seq ELSE i.seq END RETURNING i.id, i.model, i.project, i.key, i.placements, i.weight, i.metadata, i.first_at, i.last_at, i.lease_until, i.seq) SELECT row_to_json(w) FROM w";
 
 /// The interests lapsed at `$1` deleted, and how many (`n`): the store's
 /// `sweep_interests`, and the brain's sweep each minute (brain/main.hl).
 const SWEEP_INTERESTS: String = "WITH gone AS (DELETE FROM interest WHERE lease_until <= $1::timestamptz RETURNING 1) SELECT row_to_json(t) FROM (SELECT count(*) AS n FROM gone) t";
 
 /// The interests a scheduler's decision answers, deleted: every one live at
-/// `$2` in model `$3` naming dynamic placement `$4`, first asked by `$1`
-/// (when the scheduler read what it decided from), however many
+/// `$2` in model `$3` naming dynamic placement `$4`, recorded through `$1`
+/// (the last its scheduler read, `seq`), however many
 /// (`Store.schedule_placement`); the rows affected are how many it claimed.
-const CLAIM_INTERESTS: String = "DELETE FROM interest WHERE first_at <= $1::timestamptz AND lease_until > $2::timestamptz AND model = $3 AND placements @> jsonb_build_array($4::text)";
+const CLAIM_INTERESTS: String = "DELETE FROM interest WHERE seq <= $1::bigint AND lease_until > $2::timestamptz AND model = $3 AND placements @> jsonb_build_array($4::text)";
 
 /// Inside a schedule's transaction: seat `$2` on node `$1`, locked to the
 /// commit, when it is placement `$3`'s seat for model `$4`, and whether it
@@ -4010,9 +4010,10 @@ const DYNAMIC_PLACEMENTS: String = "SELECT row_to_json(t) FROM (SELECT p.id, p.b
 const INTEREST_SCORES: String = "SELECT row_to_json(t) FROM (SELECT p.id AS placement, i.model, count(*) AS interests, sum(i.weight::bigint * (60 + greatest(0, $1::bigint - extract(epoch FROM i.first_at)::bigint)))::bigint AS score FROM interest i CROSS JOIN LATERAL jsonb_array_elements_text(i.placements) AS p(id) JOIN placement pl ON pl.id = p.id AND pl.removed_at IS NULL WHERE i.lease_until > $2::timestamptz GROUP BY p.id, i.model ORDER BY p.id, i.model) t";
 
 /// The same sum for dynamic placement `$3` alone: its models' summed live
-/// interest (at most 8 rows), every interest counted, what the brain's
-/// scheduler chooses from (brain/schedule.hl).
-const PLACEMENT_SCORES: String = "SELECT row_to_json(t) FROM (SELECT i.model, count(*) AS interests, sum(i.weight::bigint * (60 + greatest(0, $1::bigint - extract(epoch FROM i.first_at)::bigint)))::bigint AS score FROM interest i WHERE i.lease_until > $2::timestamptz AND i.placements @> jsonb_build_array($3::text) GROUP BY i.model ORDER BY i.model) t";
+/// interest (at most 8 rows), every interest counted, and the last of them
+/// recorded (`through`, their highest `seq`), what the brain's scheduler
+/// chooses from and names as what its decision answers (brain/schedule.hl).
+const PLACEMENT_SCORES: String = "SELECT row_to_json(t) FROM (SELECT i.model, count(*) AS interests, sum(i.weight::bigint * (60 + greatest(0, $1::bigint - extract(epoch FROM i.first_at)::bigint)))::bigint AS score, max(i.seq) AS through FROM interest i WHERE i.lease_until > $2::timestamptz AND i.placements @> jsonb_build_array($3::text) GROUP BY i.model ORDER BY i.model) t";
 
 /// An `interest` row as Postgres answers it (`row_to_json`).
 fn interest_row(j: String) -> InterestRow {
@@ -4029,6 +4030,7 @@ fn interest_row(j: String) -> InterestRow {
         first_at: pg_time(pg_text(j, "first_at")),
         last_at: pg_time(pg_text(j, "last_at")),
         lease_until: pg_time(pg_text(j, "lease_until")),
+        seq: std::json::find_int_field(j, "seq"),
         present: true
     };
 }

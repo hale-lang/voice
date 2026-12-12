@@ -214,7 +214,8 @@ const queries = { summarizeUsage: '?group_by=project,account', getUsageTotals: '
   const r = await fetch(base + '/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'live-scheduled', input: 'hi' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${other.secret}` } });
   const asked = (await r.json())?.error?.voice?.interest;
   if (!String(asked).startsWith('oi_')) { console.log('FAIL setup the scheduled interest', r.status); process.exit(1); }
-  bodies.schedulePlacement = { model: 'live-scheduled', revision: 1, asked_by: new Date(Date.now() + 1000).toISOString().replace(/\.\d{3}Z$/, 'Z') };
+  // (through every interest recorded: the caller plane does not show seq)
+  bodies.schedulePlacement = { model: 'live-scheduled', revision: 1, asked_through: Number.MAX_SAFE_INTEGER };
 }
 // the key's interests, a page of one at a time: a second interest (in the
 // placement's other model), then every page by its `next_cursor`, each
@@ -360,7 +361,7 @@ for (const [label, headers] of [['no token', {}], ['the scheduler token', schedu
 }
 // and the schedule takes the scheduler token alone, not the operator's
 {
-  const r = await fetch(base + '/admin/v1/placements/live-dynamic/schedule', { method: 'POST', body: JSON.stringify({ model: 'live-dynamic', revision: 1, asked_by: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z') }), headers: { 'content-type': 'application/json', ...operator } }); n++;
+  const r = await fetch(base + '/admin/v1/placements/live-dynamic/schedule', { method: 'POST', body: JSON.stringify({ model: 'live-dynamic', revision: 1, asked_through: 1 }), headers: { 'content-type': 'application/json', ...operator } }); n++;
   if (r.status !== 403) fail('schedule with the operator token', `${r.status}`);
 }
 console.log(`${n} live calls, ${fails} failures`);

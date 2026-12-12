@@ -504,6 +504,10 @@ type InterestRow {
     first_at: Time = `1970-01-01T00:00:00Z`;
     last_at: Time = `1970-01-01T00:00:00Z`;
     lease_until: Time = `1970-01-01T00:00:00Z`;
+    // when it was recorded, in order (migration 58): a renewal keeps it, a
+    // lapsed one asked anew takes another; a scheduler's decision answers
+    // those through the last it read
+    seq: Int = 0;
     present: Bool = false;
 }
 
@@ -641,8 +645,9 @@ type SchedulerTokenRow {
 /// (docs/design/dynamic-placement.md, "The scheduler"): the placement's new
 /// body (`placement`, at `revision + 1`, its active model `model`), the
 /// revision it was decided on, the demand it answers (every interest live
-/// at `now` in `model` that names the placement and was first asked by
-/// `asked_by`, when its scheduler read what it decided from), whether it
+/// at `now` in `model` that names the placement and was recorded through
+/// `asked_through`, the last its scheduler read: one recorded since, even
+/// in the same second, is not one it saw), whether it
 /// was made for demand (a start or a switch, which commits only when it
 /// claims one), and when. The seats on node `node`: `seat`, the model's,
 /// which must still be there, this placement's and this model's (its
@@ -655,7 +660,7 @@ type ScheduleWrite {
     placement: PlacementRow = PlacementRow { };
     revision: Int = 0;
     model: String = "";
-    asked_by: Time = `1970-01-01T00:00:00Z`;
+    asked_through: Int = 0;
     demand: Bool = false;
     now: Time = `1970-01-01T00:00:00Z`;
     node: String = "";
@@ -685,11 +690,10 @@ fn seat_of(config: String, placement: String, model: String) -> Bool {
 }
 
 /// True when interest `r` is one decision `w` answers: live at `w.now`, in
-/// `w.model`, naming `w.placement`, first asked by `w.asked_by`.
+/// `w.model`, naming `w.placement`, recorded through `w.asked_through`.
 fn answers(w: ScheduleWrite, r: InterestRow) -> Bool {
     return r.present && interest_live(r, w.now) && r.model == w.model
-        && std::time::unix(r.first_at) <= std::time::unix(w.asked_by)
-        && names_placement(r.placements, w.placement.id);
+        && r.seq <= w.asked_through && names_placement(r.placements, w.placement.id);
 }
 
 /// Seat config `config` (a JSON object) with `standby` set, or with it
@@ -1883,6 +1887,8 @@ locus MemoryStore {
         // swept by each write
         interest_rows: InterestTable = InterestTable { };
         interest_order: IdOrder = IdOrder { };
+        // the last interest's `seq` given
+        interest_seq: Int = 0;
     }
 
     fn kind() -> String { return "memory"; }
@@ -3384,6 +3390,8 @@ locus MemoryStore {
         let mut out = row;
         out.first_at = row.last_at;
         out.present = true;
+        self.interest_seq = self.interest_seq + 1;
+        out.seq = self.interest_seq;
         self.interest_rows.set(out);
         // first asked first, by id within a second, as Postgres reads them:
         // its id moved back past those asked after it

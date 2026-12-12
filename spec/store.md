@@ -475,9 +475,11 @@ until the commit, so its decisions apply one at a time; then the model's
 seat, read and locked to the commit, which must still be there and still
 name the placement and the model in its config, else the write is rolled
 back; then every interest still live in the model that names the
-placement and was first asked by the decision's `asked_by` (when its
-scheduler read what it decided from) claimed by deleting it, however
-many, so demand one start answers is left to no other placement. A start or a switch, made for demand, is rolled
+placement and was recorded through the decision's `asked_through` (the
+`seq` of the last its scheduler read, migration 58) claimed by deleting
+it, however many, so demand one start answers is left to no other
+placement, and one recorded after the read, even in the same second, is
+never taken in place of what was read. A start or a switch, made for demand, is rolled
 back when it deleted none: nothing is written, the revision and the tenure
 stand. Of two placements naming one interest, the second one's delete
 waits on the first's row lock and, once the first commits, finds the row
@@ -498,7 +500,7 @@ select coalesce((config->>'standby')::boolean, false) from seat
  where node = $node and id = $seat
    and config->>'placement' = $id and config->>'model' = $model for update;  -- none: rolled back
 delete from interest
- where first_at <= $asked_by and lease_until > $now and model = $model
+ where seq <= $asked_through and lease_until > $now and model = $model
    and placements @> jsonb_build_array($id);                        -- none, for demand: rolled back
 update seat set config = config - 'standby' where node = $node and id = $seat;  -- where on standby
 update seat set config = config || '{"standby": true}'
@@ -2081,7 +2083,7 @@ create unique index interest_once on interest (key, model, placements_key);
 create index interest_by_model on interest (model, lease_until);
 ```
 
-### Migration 58: the scheduler token
+### Migration 58: the scheduler token, and the order interests are recorded in
 
 Dynamic placement's step 6 (docs/design/dynamic-placement.md, Its
 credential): the token the brain presents on a dynamic placement's
@@ -2098,10 +2100,20 @@ two rotations at once one is refused, and a rotation put back where its
 token never reached the brain is put back only over its own. Grafted, the habitat draws the token
 and the row is never written.
 
+The same migration gives each interest its place in the order interests
+are recorded (`seq`, a sequence): a scheduler's decision names the last
+it read (`asked_through`) and claims those through it, so a decision
+whose demand went never takes an interest recorded since in its place,
+however close in time. A renewal keeps the row's `seq` (it is the same
+want, which a decision that read it must still answer: a caller retrying
+on its `Retry-After` renews it while the scheduler decides); a row lapsed
+and asked again takes the next, as it takes a new id.
+
 ```sql
 create table scheduler_token (
   id        boolean primary key default true check (id),
   digest    text not null,           -- the scheduler token's sha256, hex; never the token
   issued_at timestamptz not null     -- when it was issued; the one before admits nothing from then
 );
+alter table interest add column seq bigserial;  -- when it was recorded, in order: a scheduler's decision answers those through the one it read last; a renewal keeps it, a lapsed one asked anew takes another
 ```

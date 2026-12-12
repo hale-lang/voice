@@ -21,10 +21,11 @@
 //   leaves it as it is (not stopped: nothing wants the memory).
 //
 // It acts by calling `POST /admin/v1/placements/{id}/schedule` with the
-// model, the revision it decided on, and when it read what it decided from
-// (`asked_by`, the store's clock): the api answers every interest in the
-// model naming the placement first asked by then, however many, so demand
-// one start answers never starts the model on a second placement,
+// model, the revision it decided on, and the last interest it read for
+// that model there (`asked_through`, its `seq`): the api answers every
+// live interest in the model naming the placement recorded through that
+// one, however many, so demand one start answers never starts the model on
+// a second placement, and none recorded after the read, which it never saw,
 // through lib/scheduler_client, which presents the scheduler token from the
 // vault (lib/law: the brain's own code holds no secret). One call a tick at
 // most, bounded well inside the ten seconds Postgres waits on the brain's
@@ -54,14 +55,14 @@ type Dynamic {
 /// What the scheduler decides for one dynamic placement (`decide`): `act`
 /// is `start`, `switch` or `keep`, each a call to make, or `wait` (its
 /// tenure runs) or `leave` (nothing asked for it), neither of which calls;
-/// the model to run, the revision it was decided on, when what it was
-/// decided from was read (`asked_by`, Unix seconds), and why, said in the
+/// the model to run, the revision it was decided on, the last interest in
+/// that model it read (`asked_through`, its `seq`), and why, said in the
 /// brain's log.
 type Decision {
     act: String = "";
     model: String = "";
     revision: Int = 0;
-    asked_by: Int = 0;
+    asked_through: Int = 0;
     why: String = "";
 }
 
@@ -134,6 +135,23 @@ fn scores_of(csv: String) -> work::ModelScores {
     return out;
 }
 
+/// The last interest in `model` a placement's `PLACEMENT_SCORES` rows
+/// (`csv`) counted (`through`, its `seq`); 0 for none.
+@bounded_by(csv)
+fn through_of(csv: String, model: String) -> Int {
+    let v = std::str::bytes_view(csv);
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) > 0 && std::json::find_string_field(line, "model") == model {
+            return std::json::find_int_field(line, "through");
+        }
+    }
+    return 0;
+}
+
 /// True when placement `p`'s tenure runs at `now`: nothing is decided for
 /// it, and its interest is not read.
 fn holding(p: Dynamic, now: Int) -> Bool {
@@ -143,8 +161,7 @@ fn holding(p: Dynamic, now: Int) -> Bool {
 /// The body of the call decision `d` makes (`ScheduleDecision`).
 fn decision_json(d: Decision) -> String {
     return "{\"model\": " + st::jq(d.model) + ", \"revision\": " + to_string(d.revision)
-        + ", \"asked_by\": " + st::jq(std::time::iso8601(std::time::time_from_unix(d.asked_by)))
-        + "}";
+        + ", \"asked_through\": " + to_string(d.asked_through) + "}";
 }
 
 /// A `DYNAMIC_PLACEMENTS` row as the scheduler reads it.

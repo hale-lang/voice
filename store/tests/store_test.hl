@@ -4030,13 +4030,14 @@ fn on_standby(s: st::Store, id: String) -> Bool {
 }
 
 /// A decision for placement `id`: `model` on its revision `revision`,
-/// answering what was asked by `asked_by`, turning seats `on` and `off` of
+/// answering the interests recorded through `asked_through` (their `seq`),
+/// turning seats `on` and `off` of
 /// node-s (`off` the seat of flex's other model).
 fn decided(
     id: String,
     revision: Int,
     model: String,
-    asked_by: Time,
+    asked_through: Int,
     demand: Bool,
     on: String,
     off: String
@@ -4054,7 +4055,7 @@ fn decided(
         },
         revision: revision,
         model: model,
-        asked_by: asked_by,
+        asked_through: asked_through,
         demand: demand,
         now: past_ten(100),
         node: "node-s",
@@ -4119,19 +4120,25 @@ fn schedules(s: st::Store, label: String) {
     }
     let both = "[\"flex\", \"flex-b\"]";
     s.renew_interest(asked("oi_a", "k1", "m-1", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
-    // asked after the decisions below read what they answer
-    s.renew_interest(asked("oi_b", "k2", "m-2", "[\"flex\"]", 1, 60, 600, "{}"), false) or discard;
     s.renew_interest(asked("oi_c", "k3", "m-2", both, 1, 0, 600, "{}"), false) or discard;
-    s.renew_interest(asked("oi_old", "k4", "m-1", "[\"flex\"]", 1, 0, 60, "{}"), false) or discard;
+    // the last the decisions below read
+    let read = (
+        s.renew_interest(asked("oi_old", "k4", "m-1", "[\"flex\"]", 1, 0, 60, "{}"), false) or {
+            st::InterestRow { }
+        }
+    ).seq;
+    std::test::assert(read >= 3, label + ": interests recorded in order: " + to_string(read));
+    // recorded after the decisions below read what they answer
+    s.renew_interest(asked("oi_b", "k2", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
     let first = assignment(s);
 
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-1", past_ten(50), true, "flex-1", "")),
+        outcome(s, decided("flex", 2, "m-1", read, true, "flex-1", "")),
         "stale",
         label + ": a decision on a revision the placement is not at",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 1, "m-1", past_ten(-1), true, "flex-1", "")),
+        outcome(s, decided("flex", 1, "m-1", 0, true, "flex-1", "")),
         "unclaimed",
         label + ": for demand, a decision made before any interest was asked claims none",
     );
@@ -4142,7 +4149,7 @@ fn schedules(s: st::Store, label: String) {
     );
 
     let applied = s.schedule_placement(
-        decided("flex", 1, "m-1", past_ten(50), true, "flex-1", ""),
+        decided("flex", 1, "m-1", read, true, "flex-1", ""),
     ) or st::Scheduled { };
     std::test::assert(
         applied.outcome == "applied" && applied.claimed == 1,
@@ -4202,12 +4209,12 @@ fn schedules(s: st::Store, label: String) {
 
     // two placements answer one interest: the first claims it
     std::test::assert_eq_str(
-        outcome(s, decided("flex-b", 1, "m-2", past_ten(50), true, "flex-b-2", "")),
+        outcome(s, decided("flex-b", 1, "m-2", read, true, "flex-b-2", "")),
         "applied",
         label + ": flex-b claims the shared interest",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-2", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", read, true, "flex-2", "flex-1")),
         "unclaimed",
         label + ": flex finds it claimed",
     );
@@ -4215,19 +4222,23 @@ fn schedules(s: st::Store, label: String) {
 
     // a seat gone, or not the placement's and the model's: refused, the
     // interest and the revision as they were
-    s.renew_interest(asked("oi_d", "k5", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or discard;
+    let read_d = (
+        s.renew_interest(asked("oi_d", "k5", "m-2", "[\"flex\"]", 1, 0, 600, "{}"), false) or {
+            st::InterestRow { }
+        }
+    ).seq;
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-9", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-9", "flex-1")),
         "seat",
         label + ": a seat that is not there",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-b-2", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-b-2", "flex-1")),
         "seat",
         label + ": another placement's seat",
     );
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-1", "flex-1")),
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-1", "flex-1")),
         "seat",
         label + ": its seat for another model",
     );
@@ -4240,7 +4251,7 @@ fn schedules(s: st::Store, label: String) {
 
     // a switch whose outgoing seat is another placement's now: left running
     std::test::assert_eq_str(
-        outcome(s, decided("flex", 2, "m-2", past_ten(50), true, "flex-2", "flex-b-2")),
+        outcome(s, decided("flex", 2, "m-2", read_d, true, "flex-2", "flex-b-2")),
         "applied",
         label + ": flex switches to m-2",
     );
@@ -4252,7 +4263,7 @@ fn schedules(s: st::Store, label: String) {
     // kept: no interest, its seat already out of standby, no new assignment
     let before = assignment(s);
     let kept = s.schedule_placement(
-        decided("flex", 3, "m-2", past_ten(-1), false, "flex-2", ""),
+        decided("flex", 3, "m-2", 0, false, "flex-2", ""),
     ) or {
         st::Scheduled { }
     };
@@ -4266,7 +4277,7 @@ fn schedules(s: st::Store, label: String) {
         ch("delete", "placements/flex-b"),
     ) or discard;
     std::test::assert_eq_str(
-        outcome(s, decided("flex-b", 2, "m-2", past_ten(-1), false, "", "")),
+        outcome(s, decided("flex-b", 2, "m-2", 0, false, "", "")),
         "stale",
         label + ": a removed placement",
     );
@@ -4287,8 +4298,9 @@ fn schedules(s: st::Store, label: String) {
     ) or discard;
     placed_seat(s, "qa", "qa-1", "m-1");
     let mut i = 0;
+    let mut last = 0;
     while i < 1025 {
-        s.renew_interest(
+        last = (s.renew_interest(
             asked(
                 "oi_q" + to_string(i),
                 "kq" + to_string(i),
@@ -4300,10 +4312,10 @@ fn schedules(s: st::Store, label: String) {
                 "{}",
             ),
             false,
-        ) or discard;
+        ) or st::InterestRow { }).seq;
         i = i + 1;
     }
-    let all = s.schedule_placement(decided("qa", 1, "m-1", past_ten(50), true, "qa-1", "")) or {
+    let all = s.schedule_placement(decided("qa", 1, "m-1", last, true, "qa-1", "")) or {
         st::Scheduled { }
     };
     std::test::assert(
@@ -4314,6 +4326,56 @@ fn schedules(s: st::Store, label: String) {
         (s.interests_for("qb", "m-1", now) or st::InterestRows { }).rows.count(),
         0,
         label + ": none left to start m-1 on qb",
+    );
+
+    // the demand a decision read withdrawn, and another caller's recorded
+    // since in the same second: unclaimed, the newer kept
+    s.insert_placement(
+        st::PlacementRow {
+            id: "qc",
+            model: "",
+            body: std::str::replace(placed_body("qc", 1, ""), "\"node-b\"", "\"node-d\""),
+            created_at: at,
+        },
+        ch("create", "placements/qc"),
+    ) or discard;
+    placed_seat(s, "qc", "qc-1", "m-1");
+    let seen = s.renew_interest(
+        asked("oi_seen", "ks", "m-1", "[\"qc\"]", 1, 0, 600, "{}"),
+        false,
+    ) or {
+        st::InterestRow { }
+    };
+    std::test::assert(
+        s.withdraw_interest("oi_seen", "ks", now) or false,
+        label + ": the interest read withdrawn",
+    );
+    let late = s.renew_interest(
+        asked("oi_late", "kl", "m-1", "[\"qc\"]", 1, 0, 600, "{}"),
+        false,
+    ) or {
+        st::InterestRow { }
+    };
+    std::test::assert(late.seq > seen.seq, label + ": the newer after it");
+    std::test::assert_eq_str(
+        outcome(s, decided("qc", 1, "m-1", seen.seq, true, "qc-1", "")),
+        "unclaimed",
+        label + ": a decision whose demand went claims none of what came since",
+    );
+    std::test::assert(
+        (s.interest("oi_late", now) or st::InterestRow { }).present,
+        label + ": the newer interest kept",
+    );
+    // renewed, an interest keeps its seq
+    let renewed = s.renew_interest(
+        asked("oi_ignored", "kl", "m-1", "[\"qc\"]", 1, 30, 600, "{}"),
+        false,
+    ) or {
+        st::InterestRow { }
+    };
+    std::test::assert(
+        renewed.id == "oi_late" && renewed.seq == late.seq,
+        label + ": a renewal keeps the seq a decision read: " + to_string(renewed.seq),
     );
 }
 

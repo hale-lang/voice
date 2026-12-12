@@ -92,24 +92,27 @@ fn interest(store: st::Store, id: String, key: String, model: String, placements
     ) or discard;
 }
 
-/// A decision for `model` on `placement`'s `revision`, made from what was
-/// asked by `asked_by`.
+/// A decision for `model` on `placement`'s `revision`, answering the
+/// interests recorded through `asked_through` (their `seq`).
 fn decision(
     placement: String,
     model: String,
-    asked_by: Time,
+    asked_through: Int,
     revision: Int
 ) -> api::ScheduleDecision {
     return api::ScheduleDecision {
         placement: placement,
         model: model,
         revision: revision,
-        asked_by: asked_by,
+        asked_through: asked_through,
     };
 }
 
-/// Before any interest was asked: a decision made then answers none.
-const BEFORE: Time = `2000-01-01T00:00:00Z`;
+/// Through no interest: a decision that read none answers none.
+const BEFORE: Int = 0;
+
+/// Through every interest recorded so far.
+const ALL: Int = 1000000000;
 
 /// The status a refused decision answers with, 200 when it applied.
 fn status_of(placements: api::Placements, d: api::ScheduleDecision) -> Int {
@@ -184,17 +187,17 @@ fn main() {
 
     // ---- refused before anything is written
     std::test::assert_eq_int(
-        status_of(placements, decision("nowhere", "small", api::now_seconds(), 1)),
+        status_of(placements, decision("nowhere", "small", ALL, 1)),
         404,
         "no such placement",
     );
     std::test::assert_eq_int(
-        status_of(placements, decision("flex", "large", api::now_seconds(), 1)),
+        status_of(placements, decision("flex", "large", ALL, 1)),
         422,
         "a model not the placement's",
     );
     std::test::assert_eq_int(
-        status_of(placements, decision("flex", "small", api::now_seconds(), 2)),
+        status_of(placements, decision("flex", "small", ALL, 2)),
         409,
         "a stale revision",
     );
@@ -205,7 +208,7 @@ fn main() {
     );
     let before = version(store, "node-a");
     std::test::assert_eq_int(
-        status_of(placements, decision("flex", "medium", api::now_seconds(), 1)),
+        status_of(placements, decision("flex", "medium", ALL, 1)),
         409,
         "its interest withdrawn",
     );
@@ -224,7 +227,7 @@ fn main() {
     std::test::assert(standby(store, "node-a", "flex-2"), "medium's seat still on standby");
 
     // ---- two placements answer one interest: the first claims it
-    let started = placements.schedule(decision("flex", "small", api::now_seconds(), 1)) or {
+    let started = placements.schedule(decision("flex", "small", ALL, 1)) or {
         std::test::assert(false, "flex starts small: " + api::ctl_message(err));
         api::Placement { }
     };
@@ -233,7 +236,7 @@ fn main() {
         "small active, at revision 2",
     );
     std::test::assert_eq_int(
-        status_of(placements, decision("flex-b", "small", api::now_seconds(), 1)),
+        status_of(placements, decision("flex-b", "small", ALL, 1)),
         409,
         "flex-b finds the interest claimed",
     );
@@ -262,7 +265,7 @@ fn main() {
     );
     // retried after its answer was lost: stale
     std::test::assert_eq_int(
-        status_of(placements, decision("flex", "small", api::now_seconds(), 1)),
+        status_of(placements, decision("flex", "small", ALL, 1)),
         409,
         "a decision already applied",
     );
@@ -270,7 +273,7 @@ fn main() {
     // ---- a switch: the new seat out of standby, the old one back in
     interest(store, "oi_medium2", "k2", "medium", "[\"flex\"]");
     let at = version(store, "node-a");
-    let switched = placements.schedule(decision("flex", "medium", api::now_seconds(), 2)) or {
+    let switched = placements.schedule(decision("flex", "medium", ALL, 2)) or {
         std::test::assert(false, "flex switches: " + api::ctl_message(err));
         api::Placement { }
     };
@@ -312,7 +315,7 @@ fn main() {
         api::SeatView { status: api::SeatStatus::offline }
     };
     std::test::assert_eq_int(
-        status_of(placements, decision("flex-b", "small", api::now_seconds(), 1)),
+        status_of(placements, decision("flex-b", "small", ALL, 1)),
         409,
         "a model whose seat is gone is not started",
     );
@@ -334,7 +337,7 @@ fn main() {
         api::change("update", "nodes/node-a/seats/flex-1", "", "{}"),
     ) or discard;
     std::test::assert_eq_int(
-        status_of(placements, decision("flex", "small", api::now_seconds(), 4)),
+        status_of(placements, decision("flex", "small", ALL, 4)),
         409,
         "a seat that is no longer the placement's",
     );
@@ -370,7 +373,7 @@ fn main() {
         api::SeatView { status: api::SeatStatus::offline }
     };
     interest(store, "oi_back", "k7", "small", "[\"flex\"]");
-    let back = placements.schedule(decision("flex", "small", api::now_seconds(), 4)) or {
+    let back = placements.schedule(decision("flex", "small", ALL, 4)) or {
         std::test::assert(false, "flex switches back to small: " + api::ctl_message(err));
         api::Placement { }
     };
@@ -397,7 +400,7 @@ fn main() {
         );
         i = i + 1;
     }
-    placements.schedule(decision("pa", "small", api::now_seconds(), 1)) or {
+    placements.schedule(decision("pa", "small", ALL, 1)) or {
         std::test::assert(false, "pa starts small: " + api::ctl_message(err));
         api::Placement { }
     };
@@ -407,4 +410,43 @@ fn main() {
     for r in scores.rows {
         std::test::assert(r.placement != "pb", "pb has no interest left to start small on");
     }
+
+    // ---- the demand a decision read withdrawn, and other demand recorded
+    // since, in the same second: refused, the new interest left for the
+    // next decision
+    node(store, "node-e");
+    let pc = placements.create(dynamic("pc", "node-e", "small\n")) or api::Placement { };
+    std::test::assert_eq_str(pc.id, "pc", "pc placed");
+    interest(store, "oi_seen", "k8", "small", "[\"pc\"]");
+    let seen = (store.interest("oi_seen", api::now_seconds()) or st::InterestRow { }).seq;
+    std::test::assert(seen > 0, "an interest is recorded with its seq");
+    std::test::assert(
+        store.withdraw_interest("oi_seen", "k8", api::now_seconds()) or false,
+        "the one the decision read withdrawn",
+    );
+    interest(store, "oi_late", "k9", "small", "[\"pc\"]");
+    let late = (store.interest("oi_late", api::now_seconds()) or st::InterestRow { }).seq;
+    std::test::assert(late > seen, "one recorded since comes after it");
+    std::test::assert_eq_int(
+        status_of(placements, decision("pc", "small", seen, 1)),
+        409,
+        "a decision whose demand went is refused, the newer not taken in its place",
+    );
+    std::test::assert(
+        live(store, "oi_late") && !read(store, "pc").has_active,
+        "the new interest kept, pc idle",
+    );
+    // a renewal keeps an interest's seq: a decision that read it still answers it
+    interest(store, "oi_late", "k9", "small", "[\"pc\"]");
+    std::test::assert_eq_int(
+        (store.interest("oi_late", api::now_seconds()) or st::InterestRow { }).seq,
+        late,
+        "renewed, the same seq",
+    );
+    std::test::assert_eq_int(
+        status_of(placements, decision("pc", "small", late, 1)),
+        200,
+        "a decision that read it starts small",
+    );
+    std::test::assert(!live(store, "oi_late"), "and answers it");
 }

@@ -1082,7 +1082,7 @@ minute.
 Which model a dynamic placement runs is the brain's to decide (see "The
 brain") and the api's to apply: `POST
 /admin/v1/placements/{id}/schedule` (api/schedule.hl; the design's "The
-scheduler") takes `{model, revision, asked_by}` with the scheduler token
+scheduler") takes `{model, revision, asked_through}` with the scheduler token
 and no other credential. The api checks the placement is dynamic and the
 model one of its own, refuses a revision it is not at (`409`), and hands
 the store one write (`Store.schedule_placement`; spec/store.md, "A dynamic
@@ -1091,9 +1091,11 @@ only at that revision (which also holds its row until the commit), the
 model's seat read and locked, and the write rolled back (`409`) when it
 is gone or its config no longer names this placement and this model,
 every interest still live in the model that names this placement and was
-first asked by `asked_by` (when the brain read what it decided from)
-deleted, however many, so demand one start answers is left to no other
-placement, a start or switch (a model not the active one) rolled back when
+recorded through `asked_through` (the `seq` of the last the brain read:
+each interest takes the next as it is recorded, a renewal keeps its own,
+one lapsed and asked anew takes another) deleted, however many, so
+demand one start answers is left to no other placement and none recorded
+after the brain's read is taken in place of what it saw, a start or switch (a model not the active one) rolled back when
 it deleted none (`409`, nothing changed), then the new model's seat out of
 standby and the old one's back into it, while it is still this
 placement's seat for its model (one of that id made since for another
@@ -1306,9 +1308,10 @@ Each second the one that works:
   with a tenure running, nothing, whatever is asked; at the tenure's end,
   a switch to a model asked for more, else the active model kept for
   another tenure answering what asks for it, else, nothing asked, it is
-  left running (`decide`). A decision that acts names when it read what
-  it decided from (`asked_by`), so the api answers all the demand it saw
-  and lists none, and is one call to the schedule endpoint, one a tick, through
+  left running (`decide`). A decision that acts names the last interest
+  in its model it read (`asked_through`, `PLACEMENT_SCORES`'s `through`,
+  their highest `seq`), so the api answers all the demand it saw, and
+  none recorded since, and lists none, and is one call to the schedule endpoint, one a tick, through
   [`lib/scheduler_client`](../lib/scheduler_client/scheduler_client.hl),
   which reads the scheduler token from the vault (the brain's
   `HALE_VAULT_DIR`, entry `--scheduler-token`, else the habitat's

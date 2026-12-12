@@ -98,6 +98,12 @@ cursor that rotates across it, scan by scan, and keeps what it observed
 of each file across the rotation, so a directory of more files is covered
 in turn and no file is hidden by the per-scan cap.
 
+A node considers at most 512 eligible inbox files, all its sources
+together, and every one of them can be reported. Files past that are
+ignored and counted (`NodeStatus.inbox.overflow`), and the node logs that
+it ignores them, so no file it considers can wait unseen and none it
+ignores goes unsaid.
+
 1. **It sees a file.** Only a regular file at the top of the directory
    whose name ends `.jsonl` and does not begin with `.`; never a link, a
    directory, or a file another name links to (more than one hard link):
@@ -125,15 +131,22 @@ in turn and no file is hidden by the per-scan cap.
    recomputes the list, and sends the assignment again when it changes,
    when a dataset is created or a node reports its candidates.
 5. **The node adopts a named candidate by copying it.** It copies the file
-   to `blobs/<sha256>.inbox`, which the inventory never counts: a clone
-   where the filesystem can make one, else a plain copy
-   (`cp --reflink=auto` on Linux; `cp -c`, clonefile, on macOS, falling
-   back to a plain `cp`). It closes the copy and hashes it. Only if the copy's
-   digest and size are the declared ones is it made read-only
-   (`chmod a-w`; fetched files are not) and renamed to `blobs/<sha256>`;
-   otherwise the copy is removed and the original stays a candidate, to be
-   hashed afresh once it holds still. A digest the store already holds is
-   never copied again.
+   to a temporary name of the copy's own, `blobs/<sha256>.inbox.<source>`,
+   which the inventory never counts: a clone where the filesystem can make
+   one, else a plain copy (`cp --reflink=auto` on Linux; `cp -c`,
+   clonefile, on macOS, falling back to a plain `cp`). It closes the copy
+   and hashes it. Only if the copy's digest and size are the declared ones
+   is it made read-only (`chmod a-w`; fetched files are not) and renamed to
+   `blobs/<sha256>`; otherwise the copy is removed and the original stays a
+   candidate, to be hashed afresh once it holds still. A digest the store
+   already holds is never copied again.
+
+   **One adoption at a time.** Adoptions are serialized by one worker per
+   node, across all its sources, so no two copies run at once. The
+   temporary name is private to its copy all the same: two sources that
+   offer the same declared digest never share a path, the first copy to be
+   published as `blobs/<sha256>` wins, and the second finds the digest held
+   and is dropped.
 6. **It reports the blob.** Keeping the copy is keeping a blob
    (`BlobKept`, [`node/inventory.hl`](../../node/inventory.hl)), so the
    node sends its inventory again, the digest now in `blobs`.
@@ -170,8 +183,9 @@ local API serves (`GET /node/v1/status`,
 [`node.yaml`](../../spec/node.yaml) `NodeStatus.inbox`): `waiting`, the
 files waiting, each with its digest; `originals`, the inbox files whose
 digest the store holds, safe to remove (`InboxOriginal`); and `adopted`,
-the last 16 adopted. The operator who sent a file reads its digest there,
-and which originals may go.
+the last 16 adopted; and `overflow`, the eligible files past the 512 the
+node considers. The operator who sent a file reads its digest there, and
+which originals may go.
 
 The node makes the inbox when it is missing, the node's user's alone
 (0700).
@@ -514,9 +528,19 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
   - *A replaced file.* A file replaced by another of the same name, size
     and mtime (a new inode, a new ctime) is hashed again, and its old
     digest is never reported for it (slice 2).
-  - *More files than a scan looks at.* An inbox of more than 64 files:
-    every file is seen, held still, hashed and reported within the scans
-    of one rotation, none hidden by the cap (slice 2).
+  - *More files than a scan looks at.* A cold inbox of 128 files that
+    hold still, at 64 a scan: every file is discovered by the end of the
+    first rotation, and, since a hash needs a second matching look, every
+    one is reported by the end of the second, none hidden by the cap
+    (slice 2).
+  - *More files than a node considers.* Past 512 eligible files across
+    its sources, the rest are ignored, counted in
+    `NodeStatus.inbox.overflow` and logged; every file considered is
+    reported (slice 2).
+  - *Two sources, one digest.* Two inboxes offer the same declared
+    digest: each copy has its own temporary name, one is published, and
+    the other finds the digest held; no copy is validated or renamed while
+    another writes it (slice 2).
   - *Everything already on disk.* A training placement made on a node that
     already holds the base's files and the dataset's blob: its seat's
     first `verified` report assigns the waiting job, with no inventory

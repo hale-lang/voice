@@ -207,11 +207,23 @@ adapter of rank up to 16; `api/trained.hl` `trained_memory`). While a
 trained recipe names a base, the base is not removed. Voice ships none: its
 adapter is held by the node that trained it alone. An adapter has no source
 to fetch it from yet: a node takes its files only from its own store
-(`blobs/<sha256>`, where training puts them, or the operator by hand,
-reported in the node's inventory), so a trained recipe is placed only on
+(`blobs/<sha256>`, where the operator puts them by hand until a run
+does, reported in the node's inventory), so a trained recipe is placed only on
 nodes whose store holds every one at its pinned size, the node it was
 trained on, and a placement elsewhere is refused naming the nodes that
 hold it; and only on nodes that registered they serve adapters (a node
 from before would serve the base weights alone under its name). It is served by
 a runtime that loads adapters (`runtimes/README.md`), vLLM, as the catalog
 model made from it, over the base's weights.
+
+## Training figures
+
+A `safetensors` variant of a generative recipe may say what training it
+takes with voice's one method, QLoRA at rank 16: `training: {memory_bytes,
+max_seq_len}`, measured by hand on the trainer, as `memory_bytes` is for
+serving (`RecipeVariantTraining` in
+[`spec/openapi.yaml`](../spec/openapi.yaml)). Only a recipe with such a
+variant is a base a training placement may name, judged on that figure; a
+variant without one is never trained. No shipped recipe carries one yet,
+since none has been measured on the trainer, so a training placement names
+a recipe the operator allowed with one.

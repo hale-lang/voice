@@ -115,7 +115,8 @@ The first kind is an inbox, a directory you copy JSONL files into:
 ```
 
 The node makes `~/.voice/node-data/inbox` (or the absolute `path` the
-source names) and, once a file there held still for a 10 s look, hashes it
+source names, never inside its store, `blobs/`; `git` and `s3` sources are
+refused at start, as later kinds) and, once a file there held still for a 10 s look, hashes it
 and reports its digest. It copies the file into its store only when the
 coordinator asks for that digest, for a dataset pinned to it, and keeps the
 copy only when it hashes to that digest. The node never removes the file:
@@ -135,6 +136,31 @@ its inboxes; `overflow` counts any more, which wait until the
 files taken are cleared. A file under `originals` has its
 digest in the store; whether you finished sending it is yours to know. Install keeps the `sources` you
 wrote.
+
+### Standby, training and adapters
+
+A node tells the api what it does beyond its engines when it registers
+(`Registration.features`): it keeps `standby` seats (a dynamic
+placement's, fetched and verified and not started), `training` seats (a
+training placement's, one per base) and serves `adapters` (a trained
+recipe's LoRA adapter over its base). Every node of this release says all
+three; one installed from before is refused a seat that needs one, naming
+it, and a seat it already has is sent to it disabled. Install it again at
+the api's revision.
+
+A training placement needs a Linux node with an NVIDIA GPU of a compute
+capability the trainer's runtime names, on a host driver of R580 or later
+([`runtimes/README.md`](../runtimes/README.md), `unsloth`), and bases whose
+recipe carries a training figure
+([`recipes/README.md`](../recipes/README.md)). Its seats fetch each base
+and stand by until a run is assigned.
+
+A trained recipe is placed only on a node whose store holds both its
+adapter files, `~/.voice/node-data/blobs/<sha256>` at their pinned sizes,
+as its inventory reports them (an adapter has no source to fetch it from),
+and served by vLLM there. The node checks each against its sha256 before
+it fetches the base, and the seat goes down saying why when one is not
+held.
 
 ### Cabled to another node
 

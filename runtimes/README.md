@@ -240,10 +240,12 @@ the image runs under its own. It names compute capabilities 8.0, 8.6, 8.9,
 among them), so a placement chooses it on no other, and it needs a host
 driver of R580 or later (CUDA 13.0).
 
-The node runs it as it runs every image: by digest, as its own account
-(`--user`, `HOME=/tmp`), with `--gpus all` and **no network**
-(`--network none`), the base model's directory and the dataset read-only,
-and one writable run directory. Voice writes one config, and the image's
+A node does not start it yet: a training seat stands by, its base's
+weights and this image fetched and verified, until fine-tuning's jobs
+assign it a run. The node is to run it as it runs every image: by digest,
+as its own account (`--user`, `HOME=/tmp`), with `--gpus all` and **no
+network** (`--network none`), the base model's directory and the dataset
+read-only, and one writable run directory. Voice writes one config, and the image's
 entrypoint takes it:
 
     train.py --config CONFIG            train (resuming the run's latest checkpoint)

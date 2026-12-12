@@ -202,6 +202,14 @@ const VARIANT_FILES_MAX: Int = 300;
 /// 48 KiB (nodes.hl, `SEAT_CONFIG_MAX`), so every variant can be placed.
 const VARIANT_MAX: Int = 46080;
 
+/// A recipe checked and not yet written (`Recipes.draft`): its row, the
+/// change that records it, and its view.
+type RecipeDraft {
+    row: st::RecipeRow = st::RecipeRow { };
+    change: st::ChangeRow = st::ChangeRow { };
+    view: Recipe = Recipe { };
+}
+
 locus Recipes {
     params {
         store: st::Store;
@@ -289,22 +297,24 @@ locus Recipes {
         return gated;
     }
 
-    fn create_in_gate(c: RecipeCreate) -> Recipe fallible(CtlError) {
-        // a trained recipe: its base's, with its adapter (trained.hl)
-        let body = if c.has_origin {
-            trained_body(c, self.base_in_gate(c.base.recipe) or raise)
-        } else {
-            published_body(c)
+    /// Recipe `c` as `create` writes it, checked and not written: its row,
+    /// its change and its view (a fine-tuning job's success writes a
+    /// trained recipe's with the job, jobs.hl).
+    fn draft(c: RecipeCreate) -> RecipeDraft fallible(CtlError) {
+        self.gate.enter();
+        let gated = self.draft_in_gate(c) or {
+            self.gate.leave();
+            fail err;
         };
-        if std::str::starts_with(body, "!") {
-            fail bad(refusal_message(body), recipe_param(body));
-        }
-        if len(self.shipped_body(c.id)) > 0 {
-            fail clash("voice ships recipe " + c.id + "; another is another id");
-        }
-        let row = st::RecipeRow { id: c.id, body: body, created_at: now_seconds() };
-        let v = recipe_view(body, Origin::operator, true, row.created_at) or raise;
-        let change = checked_change("create", "recipes/" + c.id, "", recipe_json(v)) or raise;
+        self.gate.leave();
+        return gated;
+    }
+
+    fn create_in_gate(c: RecipeCreate) -> Recipe fallible(CtlError) {
+        let d = self.draft_in_gate(c) or raise;
+        let row = d.row;
+        let change = d.change;
+        let v = d.view;
         // a trained recipe is written holding its base's row, so a removal
         // of the base on another api instance is serialized with it, and
         // one that went first refuses it here
@@ -322,6 +332,25 @@ locus Recipes {
             fail clash("recipe " + c.id + " exists; a recipe id is never reused");
         }
         return v;
+    }
+
+    fn draft_in_gate(c: RecipeCreate) -> RecipeDraft fallible(CtlError) {
+        // a trained recipe: its base's, with its adapter (trained.hl)
+        let body = if c.has_origin {
+            trained_body(c, self.base_in_gate(c.base.recipe) or raise)
+        } else {
+            published_body(c)
+        };
+        if std::str::starts_with(body, "!") {
+            fail bad(refusal_message(body), recipe_param(body));
+        }
+        if len(self.shipped_body(c.id)) > 0 {
+            fail clash("voice ships recipe " + c.id + "; another is another id");
+        }
+        let row = st::RecipeRow { id: c.id, body: body, created_at: now_seconds() };
+        let v = recipe_view(body, Origin::operator, true, row.created_at) or raise;
+        let change = checked_change("create", "recipes/" + c.id, "", recipe_json(v)) or raise;
+        return RecipeDraft { row: row, change: change, view: v };
     }
 
     /// The body of recipe `id` a trained recipe may be trained over: the

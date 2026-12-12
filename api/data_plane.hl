@@ -14,9 +14,11 @@
 ///     the open standard's shapes and error envelope, which never move;
 ///   - the node link: `/node/v1/*`, under a node's enrollment token, the
 ///     registration answered on the node's own connection;
-///   - fine-tuning's datasets (`/v1/datasets`, datasets.hl), under the
-///     caller's project key, and every project's (`/admin/v1/datasets`)
-///     under the operator token;
+///   - fine-tuning's datasets (`/v1/datasets`, datasets.hl) and jobs
+///     (`/v1/fine_tuning/jobs`, jobs.hl), under the caller's project key,
+///     and every project's (`/admin/v1/datasets`,
+///     `/admin/v1/fine-tuning/jobs`) under the operator token; a training
+///     run's reports (`/node/v1/runs/{run}`) under its node's token;
 ///   - the admin event stream (`/admin/v1/events`) and the board
 ///     (`/admin/v1/queues`), the brain's JSON as stored, which no row
 ///     states, under the operator token (operator.hl);
@@ -70,6 +72,17 @@ locus DataPlane {
         node_plane: NodePlane = NodePlane { store: self.store, link: self.link };
         // fine-tuning's datasets, by digest (datasets.hl)
         datasets: Datasets = Datasets { store: self.store, link: self.link };
+        // the recipes and the catalog a fine-tuning job's success adds to:
+        // the admin plane's, behind its gate, when the front builds it
+        recipes: Recipes = Recipes { store: self.store };
+        catalog: Catalog = Catalog { store: self.store, recipes: self.recipes };
+        // fine-tuning's jobs and their runs' reports (jobs.hl, training.hl)
+        jobs: Jobs = Jobs {
+            store: self.store,
+            link: self.link,
+            recipes: self.recipes,
+            catalog: self.catalog,
+        };
         // grafted, the nodes' account on the habitat's broker (lib/broker),
         // handed to a node in its registration's answer; "" standalone
         node_user: String = "";
@@ -280,6 +293,42 @@ locus DataPlane {
             self.interests.withdraw(std::http::path_param(c.params, "interest"), ctx) or raise;
             return no_content();
         }
+        // fine-tuning's jobs, a project's (jobs.hl): made, listed, read,
+        // their events and checkpoints, cancelled
+        if std::http::is_route(c, "POST", "/v1/fine_tuning/jobs") {
+            let ctx = self.caller(req) or raise;
+            return caller_json(self.jobs.create(read_job_ask(req.body) or raise, ctx) or raise);
+        }
+        if std::http::is_route(c, "GET", "/v1/fine_tuning/jobs") {
+            let k = self.jobs.key_of(self.caller(req) or raise) or raise;
+            return caller_json(self.jobs.list(k.project, req.path) or raise);
+        }
+        if std::http::is_route(c, "GET", "/v1/fine_tuning/jobs/:job") {
+            let k = self.jobs.key_of(self.caller(req) or raise) or raise;
+            return caller_json(
+                self.jobs.get(std::http::path_param(c.params, "job"), k.project) or raise,
+            );
+        }
+        if std::http::is_route(c, "GET", "/v1/fine_tuning/jobs/:job/events") {
+            let k = self.jobs.key_of(self.caller(req) or raise) or raise;
+            return caller_json(
+                self.jobs.events(std::http::path_param(c.params, "job"), k.project, req.path)
+                or raise,
+            );
+        }
+        if std::http::is_route(c, "GET", "/v1/fine_tuning/jobs/:job/checkpoints") {
+            let k = self.jobs.key_of(self.caller(req) or raise) or raise;
+            return caller_json(
+                self.jobs.checkpoints(std::http::path_param(c.params, "job"), k.project, req.path)
+                or raise,
+            );
+        }
+        if std::http::is_route(c, "POST", "/v1/fine_tuning/jobs/:job/cancel") {
+            let k = self.jobs.key_of(self.caller(req) or raise) or raise;
+            return caller_json(
+                self.jobs.cancel(std::http::path_param(c.params, "job"), k.project) or raise,
+            );
+        }
 
         // the hub: what the admin UI follows live (hub.hl), the admin events
         // among it when this api has a database (`AdminFeed`)
@@ -363,8 +412,33 @@ locus DataPlane {
             }
             return json_answer(200, self.datasets.list_all(req.path) or raise);
         }
-
         // node plane
+        // every project's fine-tuning jobs, and a job's events (jobs.hl),
+        // served only under the operator token
+        if std::http::is_route(c, "GET", "/admin/v1/fine-tuning/jobs") {
+            if !self.operator.admits(std::http::header(req, "Authorization")) {
+                return operator_refusal();
+            }
+            return json_answer(200, self.jobs.list("", req.path) or raise);
+        }
+        if std::http::is_route(c, "GET", "/admin/v1/fine-tuning/jobs/:job") {
+            if !self.operator.admits(std::http::header(req, "Authorization")) {
+                return operator_refusal();
+            }
+            return json_answer(
+                200,
+                self.jobs.get(std::http::path_param(c.params, "job"), "") or raise,
+            );
+        }
+        if std::http::is_route(c, "GET", "/admin/v1/fine-tuning/jobs/:job/events") {
+            if !self.operator.admits(std::http::header(req, "Authorization")) {
+                return operator_refusal();
+            }
+            return json_answer(
+                200,
+                self.jobs.events(std::http::path_param(c.params, "job"), "", req.path) or raise,
+            );
+        }
         if std::http::is_route(c, "POST", "/node/v1/register") {
             let ctx = self.node_ctx(req) or raise;
             let r = read_registration(req.body) or raise;
@@ -434,6 +508,15 @@ locus DataPlane {
         }
 
         // events
+        // a training run's report (jobs.hl), by its node
+        if std::http::is_route(c, "PUT", "/node/v1/runs/:run") {
+            let ctx = self.node_ctx(req) or raise;
+            let n = self.node_plane.registered(ctx) or raise;
+            return json_answer(
+                200,
+                self.jobs.report(std::http::path_param(c.params, "run"), req.body, n.id) or raise,
+            );
+        }
         if std::http::is_route(c, "GET", "/admin/v1/events") {
             if !self.operator.admits(std::http::header(req, "Authorization")) {
                 return operator_refusal();

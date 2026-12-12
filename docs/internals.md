@@ -616,8 +616,130 @@ configuration was written. Nothing depends on a write and its follow-up both
 happening: a request that stopped between them is healed by the next
 reconcile, its own retry included, and a report that repeats the last one
 still reconciles. Datasets are the callers', never in the change log;
-removing one leaves what a node adopted in its store. Jobs, which will name
-datasets by id, come later, and a dataset a job names will not be removed.
+removing one leaves what a node adopted in its store. A dataset a
+fine-tuning job that has not ended names is not removed (`409`), the jobs
+read with the dataset's row held (`Store.delete_dataset`, `FOR UPDATE`) as
+a job's insert holds it (`FOR SHARE`): a job made meanwhile is read, or
+waits and finds the dataset gone and is refused, never queued on a file no
+dataset declares. Its node takes the file in only while a dataset declares
+it.
+
+### Fine-tuning jobs
+
+A project's key asks for a fine-tuning job on the caller plane
+([`api/jobs.hl`](../api/jobs.hl); docs/design/fine-tuning.md, "Caller
+API"): OpenAI's `/v1/fine_tuning/jobs`, extended only by the `voice`
+object, and every project's for the operator
+(`/admin/v1/fine-tuning/jobs`, a job and its events). Like datasets, none
+is a row of the surface: the data plane routes them, and a run's reports
+on the node plane (`PUT /node/v1/runs/{run}`), as below. A job is admitted on what the api can
+judge without the bytes, each refusal naming its field: its base a catalog
+model the key sees, made from a published recipe whose safetensors variant
+carries a training figure, which a training placement lists; its datasets
+the project's and of the format its method trains on (`chat` for
+`supervised`; `dpo` is refused until a later release trains it); its
+hyperparameters in OpenAI's ranges; the account it names one the key and
+the project may spend, and some placement for the base spending one it may.
+Made, it is a row (`fine_tuning_job`, migration 61, its datasets kept by
+id, sha256 and size), `queued`, and answered at once as OpenAI's object.
+
+**Assignment** ([`api/training.hl`](../api/training.hl)) runs after any
+write that may let a placement take a job, once it has committed: a job
+made, a run ended (and a job cancelled), a training placement made, a node
+registered, a node's inventory report that changes its store or its inbox,
+and a training seat's report in which its `verified` newly matches the
+key of the config it was assigned, or whose node now applies an assignment
+it had not (fleet.hl `put_states`): a placement made where its base and the
+file were on disk already, which fetches nothing and reports no new
+inventory, takes its job on its seat's first verified report, and a seat
+whose run ended takes the next once its node applied the assignment that
+took the run out; and a node with a training seat coming back up, its first
+beat (a heartbeat or a seat report) since the api judged it down, whatever
+its assignment version (fleet.hl `beat`, `back_up`): a node back with the
+same assignment, its base verified and the file in its inventory, reports
+nothing else new. Each free training placement (none of its seats carries
+a run) takes the oldest queued job it may take, by the order jobs were
+made (`seq`): its base among the placement's, that base's seat ready for a
+run as the UI judges it (its node registered `training`, and
+api/inference.hl `training_unready`: enabled, its account active, its node
+up and not draining, the assignment applied, no hold, `standby`, its
+config's inputs verified), an account the job may spend, and the node's
+last inventory holding the job's files at their sizes. A job no free placement can take
+never holds back one behind it. The job is claimed in one transaction
+(`Store.claim_job`, store.md migration 61): the placement's advisory lock,
+no seat of it carrying a run, `UPDATE ... WHERE status = 'queued'
+RETURNING`, the run written into the base's seat's config
+(`ManagedConfig.run`, stage `validate`, `standby: false`) with the node's
+assignment moved on, and the event; the node is told its assignment as any
+seat change tells it. Of two api instances that pick one job for two
+placements, one gets the row and the other nothing: it writes no run and
+takes the next (`scripts/race.sh` races two over Postgres; the memory store
+makes the same compare-and-set in one call). The jobs left queued, the
+oldest 200, are told what they wait for (`voice.waiting`, written only when
+it changes, each change an event): a placement that lists their base; the
+placements whose node holds their files, each saying why it is not free
+(running a job, its base seat not ready for a run, its node down); their file in a
+training node's inbox, being taken in; or which file to `scp` into the
+inbox of which training nodes.
+
+**A run's reports** (`PUT /node/v1/runs/{id}`, `RunReport`) carry the
+trainer's progress lines from the first the job does not hold, at most 200
+a report, each kept
+once as an event (its `line`), a step as its training loss (`metrics`, as
+OpenAI's events say it), a validation as its loss on the validation file,
+a checkpoint as one (`/checkpoints`) with the losses measured at it, and
+the tokens trained so far as the latest step the job holds says, written
+with the lines in one store write (`add_job_progress`), so a line
+acknowledged is never one whose count the job does not hold (no other
+write sets the count). A report that ends a
+stage says how many lines the run wrote (`line_count`), and is taken only
+once the job holds them all: one short of them is answered `held` with the
+line expected next, ending nothing, so no line is left behind the end and
+none billed before it. `validated`: the
+training file's count, its epochs resolved as the trainer resolves "auto",
+its budget reserved for its tokens times its epochs at its base's training
+price (`ModelPrice.training_per_mtok_micros`), checked against what its
+project's budget leaves in its window (the ledger's spend there and every
+other job of the project with a run reserved, summed in the store) and
+written in one transaction holding the project's budget (`reserve_job`, the
+advisory lock `budget/<project>`), so two jobs of one project, on two api
+instances, never both reserve what it leaves once; and its stage set to
+`train`, the node told; or the job failed (`budget_exhausted`). `done`:
+the adapter's two files, in the node's store; the job `succeeded`, in one
+write (`finish_job`) with its usage, its trained recipe (`origin:
+trained`, its id the job's, over the base's variant, the run and node that
+trained it, written holding its base's row; a trained variant keeps no
+training figure, so no trained recipe is a base) and a catalog model of it
+(`ft:<base>[:<suffix>]:<8 hex>`, priced to serve as its base), each with
+its change: all of them or none, so a success that fails to commit
+publishes nothing and a cancel after it has nothing to clean up. A recipe
+or model refused (its base withdrawn, an id taken, or voice holding as
+many recipes, or catalog models, as it may: 256 each, removed ones among
+them) fails the job (`trained_recipe_refused`), saying why and which
+node's store keeps its adapter, its seat freed; only a database's own
+failure is answered `5xx` for the report to be sent again, and that
+includes one while the success is drafted (its base recipe's read, the
+catalog model's view): nothing is written, the job still runs, and a
+store that does not answer never ends and charges it. `failed`: the
+trainer's exit code
+classed (`invalid_training_file`, `invalid_base_model`,
+`invalid_trainer_config`, `training_failed`, `run_failed`). A run the api
+no longer holds as that seat's is answered `held: false`. Each end
+(`end_job`) is one write at the status its writer read: the job, the run
+taken out of its seat (on standby again, its node told), the events, and
+its usage, recorded once (`usage.trained_tokens`, its id the job's): the
+tokens the job holds as that write ends it, read with its row held (the
+store bills them, `JobBill`, so a progress report that committed after the
+ender read the job is billed too), at its base's training price read once,
+its rate and its currency carried together into the write, charged when it
+succeeded, was cancelled, or trained its adapter and only what the adapter
+publishes was refused (`trained_recipe_refused`: the compute was spent and
+the adapter is kept), nothing when its run failed. A usage row the ledger
+refuses ends
+nothing, so the report sent again ends the job and bills it. Then the
+placement it leaves free is handed the next job. A cancel ends a job the
+same way; removing a training placement fails its job (`run_lost`); a dataset a job that has not ended
+names is not removed (`409`).
 
 ## The node
 
@@ -1514,6 +1636,50 @@ before refuses an inventory with `inbox` (`400`): the plane reports the
 store alone to it until it registers again. The node never reads a
 dataset's lines here: they are judged before a run trains on them.
 
+A training seat's run ([`node/train.hl`](../node/train.hl); `Trainer`, a
+thread of its own) is a fine-tuning job's, in the seat's config
+(`ManagedConfig.run`), which the session hands the trainer with each
+assignment (`TrainAssigned`); the runner hands it a training seat once the
+fetcher has verified the seat's inputs (`TrainReady`, the inputs' key),
+and starts no server for it. A run's stage starts once its seat's inputs
+are verified: the base laid out in `models/<seat>` as links into the store
+(as a server's weights are), at `validate` each dataset's blob hashed
+against its digest, voice's config for the trainer written into the run's
+directory (`train/<id>/voice-config.json`: version 1, the base, the
+datasets in the store, the run's directory and its `adapter/`, the
+variant's sequence length, the job's hyperparameters and seed), and the
+trainer started: voice's image by digest, under `--network none`, as the
+node's own account, the base and the store read-only, the run's directory
+its one writable mount, the GPUs at `train` alone (`--validate` needs
+none), named for the node and run and labelled with the node, so a node
+that restarts stops it as it stops any server it left (`stop_left`). A
+shell in the background runs it and writes the container's exact id
+(`--cidfile`), its pid and its exit code into files of the launch's own
+(`cid.<mark>`, `child.<mark>`, `exit.<mark>`): a stop names that container
+alone (`docker stop`, then `docker rm -f`), and a launch from before is
+never read as this one's. Its exit code ends the stage: 0 at `validate`
+reports the count (`validation.json`), 0 at `train` keeps the adapter's two
+files in the store by their digests, read-only, as an adopted file is
+(inbox.hl `adopt_file`), tells the plane the store changed (`BlobKept`)
+and reports them; 1 to 4, the trainer's refusals, report `failed` with the
+error its last event said; any other (a crash, or the node killed as it
+stopped) starts it again after 15 s, resuming from its last whole
+checkpoint, up to three times in a row. Each stage's end is kept in the
+run's directory (`voice-state.json`, written beside and renamed), so a node
+that restarted reports it again rather than running it again, and one that
+restarted mid-stage runs it again on the same config, which the trainer
+resumes. The trainer reports each run through the plane
+(`PUT /node/v1/runs/{id}`, `RunReported`): at each change of state, at most
+every 10 s between, with the progress lines (`progress.jsonl`, whole lines
+alone) from the line the coordinator last said it expects
+(`RunAck.next_line`, `RunAcked`), at most 200 a report, and again a second
+after one that left lines behind. A stage's end is sent only with the page
+that reaches the run's last line, with how many it wrote (`line_count`):
+the pages before it go as `running`, each once the one before was taken. A run that leaves the assignment, or that
+the coordinator no longer holds, has its trainer stopped; one that left
+the assignment has its directory removed, the adapter it trained kept in
+the store.
+
 ```sh
 hale build node
 node/node --id laptop --api http://127.0.0.1:8080 --token-vault node-laptop-enrollment --data node-data --capabilities deploy/node/capabilities.json --port 8081
@@ -1622,6 +1788,12 @@ Each second the one that works:
   it into compose's `scheduler-vault` volume, which the brain mounts
   read-only as its vault; running it again rotates it. Grafted, the
   habitat draws it into the vault it hands both;
+- fails each fine-tuning job whose run no api instance saw end
+  ([`brain/runs.hl`](../brain/runs.hl)): a job with a run whose seat no
+  longer carries it, or whose node was revoked, fails (`run_lost`), with
+  its event and its usage (charged nothing), and a revoked node's seat
+  loses the run, its assignment moved on; one statement, so an api ending
+  the same job at once ends it or finds it ended;
 - in one transaction, writes each node's `up` or `down` from its heartbeat
   and the board (`board`, spec/store.md, "The board"; internal.yaml
   `Board`), its version from Postgres's clock and never below the one
@@ -1765,6 +1937,12 @@ Interest is not on the admin events, and its weight grows as it waits, so
 the read is made every 10 s while a dynamic placement is listed, and
 again on any placement's change
 (ui/apps/admin/src/screens/dynamic-schedule.ts).
+Fine-tuning has a screen of its own in the Models layer
+(`GET /admin/v1/fine-tuning/jobs`): every project's jobs, each saying what
+it is doing now (what it waits for, its tokens trained, what it trained or
+why it failed), and a job's inspector its events and its loss by step; a
+training placement's inspector lists its run and the jobs waiting for one of
+its bases, the oldest first.
 
 ## The contract
 

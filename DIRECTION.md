@@ -153,8 +153,8 @@ code conforms to them.
   its credentials stay in the node's vault; at first the one source is an
   inbox the operator copies files into. The node adopts a file into its
   store only for a digest a dataset declares, which the api names in its
-  assignment (`Assignment.adopt`), and only if the file still has that
-  digest once moved. Training data is the organisation's own material or
+  assignment (`Assignment.adopt`), and keeps a copy, never the file a
+  sender may still be writing, only if the copy has that digest. Training data is the organisation's own material or
   the model's own samples.
 - `derived` **A job runs where its data is.** Of the training placements
   free to take it, the oldest job first, only those whose node's inventory

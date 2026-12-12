@@ -76,80 +76,102 @@ source kind; nothing is refactored for it now.
 
 ### The inbox
 
-**Adoption requires an expected digest.** The node cannot tell from the
-inbox when an upload is complete: a plain scp can pause through a whole
-scan, and the sender keeps its open descriptor and can finish writing
-after any rename. So the node never adopts a file on its own judgement. It
-adopts a file only when the api names the file's digest, and the api names
-only a digest a dataset declares. A partial file's digest never matches a
-declared one, so a paused scp is harmless; once the file is complete and
-holds still, its digest matches and it is adopted.
+**Adoption requires an expected digest, and adopts a copy.** The node
+cannot tell from the inbox when an upload is complete: a plain scp can
+pause through a whole scan, and the sender keeps its open descriptor and
+can go on writing after the node has read, moved or renamed the file. So
+the node never adopts a file on its own judgement: it adopts one only when
+the api names the file's digest, and the api names only a digest a dataset
+declares. A partial file's digest is never declared, with one exception: a
+dataset B that begins with the whole of another declared dataset A matches
+A's digest and size while its upload is paused just past A's last row. A
+digest that matches proves what the bytes are at that moment, never that
+the writer is done. So the node never makes the inbox file a blob: it
+copies it, and keeps the copy only if the copy has the declared digest. A
+writer still holding the original's descriptor can change only the
+original, never the blob. In the case above the blob holds exactly A's
+bytes, which is A, and B is adopted under its own digest once it is whole.
 
 The node watches each `inbox` source on a thread of its own, every 10 s:
 
 1. **It sees a file.** Only a regular file at the top of the directory
    whose name ends `.jsonl` and does not begin with `.`; never a link, a
-   directory, or a file another name links to (more than one hard link),
-   since that name could rewrite the store's bytes under their digest. A
-   file over 4 GiB is logged and left alone.
+   directory, or a file another name links to (more than one hard link):
+   the node takes only a file the inbox alone names. A file over 4 GiB is
+   logged and left alone.
 2. **It hashes the file once it holds still.** It keeps each name's size
    and mtime from the scan before, and hashes a file (streamed, 1 MiB at a
    read) only once both held through a whole scan. The digest is kept with
    that size and mtime, so a file is hashed once: a scan that finds the
    same name, size and mtime reuses it, and one that finds them changed
    drops it and waits again.
-3. **It reports the file as a candidate, and does not move it.** The
-   inventory (`PUT /node/v1/inventory`,
-   [`protocol.yaml`](../../spec/protocol.yaml) `Inventory`) gains `inbox`:
-   each candidate's sha256 and bytes, beside the store's `blobs`. The api
-   keeps them with the node's inventory (`node_inventory.inbox`,
-   [`store.md`](../../spec/store.md) migration 59). A candidate counts as
-   held by nothing. A coordinator from before refuses an inventory with
-   `inbox` (`400`), and the node then reports its blobs alone until it
-   next registers.
+3. **It reports the file as a candidate.** The inventory
+   (`PUT /node/v1/inventory`, [`protocol.yaml`](../../spec/protocol.yaml)
+   `Inventory`) gains `inbox`: each candidate's sha256 and bytes, beside
+   the store's `blobs`. The api keeps them with the node's inventory
+   (`node_inventory.inbox`, [`store.md`](../../spec/store.md) migration
+   59). A candidate counts as held by nothing. A coordinator from before
+   refuses an inventory with `inbox` (`400`), and the node then reports its
+   blobs alone until it next registers.
 4. **The api names what to adopt.** The node's assignment
    (`Assignment.adopt`) lists the sha256 of each candidate the node
    reported that some dataset declares, and nothing else. The api
    recomputes the list, and sends the assignment again when it changes,
    when a dataset is created or a node reports its candidates.
-5. **The node adopts a named candidate, and checks it again.** It renames
-   the file to `blobs/<sha256>.inbox`, which the inventory never counts,
-   then hashes it again. Only if the digest still matches is it renamed to
-   `blobs/<sha256>` and made read-only (`chmod a-w`; fetched files are
-   not); otherwise the move is discarded: the file goes back into the inbox
-   under its name, to be hashed afresh at the next scan, or is removed if
-   a new file took that name meanwhile. A candidate whose digest the store
-   already holds is removed from the inbox: its bytes are there.
-6. **It reports the blob.** Adopting a file is keeping a blob (`BlobKept`,
-   [`node/inventory.hl`](../../node/inventory.hl)), so the node sends its
-   inventory again, the file now in `blobs` and no longer in `inbox`.
+5. **The node adopts a named candidate by copying it.** It copies the file
+   to `blobs/<sha256>.inbox`, which the inventory never counts: a reflink
+   where the filesystem supports one (`cp --reflink=auto`), else a plain
+   streamed copy. It closes the copy and hashes it. Only if the copy's
+   digest and size are the declared ones is it made read-only
+   (`chmod a-w`; fetched files are not) and renamed to `blobs/<sha256>`;
+   otherwise the copy is removed and the original stays a candidate, to be
+   hashed afresh once it holds still. The original is never touched by
+   adoption, and a digest the store already holds is never copied again.
+6. **It reports the blob.** Keeping the copy is keeping a blob
+   (`BlobKept`, [`node/inventory.hl`](../../node/inventory.hl)), so the
+   node sends its inventory again, the digest now in `blobs`.
+7. **It removes the original only once it is surely not in use.** An
+   original whose digest the store holds (adopted, or already held before
+   it arrived) is removed only when it has stayed unchanged in size and
+   mtime for a quiet period after that (1 h) **and** still hashes to the
+   held digest. One that changed is a new candidate under its new digest
+   once it holds still: B, in the case above. Nothing in the inbox is ever
+   unlinked at once.
 
 A file in the inbox that no dataset declares stays there, reported, and is
-never moved. Datasets are created on the caller plane and the files are
+never copied. Datasets are created on the caller plane and the files are
 copied onto the node in either order.
 
-**Moved, not linked.** Both keep one copy on disk. A rename is atomic, and
-the store then owns the file alone. A hard link would leave the inbox name
-and the blob one inode, and scp to an existing name truncates and rewrites
-that inode: a second upload under the same name would change a blob's bytes
-under its digest. With a move the inbox stays a drop box, and a file sent
-again under the same name is a new file. The node logs each candidate and
-each adoption (the name, the digest, the size), and records in `inbox.json`
-in its data directory the files waiting, each with its digest, and the
-last 16 adopted; its local API serves them (`GET /node/v1/status`,
-[`node.yaml`](../../spec/node.yaml) `NodeStatus.inbox`), so the operator
-who sent a file can read its digest there.
+**Copied, never moved or linked.** A move would hand the store the very
+inode a sender may still be writing through its descriptor; a hard link
+would too, and scp to an existing name truncates and rewrites that inode.
+A copy is a new inode no writer holds, and its digest is taken from it as
+it rests in the store. **Disk:** an adopted file is on disk twice for up
+to the quiet period, the original and the blob, unless the filesystem
+reflinks the copy (XFS with reflink, btrfs), which shares the bytes until
+the original changes. On ext4 it is a second copy for that hour. A copy
+the node's free disk cannot hold waits, and the node logs why.
 
-The inbox must be on the data directory's filesystem, so that a move is a
-rename: an `inbox` source elsewhere is refused at start, saying so. The
-node makes the directory when it is missing, the node's user's alone
-(0700).
+The node logs each candidate, each adoption and each removal (the name,
+the digest, the size), and records in `inbox.json` in its data directory
+the files waiting, each with its digest, the originals waiting out their
+quiet period, and the last 16 adopted; its local API serves them
+(`GET /node/v1/status`, [`node.yaml`](../../spec/node.yaml)
+`NodeStatus.inbox`), so the operator who sent a file can read its digest
+there.
+
+The inbox must be on the data directory's filesystem, so that a reflink
+can share the bytes: an `inbox` source elsewhere is refused at start,
+saying so. The node makes the directory when it is missing, the node's
+user's alone (0700).
 
 `practice` **Send under a hidden name and rename.** `rsync` writes to a
 dot-name and renames it at the end; scp to a dot-name and then `mv` does
-the same. The node then never hashes a partial file at all. Adoption is
-safe without it, since a partial file's digest is never declared, but each
-pause of a plain scp costs a hash.
+the same. The sender has closed the file before it enters the watched
+names, so the node never hashes a partial file, and a prefix of another
+dataset is never adopted on the way. Adoption is safe without it, since
+the blob is a copy checked after it is made, but each pause of a plain
+scp costs a hash.
 
 ### Where a job's data is
 
@@ -386,8 +408,9 @@ protocol.yaml, node.yaml, store.md) beside its code:
 1. This design and DIRECTION.md.
 2. **The node's inbox source:** `sources` in the capabilities file and
    `Capabilities.sources`; the watch, the hash once, the candidates in
-   `Inventory.inbox`; adoption of what `Assignment.adopt` names, checked
-   again after the move, and the inventory sent again.
+   `Inventory.inbox`; adoption of what `Assignment.adopt` names, as a copy
+   checked once made, the inventory sent again, and the original removed
+   after its quiet period.
 3. **Datasets on the api:** the table and its migration
    ([`store.md`](../../spec/store.md)), `/v1/datasets`, the `adopt` list
    each node is assigned, `held_by` from the inventory
@@ -417,9 +440,21 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
 - **Cases the tests name:**
   - *A paused upload.* A file in the inbox is hashed while partial and
     reported as a candidate under a digest no dataset declares, and is
-    never moved; once complete and still, its digest is the declared one,
-    and it is adopted. A file that changes between the move and the second
-    hash goes back to the inbox, and no blob is kept for it (slice 2).
+    never copied; once complete and still, its digest is the declared one,
+    and it is adopted. A copy whose digest is not the declared one is
+    removed, and no blob is kept for it (slice 2).
+  - *A prefix of another dataset.* Datasets A and B are declared, B being
+    A's rows and one more. A plain upload of B pauses just past A's last
+    row, so the candidate matches A's digest and size, and is adopted as
+    A; the sender then resumes and writes B's last row through its open
+    descriptor, after the copy is hashed. The blob named for A holds
+    exactly A's bytes; the original is not removed (it changed), becomes
+    a candidate under B's digest once it holds still, and is adopted as B.
+    The same with A already in the store before B's upload began: the
+    original is never unlinked while it changes (slice 2).
+  - *The quiet period.* An adopted original is removed only after an hour
+    unchanged and a hash that still matches; one touched in that hour, or
+    one whose bytes changed under an unchanged mtime, stays (slice 2).
   - *Everything already on disk.* A training placement made on a node that
     already holds the base's files and the dataset's blob: its seat's
     first `verified` report assigns the waiting job, with no inventory

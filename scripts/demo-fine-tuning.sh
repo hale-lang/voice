@@ -100,11 +100,22 @@ dir=${NODE_SSH#*:}
 dir=${dir%/}
 # a path in single quotes for the remote shell, each ' in it written '\''
 quote() { local sq="'" esc="'\\''"; printf "'%s'" "${1//$sq/$esc}"; }
-say "copying $name ($bytes bytes, sha256 $sha) into $NODE's inbox"
-# under a hidden name, then renamed: the node never hashes a partial file
-scp -q "$dataset" "$host:$dir/.$name"
+# Sent under a hidden name of its own, then published as <sha256>.jsonl
+# without replacing anything: the inbox keeps every sender's originals, so a
+# file already there is never overwritten. One there under that name with
+# this digest is this dataset, and is used as it is; one with another digest
+# is someone else's, and is left alone.
+staged=$dir/.$sha.$$.$RANDOM.part
+published=$dir/$sha.jsonl
+say "copying $name ($bytes bytes, sha256 $sha) into $NODE's inbox as $sha.jsonl"
+scp -q "$dataset" "$host:$staged"
 # shellcheck disable=SC2029 # the paths are quoted here for the remote shell
-ssh "$host" "mv -f -- $(quote "$dir/.$name") $(quote "$dir/$name")"
+there=$(ssh "$host" "s=$(quote "$staged"); f=$(quote "$published");"' mv -n -- "$s" "$f" 2>/dev/null; rm -f -- "$s";
+  { sha256sum -- "$f" 2>/dev/null || shasum -a 256 -- "$f"; } | cut -d" " -f1') \
+  || die "could not publish the dataset in $NODE_SSH"
+[ -n "$there" ] || die "could not publish the dataset in $NODE_SSH as $sha.jsonl"
+[ "$there" = "$sha" ] \
+  || die "$NODE_SSH already holds another file named $sha.jsonl (sha256 $there); left as it is"
 
 # ---- 2. the dataset, declared, and held by the node
 
@@ -134,8 +145,8 @@ if [ -n "$placement" ]; then
   say "training placement $placement already lists $base on $NODE"
 else
   need VOICE_ACCOUNT "the account the training placement spends"
-  placement="ft-demo-$NODE"
-  placement=${placement:0:61}
+  # a fresh id each time: a removed placement's id stays taken
+  placement="ft-demo-${NODE:0:42}-$(date +%s)"
   call admin POST /admin/v1/placements "$(jq -nc --arg id "$placement" --arg n "$NODE" --arg a "$VOICE_ACCOUNT" --arg b "$base" \
     '{id: $id, kind: "training", nodes: [$n], account: $a, models: [{model: $b}]}')" >/dev/null
   say "training placement $placement: $NODE trains $base (its first run fetches the base and the trainer)"
@@ -192,20 +203,26 @@ fi
 # ---- 5. what to do with the fine-tuned model
 
 model=$(jq -r .fine_tuned_model <<<"$job")
+# the node that ran it, which holds its adapter: any training node that
+# held the dataset could have taken the job, not only NODE
+trained_on=$(jq -r '.voice.node // empty' <<<"$job")
+[ -n "$trained_on" ] || die "the job succeeded but names no node (voice.node)"
 account=${VOICE_ACCOUNT:-<account>}
-place() {  # the body of a pinned placement of model $1 on NODE
-  jq -nc --arg id "$(printf '%s' "$1" | tr -c 'a-z0-9' '-' | cut -c1-63)" --arg m "$1" --arg n "$NODE" \
-    --arg a "$account" '{id: $id, model: $m, nodes: [$n], account: $a}'
+stamp=$(date +%s)
+place() {  # the body of a pinned placement $1 of model $2 on the node that trained it
+  jq -nc --arg id "$1" --arg m "$2" --arg n "$trained_on" --arg a "$account" \
+    '{id: $id, model: $m, nodes: [$n], account: $a}'
 }
+slug() { printf '%s' "$1" | tr -c 'a-z0-9' '-' | cut -c1-"$2"; }
 serving=$(call admin GET /admin/v1/placements | jq -r --arg b "$base" \
   '[.data[] | select(.kind != "training" and (.model == $b or any(.models[]?; .model == $b)))][0].id // empty')
-say "trained: $model ($(jq -r .trained_tokens <<<"$job") tokens), its adapter in $NODE's store"
+say "trained: $model ($(jq -r .trained_tokens <<<"$job") tokens) on $trained_on, its adapter in $trained_on's store"
 cat <<EOF
 
-Place it on $NODE, the one node that holds its adapter:
+Place it on $trained_on, the one node that holds its adapter:
 
   curl -sS -X POST "\$VOICE_API/admin/v1/placements" -H "Authorization: Bearer \$VOICE_ADMIN_TOKEN" \\
-    -H 'Content-Type: application/json' -d '$(place "$model")'
+    -H 'Content-Type: application/json' -d '$(place "$(slug "$model" 63)" "$model")'
 EOF
 if [ -z "$serving" ]; then
   cat <<EOF
@@ -213,7 +230,7 @@ if [ -z "$serving" ]; then
 No placement serves $base yet; place it too, to compare:
 
   curl -sS -X POST "\$VOICE_API/admin/v1/placements" -H "Authorization: Bearer \$VOICE_ADMIN_TOKEN" \\
-    -H 'Content-Type: application/json' -d '$(place "$base")'
+    -H 'Content-Type: application/json' -d '$(place "$(slug "$base" 52)-$stamp" "$base")'
 EOF
 fi
 cat <<EOF

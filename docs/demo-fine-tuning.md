@@ -44,14 +44,18 @@ It holds the organisation's own writing, as training data must
 ## What you'll see
 
 1. **The dataset reaches the node.** The script copies the file into the
-   inbox under a hidden name and renames it, declares it
+   inbox under a hidden name of its own and publishes it as
+   `<sha256>.jsonl`, never replacing a file already there (one of that name
+   with the same digest is the same dataset, and is used; one with another
+   is left alone, and the script stops). It declares it
    (`POST /v1/datasets`, by its sha256 and size), and waits while its
    status goes `waiting`, `adopting`, then held by the node: the node scans
    its inbox every 10 s, hashes a file once it holds still, and copies it
    into its store once a dataset names its digest. About half a minute.
 2. **The node is handed to training.** A training placement for
-   `qwen3-0.6b` on the node (`ft-demo-<node>`), unless one is already
-   there. It reserves the recipe's training figure, 7.0 GB.
+   `qwen3-0.6b` on the node (`ft-demo-<node>-<unix time>`: a removed
+   placement's id stays taken), unless one there already lists the base.
+   It reserves the recipe's training figure, 7.0 GB.
 3. **The job runs.** `POST /v1/fine_tuning/jobs`, then its events as they
    come: `queued` while the node fetches what the first run needs (the
    trainer image, about 3.4 GB compressed, and the base's weights, 1.5 GB;
@@ -62,7 +66,9 @@ It holds the organisation's own writing, as training data must
    what the node's link gives them.
 4. **The fine-tuned model.** The job names it, `ft:qwen3-0.6b:style:<8 hex>`,
    and the script prints the placement that serves it on the node that
-   holds its adapter, one for the base if nothing serves it yet, and a loop
+   trained it (the job's `voice.node`: any training node holding the
+   dataset may take the job), which alone holds its adapter, one for the
+   base if nothing serves it yet, and a loop
    that asks both the same question. The base answers as it always has
    (Qwen3 thinks first, then writes free prose); the fine-tuned model
    answers in three bullets and signs off `— trained by voice`.

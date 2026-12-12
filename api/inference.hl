@@ -1855,54 +1855,7 @@ locus Inference {
             self.store,
             self.store.project(k.project) or fail metering_failed(err),
         ) or fail metering_failed(err);
-        let m = self.store.model(r.model) or fail metering_failed(err);
-        if !m.present || m.removed {
-            fail ApiError {
-                status: 404,
-                kind: "not_found",
-                code: ErrorCode::model_not_found,
-                message: "no model " + r.model + " in the catalog",
-                has_param: true,
-                param: "model",
-            };
-        }
-        if !visible(p, k, r.model) {
-            fail ApiError {
-                status: 403,
-                kind: "permission_error",
-                code: ErrorCode::model_not_permitted,
-                message: "this key may not use model " + r.model,
-                has_param: true,
-                param: "model",
-            };
-        }
-        if len(r.account) > 0 {
-            let a = self.store.account(r.account) or fail metering_failed(err);
-            if !a.present
-                || a.archived
-                || !allows(p.accounts, r.account)
-                || !allows(k.accounts, r.account)
-            {
-                fail ApiError {
-                    status: 403,
-                    kind: "permission_error",
-                    code: ErrorCode::account_not_permitted,
-                    message: "this key may not spend account " + r.account,
-                    has_param: true,
-                    param: "voice.account",
-                };
-            }
-        }
-        if !has_name(p.data_classes.items, r.data_class) {
-            fail ApiError {
-                status: 403,
-                kind: "permission_error",
-                code: ErrorCode::data_class_refused,
-                message: "project " + p.id + " may not send data of class " + r.data_class,
-                has_param: true,
-                param: "voice.data_class",
-            };
-        }
+        admissible(self.store, p, k, r) or raise;
 
         let seats = self.store.seats() or fail metering_failed(err);
         let peeking = peeks(self.store, p.peek_set, p.peek, p.parent) or fail metering_failed(err);
@@ -1944,6 +1897,7 @@ locus Inference {
                     );
                 }
             }
+            if out.serving > 0 { self.waits(r, seats, p, k) or raise; }
             let why = if out.serving == 0 {
                 "no seat serves model " + r.model
             } else {
@@ -1999,6 +1953,9 @@ locus Inference {
             };
         }
         if out.queue.seats.count() == 0 {
+            // no seat it may go to carries its tools: one a dynamic
+            // placement would run that does is waited for
+            self.waits(r, seats, p, k) or raise;
             fail ApiError {
                 status: 503,
                 kind: "server_error",
@@ -2026,6 +1983,10 @@ locus Inference {
             }
         }
         if pulling.items.count() == 0 && out.items.count() > 0 {
+            // the seats up, none it may be granted to (none carries its
+            // tools, or none pulls): one a dynamic placement would run is
+            // waited for
+            self.waits(r, seats, p, k) or raise;
             fail ApiError {
                 status: 503,
                 kind: "server_error",
@@ -2129,6 +2090,33 @@ locus Inference {
         return out;
     }
 
+    /// No seat may take `r` now, after whichever of admission's filters
+    /// left none: when a dynamic placement runs its model on demand and its
+    /// seat there would take `r` once it runs (interest.hl `wait_for`), the
+    /// request's interest is kept and it is refused `503 model_not_loaded`,
+    /// told when to ask again; else nothing happens here, and the caller
+    /// refuses it as it would.
+    fn waits(
+        r: InferenceRequest,
+        seats: st::SeatRows,
+        p: st::ProjectRow,
+        k: st::KeyRow
+    ) -> Bool fallible(ApiError) {
+        let now = now_seconds();
+        let w = wait_for(self.store, seats, p, k, r, true, now) or fail metering_failed(err);
+        if w.placements.items.count() == 0 { return false; }
+        let row = interest_row_of(
+            k,
+            r.model,
+            w,
+            1,
+            metadata_of(r.body),
+            now,
+        ) or fail entropy_failed(err.message);
+        let kept = self.store.renew_interest(row, false) or fail metering_failed(err);
+        fail model_not_loaded(r.model, kept, w);
+    }
+
     /// True when `s` could take the request: enabled, carrying its data
     /// class, spending an account the key may spend (the one it names, if
     /// it names one) that is not archived and not exhausted (a provider
@@ -2146,6 +2134,68 @@ locus Inference {
         if window_full(windows) { return false; }
         return seat_ready(self.store, s) or fail metering_failed(err);
     }
+}
+
+/// Whether `r` may ask for its model at all, for key `k` of project `p`:
+/// refused when the model is not in the catalog, the key may not use it,
+/// the account it names is not one the key may spend, or its data class is
+/// not one the project may send. `admit`'s first rule, and an explicit
+/// interest's (interest.hl).
+fn admissible(
+    store: st::Store,
+    p: st::ProjectRow,
+    k: st::KeyRow,
+    r: InferenceRequest
+) -> Bool fallible(ApiError) {
+    let m = store.model(r.model) or fail metering_failed(err);
+    if !m.present || m.removed {
+        fail ApiError {
+            status: 404,
+            kind: "not_found",
+            code: ErrorCode::model_not_found,
+            message: "no model " + r.model + " in the catalog",
+            has_param: true,
+            param: "model",
+        };
+    }
+    if !visible(p, k, r.model) {
+        fail ApiError {
+            status: 403,
+            kind: "permission_error",
+            code: ErrorCode::model_not_permitted,
+            message: "this key may not use model " + r.model,
+            has_param: true,
+            param: "model",
+        };
+    }
+    if len(r.account) > 0 {
+        let a = store.account(r.account) or fail metering_failed(err);
+        if !a.present
+            || a.archived
+            || !allows(p.accounts, r.account)
+            || !allows(k.accounts, r.account)
+        {
+            fail ApiError {
+                status: 403,
+                kind: "permission_error",
+                code: ErrorCode::account_not_permitted,
+                message: "this key may not spend account " + r.account,
+                has_param: true,
+                param: "voice.account",
+            };
+        }
+    }
+    if !has_name(p.data_classes.items, r.data_class) {
+        fail ApiError {
+            status: 403,
+            kind: "permission_error",
+            code: ErrorCode::data_class_refused,
+            message: "project " + p.id + " may not send data of class " + r.data_class,
+            has_param: true,
+            param: "voice.data_class",
+        };
+    }
+    return true;
 }
 
 /// The provider accounts of the seats serving `r`'s model that it may go to
@@ -3198,6 +3248,11 @@ fn error_voice_json(v: ErrorVoice) -> String {
     if v.has_limit { out.add("\"limit\": " + limit_json(v.limit)); }
     if v.has_budget { out.add("\"budget\": " + budget_json(v.budget)); }
     if v.attempts.count() > 0 { out.add("\"attempts\": " + attempts_json(v.attempts)); }
+    if v.has_interest {
+        out.add("\"interest\": " + jq(v.interest));
+        out.add("\"retry_after\": " + to_string(v.retry_after));
+        out.add("\"estimate\": " + jtime(v.estimate));
+    }
     return "{" + out.text() + "}";
 }
 

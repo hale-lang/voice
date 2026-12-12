@@ -47,16 +47,21 @@ await setup('/admin/v1/nodes/laptop/seats', { id: 'static', engine: 'static', ac
 sample.key = key.id;
 // the node registers with the hardware it measured, and a local model
 // whose recipe fits it is placed there (the one the delete withdraws);
-// a second model is left for the create
+// a second model is left for the create; and a third is run on demand by
+// a dynamic placement there (it keeps seats on standby), so a request for
+// it leaves interest
 const hardware = { os: 'linux', arch: 'arm64', memory_bytes: 137438953472, model_memory_bytes: 120000000000, accelerators: [{ kind: 'cuda', name: 'NVIDIA GB10', memory_bytes: 137438953472, unified: true }], disk_free_bytes: 3500000000000 };
 {
-  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware }, local: { paused: false, paused_seats: [], reason: null } }) });
+  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware }, local: { paused: false, paused_seats: [], reason: null }, features: ['standby'] }) });
   if (r.status !== 200) { console.log('FAIL setup register', r.status, (await r.text()).slice(0, 200)); process.exit(1); }
 }
 await setup('/admin/v1/recipes', recipe('live-placed'));
 await setup('/admin/v1/models', { id: 'live-local', recipe: 'live-placed' });
 await setup('/admin/v1/models', { id: 'live-local-2', recipe: 'live-placed' });
+await setup('/admin/v1/models', { id: 'live-dynamic', recipe: 'live-placed' });
+await setup('/admin/v1/models', { id: 'live-dynamic-2', recipe: 'live-placed' });
 await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', nodes: ['laptop'], account: 'claude-work', runtime: 'llama-server-b12977-cuda' });
+await setup('/admin/v1/placements', { id: 'live-dynamic', kind: 'dynamic', models: [{ model: 'live-dynamic', runtime: 'llama-server-b12977-cuda' }, { model: 'live-dynamic-2', runtime: 'llama-server-b12977-cuda' }], nodes: ['laptop'], account: 'claude-work' });
 // an arrangement kept (a PUT, so not `setup`'s POST), which the reads and the re-plan name
 {
   const r = await fetch(base + '/admin/v1/arrangements/live-sample', { method: 'PUT', body: JSON.stringify({ wants: { roles: [{ role: 'small' }] } }), headers: { 'content-type': 'application/json', ...operator } });
@@ -96,6 +101,8 @@ const bodies = {
   updateSeat: { concurrency: 4 },
   createChatCompletion: { model: 'echo-1', messages: [{ role: 'user', content: 'hi' }] },
   createImage: { model: 'live-image', prompt: 'a lighthouse at dusk' },
+  // interest ahead of need in the model the dynamic placement runs on demand
+  createOpenInterest: { model: 'live-dynamic', weight: 3, metadata: { run: 'live' } },
   setToolSettings: { web_fetch: { enabled: true, max_calls: 4, denylist: ['192.0.2.0/24', 'admin.example.com'] } },
 };
 
@@ -105,7 +112,7 @@ let nodeAuth = { authorization: `Bearer ${nodeToken}` };
 const capabilities = { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object', required: ['text'] } }] };
 const local = { paused: false, paused_seats: [], reason: null };
 const nodeBodies = {
-  registerNode: { protocol: 3, version: 'live', capabilities, local },
+  registerNode: { protocol: 3, version: 'live', capabilities, local, features: ['standby'] },
   nodeHeartbeat: { in_flight: 0, seats: [{ id: 'static', status: 'up', in_flight: 0 }] },
   reportSeatStates: { assignment_version: 1, seats: [{ id: 'static', status: 'up', in_flight: 0 }] },
   reportCapabilities: capabilities,
@@ -166,6 +173,46 @@ const transcriptionForm = () => {
 // the query an operation needs to be answered at all
 const queries = { summarizeUsage: '?group_by=project,account', getUsageTotals: '?group_by=project,key&from=2026-11-01T00:00:00Z' };
 
+// a request for the model the dynamic placement runs on demand, and does
+// not run now: 503 model_not_loaded, Retry-After its hour's tenure over
+// four, and the interest kept for it in the error's voice
+{
+  for (const [path, body] of [['/v1/responses', { model: 'live-dynamic', input: 'hi' }], ['/v1/chat/completions', { model: 'live-dynamic', messages: [{ role: 'user', content: 'hi' }] }]]) {
+    n++;
+    const label = `model_not_loaded POST ${path}`;
+    const r = await fetch(base + path, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...auth } });
+    const text = await r.text();
+    if (r.status !== 503) { fail(label, `status ${r.status} != 503: ${text.slice(0, 160)}`); continue; }
+    const j = JSON.parse(text);
+    const f = ajv.compile(strip(spec.paths[path].post.responses['503'].content['application/json'].schema));
+    if (!f(j)) fail(label, JSON.stringify(f.errors.slice(0, 3)));
+    if (j?.error?.code !== 'model_not_loaded') fail(label, `code ${j?.error?.code}`);
+    if (r.headers.get('retry-after') !== '900') fail(label, `Retry-After ${r.headers.get('retry-after')} != 900`);
+    const v = j?.error?.voice ?? {};
+    if (!String(v.interest).startsWith('oi_') || v.retry_after !== 900 || Number.isNaN(Date.parse(v.estimate))) fail(label, `voice ${JSON.stringify(v)}`);
+  }
+}
+// the key's interests, a page of one at a time: a second interest (in the
+// placement's other model), then every page by its `next_cursor`, each
+// interest once
+{
+  n++;
+  const label = 'listOpenInterest paged';
+  const made = await fetch(base + '/v1/open-interest', { method: 'POST', body: JSON.stringify({ model: 'live-dynamic-2' }), headers: { 'content-type': 'application/json', ...auth } });
+  if (made.status !== 200) fail(label, `a second interest: ${made.status}`);
+  const f = ajv.compile(strip(spec.paths['/v1/open-interest'].get.responses['200'].content['application/json'].schema));
+  const ids = [];
+  let cursor = null, pages = 0;
+  do {
+    const r = await fetch(base + '/v1/open-interest?limit=1' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''), { headers: auth });
+    const j = await r.json();
+    if (r.status !== 200 || !f(j)) { fail(label, `${r.status} ${JSON.stringify(f.errors?.slice(0, 3))}`); break; }
+    ids.push(...j.data.map(d => d.id));
+    cursor = j.next_cursor;
+    pages++;
+  } while (cursor && pages < 10);
+  if (pages !== 2 || ids.length !== 2 || new Set(ids).size !== 2) fail(label, `${pages} pages of ${JSON.stringify(ids)}`);
+}
 const calls = [], last = [];
 for (const [p, item] of Object.entries(spec.paths)) for (const [m, op] of Object.entries(item)) {
   if (m === 'parameters') continue;
@@ -261,6 +308,8 @@ for (const [p, m, op] of [...calls, ...last]) {
       if (!f(j)) fail(label, JSON.stringify(f.errors.slice(0, 3)));
       // a rotation retires the token the node plane presents
       if (op.operationId === 'rotateNodeToken') nodeAuth = { authorization: `Bearer ${j.enrollment_token}` };
+      // the interest asked for is the one renewed and withdrawn
+      if (op.operationId === 'createOpenInterest') sample.interest = j.id;
     } else {
       const f = ajv.compile(strip(content[want].schema));
       const datas = text.split('\n\n').map(b => b.split('\n').find(l => l.startsWith('data: '))).filter(Boolean).map(l => l.slice(6));

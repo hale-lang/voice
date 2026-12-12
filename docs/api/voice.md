@@ -204,6 +204,7 @@ client can pace itself instead of discovering the wall by failing.
 - [inference](#tag-inference) (4)
 - [catalog](#tag-catalog) (2)
 - [capabilities](#tag-capabilities) (1)
+- [interest](#tag-interest) (5)
 - [projects](#tag-projects) (9)
 - [keys](#tag-keys) (5)
 - [usage](#tag-usage) (7)
@@ -389,7 +390,7 @@ Responses:
 | 413 | The request body is over 12 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### POST `/v1/chat/completions`
@@ -458,7 +459,7 @@ Responses:
 | 413 | The request body is over 12 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### POST `/v1/images/generations`
@@ -530,7 +531,7 @@ Responses:
 | 413 | The request body is over 12 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### POST `/v1/audio/transcriptions`
@@ -613,7 +614,7 @@ Responses:
 | 413 | The request body is over 12 MiB, or its audio over 10 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-catalog"></a>
@@ -648,7 +649,7 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### GET `/v1/models/{model}`
 
@@ -672,7 +673,7 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-capabilities"></a>
 
@@ -705,7 +706,198 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+<a id="tag-interest"></a>
+
+## interest
+
+Caller plane. Interest in models dynamic placements run on demand; for the operator, what each would run next.
+
+### GET `/v1/open-interest`
+
+**This key's live interests** · `listOpenInterest`
+
+Authentication: projectKey, or operatorToken
+
+Every live interest of the presented key, first asked first (by
+`first_at`, then by `id`): those its requests left and those it
+asked for, each with its wait as it stands now. A lapsed one is
+never listed. A page holds at most 100. A `cursor` is a page's
+`next_cursor`, the page after it, which a page that is the last
+has as `null`: following it reaches every interest live all the
+while, each once, however many there are, since a page begins past
+the last one listed and not at a count. A `cursor` that is no
+page's `next_cursor`, or a `limit` outside 1 to 100, is a `400`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `limit` | query | integer |  |  |
+| `cursor` | query | string |  |  |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of the key's live interests. | `application/json` [OpenInterestList](#schema-openinterestlist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/v1/open-interest`
+
+**Ask for a model a dynamic placement runs on demand, ahead of need** · `createOpenInterest`
+
+Authentication: projectKey, or operatorToken
+
+Interest in a model before a request needs it ("I will need X in
+ten minutes"): kept as a request's is when it is refused
+`503 model_not_loaded`, and weighed by the dynamic placements that
+would serve it when they next choose what to run (each interest
+counts its `weight` times one plus the minutes it has waited). It is
+judged as a request to the model would be, with the `voice` object
+such a request would carry (`account`, `data_class`, defaulting as a
+request's do): refused as the request would be (`404
+model_not_found`, `403 model_not_permitted`, `account_not_permitted`,
+`data_class_refused`), and `409 conflict` when no dynamic placement
+lists the model with a seat that would take such a request, since
+no wait would bring it. A placement that runs the model now counts:
+interest in it keeps the model for another tenure. The key's
+interest in the model under the same constraints is one: asked
+again, it is renewed (its id and when it was first asked kept), its
+weight and metadata the newest. Held to the key's request limits as
+a request to the model is, a name the key's project gives a model
+counted as that model. Live for twice `retry_after`, renewed by
+`PUT /v1/open-interest/{interest}` or by any request for the model.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Request body
+
+`application/json`
+
+Schema: [OpenInterestCreate](#schema-openinterestcreate)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | The model, as a request names it (a name the key's project gives a model is that model). |  |
+| `weight` | integer |  | How much this interest counts; a request's interest counts 1. | default `1`; ≥ 1; ≤ 10 |
+| `metadata` | object \| null |  | The caller's own, kept with the interest untouched, as a request's `metadata` is. |  |
+| `voice` | object \| null |  | What a request to the model would carry, which decides the placements that would serve it. |  |
+| `voice.account` | string \| null |  | Only a placement spending this account; the key must be allowed it. |  |
+| `voice.data_class` | string |  |  | default `"internal"` |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The interest, as it stands. | `application/json` [OpenInterest](#schema-openinterest) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 409 | No dynamic placement lists the model with a seat that would take such a request. `code` is `conflict`. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### PUT `/v1/open-interest/{interest}`
+
+**Renew one of this key's interests** · `renewOpenInterest`
+
+Authentication: projectKey, or operatorToken
+
+The interest asked again now: live for twice its `retry_after` from
+now (a later lease it holds is kept). Takes no body. Only the key
+that holds it renews it: another key's, or one lapsed or withdrawn,
+is `404 not_found`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `interest` | path | string | yes | An interest's id (`OpenInterest.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The interest, renewed. | `application/json` [OpenInterest](#schema-openinterest) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### DELETE `/v1/open-interest/{interest}`
+
+**Withdraw one of this key's interests** · `withdrawOpenInterest`
+
+Authentication: projectKey, or operatorToken
+
+The interest is gone, counted by no placement's choice. Only the key
+that holds it withdraws it: another key's, or one lapsed or
+withdrawn, is `404 not_found`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `interest` | path | string | yes | An interest's id (`OpenInterest.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 204 | Withdrawn. |  |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/admin/v1/open-interest`
+
+**Every live interest, by dynamic placement, and what each would run next** · `listInterestSchedules`
+
+Authentication: operatorToken
+
+Each dynamic placement, with the model it runs (`active`), since
+when and the seconds of its tenure left, the live interests that
+name it, each of its models' interest weighed (`queue`), and the
+model its scheduler would choose if it chose now (`next`): of its
+models, the one with the most weight of live interest naming this
+placement, each interest counting its `weight` times one plus the
+minutes it has waited (an interest naming several placements counts
+for each); the first of its models on a tie; with none asked, the
+model it runs (`null` when it runs none). The choice is the one the
+scheduler makes (lib/work `next_model`), and a tenure is never cut
+short: `next` is what runs once the tenure ends. An interest
+appears under each placement it names. `queue` and `next` are summed
+by the store over every live interest, however many; the interests
+listed are the first 1024 live ones, first asked first, installation
+wide (`more` when there were others), so a placement may count
+interests it does not list. No page bounds it, so it is served
+beside the rows, as the board is.
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The dynamic placements' schedules. | `application/json` [InterestSchedules](#schema-interestschedules) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-projects"></a>
 
@@ -974,7 +1166,7 @@ Responses:
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. `Hale-Error-Class: not_found`. | `application/json` [AdminNotFound](#schema-adminnotfound) |
 | 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `model_not_loaded`: no seat may take the request now, and a dynamic placement (`Placement.kind` `dynamic`) lists the model and does not run it now (or runs it, its seat not up yet), its seat for the model one that would take this request once it runs: spending an account the key may spend (the one it names, if it names one), carrying its data class, serving its endpoint, and, for a request that lists `tools`, carrying tools (a vLLM seat whose variant names no tool-call parser voice knows never does). Voice keeps the request's interest in the model (`OpenInterest`: one per key, model and the placements that would serve it, the request's `metadata` kept with it), which the placement's scheduler weighs to choose what it runs next, and answers with `Retry-After`: the placement's tenure over four, at least 300 seconds (the least of several placements). The error's `voice` names the interest, those seconds again and when the model is expected up (`ErrorResponse.error.voice`). Asking again within twice `Retry-After` renews the interest, the same id; past it the interest lapses. A model no dynamic placement lists, or whose placements' seats would not take this request (an account the project may not spend, a data class or tools they do not carry), is `no_eligible_seat`, with no `Retry-After`: no wait would bring it. `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 ### PUT `/admin/v1/projects/{project}/limits`
 
@@ -4113,6 +4305,104 @@ Type: object
 | `object` | `"list"` | yes |  |  |
 | `data` | array of [Model](#schema-model) | yes |  |  |
 
+<a id="schema-openinterestcreate"></a>
+
+### OpenInterestCreate
+
+An interest asked ahead of need names no tools, so it is judged as a
+request that lists none: a placement whose seat would not carry a
+request with tools (a vLLM seat whose variant names no tool-call
+parser voice knows) still counts for it. A request with tools leaves
+interest only where its seat would carry them.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | The model, as a request names it (a name the key's project gives a model is that model). |  |
+| `weight` | integer |  | How much this interest counts; a request's interest counts 1. | default `1`; ≥ 1; ≤ 10 |
+| `metadata` | object \| null |  | The caller's own, kept with the interest untouched, as a request's `metadata` is. |  |
+| `voice` | object \| null |  | What a request to the model would carry, which decides the placements that would serve it. |  |
+| `voice.account` | string \| null |  | Only a placement spending this account; the key must be allowed it. |  |
+| `voice.data_class` | string |  |  | default `"internal"` |
+
+<a id="schema-openinterest"></a>
+
+### OpenInterest
+
+A key's live interest in a model a dynamic placement runs on demand:
+one per key, model and the placements that would serve it (those
+whose seat for the model would take the key's request: its account,
+its data class, its endpoint), asked by a refused request (`503
+model_not_loaded`, weight 1) or ahead of need (`POST
+/v1/open-interest`). Live until `lease_until`, never counted after.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `id` | string | yes | Voice's id for it, `oi_` and 24 hex digits. |  |
+| `model` | string | yes | The catalog model (one asked for by an alias, as what it names). |  |
+| `project` | string | yes |  |  |
+| `key` | string | yes | The key that holds it. |  |
+| `placements` | array of string | yes | The ids of the dynamic placements that would serve it, in order. |  |
+| `weight` | integer | yes |  | ≥ 1; ≤ 10 |
+| `metadata` | object | yes | The caller's `metadata`, the newest it asked with, untouched. |  |
+| `first_at` | string (date-time) | yes | When it was first asked. |  |
+| `last_at` | string (date-time) | yes | When it was last asked or renewed. |  |
+| `lease_until` | string (date-time) | yes | Live until then, twice `retry_after` from its last asking; lapsed after. |  |
+| `retry_after` | integer | yes | The seconds to wait before asking again: the least tenure over four of its placements, at least 300. | ≥ 300 |
+| `estimate` | string \| null (date-time) | yes | When the model is expected up, as `ErrorResponse.error.voice.estimate` says; `null` once no placement it names lists the model. |  |
+| `check_after` | string (date-time) | yes | When to ask again, its last asking plus `retry_after`. |  |
+
+<a id="schema-openinterestlist"></a>
+
+### OpenInterestList
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"list"` | yes |  |  |
+| `data` | array of [OpenInterest](#schema-openinterest) | yes |  | items ≤ 100 |
+| `next_cursor` | string \| null | yes | The `cursor` of the page after this one; `null` when this is the last. |  |
+
+<a id="schema-interestschedules"></a>
+
+### InterestSchedules
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `data` | array of [InterestSchedule](#schema-interestschedule) | yes |  |  |
+| `more` | boolean | yes | More interests were live than one read takes (1024); those past it are left out. |  |
+
+<a id="schema-interestschedule"></a>
+
+### InterestSchedule
+
+A dynamic placement, its interests and what it would run next.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `placement` | string | yes |  |  |
+| `node` | string | yes |  |  |
+| `account` | string | yes |  |  |
+| `models` | array of string | yes | The models it may run, in its order. |  |
+| `active` | string \| null | yes | The model it runs now. |  |
+| `active_since` | string \| null (date-time) | yes |  |  |
+| `tenure` | integer | yes | Seconds a model it starts holds the node. |  |
+| `tenure_left` | integer | yes | Seconds left of its active model's tenure; 0 when it has ended or none runs. | ≥ 0 |
+| `next` | string \| null | yes | The model its scheduler would choose now: the most weight of live interest naming it, each interest its `weight` times one plus the minutes waited; with none, the model it runs. |  |
+| `queue` | array of object | yes | Each of its models' live interest naming it, weighed, every live interest counted (not only those listed). |  |
+| `queue[].model` | string | yes |  |  |
+| `queue[].interests` | integer | yes |  | ≥ 0 |
+| `queue[].score` | integer | yes | The sum of each interest's `weight` × (60 + seconds waited), in sixtieths of a minute's weight. | ≥ 0 |
+| `interests` | array of [OpenInterest](#schema-openinterest) | yes |  |  |
+
 <a id="schema-capabilities"></a>
 
 ### Capabilities
@@ -5864,7 +6154,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable` | yes |  |  |
+| `code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable`, `model_not_loaded` | yes |  |  |
 | `message` | string | yes |  |  |
 | `param` | string |  | The request field at fault. |  |
 | `incident` | string |  | The id a store failure was logged under. |  |
@@ -5921,13 +6211,16 @@ Type: object
 | `error` | object | yes |  |  |
 | `error.message` | string | yes |  |  |
 | `error.type` | string, one of `invalid_request`, `not_found`, `too_many_requests`, `server_error`, `model_error`, `authentication_error`, `permission_error` | yes | The standard's types, plus `authentication_error` and `permission_error` for the admin plane and key checks. |  |
-| `error.code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable` | yes |  |  |
+| `error.code` | string, one of `invalid_request`, `unsupported`, `request_too_large`, `context_length_exceeded`, `invalid_key`, `model_not_found`, `model_not_permitted`, `account_not_permitted`, `data_class_refused`, `previous_response_not_found`, `rate_limited`, `budget_exhausted`, `no_eligible_seat`, `no_capacity`, `metering_unavailable`, `upstream_failed`, `deadline_exceeded`, `not_found`, `conflict`, `internal_error`, `board_unavailable`, `model_not_loaded` | yes |  |  |
 | `error.param` | string \| null |  |  |  |
-| `error.voice` | object |  |  |  |
+| `error.voice` | object |  | Voice's own about the error. For `model_not_loaded`, `interest`, `retry_after` and `estimate` are always set: `{"error": {"message": "...", "type": "server_error", "code": "model_not_loaded", "param": null, "voice": {"interest": "oi_...", "retry_after": 900, "estimate": "2026-12-11T10:20:00Z"}}}`, the answer's `Retry-After` header the same seconds. |  |
 | `error.voice.request_id` | string |  |  |  |
 | `error.voice.limit` | [Limit](#schema-limit) |  | The limit that refused the request, for `rate_limited`. |  |
 | `error.voice.budget` | [Budget](#schema-budget) |  | The budget that refused the request, for `budget_exhausted`. |  |
 | `error.voice.attempts` | array of [Attempt](#schema-attempt) |  |  |  |
+| `error.voice.interest` | string |  | For `model_not_loaded`: the id of the interest voice keeps for the request (`OpenInterest.id`), the same id for every request of the key in the model under the same constraints while it is live. The caller's own to renew (`PUT /v1/open-interest/{interest}`) or withdraw. |  |
+| `error.voice.retry_after` | integer |  | For `model_not_loaded`: the seconds to wait before asking again, as the `Retry-After` header says: the tenure of the dynamic placement that would serve the request over four, at least 300 (the least of several). Asking again within twice this keeps the interest live. | ≥ 300 |
+| `error.voice.estimate` | string (date-time) |  | For `model_not_loaded`: when the model is expected up, advice and not a promise. From when its load begins: when the placement made it active, if it runs it and its seat is not up yet; else the end of the tenure of the model it runs (now, when it runs none or that tenure has ended); plus the model's median measured load time on that node, or, never measured, its weights read at 1 GB/s; never before now; the earliest of several placements. |  |
 
 <a id="schema-itemreferenceparam"></a>
 

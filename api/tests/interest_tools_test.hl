@@ -1,0 +1,182 @@
+// A request that lists tools, for a model one seat serves up and cannot
+// carry tools (a static seat with no tool-call drill), and a dynamic
+// placement runs on demand on a seat that would carry them (llama-server):
+// admission finds the seat up, and queueing leaves it out for the tools;
+// with no seat left, the request waits for the placement's seat, `503
+// model_not_loaded` with its interest kept, never `no_eligible_seat` with
+// no interest. The same request without tools is served by the seat up.
+import ".." as api;
+import "../../store" as st;
+import "./seats" as seats;
+
+/// A link whose work stream is there and whose seats claim nothing:
+/// admission's refusals are all this test reads.
+locus Quiet {
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn assign(node: String, body: String) -> Bool { return true; }
+    fn queues() -> Int { return 1; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return seats::Unanswered { };
+    }
+}
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+const CAPS: String = "{\"engines\": [{\"id\": \"static\", \"kind\": \"static\", \"models\": null, \"config_schema\": {\"type\": \"object\", \"required\": [\"text\"]}}]}";
+const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
+
+fn plane(e: api::DataPlane, path: String, token: String, body: String) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: "POST",
+            path: path,
+            headers: "Authorization: Bearer " + token,
+            body: body,
+        },
+    );
+}
+
+fn code_of(r: std::http::Response) -> String {
+    return std::json::find_string_field(std::json::find_field_raw(r.body, "error"), "code");
+}
+
+@unbounded
+fn main() {
+    let e = api::DataPlane { link: Quiet { } };
+    let store = e.store;
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seat_api = api::Seats { store: store, link: e.link };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seat_api,
+    };
+    api::Accounts { store: store }.create(
+        api::AccountCreate { id: "local", name: "Local" },
+    ) or discard;
+    let text = "[{\"id\": \"q4\", \"format\": \"gguf\", \"quantization\": \"q4_k_m\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/small\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"small.gguf\", \"bytes\": 4000000000, \"sha256\": \""
+        + std::str::repeat("a", 64) + "\"}], \"memory_bytes\": 6000000000}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: "small",
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(
+        api::CatalogModelCreate { id: "small", has_recipe: true, recipe: "small" },
+    ) or discard;
+
+    // a node that keeps seats on standby, on protocol 3, and a dynamic
+    // placement of small there: its seat, under llama-server, carries tools
+    store.insert_node(
+        st::NodeRow { id: "node-a", name: "node-a", created_at: api::now_seconds() },
+        api::change("create", "nodes/node-a", "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: "node-a",
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": "
+                + GB10 + ", \"disk_free_bytes\": 3500000000000}}",
+            features: "[\"standby\"]",
+            protocol: 3,
+            present: true,
+        },
+    ) or discard;
+    let mut c = api::PlacementCreate {
+        id: "flex",
+        kind: api::PlacementKind::dynamic,
+        account: "local",
+    };
+    c.nodes.push("node-a") or discard;
+    c.models.push(api::PlacementModelCreate { model: "small" }) or discard;
+    let mut why = "";
+    let flex = placements.create(c) or {
+        why = api::ctl_message(err);
+        api::Placement { }
+    };
+    std::test::assert_eq_str(flex.id, "flex", "placed: " + why);
+
+    // node lab, its static seat `one` serving small, up; it carries no tools
+    let made = api::Nodes { store: store, link: e.link }.create(
+        api::NodeCreate { id: "lab" },
+    ) or api::Node { status: api::NodeStatus::pending };
+    let mut sc = api::SeatCreate {
+        node: "lab",
+        id: "one",
+        engine: "static",
+        account: "local",
+        config: std::json::Value::parse("{\"text\": \"hi\"}") or std::json::Value::null(),
+    };
+    sc.serves.push(st::SeatModel { model: "small" }) or discard;
+    seat_api.create(sc) or {
+        std::test::assert(false, "seat one: " + api::ctl_problem(err).message);
+    };
+    let reg = plane(
+        e,
+        "/node/v1/register",
+        made.enrollment_token,
+        "{\"protocol\": 3, \"version\": \"0.1.0\", \"capabilities\": " + CAPS + ", \"local\": "
+            + LOCAL + "}",
+    );
+    let version = std::json::find_int_field(
+        std::json::find_field_raw(reg.body, "assignment"),
+        "version",
+    );
+    let seats_up = plane(
+        e,
+        "/node/v1/seats",
+        made.enrollment_token,
+        "{\"assignment_version\": " + to_string(version)
+            + ", \"seats\": [{\"id\": \"one\", \"status\": \"up\", \"in_flight\": 0}]}",
+    );
+    std::test::assert_eq_int(seats_up.status, 204, "lab reports its seat up: " + seats_up.body);
+
+    let mut p = api::ProjectCreate { id: "work", name: "Work" };
+    p.data_classes.push("internal") or discard;
+    api::Projects { store: store }.create(p) or discard;
+    let key = api::Keys { store: store }.create(
+        api::KeyCreate { project: "work", name: "k" },
+    ) or api::Key { status: api::KeyStatus::revoked };
+    std::test::assert(key.has_secret, "a key");
+
+    let tooled = e.handle(
+        std::http::Request {
+            method: "POST",
+            path: "/v1/responses",
+            headers: "Authorization: Bearer " + key.secret,
+            body: "{\"model\": \"small\", \"input\": \"hi\", \"tools\": [{\"type\": \"function\", \"name\": \"look\", \"parameters\": {\"type\": \"object\"}}]}",
+        },
+    );
+    std::test::assert_eq_int(tooled.status, 503, tooled.body);
+    std::test::assert_eq_str(
+        code_of(tooled),
+        "model_not_loaded",
+        "the seat up carries no tools, so the placement's that would is waited for: "
+            + tooled.body,
+    );
+    let interest = std::json::find_string_field(
+        std::json::find_field_raw(std::json::find_field_raw(tooled.body, "error"), "voice"),
+        "interest",
+    );
+    let row = store.interest(interest, api::now_seconds()) or st::InterestRow { };
+    std::test::assert(
+        row.present && row.placements == "[\"flex\"]",
+        "its interest kept, naming flex: " + row.placements,
+    );
+}

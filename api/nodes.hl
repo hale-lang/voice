@@ -879,6 +879,7 @@ locus Seats {
         self.check(row) or raise;
         check_placed(row) or raise;
         check_standby(self.store, row) or raise;
+        check_adapters(self.store, row) or raise;
         if c.has_concurrency { placed_concurrency(row) or raise; }
         let held = self.store.seats() or fail store_down(err);
         let mut on_node = 0;
@@ -930,6 +931,7 @@ locus Seats {
         self.check(row) or raise;
         if u.has_serves || u.has_config { check_placed(row) or raise; }
         if u.has_config { check_standby(self.store, row) or raise; }
+        if u.has_config { check_adapters(self.store, row) or raise; }
         if u.has_concurrency { placed_concurrency(row) or raise; }
         let after = seat_view(self.store, row, n) or raise;
         self.store.update_seat(
@@ -1072,6 +1074,23 @@ fn check_standby(store: st::Store, s: st::SeatRow) -> Bool fallible(CtlError) {
                     }
                 ),
         );
+    }
+    return true;
+}
+
+/// A seat that serves a trained recipe's adapter (lib/work `seat_adapted`)
+/// is put only on a node that registered it serves adapters
+/// (`Registration.features`): a node from before would serve the base
+/// weights alone under the trained model's name. Refused otherwise, naming
+/// the node. Held when a seat is made and when its config changes, as
+/// `check_placed` is, so a seat whose node went back to a release from
+/// before can still be disabled or removed; such a seat is assigned
+/// disabled meanwhile (fleet.hl `adapter_unknown`).
+fn check_adapters(store: st::Store, s: st::SeatRow) -> Bool fallible(CtlError) {
+    if !work::seat_adapted(s.config) { return true; }
+    let f = store.fleet(s.node) or fail store_down(err);
+    if !work::has_feature(f.features, "adapters") {
+        fail clash(predates_adapters(s.node));
     }
     return true;
 }
@@ -1404,6 +1423,12 @@ fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead falli
             v.problems.push(
                 "node " + n.id
                     + " registered without standby seats: this seat on standby is assigned disabled until the node is upgraded",
+            ) or discard;
+        }
+        if adapter_unknown(f, s) {
+            v.problems.push(
+                "node " + n.id
+                    + " predates adapters: this seat serves a trained recipe's adapter, and is assigned disabled until its node is upgraded",
             ) or discard;
         }
     }

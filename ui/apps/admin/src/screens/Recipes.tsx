@@ -248,7 +248,16 @@ function FitTable({ fits, rows, view, selected, placer }: { fits: RecipeFits; ro
   const seen = new Set<string>();
   for (const r of rows) if (!seen.has(r.recipe.id)) { seen.add(r.recipe.id); first.add(r.key); }
   const columns: Column<FitRow>[] = [
-    { key: 'model', header: 'Model', render: (r) => (first.has(r.key) ? <span className={s.group}>{r.recipe.id}</span> : null) },
+    {
+      key: 'model',
+      header: 'Model',
+      render: (r) => (first.has(r.key) ? (
+        <span className={s.group}>
+          {r.recipe.id}
+          {r.recipe.origin === 'trained' && r.recipe.base ? <span className="faint"> · trained on {r.recipe.base.recipe}</span> : null}
+        </span>
+      ) : null),
+    },
     { key: 'variant', header: 'Variant', render: (r) => <Mono>{r.variant.id}</Mono> },
     { key: 'format', header: 'Format', render: (r) => `${r.variant.format} · ${r.variant.quantization}` },
     { key: 'memory', header: 'Needs', num: true, render: (r) => bytes(r.variant.memory_bytes) },
@@ -398,7 +407,13 @@ function RecipeInspector({ recipe: r }: { recipe: Recipe }) {
       </h2>
       <Kv
         rows={[
-          { k: 'origin', v: r.origin === 'shipped' ? 'shipped with voice' : 'allowed by the operator' },
+          { k: 'origin', v: originSaid(r) },
+          ...(r.base
+            ? [{ k: 'base', v: <><a href={href('recipes', r.base.recipe, r.base.variant)}><Mono>{r.base.recipe}</Mono></a> <Mono>{r.base.variant}</Mono>, whose license it takes</> }]
+            : []),
+          ...(r.trained
+            ? [{ k: 'trained', v: <>on <Mono>{r.trained.node}</Mono>{r.trained.run ? <>, run <Mono>{r.trained.run}</Mono></> : ', by hand'}</> }]
+            : []),
           { k: 'context', v: r.context_length ? `${r.context_length.toLocaleString()} tokens, made for` : '–' },
           { k: 'parameters', v: r.parameters ? `${count(r.parameters)}${r.active_parameters ? `, ${count(r.active_parameters)} active a token` : ''}` : '– (no speed is estimated)' },
           { k: 'license', v: r.license.url ? <a href={r.license.url} target="_blank" rel="noreferrer">{r.license.name}</a> : r.license.name },
@@ -417,6 +432,9 @@ function RecipeInspector({ recipe: r }: { recipe: Recipe }) {
               { k: 'download', v: `${bytes(size(v))} in ${v.files.length} file${v.files.length === 1 ? '' : 's'}` },
               { k: 'source', v: <Mono>{`${v.source.repo}@${v.source.revision.slice(0, 12)}`}</Mono> },
               { k: 'files', v: <Files files={v.files} /> },
+              ...(v.adapter
+                ? [{ k: 'adapter', v: <>from the store of the node that holds it <Files files={v.adapter.files} /></> }]
+                : []),
               ...(v.file_sets ?? []).map((s) => ({
                 k: `set ${s.name}`,
                 v: s.manifest
@@ -445,6 +463,12 @@ function RecipeInspector({ recipe: r }: { recipe: Recipe }) {
       </p>
     </>
   );
+}
+
+/** Where a recipe came from, as its inspector says it. */
+function originSaid(r: Recipe): string {
+  if (r.origin === 'trained') return 'trained: a LoRA adapter over its base';
+  return r.origin === 'shipped' ? 'shipped with voice' : 'allowed by the operator';
 }
 
 /** A count of parameters as a card says it: `21B`, `3.6B`, `350M`. */

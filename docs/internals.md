@@ -709,6 +709,60 @@ whose tokenizer_config.json names one the runtime loads wrong: the node
 lays that file out as the pinned one with that member changed, a file of
 the seat's own in place of the link, the store's copy untouched.
 
+A trained recipe's seat ([`api/trained.hl`](../api/trained.hl)) serves a
+LoRA adapter over its base's weights. Its variant is the base's with the
+adapter's two files (`RecipeVariant.adapter`: `adapter_model.safetensors`
+and `adapter_config.json`), which have no source yet: the fetcher takes
+them from the node's own store alone, each checked there against its size
+and sha256 as a fetched file is (`fetch.hl` `adapter_problem`), before it
+fetches the base's files, and a seat whose node does not hold one is down
+saying so. So the api places a trained recipe only on nodes that
+registered they serve adapters (`Registration.features`: `adapters`;
+"node X predates adapters: upgrade its node" otherwise) and whose last
+inventory holds every adapter file at its pinned size, and refuses
+another naming the nodes that do, or that none does (`placements.hl`
+`adapter_refused`, for a pinned placement and for each trained model a
+dynamic placement lists, read from the same store reports its disk is
+judged by; the fit page says the same); the base's files are fetched as
+any, and the adapter's, held, take no disk. A node from before reads past the adapter and would serve
+the base weights alone under the trained model's name, so a trained seat
+is never put on one by hand either (nodes.hl `check_adapters`), and one
+already held is assigned disabled, with a problem said and never ready,
+to a node that last registered without `adapters` (fleet.hl
+`assigned_disabled`, the one rule the assignment and readiness share,
+beside a standby seat's), until it registers it again; across two nodes,
+the follower's part counts as up only while it is assigned enabled by
+the same rule (inference.hl `part_up`, and the brain's `SEAT_READ`, which
+states the rule's feature conditions in SQL), so a pair whose follower's
+node went back to a release from before serves nothing on its `up` from
+before; it is ready only
+as any seat is, on a report for its config as it is (store.hl
+`status_for`). In a dynamic placement, no caller waits for a trained
+model's seat its node is told is disabled (interest.hl `would_take`), and
+the scheduler's decision to start it there is refused `409`, naming why
+(schedule.hl `model_seat`), its seat left on standby. A trained recipe and the
+removal of its base are serialized across api instances on the base's
+row (`FOR UPDATE`), each checking again inside its transaction, so a
+trained recipe never names a withdrawn base. The runner lays
+the adapter out in `adapter/` beside the base's weights and starts vLLM
+(only a runtime that says `adapters: true` serves the variant, and only
+vLLM's may) with `--enable-lora --max-lora-rank 16 --lora-modules
+{"name": <model>, "path": <weights>/adapter, "base_model_name":
+<model>-base}`, the base weights served as `<model>-base`: the catalog
+model's name is the adapter's, so a request (and the smoke check) gets the
+adapter, and `/v1/models` lists the base first, whose context the node
+reads. vLLM v0.29.0 (NVIDIA's 26.09 image) takes `--lora-modules` as
+`name=path` or as JSON; the JSON form reads a name of any character as it
+is. Its `memory_bytes` is the base variant's and twice the adapter's
+files: vLLM reads the adapter into its CPU cache of adapters
+(`--max-cpu-loras` is `--max-loras`, 1) and copies it into the slot it
+keeps on the GPU for one adapter of rank up to 16, in the base's dtype,
+over every module it adapts; a rank-16 adapter over every projection
+fills that slot at its own size at 16 bits. vLLM allocates the slot when
+it loads the weights, before it sizes its KV cache, so a slot larger than
+the adapter is taken from the cache inside the seat's share of the GPU,
+never past it.
+
 A TensorFold seat ([`node/tensorfold.hl`](../node/tensorfold.hl)) is one
 rank of DeepSeek-V4.1-Flash across two DGX Sparks. Its variant fetches
 more than its weights: its file sets, each from its own repository at its

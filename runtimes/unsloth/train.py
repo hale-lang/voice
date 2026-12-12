@@ -8,10 +8,12 @@ the base weights and the dataset read-only, and one writable run directory:
     train.py --config CONFIG --validate validate the dataset and count its tokens, no GPU
     train.py --self-test                check this program without a GPU, weights or config
 
-It reads the config, validates the dataset (OpenAI's chat fine-tuning format)
-with the base model's own tokenizer, writes the result to <run>/validation.json,
-trains a QLoRA adapter (rank 16, voice's fixed method) with Unsloth, reports
-each event as one JSON line in <run>/progress.jsonl, and writes the adapter
+It reads the config, validates the dataset (OpenAI's chat fine-tuning format
+for `supervised`, its preference format for `dpo`) with the base model's own
+tokenizer, writes the result to <run>/validation.json, trains a QLoRA adapter
+(rank 16, voice's fixed method) with Unsloth (and, for `dpo`, TRL's
+DPOTrainer, the base itself the reference), reports each event as one JSON
+line in <run>/progress.jsonl, and writes the adapter
 (adapter_model.safetensors and adapter_config.json, nothing else) to the
 output directory. runtimes/README.md holds the contract.
 
@@ -36,9 +38,9 @@ import sys
 import tempfile
 
 CONFIG_VERSION = 1
-METHODS = ("supervised",)
-# reserved: the method a later image trains; this one refuses it by name
-RESERVED_METHODS = ("dpo",)
+# supervised: SFT on chat examples; dpo: direct preference optimization on
+# preference examples (an input, a preferred and a non-preferred output)
+METHODS = ("supervised", "dpo")
 
 # voice's fixed method: QLoRA, the base in 4 bits, a rank-16 adapter on
 # Unsloth's default projections, one sequence per micro-batch at most
@@ -47,6 +49,11 @@ RESERVED_METHODS = ("dpo",)
 LORA_RANK = 16
 LORA_ALPHA = 16
 BASE_LEARNING_RATE = 2e-4  # at learning_rate_multiplier 1
+# DPO moves a policy that already answers: a far smaller step, as Unsloth's
+# and TRL's DPO recipes for LoRA take it
+DPO_BASE_LEARNING_RATE = 5e-6
+# "auto" beta: TRL's default, the DPO paper's
+AUTO_BETA = 0.1
 MICRO_BATCH = 1
 WARMUP = 0.03  # of the run's steps
 WEIGHT_DECAY = 0.0
@@ -58,6 +65,7 @@ KEEP_CHECKPOINTS = 2
 MAX_EPOCHS = 50
 MAX_BATCH = 256
 MAX_LR_MULTIPLIER = 10.0
+MAX_BETA = 2.0
 MAX_SEQ_LEN = 1 << 20
 MAX_SEED = (1 << 31) - 1
 
@@ -102,8 +110,6 @@ def parse_config(raw):
     if raw.get("version") != CONFIG_VERSION:
         raise Refused(EXIT_CONFIG, "the config's version is %d" % CONFIG_VERSION)
     method = raw.get("method")
-    if method in RESERVED_METHODS:
-        raise Refused(EXIT_CONFIG, "method %r is not trained by this image" % method)
     if method not in METHODS:
         raise Refused(EXIT_CONFIG, "method is one of: " + ", ".join(METHODS))
     c = {"version": CONFIG_VERSION, "method": method}
@@ -115,13 +121,18 @@ def parse_config(raw):
     h = raw.get("hyperparameters")
     if not isinstance(h, dict):
         raise Refused(EXIT_CONFIG, "hyperparameters is an object")
-    extra = sorted(set(h) - {"n_epochs", "learning_rate_multiplier", "batch_size"})
+    known = {"n_epochs", "learning_rate_multiplier", "batch_size"} | ({"beta"} if method == "dpo" else set())
+    extra = sorted(set(h) - known)
     if extra:
-        raise Refused(EXIT_CONFIG, "hyperparameters are n_epochs, learning_rate_multiplier and batch_size; not " + ", ".join(extra))
+        raise Refused(EXIT_CONFIG, "%s's hyperparameters are %s; not %s" % (
+            method, ", ".join(sorted(known)), ", ".join(extra)))
     c["n_epochs"] = _auto_or(h.get("n_epochs", "auto"), "n_epochs", lambda v: _int(v, "n_epochs", 1, MAX_EPOCHS))
     c["batch_size"] = _auto_or(h.get("batch_size", "auto"), "batch_size", lambda v: _int(v, "batch_size", 1, MAX_BATCH))
     c["learning_rate_multiplier"] = _auto_or(
         h.get("learning_rate_multiplier", "auto"), "learning_rate_multiplier", _multiplier)
+    if method == "dpo":
+        # a supervised config has no beta at all, so its digest is what it was
+        c["beta"] = _auto_or(h.get("beta", "auto"), "beta", _beta)
     if c["output_dir"] == c["run_dir"]:
         raise Refused(EXIT_CONFIG, "output_dir is not the run_dir: checkpoints stay in the run")
     return c
@@ -146,6 +157,12 @@ def _multiplier(v):
     return float(v)
 
 
+def _beta(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= MAX_BETA or v != v:
+        raise Refused(EXIT_CONFIG, "beta is a number above 0, at most %g" % MAX_BETA)
+    return float(v)
+
+
 def _auto_or(v, key, check):
     return "auto" if v == "auto" else check(v)
 
@@ -153,7 +170,9 @@ def _auto_or(v, key, check):
 def resolve_hyperparameters(c, examples, sequences=None):
     """The run's numbers, "auto" resolved against the training file's size:
     its examples (lines), and the sequences they are trained as (more than
-    the examples where a template trains each turn on its own)."""
+    the examples where a template trains each turn on its own; a dpo pair
+    is one). Both methods resolve epochs and batch alike; dpo's learning
+    rate is its own, and so is its beta."""
     n = examples
     if c["n_epochs"] == "auto":
         epochs = AUTO_EPOCHS
@@ -168,14 +187,17 @@ def resolve_hyperparameters(c, examples, sequences=None):
     mult = c["learning_rate_multiplier"] if c["learning_rate_multiplier"] != "auto" else 1.0
     steps_per_epoch = math.ceil((sequences or n) / batch)
     total = steps_per_epoch * epochs
-    return {
+    hp = {
         "n_epochs": epochs,
         "batch_size": batch,
         "learning_rate_multiplier": mult,
-        "learning_rate": BASE_LEARNING_RATE * mult,
+        "learning_rate": (DPO_BASE_LEARNING_RATE if c["method"] == "dpo" else BASE_LEARNING_RATE) * mult,
         "total_steps": total,
         "save_steps": max(1, math.ceil(total / CHECKPOINTS)),
     }
+    if c["method"] == "dpo":
+        hp["beta"] = AUTO_BETA if c["beta"] == "auto" else c["beta"]
+    return hp
 
 
 def config_digest(c):
@@ -185,11 +207,14 @@ def config_digest(c):
 # ---------------------------------------------------------------- the dataset
 
 
-def read_dataset(path):
-    """Each line of a chat JSONL, checked against OpenAI's fine-tuning format:
-    (examples, errors). An example is (line, messages, tools, trained), its
-    messages as a chat template takes them and `trained` the indexes of the
-    assistant messages it trains on."""
+def read_dataset(path, method="supervised"):
+    """Each line of a JSONL, checked against OpenAI's fine-tuning format for
+    `method`: (examples, errors). A chat example (supervised) is (line,
+    messages, tools, trained), its messages as a chat template takes them
+    and `trained` the indexes of the assistant messages it trains on; a
+    preference example (dpo) is (line, messages, tools, preferred,
+    non_preferred), its input's messages and its two outputs."""
+    check = check_preference_line if method == "dpo" else check_line
     examples, errors = [], []
     try:
         f = open(path, "rb")
@@ -204,13 +229,13 @@ def read_dataset(path):
         raise Refused(EXIT_DATASET, "the dataset has no lines")
     for i, raw in enumerate(lines, 1):
         try:
-            examples.append(check_line(i, raw))
+            examples.append(check(i, raw))
         except ValueError as e:
             errors.append({"line": i, "error": str(e)})
     return examples, errors
 
 
-def check_line(i, raw):
+def _json_line(raw):
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -223,19 +248,24 @@ def check_line(i, raw):
         raise ValueError("not JSON: %s" % e)
     if not isinstance(obj, dict):
         raise ValueError("not a JSON object")
+    return obj
+
+
+def check_line(i, raw):
+    obj = _json_line(raw)
+    if "messages" not in obj and "preferred_output" in obj:
+        raise ValueError("a preference example (`input`, `preferred_output`, `non_preferred_output`): "
+                         "a supervised run trains on chat examples (`messages`)")
     extra = sorted(set(obj) - {"messages", "tools", "parallel_tool_calls"})
     if extra:
         raise ValueError("unknown keys: " + ", ".join(extra))
     msgs = obj.get("messages")
     if not isinstance(msgs, list) or not msgs:
         raise ValueError("`messages` is a non-empty array")
-    tools = obj.get("tools")
-    if tools is not None:
-        if not isinstance(tools, list) or not all(_is_function_tool(t) for t in tools):
-            raise ValueError("`tools` is an array of function tools ({\"type\":\"function\",\"function\":{\"name\":...}})")
+    tools = _tools(obj, "`tools`")
     out, trained = [], []
     for k, m in enumerate(msgs):
-        out.append(check_message(k, m))
+        out.append(check_message("messages[%d]" % k, m))
         if m.get("role") == "assistant" and m.get("weight", 1) == 1:
             trained.append(k)
     if not trained:
@@ -243,13 +273,60 @@ def check_line(i, raw):
     return (i, out, tools, trained)
 
 
+def check_preference_line(i, raw):
+    """A line of OpenAI's preference (DPO) format: `input`, the conversation
+    so far (`messages`, with `tools` and `parallel_tool_calls` beside them as
+    in a chat example), ending on the user's or a tool's message that the
+    outputs answer; `preferred_output` and `non_preferred_output`, each one
+    assistant message, the answer to prefer and the one not to. Nothing in
+    the input is trained on, so it carries no `weight`."""
+    obj = _json_line(raw)
+    if "messages" in obj and "input" not in obj:
+        raise ValueError("a chat example (`messages`): a dpo run trains on preference examples "
+                         "(`input`, `preferred_output`, `non_preferred_output`)")
+    extra = sorted(set(obj) - {"input", "preferred_output", "non_preferred_output"})
+    if extra:
+        raise ValueError("unknown keys: " + ", ".join(extra))
+    inp = obj.get("input")
+    if not isinstance(inp, dict):
+        raise ValueError("`input` is an object of `messages` (and `tools`)")
+    extra = sorted(set(inp) - {"messages", "tools", "parallel_tool_calls"})
+    if extra:
+        raise ValueError("`input` has unknown keys: " + ", ".join(extra))
+    msgs = inp.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise ValueError("`input.messages` is a non-empty array")
+    tools = _tools(inp, "`input.tools`")
+    out = [check_message("input.messages[%d]" % k, m, weight=False) for k, m in enumerate(msgs)]
+    if msgs[-1]["role"] not in ("user", "tool"):
+        raise ValueError("`input.messages` ends with the user's or a tool's message, which the outputs answer")
+    pair = []
+    for key in ("preferred_output", "non_preferred_output"):
+        o = obj.get(key)
+        if not isinstance(o, list) or len(o) != 1 or not isinstance(o[0], dict) or o[0].get("role") != "assistant":
+            raise ValueError("`%s` is an array of one assistant message" % key)
+        pair.append(check_message(key + "[0]", o[0], weight=False))
+    if pair[0] == pair[1]:
+        raise ValueError("`preferred_output` and `non_preferred_output` are the same message")
+    return (i, out, tools, pair[0], pair[1])
+
+
+def _tools(obj, where):
+    tools = obj.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list) or not all(_is_function_tool(t) for t in tools):
+            raise ValueError("%s is an array of function tools ({\"type\":\"function\",\"function\":{\"name\":...}})" % where)
+    return tools
+
+
 def _is_function_tool(t):
     return (isinstance(t, dict) and t.get("type") == "function" and isinstance(t.get("function"), dict)
             and isinstance(t["function"].get("name"), str) and t["function"]["name"] != "")
 
 
-def check_message(k, m):
-    where = "messages[%d]" % k
+def check_message(where, m, weight=True):
+    """A message at `where`; an assistant's may carry `weight` only where
+    `weight` says the example trains on its messages (chat)."""
     if not isinstance(m, dict):
         raise ValueError("%s is an object" % where)
     role = m.get("role")
@@ -257,7 +334,7 @@ def check_message(k, m):
         raise ValueError("%s.role is one of %s" % (where, ", ".join(ROLES)))
     allowed = {"role", "content", "name"}
     if role == "assistant":
-        allowed |= {"tool_calls", "weight"}
+        allowed |= {"tool_calls", "weight"} if weight else {"tool_calls"}
     if role == "tool":
         allowed |= {"tool_call_id"}
     extra = sorted(set(m) - allowed)
@@ -367,6 +444,49 @@ def tokenize_example(tok, example, max_seq_len):
     return out
 
 
+def tokenize_pair(tok, example, max_seq_len):
+    """(prompt_ids, preferred_ids, non_preferred_ids, truncated): a
+    preference example as DPO trains it, two sequences that share the
+    prompt. The prompt is the input as the base model's chat template
+    renders it with its generation prompt; each output's tokens are what
+    the template adds for it as the conversation's last message, the end of
+    its turn included, cut where the two renderings part from the prompt's
+    tokens (as TRL's DPOTrainer cuts them). A pair is one micro-batch of
+    those two sequences, so each is cut at half max_seq_len: the
+    micro-batch's tokens stay within the recipe's one training figure. An
+    input that fills that half leaves nothing of its outputs, and is
+    refused."""
+    line, msgs, tools, preferred, non_preferred = example
+    prompt = tok.render(msgs, tools, True)
+    prompt_ids, _ = tok.encode(prompt)
+    full = []
+    for key, out in (("preferred_output", preferred), ("non_preferred_output", non_preferred)):
+        text = tok.render(msgs + [out], tools, False)
+        if not text.startswith(prompt):
+            raise ValueError("the base model's chat template does not render %s after its own generation prompt" % key)
+        full.append(tok.encode(text)[0])
+    shared = min(_common_prefix(prompt_ids, full[0]), _common_prefix(prompt_ids, full[1]))
+    outputs = [ids[shared:] for ids in full]
+    if not outputs[0] or not outputs[1]:
+        raise ValueError("an output renders to no tokens of its own")
+    half = max_seq_len // 2
+    if shared >= half:
+        raise ValueError("the input fills half of max_seq_len (%d of %d tokens): each of a pair's two sequences "
+                         "is at most %d tokens, and nothing of its outputs would be left" % (shared, half, half))
+    room = half - shared
+    truncated = any(len(o) > room for o in outputs)
+    return prompt_ids[:shared], outputs[0][:room], outputs[1][:room], truncated
+
+
+def _common_prefix(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
 class ChatTokenizer:
     """The base model's tokenizer, as tokenize_example uses it."""
 
@@ -416,14 +536,17 @@ def remove(path):
 def validate(c, tok, events):
     """The dataset and its token count: validation.json, a `validated` event,
     and the tokenized examples; or Refused, naming the lines (a file that
-    cannot be read, or has no lines, is named with its own error)."""
+    cannot be read, or has no lines, is named with its own error). A
+    supervised example is its sequences, each its tokens; a dpo example is
+    one pair (its `sequences`), its tokens the prompt's once and each
+    output's: what voice counts as trained."""
     result = {"ok": False, "training_file": None, "validation_file": None}
     sets = {}
     for key in ("training_file", "validation_file"):
         if c[key] is None:
             continue
         try:
-            examples, errors = read_dataset(c[key])
+            examples, errors = read_dataset(c[key], c["method"])
         except Refused as e:
             result[key] = {"examples": 0, "sequences": 0, "tokens": 0, "truncated": 0, "error": str(e), "errors": []}
             result["error"] = "%s: %s" % (key, e)
@@ -434,9 +557,19 @@ def validate(c, tok, events):
             if len(errors) >= MAX_ERRORS:
                 break
             try:
-                seqs = tokenize_example(tok, ex, c["max_seq_len"])
+                if c["method"] == "dpo":
+                    pair = tokenize_pair(tok, ex, c["max_seq_len"])
+                else:
+                    seqs = tokenize_example(tok, ex, c["max_seq_len"])
             except ValueError as e:
                 errors.append({"line": ex[0], "error": str(e)})
+                continue
+            if c["method"] == "dpo":
+                # a pair counts its prompt once and each output once
+                prompt, preferred, non_preferred, cut = pair
+                data.append({"prompt_ids": prompt, "chosen_ids": preferred, "rejected_ids": non_preferred})
+                tokens += len(prompt) + len(preferred) + len(non_preferred)
+                truncated += cut
                 continue
             for ids, labels, cut in seqs:
                 data.append({"input_ids": ids, "labels": labels})
@@ -655,6 +788,63 @@ def run_validate(c, events):
     return EXIT_DONE
 
 
+def step_event(step, total_steps, trained_tokens, epoch, logs):
+    """A `step` event from the trainer's logs at an optimizer step: its loss,
+    the tokens trained so far across epochs, and, for dpo, its rewards as
+    TRL measures them (the mean of beta times each output's log-ratio to the
+    reference, how often the preferred output's is the higher, and the mean
+    margin between them), where every one of them is a finite number."""
+    e = {"type": "step", "step": step, "total_steps": total_steps, "loss": float(logs["loss"]),
+         "trained_tokens": int(trained_tokens), "epoch": round(float(epoch or 0), 4)}
+    names = (("chosen", "rewards/chosen"), ("rejected", "rewards/rejected"),
+             ("accuracy", "rewards/accuracies"), ("margin", "rewards/margins"))
+    try:
+        rewards = {k: float(logs[name]) for k, name in names}
+    except (KeyError, TypeError, ValueError):
+        return e
+    if all(math.isfinite(v) for v in rewards.values()):
+        e["rewards"] = rewards
+    return e
+
+
+def pair_tokens(attention_mask, completion_mask):
+    """The tokens a micro-batch of dpo pairs trains, as voice counts them: its
+    rows are the pairs' preferred sequences, then their non-preferred ones
+    (TRL's DataCollatorForPreference); each pair counts its prompt and its
+    preferred output (the first row's every token) and its non-preferred
+    output (the second row's completion), so the prompt once."""
+    preferred, _ = attention_mask.chunk(2, dim=0)
+    _, non_preferred = completion_mask.chunk(2, dim=0)
+    return int(preferred.sum().item()) + int(non_preferred.sum().item())
+
+
+def dpo_trainer(c, hp, settings, model, tok, train, evals, report):
+    """TRL's DPOTrainer, as Unsloth patched it when it was imported, on the
+    pairs voice tokenized (`validate`) and cut at half max_seq_len: the
+    adapter trained, the base (the adapter off) the reference, the sigmoid
+    loss of the DPO paper at the run's beta. The trainer's own count of
+    tokens seen is voice's (`pair_tokens`), so a step's `trained_tokens`
+    is what the job is charged for."""
+    from datasets import Dataset
+    from trl import DPOConfig, DPOTrainer
+
+    class VoiceDPOTrainer(DPOTrainer):
+        def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
+            # voice's tokenization, which validation counted, is what trains
+            return dataset
+
+        def _track_num_input_tokens(self, inputs):
+            if "attention_mask" not in inputs or "completion_mask" not in inputs:
+                raise RuntimeError("a dpo micro-batch without its attention and completion masks")
+            self.state.num_input_tokens_seen += pair_tokens(inputs["attention_mask"], inputs["completion_mask"])
+
+    args = DPOConfig(**settings, beta=hp["beta"], loss_type=["sigmoid"], max_length=c["max_seq_len"] // 2,
+                     precompute_ref_log_probs=False)
+    return VoiceDPOTrainer(model=model, ref_model=None, args=args, processing_class=tok,
+                           train_dataset=Dataset.from_list(train),
+                           eval_dataset=Dataset.from_list(evals) if evals else None, callbacks=[report])
+
+
 def run_train(c, events):
     set_environment(c["run_dir"])
     hold_run(c)
@@ -686,9 +876,8 @@ def run_train(c, events):
         def on_log(self, args, state, control, logs=None, **kw):
             logs = logs or {}
             if "loss" in logs:
-                events.write({"type": "step", "step": state.global_step, "total_steps": state.max_steps,
-                              "loss": float(logs["loss"]), "trained_tokens": int(state.num_input_tokens_seen),
-                              "epoch": round(float(state.epoch or 0), 4)})
+                events.write(step_event(state.global_step, state.max_steps, state.num_input_tokens_seen,
+                                        state.epoch, logs))
             if "eval_loss" in logs:
                 events.write({"type": "eval", "step": state.global_step, "eval_loss": float(logs["eval_loss"])})
 
@@ -700,7 +889,7 @@ def run_train(c, events):
             events.write({"type": "checkpoint", "step": state.global_step})
 
     bf16 = torch.cuda.is_bf16_supported()
-    args = TrainingArguments(
+    settings = dict(
         output_dir=os.path.join(c["run_dir"], "checkpoints"),
         per_device_train_batch_size=MICRO_BATCH, per_device_eval_batch_size=MICRO_BATCH,
         gradient_accumulation_steps=hp["batch_size"], num_train_epochs=hp["n_epochs"],
@@ -710,8 +899,11 @@ def run_train(c, events):
         eval_strategy="steps" if evals else "no", eval_steps=hp["save_steps"] if evals else None,
         seed=c["seed"], data_seed=c["seed"], include_num_input_tokens_seen="non_padding",
         remove_unused_columns=False, report_to="none", disable_tqdm=True, dataloader_num_workers=0)
-    trainer = Trainer(model=model, args=args, train_dataset=train, eval_dataset=evals,
-                      data_collator=collate, callbacks=[Report()])
+    if c["method"] == "dpo":
+        trainer = dpo_trainer(c, hp, settings, model, hf_tok, train, evals, Report())
+    else:
+        trainer = Trainer(model=model, args=TrainingArguments(**settings), train_dataset=train,
+                          eval_dataset=evals, data_collator=collate, callbacks=[Report()])
     resume = latest_checkpoint(c["run_dir"])
     clear_after(c["run_dir"], resume)
     if resume:
@@ -720,9 +912,10 @@ def run_train(c, events):
     if evals:
         trainer.evaluate()
 
-    # the adapter alone, as safetensors, into the output directory
+    # the adapter alone, as safetensors, into the output directory: the
+    # trained one ("default"), not a frozen copy DPO may keep beside it
     tmp = tempfile.mkdtemp(prefix="adapter-", dir=c["run_dir"])
-    model.save_pretrained(tmp, safe_serialization=True)
+    model.save_pretrained(tmp, safe_serialization=True, selected_adapters=["default"])
     os.makedirs(c["output_dir"], exist_ok=True)
     for n in ADAPTER_FILES:
         if not os.path.isfile(os.path.join(tmp, n)):
@@ -781,6 +974,7 @@ def main(argv):
 
 
 SAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample.jsonl")
+SAMPLE_PREFERENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample-preference.jsonl")
 
 
 class _TemplateTokenizer:
@@ -802,6 +996,148 @@ class _UnstableTokenizer(_TemplateTokenizer):
         last_user = max([i for i, m in enumerate(msgs) if m["role"] == "user"] or [-1])
         kept = [m for i, m in enumerate(msgs) if m["role"] != "assistant" or i > last_user]
         return super().render(kept, tools, prompt)
+
+
+class _Mask(list):
+    """A stand-in for a collated mask tensor: rows, halved and summed as
+    pair_tokens takes them."""
+
+    def chunk(self, n, dim=0):
+        h = len(self) // n
+        return _Mask(self[:h]), _Mask(self[h:])
+
+    def sum(self):
+        total = sum(sum(row) for row in self)
+        return type("_N", (), {"item": lambda _s: total})()
+
+
+def dpo_checks(check, tmp, dpo, tok):
+    """The dpo method's own: its hyperparameters, the preference format, how
+    a pair is tokenized, cut and counted, and its step events."""
+    hp = resolve_hyperparameters(parse_config(dpo), 1000)
+    check("dpo: its own learning rate, its beta", hp["learning_rate"] == DPO_BASE_LEARNING_RATE
+          and hp["beta"] == 0.25 and hp["n_epochs"] == 2 and hp["batch_size"] == 2)
+    hp = resolve_hyperparameters(parse_config(dict(dpo, hyperparameters={"learning_rate_multiplier": 2})), 10)
+    check("dpo: auto beta, and epochs resolved as supervised's", hp["beta"] == AUTO_BETA and hp["n_epochs"] == 10
+          and hp["learning_rate"] == DPO_BASE_LEARNING_RATE * 2)
+
+    def text(ids):
+        return "".join(chr(x) for x in ids)
+
+    examples, errors = read_dataset(SAMPLE_PREFERENCE, "dpo")
+    check("preference sample: every line valid", not errors and len(examples) == 4)
+    check("preference: developer is a system message", examples[1][1][0]["role"] == "system")
+    for ex in examples:
+        line, msgs, tools, preferred, non_preferred = ex
+        prompt, pref, nonpref, cut = tokenize_pair(tok, ex, 4096)
+        check("preference line %d: the prompt is the input with its generation prompt" % line,
+              text(prompt) == tok.render(msgs, tools, True) and not cut)
+        check("preference line %d: each output is its message and the end of its turn" % line,
+              text(pref) == preferred["content"] + "<|im_end|>\n"
+              and text(nonpref) == non_preferred["content"] + "<|im_end|>\n")
+
+    _, errs = read_dataset(SAMPLE, "dpo")
+    check("a chat file under dpo: each line named a chat example",
+          len(errs) == 4 and all("a dpo run trains on preference examples" in e["error"] for e in errs))
+    _, errs = read_dataset(SAMPLE_PREFERENCE, "supervised")
+    check("a preference file under supervised: each line named a preference example",
+          len(errs) == 4 and all("a supervised run trains on chat examples" in e["error"] for e in errs))
+
+    with open(SAMPLE_PREFERENCE, "rb") as f:
+        first = json.loads(f.readline())
+    user = {"role": "user", "content": "a"}
+    answer = [{"role": "assistant", "content": "b"}]
+
+    def line(**kw):
+        obj = json.loads(json.dumps(first))
+        for k, v in kw.items():
+            if v is None:
+                obj.pop(k, None)
+            else:
+                obj[k] = v
+        return json.dumps(obj).encode()
+
+    bad = [
+        (line(non_preferred_output=None), "`non_preferred_output` is an array of one assistant message"),
+        (line(chosen="x"), "unknown keys: chosen"),
+        (line(input=[user]), "`input` is an object"),
+        (line(input={"messages": [user], "prompt": "a"}), "`input` has unknown keys: prompt"),
+        (line(input={"messages": []}), "`input.messages` is a non-empty array"),
+        (line(input={"messages": [user, answer[0]]}), "ends with the user's or a tool's message"),
+        (line(input={"messages": [user, dict(answer[0], weight=1), user]}), "has unknown keys: weight"),
+        (line(input={"messages": [user], "tools": [{"type": "web_search"}]}), "`input.tools` is an array of function tools"),
+        (line(preferred_output=answer + answer), "`preferred_output` is an array of one assistant message"),
+        (line(preferred_output=[user]), "`preferred_output` is an array of one assistant message"),
+        (line(preferred_output=[dict(answer[0], weight=1)]), "preferred_output[0] (assistant) has unknown keys: weight"),
+        (line(preferred_output=answer, non_preferred_output=answer), "are the same message"),
+        (line(preferred_output=[{"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]),
+         "array of text parts"),
+        (line(non_preferred_output=[{"role": "assistant", "tool_calls": [
+            {"type": "function", "function": {"name": "f", "arguments": "[1]"}}]}]), "arguments is a JSON object"),
+    ]
+    for raw, words in bad:
+        try:
+            check_preference_line(1, raw)
+            check("preference refused: %s" % words, False)
+        except ValueError as e:
+            check("preference refused: %s" % words, words in str(e))
+
+    # a pair is two sequences of at most half max_seq_len each
+    ex = examples[0]
+    p = len(tok.render(ex[1], ex[2], True))
+    prompt, pref, nonpref, cut = tokenize_pair(tok, ex, 2 * (p + 5) + 1)
+    check("a pair is cut at half max_seq_len", cut and len(prompt) == p and len(pref) == 5 and len(nonpref) == 5)
+    try:
+        tokenize_pair(tok, ex, 2 * p)
+        check("an input that fills half max_seq_len is refused", False)
+    except ValueError as e:
+        check("an input that fills half max_seq_len is refused", "fills half of max_seq_len" in str(e))
+
+    # the count: the prompt once, each output once; and the trainer's count
+    # of a collated micro-batch is the same
+    run = os.path.join(tmp, "run-dpo")
+    os.makedirs(run)
+    cfg = parse_config(dict(dpo, run_dir=run, output_dir=os.path.join(run, "adapter"),
+                            training_file=SAMPLE_PREFERENCE, validation_file=SAMPLE_PREFERENCE))
+    events = Progress(run)
+    sets = validate(cfg, tok, events)
+    pairs = [tokenize_pair(tok, ex, cfg["max_seq_len"]) for ex in examples]
+    want = sum(len(a) + len(b) + len(c) for a, b, c, _ in pairs)
+    with open(os.path.join(run, VALIDATION)) as f:
+        v = json.load(f)
+    t = v["training_file"]
+    check("dpo validation: a pair counts its prompt once and each output once",
+          v["ok"] and t["tokens"] == want and t["examples"] == 4 and t["sequences"] == 4 and sets["examples"] == 4
+          and sorted(sets["training_file"][0]) == ["chosen_ids", "prompt_ids", "rejected_ids"]
+          and v["validation_file"]["tokens"] == want)
+    with open(os.path.join(run, "progress.jsonl")) as f:
+        check("dpo validation: the validated event's tokens", json.loads(f.readline())["tokens"] == want)
+    width = max(len(a) + max(len(b), len(c)) for a, b, c, _ in pairs)
+
+    def pad(row):
+        return row + [0] * (width - len(row))
+
+    attention = _Mask([pad([1] * (len(a) + len(b))) for a, b, c, _ in pairs]
+                      + [pad([1] * (len(a) + len(c))) for a, b, c, _ in pairs])
+    completion = _Mask([pad([0] * len(a) + [1] * len(b)) for a, b, c, _ in pairs]
+                       + [pad([0] * len(a) + [1] * len(c)) for a, b, c, _ in pairs])
+    check("the trainer counts a micro-batch of pairs as validation does", pair_tokens(attention, completion) == want)
+    try:
+        validate(parse_config(dict(dpo, run_dir=run, output_dir=os.path.join(run, "adapter"), training_file=SAMPLE)),
+                 tok, events)
+        check("a chat file under dpo is refused", False)
+    except Refused as e:
+        check("a chat file under dpo is refused", e.code == EXIT_DATASET and len(e.errors) == 4)
+
+    e = step_event(3, 10, 400, 0.312345, {"loss": 0.69, "rewards/chosen": 0.1, "rewards/rejected": -0.2,
+                                          "rewards/accuracies": 0.75, "rewards/margins": 0.3})
+    check("a dpo step carries its rewards", e["rewards"] == {"chosen": 0.1, "rejected": -0.2, "accuracy": 0.75,
+                                                             "margin": 0.3}
+          and e["trained_tokens"] == 400 and e["epoch"] == 0.3123 and json.dumps(e, allow_nan=False))
+    check("a supervised step carries none", "rewards" not in step_event(3, 10, 400, 0.3, {"loss": 1.2}))
+    check("rewards that are not finite are left out", "rewards" not in step_event(
+        3, 10, 400, 0.3, {"loss": 1.2, "rewards/chosen": float("nan"), "rewards/rejected": 0.0,
+                          "rewards/accuracies": 0.0, "rewards/margins": 0.0}))
 
 
 def self_test():
@@ -830,7 +1166,21 @@ def self_test():
                 "hyperparameters": {"n_epochs": "auto", "learning_rate_multiplier": 0.5, "batch_size": 8}, "seed": 7}
         c = parse_config(good)
         check("config parses", c["batch_size"] == 8 and c["n_epochs"] == "auto" and c["validation_file"] is None)
-        check("config: dpo is reserved", refused(dict(good, method="dpo"), EXIT_CONFIG, "not trained by this image"))
+        dpo = dict(good, method="dpo", hyperparameters={"n_epochs": 2, "beta": 0.25})
+        d = parse_config(dpo)
+        check("config: dpo parses, with its beta", d["method"] == "dpo" and d["beta"] == 0.25 and d["n_epochs"] == 2)
+        check("config: dpo's beta is auto when left out",
+              parse_config(dict(dpo, hyperparameters={}))["beta"] == "auto")
+        check("config: a supervised config has no beta", "beta" not in c)
+        check("config: beta is dpo's", refused(
+            dict(good, hyperparameters={"beta": 0.1}), EXIT_CONFIG, "not beta"))
+        for b in (0, -0.1, 2.5, True, "0.1", float("nan")):
+            check("config: beta %r is refused" % (b,), refused(
+                dict(dpo, hyperparameters={"beta": b}), EXIT_CONFIG, "beta is a number above 0, at most 2"))
+        check("config: beta 2 is the most", parse_config(dict(dpo, hyperparameters={"beta": 2}))["beta"] == 2.0)
+        check("config: dpo's unknown hyperparameter", refused(
+            dict(dpo, hyperparameters={"l2_multiplier": 0.1}), EXIT_CONFIG, "l2_multiplier"))
+        check("config: the digest holds the method", config_digest(c) != config_digest(parse_config(dict(good, method="dpo"))))
         check("config: unknown method", refused(dict(good, method="rl"), EXIT_CONFIG, "method is one of"))
         check("config: unknown key", refused(dict(good, lora_rank=64), EXIT_CONFIG, "lora_rank"))
         check("config: unknown hyperparameter", refused(
@@ -944,6 +1294,8 @@ def self_test():
             lines = [json.loads(x) for x in f]
         check("progress.jsonl: one event a line", [e["type"] for e in lines] == ["validated", "step"]
               and lines[0]["tokens"] == v["training_file"]["tokens"])
+
+        dpo_checks(check, tmp, dpo, tok)
 
         hold_run(c)
         hold_run(c)

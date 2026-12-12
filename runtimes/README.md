@@ -254,14 +254,14 @@ refused:
 | Key | Value |
 |---|---|
 | `version` | `1` |
-| `method` | `supervised`. `dpo` is reserved, and refused by this image |
+| `method` | `supervised` (SFT, on chat examples) or `dpo` (direct preference optimization, on preference examples); image 0.2.0 and later. Image 0.1.0 trains `supervised` alone and refuses `dpo` (exit 2) |
 | `base` | The base model's directory: `config.json`, the tokenizer (with its chat template, and `tokenizer.json`) and `*.safetensors`. A file a loader could unpickle or run (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`, `.py`, …) refuses the run, and the model loads with `trust_remote_code=False` |
 | `training_file` | The dataset, a JSONL file |
 | `validation_file` | Optional: a second JSONL file, evaluated at each checkpoint and at the end |
 | `run_dir` | The run's directory, writable: the trainer's files below |
 | `output_dir` | Where the adapter is written; not the `run_dir` itself |
-| `max_seq_len` | Tokens per example, 64 to 1,048,576: the recipe's training figure |
-| `hyperparameters` | OpenAI's, each `"auto"` (the default) or a number: `n_epochs` (1–50), `learning_rate_multiplier` (above 0, at most 10), `batch_size` (1–256) |
+| `max_seq_len` | Tokens a micro-batch, 64 to 1,048,576: the recipe's training figure. A supervised sequence is at most this; each of a dpo pair's two sequences at most half of it |
+| `hyperparameters` | OpenAI's, each `"auto"` (the default) or a number: `n_epochs` (1–50), `learning_rate_multiplier` (above 0, at most 10), `batch_size` (1–256); and, for `dpo` alone, `beta` (above 0, at most 2) |
 | `seed` | 0 to 2³¹−1 |
 
 Paths are absolute, as the container sees them. The method is fixed, so a
@@ -274,8 +274,9 @@ sequence a micro-batch, the batch reached by accumulating gradients,
 unless that trains on fewer than 100 or more than 25,000 examples in all
 (then ⌈100/*n*⌉, at most 25, or ⌊25,000/*n*⌋, at least 1); a batch of
 about 0.2% of *n*, from 1 to 256; and a multiplier of 1, on a learning rate
-of 2×10⁻⁴. A step is a batch of sequences (below), which can outnumber the
-examples.
+of 2×10⁻⁴ (`supervised`) or 5×10⁻⁶ (`dpo`); and, for `dpo`, a beta of 0.1.
+A step is a batch of sequences (below), which can outnumber the examples;
+for `dpo`, a batch of pairs.
 
 **The dataset** is OpenAI's chat fine-tuning format: one JSON object a line,
 `{"messages": [...]}`, with `tools` (function tools) and
@@ -299,12 +300,35 @@ it, and the example refused if nothing it trains on is left. Validation
 reads the whole file before any training, and a file with any invalid line
 is refused.
 
+**A `dpo` dataset** is OpenAI's preference format: one JSON object a line,
+`{"input": {"messages": [...]}, "preferred_output": [...],
+"non_preferred_output": [...]}`. `input` holds the conversation so far, its
+messages as a chat example's (with `tools` and `parallel_tool_calls` beside
+them, and no `weight`: nothing in it is trained on), and ends with the
+user's or a tool's message, which the outputs answer. `preferred_output` and
+`non_preferred_output` are each one assistant message (its `content`, or
+`tool_calls`), the answer to prefer and the one not to; the same message
+twice is refused, as is a chat line, and a preference line in a
+`supervised` run. A pair is two sequences that share a prompt: the input as
+the base model's chat template renders it with its generation prompt, then
+each output's tokens as the template adds it as the conversation's last
+message, the end of its turn included (cut where the two renderings part
+from the prompt's tokens, as TRL's DPOTrainer cuts them). The two are one
+micro-batch, so each is cut at half `max_seq_len` and the recipe's training
+figure holds; an input that fills that half is refused. A pair's `tokens`
+are its prompt's once and each output's, after cutting: what is counted as
+trained, so a job's trained tokens are those of its pairs times its epochs.
+Training is TRL's DPOTrainer, as Unsloth patches it, with the sigmoid loss
+of the DPO paper at the run's `beta`, on the same QLoRA rank-16 adapter; the
+reference is the base itself (the adapter off), so a `dpo` run starts from
+the base, never from an earlier adapter.
+
 **The run directory** holds what the trainer writes:
 
 | File | |
 |---|---|
 | `run.json` | The config's sha256, written on the first start: a restart on another config is refused, since its checkpoints are not that run's |
-| `validation.json` | This start's validation alone: any earlier report is removed as validation begins, and every outcome writes one. `ok`; on a refusal, `error`; each file's `examples` (lines), `sequences` (what is trained), `tokens`, `truncated` (sequences cut) and up to 20 `errors` (`{"line", "error"}`), or, for a file that cannot be read or has no lines, its own `error` |
+| `validation.json` | This start's validation alone: any earlier report is removed as validation begins, and every outcome writes one. `ok`; on a refusal, `error`; each file's `examples` (lines), `sequences` (what is trained; a `dpo` pair is one), `tokens`, `truncated` (sequences cut; for `dpo`, pairs with an output cut) and up to 20 `errors` (`{"line", "error"}`), or, for a file that cannot be read or has no lines, its own `error` |
 | `progress.jsonl` | The events, one JSON object a line, each one append and synced to disk as it happens. A line a stop cut short is cut off when the trainer next starts, so every whole line is an event |
 | `checkpoints/` | The trainer's own state, every tenth of the run, the last two kept. It includes PyTorch's pickles (optimizer, random state), so it never leaves the run directory and never becomes a recipe's file. A checkpoint is whole once voice's marker, `voice-complete.json` (its step, and each file with its size), is in it; see below |
 | `cache/` | Compiled kernels (Triton, TorchInductor, Unsloth) and the libraries' other caches, set here so the image's own file system need not be writable |
@@ -313,9 +337,9 @@ is refused.
 
 | Event | When |
 |---|---|
-| `{"type":"validated","examples":N,"tokens":T}` | The training file is valid: its examples (lines) and the tokens of its sequences, after cutting; at each start, and with `--validate` |
+| `{"type":"validated","examples":N,"tokens":T}` | The training file is valid: its examples (lines) and the tokens of its sequences (for `dpo`, of its pairs, each prompt once), after cutting; at each start, and with `--validate` |
 | `{"type":"resumed","step":s}` | Training goes on from the checkpoint at step `s`; the steps after it are reported again |
-| `{"type":"step","step":s,"total_steps":n,"loss":x,"trained_tokens":t,"epoch":e}` | Each optimizer step: its loss, and the tokens trained so far across epochs |
+| `{"type":"step","step":s,"total_steps":n,"loss":x,"trained_tokens":t,"epoch":e}` | Each optimizer step: its loss, and the tokens trained so far across epochs, counted as `validated` counts them. A `dpo` step also carries `"rewards":{"chosen":x,"rejected":x,"accuracy":x,"margin":x}`, TRL's measures of the batch: the mean of beta times each output's log-ratio to the reference, how often the preferred one's is the higher, and their mean margin |
 | `{"type":"eval","step":s,"eval_loss":x}` | Each evaluation of the validation file |
 | `{"type":"checkpoint","step":s}` | A checkpoint is written |
 | `{"type":"done","adapter":["adapter_model.safetensors","adapter_config.json"]}` | The adapter is in `output_dir`: those two files, and nothing else |

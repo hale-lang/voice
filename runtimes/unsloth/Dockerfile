@@ -18,7 +18,7 @@ FROM docker.io/nvidia/cuda:13.0.3-base-ubuntu24.04@sha256:7c7413a56200486f71f181
 
 # voice's version of the image: the tag it is published under (cuda-<version>,
 # the runtime-unsloth workflow), moved whenever anything here does
-LABEL org.opencontainers.image.version="0.1.0"
+LABEL org.opencontainers.image.version="0.2.0"
 
 # Python 3.12, Ubuntu's, and a C compiler with Python's headers: Triton,
 # whose kernels Unsloth's are, compiles its small GPU launcher at run time
@@ -40,7 +40,7 @@ RUN python3.12 -m venv /voice/venv \
     && /voice/venv/bin/python /voice/build/check-env.py /voice/build/requirements.lock /voice/licenses \
     && rm -rf /voice/build
 
-COPY train.py sample.jsonl NOTICE /voice/
+COPY train.py sample.jsonl sample-preference.jsonl NOTICE /voice/
 
 # offline, whatever the node's network (it gives none); and no telemetry
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \

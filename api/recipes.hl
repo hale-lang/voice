@@ -19,11 +19,28 @@ type RecipeRef { recipe: String; }
 /// A recipe's or a runtime's `license`.
 type License { name: String = ""; url: String = ""; }
 
+/// `RecipeCreate.base`, `Recipe.base`: the published recipe, and its
+/// safetensors variant, a trained recipe's adapter was trained over.
+type RecipeBase { recipe: String = ""; variant: String = ""; }
+
+/// `RecipeCreate.trained`, `Recipe.trained`: what trained a trained
+/// recipe's adapter: the node it was trained on, and the run that trained
+/// it, which an adapter made by hand has none of. Opaque ids.
+type TrainedBy { has_run: Bool = false; run: String = ""; node: String = ""; }
+
+/// `RecipeCreate.origin`: what made a recipe that is not published
+/// weights. Left out, a recipe is published weights.
+type RecipeMade = enum { trained };
+
 /// `RecipeCreate`: what the operator allows, and a shipped file's form.
-/// `variants` is free-form JSON, checked here field by field.
+/// `variants` is free-form JSON, checked here field by field. A trained
+/// recipe (`origin: trained`) names its base, its adapter (`adapter`,
+/// free-form JSON too) and what trained it, and nothing its base says
+/// (trained.hl).
 type RecipeCreate {
     id: String;
-    license: License;
+    has_license: Bool = false;
+    license: License = License { };
     // the longest context, in tokens, the model is made for (its config's
     // max_position_embeddings); left out when not known
     has_context_length: Bool = false;
@@ -43,9 +60,19 @@ type RecipeCreate {
     parameters: Int = 0;
     has_active_parameters: Bool = false;
     active_parameters: Int = 0;
+    // a trained recipe's: what made it, its base, its adapter and what
+    // trained it (trained.hl)
+    has_origin: Bool = false;
+    origin: RecipeMade = RecipeMade::trained;
+    has_base: Bool = false;
+    base: RecipeBase = RecipeBase { };
+    adapter: std::json::Value = std::json::Value::null();
+    has_trained: Bool = false;
+    trained: TrainedBy = TrainedBy { };
 }
 
-/// Where a recipe or a runtime came from (`Recipe.origin`, `Runtime.origin`).
+/// Where a runtime came from (`Runtime.origin`), and where a recipe is
+/// held: in voice's own files, or in the store (`recipe_view`).
 type Origin = enum { shipped, operator };
 
 fn origin_name(v: Origin) -> String {
@@ -53,6 +80,28 @@ fn origin_name(v: Origin) -> String {
         Origin::shipped -> "shipped",
         Origin::operator -> "operator"
     };
+}
+
+/// Where a recipe came from (`Recipe.origin`): voice ships it, the
+/// operator allowed it (published weights), or it is `trained`: an
+/// adapter trained over a published recipe, kept in the store as the
+/// operator's are.
+type RecipeOrigin = enum { shipped, operator, trained };
+
+fn recipe_origin_name(v: RecipeOrigin) -> String {
+    return match v {
+        RecipeOrigin::shipped -> "shipped",
+        RecipeOrigin::operator -> "operator",
+        RecipeOrigin::trained -> "trained"
+    };
+}
+
+/// A recipe's origin, as where it is held (`held`) and its body say it: a
+/// trained recipe's body says so.
+@bounded_by(body)
+fn recipe_origin_of(body: String, held: Origin) -> RecipeOrigin {
+    if std::json::find_string_field(body, "origin") == "trained" { return RecipeOrigin::trained; }
+    return if held == Origin::shipped { RecipeOrigin::shipped } else { RecipeOrigin::operator };
 }
 
 /// `Recipe`. A shipped recipe has no `created_at`.
@@ -67,13 +116,18 @@ type Recipe {
     kv_bytes_per_token: Int = 0;
     variants: std::json::Value = std::json::Value::null();
     contract: ModelContract = ModelContract::generative;
-    origin: Origin = Origin::operator;
+    origin: RecipeOrigin = RecipeOrigin::operator;
     has_created_at: Bool = false;
     created_at: Time = `1970-01-01T00:00:00Z`;
     has_parameters: Bool = false;
     parameters: Int = 0;
     has_active_parameters: Bool = false;
     active_parameters: Int = 0;
+    // a trained recipe's base, and what trained it
+    has_base: Bool = false;
+    base: RecipeBase = RecipeBase { };
+    has_trained: Bool = false;
+    trained: TrainedBy = TrainedBy { };
 }
 
 /// `RecipeVariantSummary`: a variant as `listRecipes` lists it, its files
@@ -107,9 +161,12 @@ type RecipeSummary {
     has_kv_bytes_per_token: Bool = false;
     kv_bytes_per_token: Int = 0;
     contract: ModelContract = ModelContract::generative;
-    origin: Origin = Origin::operator;
+    origin: RecipeOrigin = RecipeOrigin::operator;
     has_created_at: Bool = false;
     created_at: Time = `1970-01-01T00:00:00Z`;
+    // a trained recipe's base
+    has_base: Bool = false;
+    base: RecipeBase = RecipeBase { };
     variants: bounded[RecipeVariantSummary; 8];
 }
 
@@ -233,19 +290,12 @@ locus Recipes {
     }
 
     fn create_in_gate(c: RecipeCreate) -> Recipe fallible(CtlError) {
-        let plain = recipe_body(
-            c.id,
-            c.license,
-            if c.has_context_length { c.context_length } else { 0 },
-            if c.has_kv_bytes_per_token { c.kv_bytes_per_token } else { 0 },
-            if c.has_contract { model_contract_name(c.contract) } else { "" },
-            c.variants.text,
-        );
-        let body = recipe_parameters(
-            plain,
-            if c.has_parameters { c.parameters } else { 0 },
-            if c.has_active_parameters { c.active_parameters } else { 0 },
-        );
+        // a trained recipe: its base's, with its adapter (trained.hl)
+        let body = if c.has_origin {
+            trained_body(c, self.base_in_gate(c.base.recipe) or raise)
+        } else {
+            published_body(c)
+        };
         if std::str::starts_with(body, "!") {
             fail bad(refusal_message(body), recipe_param(body));
         }
@@ -254,12 +304,33 @@ locus Recipes {
         }
         let row = st::RecipeRow { id: c.id, body: body, created_at: now_seconds() };
         let v = recipe_view(body, Origin::operator, true, row.created_at) or raise;
-        let added = self.store.insert_recipe(
-            row,
-            checked_change("create", "recipes/" + c.id, "", recipe_json(v)) or raise,
-        ) or fail store_down(err);
-        if !added { fail clash("recipe " + c.id + " exists; a recipe id is never reused"); }
+        let change = checked_change("create", "recipes/" + c.id, "", recipe_json(v)) or raise;
+        // a trained recipe is written holding its base's row, so a removal
+        // of the base on another api instance is serialized with it, and
+        // one that went first refuses it here
+        let outcome = if c.has_origin {
+            self.store.insert_recipe_over(row, c.base.recipe, change) or fail store_down(err)
+        } else if self.store.insert_recipe(row, change) or fail store_down(err) {
+            ""
+        } else {
+            "taken"
+        };
+        if outcome == "base" {
+            fail bad("no recipe " + c.base.recipe + "; it was withdrawn", "base");
+        }
+        if len(outcome) > 0 {
+            fail clash("recipe " + c.id + " exists; a recipe id is never reused");
+        }
         return v;
+    }
+
+    /// The body of recipe `id` a trained recipe may be trained over: the
+    /// operator's not withdrawn, or voice's own; "" for none.
+    fn base_in_gate(id: String) -> String fallible(CtlError) {
+        if len(id) == 0 { return ""; }
+        let row = self.store.recipe(id) or fail store_down(err);
+        if row.present { return if row.removed { "" } else { row.body }; }
+        return self.shipped_body(id);
     }
 
     /// `getRecipe`.
@@ -297,7 +368,7 @@ locus Recipes {
 
     fn remove_in_gate(id: String) -> Recipe fallible(CtlError) {
         let v = self.get_in_gate(id) or raise;
-        if v.origin == Origin::shipped {
+        if v.origin == RecipeOrigin::shipped {
             fail clash("voice ships recipe " + id + "; it cannot be removed");
         }
         let models = self.store.models() or fail store_down(err);
@@ -306,10 +377,23 @@ locus Recipes {
                 fail clash("model " + m.id + " names recipe " + id);
             }
         }
-        self.store.remove_recipe(
+        // a trained recipe's base: its license governs the adapter, and
+        // what it serves is read from it
+        let rows = self.store.recipes() or fail store_down(err);
+        for r in rows.rows {
+            if !r.removed && base_recipe_of(r.body) == id {
+                fail clash("trained recipe " + r.id + " is trained over recipe " + id);
+            }
+        }
+        // and again as it is removed, holding its row, which a trained
+        // recipe's creation on another api instance holds too
+        let named = self.store.remove_recipe(
             st::RecipeRow { id: id, removed: true, removed_at: now_seconds() },
             checked_change("delete", "recipes/" + id, recipe_json(v), "") or raise,
         ) or fail store_down(err);
+        if len(named) > 0 {
+            fail clash("trained recipe " + named + " is trained over recipe " + id);
+        }
         return v;
     }
 
@@ -357,6 +441,34 @@ locus Recipes {
     }
 }
 
+/// A published recipe's `RecipeCreate` checked, as the body to keep; or
+/// `!<param>\t<problem>`. A trained recipe's fields are refused here: they
+/// are given with `origin: trained`.
+fn published_body(c: RecipeCreate) -> String {
+    if c.has_base || c.has_trained || given(c.adapter) {
+        return "!origin\t`base`, `adapter` and `trained` are a trained recipe's, which says `origin: trained`";
+    }
+    let plain = recipe_body(
+        c.id,
+        c.license,
+        if c.has_context_length { c.context_length } else { 0 },
+        if c.has_kv_bytes_per_token { c.kv_bytes_per_token } else { 0 },
+        if c.has_contract { model_contract_name(c.contract) } else { "" },
+        c.variants.text,
+    );
+    return recipe_parameters(
+        plain,
+        if c.has_parameters { c.parameters } else { 0 },
+        if c.has_active_parameters { c.active_parameters } else { 0 },
+    );
+}
+
+/// True when free-form JSON `v` was given: anything but null.
+fn given(v: std::json::Value) -> Bool {
+    let t = std::str::trim(v.text);
+    return len(t) > 0 && t != "null";
+}
+
 /// True when the store holds a row for `id`, live or withdrawn.
 fn held(rows: st::RecipeRows, id: String) -> Bool {
     for r in rows.rows {
@@ -388,13 +500,17 @@ fn recipe_view(
             std::json::find_field_raw(body, "variants"),
             "a recipe's variants",
         ) or raise,
-        origin: origin,
+        origin: recipe_origin_of(body, origin),
         has_created_at: dated,
         created_at: at,
         has_parameters: std::json::find_int_field(body, "parameters") > 0,
         parameters: std::json::find_int_field(body, "parameters"),
         has_active_parameters: std::json::find_int_field(body, "active_parameters") > 0,
-        active_parameters: std::json::find_int_field(body, "active_parameters")
+        active_parameters: std::json::find_int_field(body, "active_parameters"),
+        has_base: len(base_recipe_of(body)) > 0,
+        base: base_of(body),
+        has_trained: len(std::json::find_field_raw(body, "trained")) > 0,
+        trained: trained_by_of(body)
     };
 }
 
@@ -413,9 +529,11 @@ fn recipe_summary(body: String, origin: Origin, dated: Bool, at: Time) -> Recipe
         has_kv_bytes_per_token: std::json::find_int_field(body, "kv_bytes_per_token") > 0,
         kv_bytes_per_token: std::json::find_int_field(body, "kv_bytes_per_token"),
         contract: model_contract_of(std::json::find_string_field(body, "contract")),
-        origin: origin,
+        origin: recipe_origin_of(body, origin),
         has_created_at: dated,
-        created_at: at
+        created_at: at,
+        has_base: len(base_recipe_of(body)) > 0,
+        base: base_of(body)
     };
     let mut it = std::json::array_first(std::json::find_field_raw(body, "variants"));
     while !it.done {
@@ -490,8 +608,10 @@ fn recipe_json(r: Recipe) -> String {
             if r.has_active_parameters { r.active_parameters } else { 0 },
         )
         + ", \"contract\": " + jq(model_contract_name(r.contract))
+        + (if r.has_base { ", \"base\": " + base_json(r.base) } else { "" })
+        + (if r.has_trained { ", \"trained\": " + trained_json(r.trained) } else { "" })
         + ", \"variants\": " + r.variants.text + ", \"origin\": "
-        + jq(origin_name(r.origin)) + ", \"created_at\": "
+        + jq(recipe_origin_name(r.origin)) + ", \"created_at\": "
         + jtime_or_null(r.has_created_at, r.created_at) + "}";
 }
 

@@ -40,6 +40,11 @@ code conforms to them.
   one of text, decisions, transcription or images; a request to the wrong
   surface is refused, never translated ([`openapi.yaml`](./spec/openapi.yaml):
   `CatalogModel.contract`, `createTranscription`, `createImage`).
+- `axiom` **Fine-tuning is a compatibility surface.**
+  `/v1/fine_tuning/jobs` takes the shapes clients already send, extended
+  only by the one `voice` object. A dataset, which the format has no shape
+  for, is voice's own (`/v1/datasets`)
+  ([`fine-tuning.md`](./docs/design/fine-tuning.md)).
 - `axiom` **Every request belongs to one project and one key.** Tokens and spend are
   tracked per project and broken down per key. A project's budget is a hard
   cap on spend per period.
@@ -137,6 +142,32 @@ code conforms to them.
   the caller asks again. Interest and the scheduler's decisions live in
   Postgres, never in git, and each decision is told on the admin event
   stream as a placement change.
+- `axiom` **Training runs only where the operator hands a node to it.** A
+  training placement ([`fine-tuning.md`](./docs/design/fine-tuning.md))
+  names a node and the base models it may train, each a recipe whose
+  variant carries a training figure (`RecipeVariant.training`), trained
+  under the pinned trainer runtime. A job never names a node.
+- `axiom` **Training data is pinned by digest.** A dataset is a sha256.
+  Where its bytes come from is a source the node declares
+  ([`protocol.yaml`](./spec/protocol.yaml): `Capabilities.sources`), and
+  its credentials stay in the node's vault; at first the one source is an
+  inbox the operator copies files into. The node adopts a file into its
+  store only for a digest a dataset declares, which the api names in its
+  assignment (`Assignment.adopt`), and keeps a copy, never the file a
+  sender may still be writing, only if the copy has that digest. Training data is the organisation's own material or
+  the model's own samples.
+- `derived` **A job runs where its data is.** Of the training placements
+  free to take it, jobs in the order they were queued, only those whose
+  node's inventory holds its digests may
+  ([`protocol.yaml`](./spec/protocol.yaml): `Inventory`). One api instance
+  claims a job, by a conditional transition out of `queued` in the
+  transaction that assigns it. A job no holder can take waits `queued`,
+  saying what it waits for. Moving data between nodes, later, changes
+  neither the API nor the job.
+- `axiom` **A trained model is a recipe.** Its `origin` is `trained`: the
+  base and a LoRA adapter, every file pinned by its sha256, never a
+  checkpoint. The operator places it like any model, on a node that holds
+  its adapter ([`openapi.yaml`](./spec/openapi.yaml): `Recipe`).
 - `derived` **Projects and keys** name the accounts they may spend. A request may name
   one account; it is then served on that account or refused, never moved to
   another. A key for client work names the work account, so everything it

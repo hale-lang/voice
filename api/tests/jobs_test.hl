@@ -242,6 +242,32 @@ fn report(
     );
 }
 
+/// Postgres refuses every write to `table` that a job's success makes (a
+/// trigger raising): the job's row's update to `succeeded`, or an insert
+/// into the ledger, the recipes or the catalog.
+fn refuse_writes(pg: st::PgStore, table: String) {
+    pg.conn.exec(
+        "CREATE OR REPLACE FUNCTION test_write_refused() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'write refused (test)'; END $$",
+    );
+    pg.conn.exec(
+        "CREATE TRIGGER test_write_refused BEFORE "
+            + (if table == "fine_tuning_job" { "UPDATE" } else { "INSERT" }) + " ON " + table
+            + " FOR EACH ROW "
+            + (
+                if table == "fine_tuning_job" {
+                    "WHEN (NEW.status = 'succeeded') "
+                } else {
+                    ""
+                }
+            ) + "EXECUTE FUNCTION test_write_refused()",
+    );
+}
+
+/// `refuse_writes` undone.
+fn allow_writes(pg: st::PgStore, table: String) {
+    pg.conn.exec("DROP TRIGGER test_write_refused ON " + table);
+}
+
 /// Progress lines `from` to `to` (inclusive), each a step, as a report's
 /// `lines` member.
 fn step_lines(from: Int, to: Int) -> String {
@@ -251,8 +277,8 @@ fn step_lines(from: Int, to: Int) -> String {
         if n > from { b.append_str(", "); }
         b.append_str(
             "{\"line\": " + to_string(n) + ", \"event\": {\"type\": \"step\", \"step\": "
-                + to_string(n)
-                + ", \"total_steps\": 1000, \"loss\": 1.0, \"trained_tokens\": 5000, \"epoch\": 1}}",
+                + to_string(n) + ", \"total_steps\": 1000, \"loss\": 1.0, \"trained_tokens\": "
+                + to_string(5000 + n * 5) + ", \"epoch\": 1}}",
         );
         n = n + 1;
     }
@@ -640,34 +666,40 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
             && !(store.usage(first) or st::UsageRow { present: true }).present,
         "not ended, nothing billed, until the last line arrives",
     );
+    // the page acknowledged is held with the count it says: its last step
+    // trained 6,015 tokens (5,000 before it)
+    std::test::assert_eq_int(
+        job_of(store, first).trained_tokens,
+        6015,
+        "the acknowledged page's trained tokens are the job's",
+    );
     let adapter = ", \"lines\": [{\"line\": 204, \"event\": {\"type\": \"done\", \"adapter\": [\"adapter_model.safetensors\", \"adapter_config.json\"]}}], \"line_count\": 205"
         + files;
     // a usage row the ledger refuses ends nothing: the job ends in the
     // write that records its usage, so the report sent again ends it
+    let name = "ft:small:care:" + first[6..14];
     if label == "postgres" {
-        pg.conn.exec(
-            "CREATE FUNCTION test_usage_refused() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'usage refused (test)'; END $$",
-        );
-        pg.conn.exec(
-            "CREATE TRIGGER test_usage_refused BEFORE INSERT ON usage FOR EACH ROW EXECUTE FUNCTION test_usage_refused()",
-        );
-        let refused_usage = report(e, token, first, "tune-1", "train", "done", adapter);
-        pg.conn.exec("DROP TRIGGER test_usage_refused ON usage");
-        pg.conn.exec("DROP FUNCTION test_usage_refused()");
-        std::test::assert(
-            refused_usage.status >= 500,
-            "postgres: a done report whose usage the ledger refuses fails: "
-                + to_string(refused_usage.status),
-        );
-        std::test::assert(
-            job_of(store, first).status == "running"
-                && !(store.usage(first) or st::UsageRow { present: true }).present,
-            "postgres: and the job has not ended: " + job_of(store, first).status,
-        );
+        for table in ["fine_tuning_job", "usage", "recipe", "catalog_model"] {
+            refuse_writes(pg, table);
+            let refused_write = report(e, token, first, "tune-1", "train", "done", adapter);
+            allow_writes(pg, table);
+            std::test::assert(
+                refused_write.status >= 500,
+                "postgres: a done report whose " + table + " write Postgres refuses fails: "
+                    + to_string(refused_write.status),
+            );
+            std::test::assert(
+                job_of(store, first).status == "running"
+                    && !(store.usage(first) or st::UsageRow { present: true }).present
+                    && !(store.recipe(first) or st::RecipeRow { present: true }).present
+                    && !(store.model(name) or st::ModelRow { present: true }).present,
+                "postgres: " + table + " refused, nothing of its success is written: "
+                    + job_of(store, first).status,
+            );
+        }
     }
     expect(report(e, token, first, "tune-1", "train", "done", adapter), 200, "the done report");
     let done = job_of(store, first);
-    let name = "ft:small:care:" + first[6..14];
     std::test::assert(
         done.status == "succeeded" && done.fine_tuned_model == name && done.has_finished
             && std::str::contains(done.result, std::str::repeat("e", 64)),
@@ -690,9 +722,9 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
     );
     let usage = store.usage(first) or st::UsageRow { };
     std::test::assert(
-        usage.present && std::str::contains(usage.record, "\"trained_tokens\": 5000")
+        usage.present && std::str::contains(usage.record, "\"trained_tokens\": 6015")
             && std::str::contains(usage.record, "\"endpoint\": \"fine_tuning.jobs\"")
-            && std::str::contains(usage.record, "\"price_micros\": 10000")
+            && std::str::contains(usage.record, "\"price_micros\": 12030")
             && std::str::contains(usage.record, "\"status\": \"served\""),
         "its usage recorded: " + usage.record,
     );
@@ -839,9 +871,38 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         "running",
         ", \"lines\": [{\"line\": 1, \"event\": {\"type\": \"step\", \"step\": 1, \"total_steps\": 9, \"loss\": 3, \"trained_tokens\": 1000, \"epoch\": 0.1}}]",
     );
+    let cancelled_name = "ft:small:" + cancelled[6..14];
+    if label == "postgres" {
+        // its success refused as it commits (the catalog's insert): the
+        // job still runs, and the cancel that follows leaves no recipe and
+        // no catalog model of it
+        refuse_writes(pg, "catalog_model");
+        let unfinished = report(
+            e,
+            token,
+            cancelled,
+            "tune-1",
+            "train",
+            "done",
+            ", \"lines\": [{\"line\": 2, \"event\": {\"type\": \"done\"}}], \"line_count\": 3"
+                + files,
+        );
+        allow_writes(pg, "catalog_model");
+        std::test::assert(
+            unfinished.status >= 500 && job_of(store, cancelled).status == "running",
+            "postgres: a success refused as it commits leaves the job running: "
+                + to_string(unfinished.status),
+        );
+    }
     let told = link.assigned;
     let c = call(e, "POST", "/v1/fine_tuning/jobs/" + cancelled + "/cancel", work, "");
     expect(c, 200, "cancelled");
+    std::test::assert(
+        !(store.recipe(cancelled) or st::RecipeRow { present: true }).present
+            && !(store.model(cancelled_name) or st::ModelRow { present: true }).present
+            && job_of(store, cancelled).fine_tuned_model == "",
+        "a cancelled job leaves no trained recipe and no catalog model",
+    );
     std::test::assert_eq_str(
         std::json::find_string_field(c.body, "status"),
         "cancelled",

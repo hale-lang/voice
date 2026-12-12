@@ -607,6 +607,8 @@ locus Jobs {
         let read = read_run_lines(
             std::str::trim(std::json::find_field_raw(body, "lines")),
         ) or raise;
+        // its lines, and the trained tokens they say, in one write: a line
+        // acknowledged is one whose count the job holds
         let next = self.store.add_job_progress(j.id, read.events, read.checkpoints)
         or fail metering_failed(err);
         // a stage's end is taken only with every progress line the run
@@ -623,17 +625,17 @@ locus Jobs {
                 return "{\"held\": true, \"next_line\": " + to_string(next) + "}";
             }
         }
-        let mut row = j;
-        if read.trained_tokens >= 0 {
-            row.has_trained_tokens = true;
-            row.trained_tokens = read.trained_tokens;
+        // the job as its progress left it
+        let row = self.store.job(id) or fail metering_failed(err);
+        if !row.present || !st::job_active(row.status) {
+            return "{\"held\": false, \"next_line\": " + to_string(next) + "}";
         }
-        if state == "validated" && stage == "validate" && j.status == st::JOB_VALIDATING {
+        if state == "validated" && stage == "validate" && row.status == st::JOB_VALIDATING {
             self.validated(
                 row,
                 std::str::trim(std::json::find_field_raw(body, "validation")),
             ) or raise;
-        } else if state == "done" && stage == "train" && j.status == st::JOB_RUNNING {
+        } else if state == "done" && stage == "train" && row.status == st::JOB_RUNNING {
             self.trained(
                 row,
                 adapter_files_of(std::str::trim(std::json::find_field_raw(body, "adapter"))),
@@ -675,17 +677,6 @@ locus Jobs {
                     message: "Fine-tuning job failed: " + why,
                 },
             ) or fail metering_failed(err);
-        } else if row.trained_tokens != j.trained_tokens
-            || row.has_trained_tokens != j.has_trained_tokens
-        {
-            self.store.write_job(
-                row,
-                j.status,
-                st::SeatRow { },
-                st::JobEvents { },
-                st::UsageRow { },
-            )
-            or fail metering_failed(err);
         }
         return "{\"held\": true, \"next_line\": " + to_string(next) + "}";
     }
@@ -769,9 +760,10 @@ locus Jobs {
 
     /// The `train` stage trained the adapter (`files`, its two files, each
     /// pinned, as a JSON list; "" when the report named no such two), in the
-    /// node's store: the trained recipe over the base's variant made, with a
-    /// catalog model for it (`fine_tuned_model`), and the job `succeeded`. A
-    /// recipe or model the api cannot make fails the job, saying why.
+    /// node's store: the job `succeeded`, in one write with its usage, its
+    /// trained recipe over the base's variant and a catalog model for it
+    /// (`fine_tuned_model`), all of them or none. A recipe or model the api
+    /// cannot make fails the job, saying why.
     fn trained(j: st::JobRow, files: String) fallible(ApiError) {
         if len(files) == 0 {
             fail invalid(
@@ -779,83 +771,113 @@ locus Jobs {
                 "adapter",
             );
         }
-        let made = self.made_model(j, files) or raise;
-        let refused = std::str::starts_with(made, "!");
+        let d = self.drafted(j, files) or raise;
+        let mut why = d.refused;
+        if len(why) == 0 {
+            let outcome = end_with(
+                self.store,
+                self.link,
+                j,
+                JobEnd {
+                    status: "succeeded",
+                    fine_tuned_model: d.name,
+                    result: "{\"recipe\": " + jq(j.id) + ", \"adapter\": " + files + "}",
+                    message: "The job has successfully completed: " + d.name,
+                },
+                d.outputs,
+            ) or fail metering_failed(err);
+            if outcome == "" || outcome == "status" { return; }
+            why = if outcome == "base" {
+                "its base's recipe was withdrawn"
+            } else if outcome == "recipe" {
+                "recipe " + j.id + " exists"
+            } else {
+                "model " + d.name + " is another's"
+            };
+        }
         end_job(
             self.store,
             self.link,
             j,
             JobEnd {
-                status: if refused { "failed" } else { "succeeded" },
-                code: if refused { "trained_recipe_refused" } else { "" },
-                error: if refused { made[1..len(made)] } else { "" },
-                fine_tuned_model: if refused { "" } else { made },
-                result: if refused {
-                    ""
-                } else {
-                    "{\"recipe\": " + jq(j.id) + ", \"adapter\": " + files + "}"
-                },
-                message: if refused {
-                    "Fine-tuning job failed: " + made[1..len(made)]
-                } else {
-                    "The job has successfully completed: " + made
-                },
+                status: "failed",
+                code: "trained_recipe_refused",
+                error: why,
+                message: "Fine-tuning job failed: " + why,
             },
         ) or fail metering_failed(err);
     }
 
-    /// The trained recipe (its id the job's: `origin: trained`, over the
-    /// base's variant its seat trained, its adapter's files pinned, the run
-    /// and node that trained it) and the catalog model of it (OpenAI's `ft:`
-    /// name, priced as its base is to serve): the model's id; or `!` and why
-    /// neither could be made.
-    fn made_model(j: st::JobRow, files: String) -> String fallible(ApiError) {
+    /// What job `j`'s success publishes, checked and not written: the
+    /// trained recipe (its id the job's: `origin: trained`, over the base's
+    /// variant its seat trained, its adapter's files pinned, the run and
+    /// node that trained it) and the catalog model of it (OpenAI's `ft:`
+    /// name, priced as its base is to serve); or why neither can be made.
+    fn drafted(j: st::JobRow, files: String) -> JobDraft fallible(ApiError) {
         let m = self.store.model(j.model) or fail metering_failed(err);
         let s = self.store.seat(j.node, j.seat) or fail metering_failed(err);
         let variant = text_of(std::str::trim(std::json::find_field_raw(s.config, "variant")), "id");
         if !m.present || len(m.recipe) == 0 || len(variant) == 0 {
-            return "!its base " + j.model + " or its seat's variant is gone";
+            return JobDraft { refused: "its base " + j.model + " or its seat's variant is gone" };
         }
-        if !(self.store.recipe(j.id) or fail metering_failed(err)).present {
-            self.recipes.create(
-                RecipeCreate {
-                    id: j.id,
-                    has_origin: true,
-                    origin: RecipeMade::trained,
-                    has_base: true,
-                    base: RecipeBase { recipe: m.recipe, variant: variant },
-                    adapter: std::json::Value::parse("{\"files\": " + files + "}")
-                    or std::json::Value::null(),
-                    has_trained: true,
-                    trained: TrainedBy { has_run: true, run: j.id, node: j.node },
-                },
-            ) or {
-                return "!its trained recipe was refused: " + ctl_problem(err).message;
+        let recipe = self.recipes.draft(
+            RecipeCreate {
+                id: j.id,
+                has_origin: true,
+                origin: RecipeMade::trained,
+                has_base: true,
+                base: RecipeBase { recipe: m.recipe, variant: variant },
+                adapter: std::json::Value::parse("{\"files\": " + files + "}")
+                or std::json::Value::null(),
+                has_trained: true,
+                trained: TrainedBy { has_run: true, run: j.id, node: j.node },
+            },
+        ) or {
+            return JobDraft {
+                refused: "its trained recipe was refused: " + ctl_problem(err).message,
             };
-        }
+        };
         let mut price = m.price;
         price.training_per_mtok_micros = 0;
         // OpenAI's name; the whole id where the short one is another's
         let mut name = fine_tuned_name(j, false);
-        let there = self.store.model(name) or fail metering_failed(err);
-        if there.present && there.recipe != j.id { name = fine_tuned_name(j, true); }
-        let again = self.store.model(name) or fail metering_failed(err);
-        if again.present {
-            return if again.recipe == j.id { name } else { "!model " + name + " is another's" };
+        if (self.store.model(name) or fail metering_failed(err)).present {
+            name = fine_tuned_name(j, true);
         }
-        let made = self.catalog.create(
-            CatalogModelCreate {
-                id: name,
-                has_price: m.priced,
-                price: price,
-                has_recipe: true,
-                recipe: j.id,
-            },
-        ) or {
-            return "!its catalog model " + name + " was refused: " + ctl_problem(err).message;
+        if (self.store.model(name) or fail metering_failed(err)).present {
+            return JobDraft { refused: "model " + name + " is another's" };
+        }
+        let model = self.catalog.trained_draft(name, recipe.view, m.priced, price) or {
+            return JobDraft {
+                refused: "its catalog model " + name + " was refused: " + ctl_problem(err).message,
+            };
         };
-        return made.id;
+        let change = self.catalog.created_change(model) or {
+            return JobDraft {
+                refused: "its catalog model " + name + " was refused: " + ctl_problem(err).message,
+            };
+        };
+        return JobDraft {
+            name: name,
+            outputs: st::JobOutputs {
+                present: true,
+                recipe: recipe.row,
+                base: m.recipe,
+                recipe_change: recipe.change,
+                model: model,
+                model_change: change,
+            },
+        };
     }
+}
+
+/// What a job's success publishes (`Jobs.drafted`): its catalog model's
+/// name and the rows written with its end; or why they cannot be made
+/// (`refused`).
+type JobDraft {
+    refused: String = "";
+    name: String = "";
+    outputs: st::JobOutputs = st::JobOutputs { };
 }
 
 /// A 403 `permission_error` refusing `what` on parameter `param`: a model
@@ -876,12 +898,12 @@ fn refused(message: String, param: String) -> ApiError {
 }
 
 /// What a run report's progress lines are as a job's: its events (each
-/// line's), the checkpoints among them with what was measured at them, and
-/// the tokens trained so far as its latest step says (-1 for none).
+/// line's, a step's with the tokens trained so far, which the store copies
+/// to the job with them) and the checkpoints among them with what was
+/// measured at them.
 type RunLines {
     events: st::JobEvents = st::JobEvents { };
     checkpoints: st::JobCheckpoints = st::JobCheckpoints { };
-    trained_tokens: Int = -1;
 }
 
 /// A run report's `lines` (each `{"line", "event"}`, a progress line of the
@@ -943,7 +965,6 @@ fn read_run_lines(lines: String) -> RunLines fallible(ApiError) {
             if t == "step" {
                 loss = x;
                 loss_step = step;
-                out.trained_tokens = std::json::find_int_field(e, "trained_tokens");
             } else {
                 eval = x;
                 eval_step = step;

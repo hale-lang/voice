@@ -681,7 +681,10 @@ a report, each kept
 once as an event (its `line`), a step as its training loss (`metrics`, as
 OpenAI's events say it), a validation as its loss on the validation file,
 a checkpoint as one (`/checkpoints`) with the losses measured at it, and
-the tokens trained so far as the latest step says. A report that ends a
+the tokens trained so far as the latest step the job holds says, written
+with the lines in one store write (`add_job_progress`), so a line
+acknowledged is never one whose count the job does not hold (no other
+write sets the count). A report that ends a
 stage says how many lines the run wrote (`line_count`), and is taken only
 once the job holds them all: one short of them is answered `held` with the
 line expected next, ending nothing, so no line is left behind the end and
@@ -694,12 +697,17 @@ other job of the project with a run reserved, summed in the store) and
 written in one transaction holding the project's budget (`reserve_job`, the
 advisory lock `budget/<project>`), so two jobs of one project, on two api
 instances, never both reserve what it leaves once; and its stage set to
-`train`, the node told; or the job failed (`budget_exhausted`). `done`: the adapter's two files, in
-the node's store; the trained recipe made (`origin: trained`, its id the
-job's, over the base's variant, the run and node that trained it; a
-trained variant keeps no training figure, so no trained recipe is a base)
-and a catalog model of it (`ft:<base>[:<suffix>]:<8 hex>`, priced to serve
-as its base), the job `succeeded`. `failed`: the trainer's exit code
+`train`, the node told; or the job failed (`budget_exhausted`). `done`:
+the adapter's two files, in the node's store; the job `succeeded`, in one
+write (`finish_job`) with its usage, its trained recipe (`origin:
+trained`, its id the job's, over the base's variant, the run and node that
+trained it, written holding its base's row; a trained variant keeps no
+training figure, so no trained recipe is a base) and a catalog model of it
+(`ft:<base>[:<suffix>]:<8 hex>`, priced to serve as its base), each with
+its change: all of them or none, so a success that fails to commit
+publishes nothing and a cancel after it has nothing to clean up. A recipe
+or model refused (its base withdrawn, an id taken) fails the job
+(`trained_recipe_refused`). `failed`: the trainer's exit code
 classed (`invalid_training_file`, `invalid_base_model`,
 `invalid_trainer_config`, `training_failed`, `run_failed`). A run the api
 no longer holds as that seat's is answered `held: false`. Each end
@@ -709,7 +717,8 @@ its usage, recorded once (`usage.trained_tokens`, its id the job's): the
 tokens trained, charged at the training price when it succeeded or was
 cancelled, nothing when it failed. A usage row the ledger refuses ends
 nothing, so the report sent again ends the job and bills it. Then the
-placement it leaves free is handed the next job. A cancel ends a job the same way; removing a training
+placement it leaves free is handed the next job. A cancel ends a job the
+same way; removing a training
 placement fails its job (`run_lost`); a dataset a job that has not ended
 names is not removed (`409`).
 

@@ -2258,8 +2258,13 @@ back, so it writes no run and takes the next. Every later change of a job
 (`write_job`: its validation and reservation, its end, a cancel) is written
 only while its status is the one its writer read, with its seat's config
 only while the seat still carries its run, in one transaction; its end
-writes its usage row in that transaction too, so a job never ends without
-it. Its reservation (`reserve_job`) holds the project's budget, the
+(`finish_job`) writes its usage row in that transaction too, so a job never
+ends without it, and a success its trained recipe (its base's `recipe` row
+held `FOR UPDATE`, as `insert_recipe_over` holds it) and its catalog model,
+each with its change, so none of them is there without the others. Its
+trained tokens are written only with the progress lines that say them
+(`add_job_progress`: the latest step's among the job's events, in the
+transaction that adds them), never by a writer's copy. Its reservation (`reserve_job`) holds the project's budget, the
 advisory lock `pg_advisory_xact_lock(7205, hashtext('budget/<project>'))`,
 while it reads what the budget leaves (the ledger's `usage_hourly` in the
 window, in its currency, and the `reserved_micros` of every other job of

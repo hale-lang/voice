@@ -4010,6 +4010,87 @@ locus PgStore {
         events: JobEvents,
         usage: UsageRow
     ) -> Bool fallible(StoreError) {
+        if !(self.write_job_in(row, expect, seat, events, usage) or raise) { return false; }
+        self.commit_plain() or raise;
+        return true;
+    }
+
+    fn finish_job(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents,
+        usage: UsageRow,
+        outputs: JobOutputs
+    ) -> String fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.finish_job_locked(row, expect, seat, events, usage, outputs) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// The job's end, its usage and what its success publishes, in one
+    /// transaction: the trained recipe over its base's row held (as
+    /// `insert_recipe_over` holds it), the catalog model under the bound
+    /// every insert of one holds, each with its change.
+    fn finish_job_locked(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents,
+        usage: UsageRow,
+        outputs: JobOutputs
+    ) -> String fallible(StoreError) {
+        self.begin() or raise;
+        if !(self.write_job_in(row, expect, seat, events, usage) or raise) { return "status"; }
+        if outputs.present {
+            let a = db::Args { };
+            a.add(outputs.base);
+            let held = self.locked_row(
+                "SELECT row_to_json(t) FROM (SELECT removed_at FROM recipe WHERE id = $1 FOR UPDATE) t",
+                a,
+            ) or raise;
+            if len(held) > 0 && std::json::string_field(held, "removed_at").kind == "string" {
+                self.rollback();
+                return "base";
+            }
+            if !(self.insert_recipe_in(outputs.recipe) or raise) {
+                self.rollback();
+                return "recipe";
+            }
+            self.record(outputs.recipe_change) or raise;
+            self.room(
+                "SELECT count(*) FROM catalog_model",
+                db::Args { },
+                256,
+                "the catalog holds at most 256 models",
+            ) or raise;
+            let n = self.step(
+                "INSERT INTO catalog_model (id, owned_by, kind, context_length, max_output_tokens, price, created_at, removed_at, recipe, contract) VALUES ($1, $2, $3, $4::int, $5::int, $6::jsonb, $7::timestamptz, $8::timestamptz, $9, $10) ON CONFLICT (id) DO NOTHING",
+                model_args(outputs.model),
+            ) or raise;
+            if n == 0 {
+                self.rollback();
+                return "model";
+            }
+            self.record(outputs.model_change) or raise;
+        }
+        self.commit_plain() or raise;
+        return "";
+    }
+
+    /// Job `row`'s writes inside the open transaction (`write_job`), left
+    /// open; false, rolled back, when the job is not at `expect`.
+    fn write_job_in(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents,
+        usage: UsageRow
+    ) -> Bool fallible(StoreError) {
         let a = db::Args { };
         a.add(row.id);
         a.add(expect);
@@ -4022,14 +4103,15 @@ locus PgStore {
         a.add(to_string(row.tokens));
         a.add(to_string(row.epochs));
         a.add(to_string(row.reserved_micros));
-        if row.has_trained_tokens { a.add(to_string(row.trained_tokens)); } else { a.add_null(); }
         a.add(row.fine_tuned_model);
         add_json(a, row.result);
         add_json(a, row.error);
         if row.has_started { a.add(std::time::iso8601(row.started_at)); } else { a.add_null(); }
         if row.has_finished { a.add(std::time::iso8601(row.finished_at)); } else { a.add_null(); }
+        // its trained tokens are the progress's (`add_job_progress`), never
+        // a writer's copy of them
         let n = self.step(
-            "UPDATE fine_tuning_job SET status = $3, placement = $4, node = $5, seat = $6, waiting = $7::jsonb, examples = $8::bigint, tokens = $9::bigint, epochs = $10::int, reserved_micros = $11::bigint, trained_tokens = $12::bigint, fine_tuned_model = $13, result = $14::jsonb, error = $15::jsonb, started_at = $16::timestamptz, finished_at = $17::timestamptz WHERE id = $1 AND ($2 = '' OR status = $2)",
+            "UPDATE fine_tuning_job SET status = $3, placement = $4, node = $5, seat = $6, waiting = $7::jsonb, examples = $8::bigint, tokens = $9::bigint, epochs = $10::int, reserved_micros = $11::bigint, fine_tuned_model = $12, result = $13::jsonb, error = $14::jsonb, started_at = $15::timestamptz, finished_at = $16::timestamptz WHERE id = $1 AND ($2 = '' OR status = $2)",
             a,
         ) or raise;
         if n == 0 {
@@ -4056,7 +4138,6 @@ locus PgStore {
             self.insert_job_events(row.id, "[" + out.text() + "]") or raise;
         }
         if len(usage.id) > 0 { self.usage_step(usage) or raise; }
-        self.commit_plain() or raise;
         return true;
     }
 
@@ -4128,6 +4209,12 @@ locus PgStore {
                 out.add(job_event_json(e));
             }
             self.insert_job_events(job, "[" + out.text() + "]") or raise;
+            // the job's trained tokens, as the latest step it holds says,
+            // in the write that holds the lines
+            self.step(
+                "UPDATE fine_tuning_job j SET trained_tokens = x.t FROM (SELECT (data->>'trained_tokens')::bigint AS t FROM fine_tuning_event WHERE job = $1 AND line IS NOT NULL AND data ? 'trained_tokens' ORDER BY line DESC LIMIT 1) x WHERE j.id = $1 AND j.status IN ('validating_files', 'running') AND j.trained_tokens IS DISTINCT FROM x.t",
+                a,
+            ) or raise;
         }
         if checkpoints.rows.count() > 0 {
             let out = JsonList { };

@@ -1862,8 +1862,9 @@ interface Store {
     /// nothing written, when another took the job or the placement first,
     /// on any api instance.
     fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError);
-    /// Write job `row.id`'s changing fields from `row`, only while its
-    /// status is `expect` ("" for any), and with it `events`; when
+    /// Write job `row.id`'s changing fields from `row` (all but its trained
+    /// tokens, which its progress writes), only while its status is
+    /// `expect` ("" for any), and with it `events`; when
     /// `seat.present`, that seat's config, only while it carries the job's
     /// run, its node's assignment moved on; and, when `usage.id` is not "",
     /// its usage row (`insert_usage`), so a job that ends records its usage
@@ -1876,6 +1877,21 @@ interface Store {
         events: JobEvents,
         usage: UsageRow
     ) -> Bool fallible(StoreError);
+    /// End job `row.id` as `write_job` does, with its usage, and, when
+    /// `outputs.present`, what its success publishes: its trained recipe,
+    /// only while its base is there and not withdrawn (its row held), and
+    /// the catalog model of it, each with its change. One write: all of
+    /// them, or none. "" when written; else, nothing written, `status` when
+    /// the job is not at `expect`, `base` when its base was withdrawn,
+    /// `recipe` or `model` when that id is taken.
+    fn finish_job(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents,
+        usage: UsageRow,
+        outputs: JobOutputs
+    ) -> String fallible(StoreError);
     /// Write job `row.id` as `write_job` does (from `validating_files`, no
     /// usage), its reservation `row.reserved_micros`, only when `budget`
     /// leaves that much: its allowance less what the ledger recorded in its
@@ -1898,7 +1914,10 @@ interface Store {
     ) -> Bool fallible(StoreError);
     /// The trainer's progress lines of job `job` (`events`, each with its
     /// `line`), each added once, and the checkpoints it saved, each kept by
-    /// its step; the next line the job expects.
+    /// its step; and, while the job has a run, its trained tokens as the
+    /// latest step among all its lines says (an event's `trained_tokens`):
+    /// one write, so a line acknowledged is never one whose count the job
+    /// does not hold. The next line the job expects.
     fn add_job_progress(
         job: String,
         events: JobEvents,
@@ -4316,8 +4335,6 @@ locus MemoryStore {
         r.tokens = row.tokens;
         r.epochs = row.epochs;
         r.reserved_micros = row.reserved_micros;
-        r.has_trained_tokens = row.has_trained_tokens;
-        r.trained_tokens = row.trained_tokens;
         r.fine_tuned_model = row.fine_tuned_model;
         r.result = row.result;
         r.error = row.error;
@@ -4340,6 +4357,40 @@ locus MemoryStore {
         }
         if len(usage.id) > 0 { self.insert_usage(usage) or raise; }
         return true;
+    }
+
+    @unbounded
+    fn finish_job(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents,
+        usage: UsageRow,
+        outputs: JobOutputs
+    ) -> String fallible(StoreError) {
+        let cur = self.job_rows.get(row.id) or JobRow { };
+        if !cur.present || (len(expect) > 0 && cur.status != expect) { return "status"; }
+        // every check before any write: all of it is written, or none
+        if outputs.present {
+            let base = self.recipe_rows.get(outputs.base) or RecipeRow { };
+            if base.present && base.removed { return "base"; }
+            if (self.recipe_rows.get(outputs.recipe.id) or RecipeRow { }).present {
+                return "recipe";
+            }
+            if (self.model_rows.get(outputs.model.id) or ModelRow { }).present { return "model"; }
+            if self.recipe_order.len() >= 256 {
+                fail StoreError { kind: "full", message: "voice holds at most 256 recipes" };
+            }
+            if self.model_order.len() >= 256 {
+                fail StoreError { kind: "full", message: "the catalog holds at most 256 models" };
+            }
+        }
+        self.write_job(row, expect, seat, events, usage) or raise;
+        if outputs.present {
+            self.insert_recipe_over(outputs.recipe, outputs.base, outputs.recipe_change) or raise;
+            self.insert_model(outputs.model, outputs.model_change) or raise;
+        }
+        return "";
     }
 
     @unbounded
@@ -4404,8 +4455,25 @@ locus MemoryStore {
         checkpoints: JobCheckpoints
     ) -> Int fallible(StoreError) {
         let next = self.job_line(job) or 0;
+        // the latest step among the lines added: every line before them is
+        // older, so its count is the job's now
+        let mut latest = -1;
+        let mut tokens = 0;
         for e in events.rows {
-            if e.line >= next { self.add_job_event(job, e); }
+            if e.line >= next {
+                self.add_job_event(job, e);
+                if e.line > latest && std::str::contains(e.data, "\"trained_tokens\"") {
+                    latest = e.line;
+                    tokens = std::json::find_int_field(e.data, "trained_tokens");
+                }
+            }
+        }
+        let cur = self.job_rows.get(job) or JobRow { };
+        if latest >= 0 && cur.present && job_active(cur.status) {
+            let mut r = cur;
+            r.has_trained_tokens = true;
+            r.trained_tokens = tokens;
+            self.job_rows.set(r);
         }
         for c in checkpoints.rows {
             let mut found = -1;

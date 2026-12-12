@@ -1272,6 +1272,12 @@ locus PgStore {
             return false;
         }
         self.bump(row.node) or raise;
+        self.stamp(row.node, row.id) or raise;
+        // made again under an id: no state of a seat before it stays
+        let a = db::Args { };
+        a.add(row.node);
+        a.add(row.id);
+        self.step("DELETE FROM seat_state WHERE node = $1 AND seat = $2", a) or raise;
         self.commit_with(change) or raise;
         return true;
     }
@@ -1294,7 +1300,21 @@ locus PgStore {
             seat_args(row),
         ) or raise;
         self.bump(row.node) or raise;
+        self.stamp(row.node, row.id) or raise;
         self.commit_with(change) or raise;
+    }
+
+    /// Seat `id` of `node` stamped with the node's assignment version, just
+    /// bumped in this transaction: the version that carries it as it now is
+    /// (`SeatRow.config_version`).
+    fn stamp(node: String, id: String) fallible(StoreError) {
+        let a = db::Args { };
+        a.add(node);
+        a.add(id);
+        self.step(
+            "UPDATE seat s SET config_version = n.assignment_version FROM node n WHERE n.id = s.node AND s.node = $1 AND s.id = $2",
+            a,
+        ) or raise;
     }
 
     fn delete_seat(row: SeatRow, change: ChangeRow) fallible(StoreError) {
@@ -2016,7 +2036,7 @@ locus PgStore {
         let a = db::Args { };
         a.add(node);
         let j = self.row(
-            "SELECT row_to_json(t) FROM (SELECT node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints FROM node_state WHERE node = $1) t",
+            "SELECT row_to_json(t) FROM (SELECT node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints, features FROM node_state WHERE node = $1) t",
             a,
         ) or raise;
         if len(j) == 0 { return FleetRow { }; }
@@ -2038,6 +2058,7 @@ locus PgStore {
                 0
             },
             endpoints: raw_or_empty(j, "endpoints"),
+            features: raw_or_empty(j, "features"),
             present: true
         };
     }
@@ -2066,8 +2087,9 @@ locus PgStore {
         a.add(if row.draining { "true" } else { "false" });
         if row.protocol > 0 { a.add(to_string(row.protocol)); } else { a.add_null(); }
         if len(row.endpoints) > 0 { a.add(row.endpoints); } else { a.add_null(); }
+        if len(row.features) > 0 { a.add(row.features); } else { a.add_null(); }
         self.write(
-            "INSERT INTO node_state (node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::timestamptz, $6::int, $7::boolean, $8::int, $9::jsonb) ON CONFLICT (node) DO UPDATE SET version = excluded.version, capabilities = excluded.capabilities, local = excluded.local, registered_at = excluded.registered_at, applied_version = excluded.applied_version, draining = excluded.draining, protocol = excluded.protocol, endpoints = excluded.endpoints",
+            "INSERT INTO node_state (node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints, features) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::timestamptz, $6::int, $7::boolean, $8::int, $9::jsonb, $10::jsonb) ON CONFLICT (node) DO UPDATE SET version = excluded.version, capabilities = excluded.capabilities, local = excluded.local, registered_at = excluded.registered_at, applied_version = excluded.applied_version, draining = excluded.draining, protocol = excluded.protocol, endpoints = excluded.endpoints, features = excluded.features",
             a,
         ) or raise;
     }
@@ -2426,7 +2448,7 @@ locus PgStore {
         let a = db::Args { };
         a.add(node);
         let all = self.rows(
-            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate FROM seat_state WHERE node = $1 ORDER BY seat) t",
+            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, coalesce(report_version, -1) AS report_version FROM seat_state WHERE node = $1 ORDER BY seat) t",
             a,
         ) or raise;
         let mut out = SeatStateRows { };
@@ -2456,7 +2478,8 @@ locus PgStore {
                 },
                 prefill_rate: std::json::find_int_field(line, "prefill_rate"),
                 present: true,
-                since: pg_time(pg_text(line, "since"))
+                since: pg_time(pg_text(line, "since")),
+                report_version: std::json::find_int_field(line, "report_version")
             }) or discard;
         }
         return out;
@@ -2484,13 +2507,65 @@ locus PgStore {
         a.add(std::time::iso8601(row.since));
         if len(row.pull) > 0 { a.add(row.pull); } else { a.add_null(); }
         if row.prefill_rate > 0 { a.add(to_string(row.prefill_rate)); } else { a.add_null(); }
+        if row.report_version >= 0 { a.add(to_string(row.report_version)); } else { a.add_null(); }
         // `since` is the report's time when the status or the reason
         // changes, and kept while a report repeats them; a report without
-        // the seat's pulls or prefill rate keeps the row's
+        // the seat's pulls or prefill rate, or its version, keeps the row's
         self.write(
-            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate)",
+            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, report_version) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int, $12::int) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), report_version = coalesce(excluded.report_version, seat_state.report_version)",
             a,
         ) or raise;
+    }
+
+    fn put_seat_report(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.put_seat_report_locked(node, version, rows) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// One statement: the node's row updated (and so locked) only when the
+    /// report is not older than its applied version, raising that, and the
+    /// seats' states written only from the row it updated, so two api
+    /// instances taking reports of one node at once take them in order,
+    /// and one that a newer report overtook writes nothing. Each state as
+    /// `put_seat_state_locked` writes it.
+    @unbounded
+    fn put_seat_report_locked(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError) {
+        let list = JsonList { };
+        for row in rows.rows {
+            list.add(
+                "{\"seat\": " + jq(row.seat) + ", \"status\": " + jq(row.status) + ", \"reason\": "
+                    + (if len(row.reason) > 0 { jq(row.reason) } else { "null" })
+                    + ", \"in_flight\": " + to_string(row.in_flight) + ", \"done_bytes\": "
+                    + (if row.has_progress { to_string(row.done_bytes) } else { "null" })
+                    + ", \"total_bytes\": "
+                    + (if row.has_progress { to_string(row.total_bytes) } else { "null" })
+                    + ", \"context\": "
+                    + (if row.context > 0 { to_string(row.context) } else { "null" })
+                    + ", \"since\": " + jq(std::time::iso8601(row.since)) + ", \"pull\": "
+                    + (if len(row.pull) > 0 { row.pull } else { "null" }) + ", \"prefill_rate\": "
+                    + (if row.prefill_rate > 0 { to_string(row.prefill_rate) } else { "null" })
+                    + "}",
+            );
+        }
+        let a = db::Args { };
+        a.add(node);
+        a.add(to_string(version));
+        a.add("[" + list.text() + "]");
+        let j = self.row(PUT_SEAT_REPORT, a) or raise;
+        return std::json::find_bool_field(j, "taken");
     }
 
     fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
@@ -2839,6 +2914,33 @@ locus PgStore {
 
 // ---- rows and their columns ----------------------------------------------
 
+/// A node's seats' report, taken in one statement (`put_seat_report`):
+/// $1 the node, $2 the assignment version it applied (-1 for none named),
+/// $3 its seats' states as a JSON list. `since` is kept while a seat's
+/// status and reason are the ones it holds, a report without its pulls or
+/// prefill rate keeps the row's, as `put_seat_state` writes. A report that
+/// names no version takes no seat to a ready status (`up`, `standby`) it
+/// does not already hold (store.hl `ready_status`): its ready states never
+/// go through the insert, only through an update (`u`) of a row that holds
+/// that very status as the update finds it (locked, its latest committed
+/// version, not the statement's snapshot), so a seat deleted while the
+/// report waited is not made again, and a report of a newer assignment
+/// committed meanwhile is not overwritten. Its other states, and every
+/// state of a versioned report, go through the upsert (`w`), whose
+/// conflict update re-checks the rule on the row it locks likewise. A
+/// versioned report's ready states are written only for a seat it finds
+/// (`sv`, its rows locked for share, so the seat is neither removed nor
+/// changed until the report commits, and one removed meanwhile is not
+/// found) whose `config_version` the report's version is not below, in the
+/// insert and in its conflict update both: the word of a seat's previous
+/// incarnation or config never makes it ready. A versioned report writes
+/// its version as each row's `report_version`; an unversioned one keeps
+/// the row's (store.hl `status_for` counts a ready status by it). The node's row is re-read
+/// under its lock likewise (read committed re-checks the update's
+/// condition on the row a concurrent report committed), so a versioned
+/// report a newer one overtook while it waited writes nothing.
+const PUT_SEAT_REPORT: String = "WITH ok AS (UPDATE node_state SET applied_version = CASE WHEN $2::int < 0 THEN applied_version ELSE greatest(coalesce(applied_version, -1), $2::int) END WHERE node = $1 AND ($2::int < 0 OR coalesce(applied_version, -1) <= $2::int) RETURNING node), r AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(seat text, status text, reason text, in_flight int, done_bytes bigint, total_bytes bigint, context int, since timestamptz, pull jsonb, prefill_rate int)), sv AS (SELECT seat.id, coalesce(seat.config_version, 0) AS config_version FROM seat WHERE seat.node = $1 AND seat.id IN (SELECT r.seat FROM r WHERE r.status IN ('up', 'standby')) FOR SHARE), w AS (INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, report_version) SELECT ok.node, r.seat, r.status, r.reason, r.in_flight, now(), r.done_bytes, r.total_bytes, r.context, r.since, r.pull, r.prefill_rate, CASE WHEN $2::int >= 0 THEN $2::int END FROM ok CROSS JOIN r WHERE r.status NOT IN ('up', 'standby') OR ($2::int >= 0 AND EXISTS (SELECT 1 FROM sv WHERE sv.id = r.seat AND sv.config_version <= $2::int)) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), report_version = coalesce(excluded.report_version, seat_state.report_version) WHERE excluded.status NOT IN ('up', 'standby') OR ($2::int >= 0 AND EXISTS (SELECT 1 FROM sv WHERE sv.id = excluded.seat AND sv.config_version <= $2::int)) RETURNING 1), u AS (UPDATE seat_state s SET reason = r.reason, in_flight = r.in_flight, reported_at = now(), done_bytes = r.done_bytes, total_bytes = r.total_bytes, context = r.context, since = CASE WHEN s.reason IS NOT DISTINCT FROM r.reason THEN s.since ELSE r.since END, pull = coalesce(r.pull, s.pull), prefill_rate = coalesce(r.prefill_rate, s.prefill_rate) FROM ok, r WHERE $2::int < 0 AND r.status IN ('up', 'standby') AND s.node = ok.node AND s.seat = r.seat AND s.status = r.status RETURNING 1) SELECT row_to_json(t) FROM (SELECT EXISTS (SELECT 1 FROM ok) AS taken, (SELECT count(*) FROM w) + (SELECT count(*) FROM u) AS written) t";
+
 /// A DSN's parts; `problem` says what is wrong with it, "" when nothing is.
 /// `vault` names the `std::secret` vault entry that holds the password,
 /// when the DSN carries none (the habitat's, below).
@@ -3054,7 +3156,7 @@ const ACCOUNT_COLUMNS: String = "SELECT a.id, a.name, a.provider, a.billing, a.s
 
 const NODE_COLUMNS: String = "SELECT id, name, encode(token_digest, 'hex') AS token_digest, status, assignment_version, created_at, revoked_at FROM node";
 
-const SEAT_COLUMNS: String = "SELECT node, id, engine, account, serves, data_classes, concurrency, enabled, config FROM seat";
+const SEAT_COLUMNS: String = "SELECT node, id, engine, account, serves, data_classes, concurrency, enabled, config, config_version FROM seat";
 
 const INSERT_LIMIT: String = "INSERT INTO \"limit\" (scope, project, key, model_id, account, window_seconds, requests, input_tokens, output_tokens, concurrent) VALUES ($1, $2, $3, $4, $5, $6::int, $7::int, $8::bigint, $9::bigint, $10::int)";
 
@@ -3549,6 +3651,7 @@ fn seat_row(j: String) -> SeatRow {
         concurrency: std::json::find_int_field(j, "concurrency"),
         enabled: std::json::find_bool_field(j, "enabled"),
         config: raw_or_empty(j, "config"),
+        config_version: std::json::find_int_field(j, "config_version"),
         present: true
     };
 }

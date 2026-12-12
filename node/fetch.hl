@@ -14,7 +14,9 @@
 // `hub_token_vault`, a vault entry the token is sent from on the wire and
 // only to the hub's own origin (std::http drops it on a redirect to
 // another). A container runtime's image is pulled here too, by its
-// digest; once all of it is there, the runner starts the seat (run.hl).
+// digest; once all of it is there, the runner starts the seat (run.hl), or,
+// for a seat on standby, holds it ready. A seat on standby is fetched as
+// any: a flip of `standby` alone finds every file held and downloads none.
 
 /// One managed seat to fetch: its id and its config, as assigned.
 type FetchJob { seat: String = ""; config: String = ""; }
@@ -42,6 +44,23 @@ type FetchState {
     // said by the runner, of the server it runs; else the fetcher's word
     // on what the seat is assigned
     by_runner: Bool = false;
+    // what produced it, so the session takes it only for what the seat is
+    // assigned now (session.hl `fresh`): the fetcher's word, the inputs it
+    // fetched and verified (run.hl `input_key` of the config it fetched);
+    // the runner's, the session's assignment it had taken when it said it
+    // (`ManagedSeats.generation`)
+    inputs: String = "";
+    generation: Int = 0;
+    // the runner's word that a server is up: the config it was started
+    // with, which every serving decision reads while it serves (what it
+    // carries, how many at once, what it is), "" else (assignment.hl
+    // `serving_config`)
+    config: String = "";
+    // the fetcher's word that it has fetched and verified all of `inputs`
+    // (weights, runtime, image, readied inputs), as it hands the seat to
+    // the runner; the session keeps it apart from any status (session.hl
+    // `verified_after`). The runner's word never says so.
+    verified: Bool = false;
 }
 
 topic FetchUpdated { payload: FetchState; }
@@ -295,6 +314,8 @@ locus Fetcher {
     /// them readied (`prepare`) before its server is started.
     @unbounded
     fn fetch(seat: String, config: String) {
+        // all said of this fetch is of these inputs
+        self.blobs.begin(input_key(config));
         let blobs = self.data + "/blobs";
         if !std::io::fs::file_exists(blobs) { std::io::fs::mkdir(blobs) or discard; }
         let hub = hub_url(self.file);
@@ -360,7 +381,15 @@ locus Fetcher {
                 return;
             }
         }
-        self.blobs.tell(seat, "starting", starting_reason(note), done, total);
+        // all of it fetched and verified, said as such: the status this
+        // config would have is advice, the session saying what the seat
+        // is by what it is assigned when the word comes (session.hl
+        // `as_assigned`)
+        if work::seat_standby(config) {
+            self.blobs.tell_verified(seat, "standby", STANDBY_REASON, done, total);
+        } else {
+            self.blobs.tell_verified(seat, "starting", starting_reason(note), done, total);
+        }
         RunWanted <- RunJob { seat: seat, config: config };
     }
 
@@ -951,6 +980,9 @@ locus Blobs {
         data: String = "node-data";
         // the operator's capabilities file (`hub_token_vault`)
         file: String = "";
+        // the inputs of the config being fetched (run.hl `input_key`),
+        // which all it says is of (`begin`)
+        inputs: String = "";
         // why the last chunk could not be read or written
         why: String = "";
         // what a file fetched in ranges takes: voice's own, smaller only
@@ -1541,7 +1573,27 @@ locus Blobs {
             reason: reason,
             done: done,
             total: total,
+            inputs: self.inputs,
         };
+    }
+
+    /// As `tell`, of a fetch done: all of its inputs fetched and verified.
+    fn tell_verified(seat: String, status: String, reason: String, done: Int, total: Int) {
+        FetchUpdated <- FetchState {
+            seat: seat,
+            status: status,
+            reason: reason,
+            done: done,
+            total: total,
+            inputs: self.inputs,
+            verified: true,
+        };
+    }
+
+    /// The fetch of a config whose inputs are `inputs` (run.hl
+    /// `input_key`) begins: what it says from now is of those.
+    fn begin(inputs: String) {
+        self.inputs = inputs;
     }
 }
 

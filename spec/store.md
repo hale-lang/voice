@@ -382,7 +382,31 @@ update api_instance set last_heartbeat_at = now() where id = $instance;
 The node plane's heartbeat and reports write `node_state`, `seat_state`
 and `quota_window` with plain upserts, each its own small transaction. A
 node's heartbeat is written with Postgres's `now()`, the clock the brain
-judges it by, never the api host's.
+judges it by, never the api host's. A report of a node's seats (its
+heartbeat, or its seats' report) is one statement: it updates the node's
+`node_state` row, locking it, only when the assignment version it names
+is not older than `applied_version`, raising that, and writes the seats'
+`seat_state` rows only from the row it updated; so reports of one node
+taken by two api instances at once are taken in order, and one a newer
+report overtook (delayed, or retried) writes no state. A report that
+names no version (a heartbeat may leave it out) is taken, the version
+left, but writes no seat to a ready status (`up`, `standby`) it does not
+already hold: its ready states only update a row that holds that status as
+the update finds it, never insert one, so a seat deleted while the report
+waited is not made again; only a report of the assignment applied makes a
+seat ready. Nor does a versioned report make a seat ready unless the store
+holds the seat (its row locked for share while the report writes) and
+the report's version is not below the seat's `config_version`, the
+assignment version stamped on the seat in the transaction that makes or
+changes it: the delayed word of a seat removed and made again under the
+same id, or of its config before, makes it no readier. A seat's deletion
+removes its `seat_state` row in the same transaction, as its making does
+any left. Each row keeps the version of the report that wrote it
+(`report_version`), and a ready status counts only while that is not
+below its seat's `config_version`, so a seat changed in place is not ready
+on its old config's word. The
+seats' loads (`seat_load`) are recorded whatever the report's version,
+each once by its id.
 
 ### Reclaim
 
@@ -1816,4 +1840,47 @@ create table seat_load (
   primary key (node, seat, id)
 );
 create index seat_load_recent on seat_load (node, model, variant, runtime, recorded_at desc);
+```
+
+### Migration 55: standby seats
+
+A managed seat whose config says `standby` (protocol.yaml
+`ManagedConfig.standby`) is fetched, verified and readied on its node and
+not started: its node reports it `standby`, a seat that serves nothing and
+is never ready for a request. A node from before would start every seat it
+is assigned, so a node now registers what it does beyond its endpoints
+(`Registration.features`, `standby` among them), and the api keeps the
+features it knows with the node: it refuses a seat on standby on a node
+that has not registered `standby`, and assigns one it holds already to
+such a node disabled. A node registered before this migration, or one that
+sends no list, has none on record (null).
+
+A seat records the node's assignment version that carries its config as it
+is (`config_version`), set in the same transaction that makes the seat or
+changes it and bumps the node's assignment version: a report of an older
+version (the seat's previous incarnation's, or its previous config's,
+delayed) never makes the seat ready, so a seat removed and made again
+under the same id is ready only on its own node's word of the new
+assignment. Rows from before take their node's current assignment version.
+
+A seat's state records the assignment version of the report that wrote it
+(`report_version`; a report naming none keeps the row's), and a ready
+status counts only while that is not below the seat's `config_version`
+(store.hl `status_for`): a seat changed in place is not ready, nor are its
+tools advertised, on its old config's word, until its node reports it
+under the assignment that carries the change. Rows from before name no
+report version (null), and a ready status with none counts for nothing:
+what a node reported before the upgrade may describe a config it has since
+replaced (it may have acknowledged the newer assignment with no seats), so
+a seat ready before is unready from the upgrade until its node's next
+versioned report, normally its next heartbeat; never falsely ready.
+
+```sql
+alter table seat_state drop constraint seat_state_status_check;
+alter table seat_state add constraint seat_state_status_check
+  check (status in ('starting', 'fetching', 'standby', 'up', 'down', 'disabled', 'paused', 'refused'));
+alter table node_state add column features jsonb;  -- what the node last registered it does beyond its endpoints, of what the api knows (protocol.yaml Registration.features); null for none, as a node from before migration 55
+alter table seat add column config_version integer;  -- the node's assignment version that carries the seat's config as it is: a report of an older one makes it no readier (store.hl put_seat_report)
+update seat s set config_version = n.assignment_version from node n where n.id = s.node;
+alter table seat_state add column report_version integer;  -- the assignment version of the report that wrote the row; null for none, as every row from before migration 55: a ready status counts only while it is not null and not below its seat's config_version (store.hl status_for), so a seat ready before the upgrade is ready again on its node's next versioned report, never on its word from before
 ```

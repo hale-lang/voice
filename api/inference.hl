@@ -3315,10 +3315,17 @@ fn tool_calls_json(response: String) -> String {
 
 /// True when the seat could take a request now: its account is not
 /// archived, and its node is up, not draining, has applied its assignment,
-/// reports the seat `up` and holds it by no local control. A placement's
+/// reports the seat `up` for its config as it is (a report of the
+/// assignment that carries it or a later one: store.hl `status_for`) and
+/// holds it by no local control. A placement's
 /// part across two nodes (its config's `cluster`) takes requests as its
 /// leader's seat, rank 0, while the follower's on the other node is up too
-/// (`part_up`); the follower's serves nothing itself.
+/// (`part_up`); the follower's serves nothing itself. A managed engine's
+/// seat whose config says `standby` (fleet.hl `seat_stands_by`) is never
+/// ready, whatever its node last reported: its node stops its server and
+/// its pulls as the assignment comes, before it reports anything of it. A
+/// seat of another engine stands by for nothing its config says, and is
+/// judged as any.
 fn seat_ready(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError) {
     let why = seat_unready(store, s) or raise;
     return len(why) == 0;
@@ -3327,6 +3334,10 @@ fn seat_ready(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError)
 /// Why seat `s` could not take a request now, as `seat_ready` judges it,
 /// in a phrase naming the seat; "" when it could.
 fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreError) {
+    if work::seat_standby(s.config) {
+        let on = store.fleet(s.node) or raise;
+        if seat_stands_by(on, s) { return "seat " + s.id + " is on standby"; }
+    }
     let a = store.account(s.account) or raise;
     if !a.present || a.archived {
         return "seat " + s.id + "'s account " + s.account + " is archived";
@@ -3357,14 +3368,21 @@ fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreEr
     let states = store.seat_states(n.id) or raise;
     for st in states.rows {
         if st.seat == s.id {
-            return if st.status == "up" { "" } else { "seat " + s.id + " is " + st.status };
+            // a ready status counts only as reported for the seat's config
+            // as it is (store.hl `status_for`)
+            let status = st::status_for(st, s);
+            if len(status) == 0 {
+                return "seat " + s.id + " has no state from its node for its config as it is yet";
+            }
+            return if status == "up" { "" } else { "seat " + s.id + " is " + status };
         }
     }
     return "seat " + s.id + " has no state from its node yet";
 }
 
 /// True when seat `id` on node `node`, a follower's part, is up: reported
-/// `up` for its node's current assignment, its node up and not draining.
+/// `up` for its node's current assignment and its config as it is
+/// (store.hl `status_for`), its node up and not draining.
 fn part_up(store: st::Store, node: String, id: String) -> Bool fallible(st::StoreError) {
     let n = store.node(node) or raise;
     if !n.present || n.revoked { return false; }
@@ -3372,9 +3390,11 @@ fn part_up(store: st::Store, node: String, id: String) -> Bool fallible(st::Stor
     if status != "up" { return false; }
     let f = store.fleet(node) or raise;
     if f.draining || f.applied_version < n.assignment_version { return false; }
+    let part = store.seat(node, id) or raise;
+    if !part.present { return false; }
     let states = store.seat_states(node) or raise;
     for st in states.rows {
-        if st.seat == id { return st.status == "up"; }
+        if st.seat == id { return st::status_for(st, part) == "up"; }
     }
     return false;
 }

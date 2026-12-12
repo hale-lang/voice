@@ -3205,6 +3205,7 @@ Schema: [Registration](#schema-registration)
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
+| `features` | array of string, one of `standby` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 
@@ -3251,7 +3252,7 @@ Schema: [Heartbeat](#schema-heartbeat)
 |---|---|---|---|---|
 | `in_flight` | integer | yes | Requests in flight across the node. | ≥ 0 |
 | `seats` | array of [SeatState](#schema-seatstate) | yes |  | items ≤ 16 |
-| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. | ≥ 0 |
+| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. The coordinator takes a heartbeat's seat states with it, and only when it is not older than the version it holds; a heartbeat that leaves it out (a node that has applied none yet) is taken for its liveness and load, and for states that take a seat no nearer serving, but never makes a seat `up` or `standby`: a seat is made ready only by a report of the assignment applied. The node sends it once it has applied one. | ≥ 0 |
 
 Responses:
 
@@ -5551,7 +5552,7 @@ Type: object
 | `enabled` | boolean |  |  |  |
 | `ref` | string | yes | The seat's full name, `<node>/<seat>`. |  |
 | `node` | string | yes |  |  |
-| `status` | string, one of `pending`, `offline`, `starting`, `fetching`, `up`, `down`, `disabled`, `paused`, `refused` | yes | As `SeatView.status`. |  |
+| `status` | string, one of `pending`, `offline`, `starting`, `fetching`, `standby`, `up`, `down`, `disabled`, `paused`, `refused` | yes | As `SeatView.status`. |  |
 | `reason` | string \| null |  | The node's reason, for `down`, `paused` and `refused`. |  |
 | `progress` | [FetchProgress](#schema-fetchprogress) |  |  |  |
 | `context` | integer |  | As `SeatView.context`. | ≥ 1 |
@@ -5652,7 +5653,7 @@ Type: [Seat](#schema-seat) & object
 | … | all of [Seat](#schema-seat) |  |  |  |
 | `ref` | string | yes | The seat's full name, `<node>/<seat>`. |  |
 | `node` | string | yes |  |  |
-| `status` | string, one of `pending`, `offline`, `starting`, `fetching`, `up`, `down`, `disabled`, `paused`, `refused` | yes | `pending`: the node has not yet reported on the assignment that carries this version of the seat. `offline`: its node is not connected. The rest are as the node reported them (`SeatState` in the protocol). |  |
+| `status` | string, one of `pending`, `offline`, `starting`, `fetching`, `standby`, `up`, `down`, `disabled`, `paused`, `refused` | yes | `pending`: the node has not yet reported on the assignment that carries this version of the seat. `offline`: its node is not connected. The rest are as the node reported them (`SeatState` in the protocol). |  |
 | `reason` | string \| null |  | The node's reason, for `down`, `paused` and `refused`. |  |
 | `progress` | [FetchProgress](#schema-fetchprogress) |  |  |  |
 | `context` | integer |  | A managed seat's: the context, in tokens, its server took, as its node last reported (`SeatState.context`). Left out until it says. A llama.cpp seat's is what each of its slots holds: its prompt cache divided among its slots, never less than the context its placement promises (32768, or the model's own when it is made for less). | ≥ 1 |
@@ -7478,6 +7479,7 @@ Type: object
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
+| `features` | array of string, one of `standby` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 
@@ -7556,6 +7558,9 @@ its state, heartbeat and seats' report alike, until a newer one
 replaces it, so one the coordinator did not take is sent again; the
 coordinator records each `id` once (store.md, `seat_load`). Left
 out until the seat's server first went up since the node started.
+A load is kept apart from the word that carried it: one measured of
+a server the seat's assignment has since moved past is reported all
+the same, and of two, the one whose server started last.
 
 Type: object
 
@@ -7578,7 +7583,7 @@ Type: object
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `id` | string | yes |  |  |
-| `status` | string, one of `starting`, `fetching`, `up`, `down`, `disabled`, `paused`, `refused` | yes | `fetching`: a managed seat whose weights or runtime the node is fetching and verifying; `progress` says how far. `starting`, for a managed seat: its node is readying the inputs its variant's prepare step makes (`reason` says the step and how far), its server is loading the model or starting again after it ended (`reason` says why and which attempt), or, for the leader of a model across two nodes, it waits for its follower to join. `down`: the engine cannot serve, e.g. a managed seat's file did not verify, or its server keeps ending (it is still started again every few minutes). `paused`: a local control holds it. `refused`: the seat is outside the node's capabilities, e.g. an engine it does not offer or a config its engine rejects; `reason` says which. |  |
+| `status` | string, one of `starting`, `fetching`, `standby`, `up`, `down`, `disabled`, `paused`, `refused` | yes | `fetching`: a managed seat whose weights or runtime the node is fetching and verifying; `progress` says how far. `standby`: a managed seat whose config says `standby` (`ManagedConfig.standby`), fetched, verified and ready, its server not started; it serves nothing and consumes no queue until an assignment takes it off standby; `standby` is said only when the inputs of the config the seat is assigned are verified (`verified`). `up`: a server of this seat serves the model and the seat takes its requests; during a re-place (an assignment that names other inputs, the same models served and nothing else the coordinator admits or discovers by: the model, the contract, whether it carries tools, how it plays reasoning back, its part across two nodes, its runtime's server, cache and context; lib/work `admits_alike`) it is the previous variant's server, serving while the new inputs are fetched, until the new server replaces it. A seat re-placed with any of those changed is not `up` until its own server is, so the coordinator never admits by a seat the running server is not. Whether a fetch is complete is `verified`'s to say, never `up`'s. `starting`, for a managed seat: its node is readying the inputs its variant's prepare step makes (`reason` says the step and how far), its server is loading the model or starting again after it ended (`reason` says why and which attempt), or, for the leader of a model across two nodes, it waits for its follower to join. `down`: the engine cannot serve, e.g. a managed seat's file did not verify, or its server keeps ending (it is still started again every few minutes). `paused`: a local control holds it. `refused`: the seat is outside the node's capabilities, e.g. an engine it does not offer or a config its engine rejects; `reason` says which. |  |
 | `reason` | string \| null |  |  |  |
 | `progress` | [FetchProgress](#schema-fetchprogress) |  |  |  |
 | `context` | integer |  | A managed seat's server, once it answers: the context, in tokens, it took (llama-server's `n_ctx`, vLLM's `max_model_len`). Left out until it says. | ≥ 1 |
@@ -7587,6 +7592,7 @@ Type: object
 | `conversations` | array of string |  | The conversations the seat's engine holds, as far as its node knows: the `conversation` of each ticket it was granted, the newest first, at most as many as its runtime holds (llama-server its slots, TensorFold 80, vLLM 32 as a floor, a hosted seat none). The api corrects where it records each conversation by it (`seat_conversation`, store.md): this seat's rows older than the heartbeat, but for those listed, go. | items ≤ 128 |
 | `prefill_rate` | integer |  | How fast the seat's engine reads a prompt: input not cached read a second, as its node measures it from the requests the seat served (each one's input less what its engine's prompt cache held, over its time from the request to its first output; one with less than 256 such tokens is not counted), averaged over the recent ones. The api sets a conversation's window on this seat from it: half the estimated miss, `size / prefill_rate`, at most 10 s and half the time left. Left out until the node has measured one. | ≥ 1 |
 | `load` | [SeatLoad](#schema-seatload) |  |  |  |
+| `verified` | string |  | A managed seat's inputs the node has fetched and verified, all of them (the variant's files and file sets, the runtime's archive or image, what is readied from them), as one key: the hex sha256 of the config's serving identity, a line for each of its `runtime`, `variant`, `model`, `contract`, `context_length`, `cache_tokens`, `reserved_bytes` and `cluster`, `<field>=` and the field's JSON as the assignment carries it, trimmed (lib/work `inputs_key`; `standby`, the placement and any other field are no part of it). The coordinator computes the same of the config it assigned to know whether those inputs are on the node, and uses this, never the seat's `status`, to judge a fetch complete: a seat `up` on a server of other inputs while its own are fetched is no fetch done. The node sets it once its fetch of a config is done and takes it back when a fetch of the same inputs finds bytes missing or fails; a server running says nothing of it. A seat is `standby` only on the inputs this names; it may be `up` on a server of others (a re-place, the previous variant's server serving while the new is fetched), and this then names the previous inputs until the new are verified. Left out while none are verified, and by a node from before the field: the coordinator reads none as nothing verified. | pattern `^[0-9a-f]{64}$` |
 
 <a id="schema-heartbeat"></a>
 
@@ -7598,7 +7604,7 @@ Type: object
 |---|---|---|---|---|
 | `in_flight` | integer | yes | Requests in flight across the node. | ≥ 0 |
 | `seats` | array of [SeatState](#schema-seatstate) | yes |  | items ≤ 16 |
-| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. | ≥ 0 |
+| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. The coordinator takes a heartbeat's seat states with it, and only when it is not older than the version it holds; a heartbeat that leaves it out (a node that has applied none yet) is taken for its liveness and load, and for states that take a seat no nearer serving, but never makes a seat `up` or `standby`: a seat is made ready only by a report of the assignment applied. The node sends it once it has applied one. | ≥ 0 |
 
 <a id="schema-seatstates"></a>
 

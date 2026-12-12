@@ -1,0 +1,570 @@
+// A seat on standby (protocol.yaml `ManagedConfig.standby`) and the node
+// that keeps it: a node registers what it does beyond its endpoints
+// (`Registration.features`), the api keeps the features it knows and reads
+// past any other; a seat on standby is put only on a node that registered
+// `standby` (nodes.hl `check_standby`), and one a node no longer registers
+// it for is assigned disabled, saying why (fleet.hl `standby_unknown`); a
+// seat its node reports `standby` serves nothing (inference.hl
+// `seat_ready`).
+import ".." as api;
+import "../../store" as st;
+
+/// A link that keeps what it was asked to publish.
+locus Recorder {
+    params { assigned: Int = 0; }
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn queues() -> Int { return 0; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return Lost { };
+    }
+    fn assign(node: String, body: String) -> Bool {
+        self.assigned = self.assigned + 1;
+        return true;
+    }
+}
+
+/// An attempt no seat answers.
+locus Lost {
+    fn next(wait: Duration) -> api::LinkMsg { return api::LinkMsg { kind: "lost" }; }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
+        return "no_stream";
+    }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {\"type\": \"object\"}}, {\"id\": \"static\", \"kind\": \"static\", \"config_schema\": {\"type\": \"object\"}}]}";
+const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
+
+fn plane(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    token: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + token,
+            body: body,
+        },
+    );
+}
+
+fn expect(r: std::http::Response, status: Int, what: String) {
+    std::test::assert_eq_int(r.status, status, what + ": " + r.body);
+}
+
+/// A registration naming `features` (a JSON value; "" for none).
+fn registration(features: String) -> String {
+    return "{\"protocol\": 3, \"version\": \"0.1.0\""
+        + (if len(features) > 0 { ", \"features\": " + features } else { "" })
+        + ", \"capabilities\": " + CAPS + ", \"local\": " + LOCAL + "}";
+}
+
+fn why(err: api::CtlError) -> String {
+    let p = api::ctl_problem(err);
+    return api::ctl_class(err) + " " + p.param + ": " + p.message;
+}
+
+/// A seat of the managed engine, its config `config`.
+fn seat(id: String, config: String) -> api::SeatCreate {
+    let mut c = api::SeatCreate {
+        node: "laptop",
+        id: id,
+        engine: "managed",
+        account: "acct",
+        config: std::json::Value::parse(config) or std::json::Value::null(),
+    };
+    c.serves.push(st::SeatModel { model: "m" }) or discard;
+    return c;
+}
+
+/// Seat `id`'s `enabled` in the assignment `body` (`Registered` or
+/// `Assignment`) as a word, "missing" when it is not assigned.
+fn assigned_enabled(body: String, id: String) -> String {
+    let a = std::json::find_field_raw(body, "assignment");
+    let mut it = std::json::array_first(
+        std::json::find_field_raw(if len(a) > 0 { a } else { body }, "seats"),
+    );
+    while !it.done {
+        if std::json::find_string_field(it.element, "id") == id {
+            return std::str::trim(std::json::find_field_raw(it.element, "enabled"));
+        }
+        it = std::json::array_next(it);
+    }
+    return "missing";
+}
+
+fn main() {
+    let link = Recorder { };
+    let e = api::DataPlane { link: link };
+    let catalog = api::Catalog { store: e.store };
+    let accounts = api::Accounts { store: e.store };
+    let nodes = api::Nodes { store: e.store, link: link };
+    let seats = api::Seats { store: e.store, link: link };
+    catalog.create(api::CatalogModelCreate { id: "m" }) or discard;
+    catalog.create(api::CatalogModelCreate { id: "s" }) or discard;
+    accounts.create(api::AccountCreate { id: "acct", name: "Acct" }) or discard;
+    let made = nodes.create(api::NodeCreate { id: "laptop" }) or {
+        api::Node { status: api::NodeStatus::down }
+    };
+    let token = made.enrollment_token;
+
+    // a node that has not registered has not said it keeps standby seats
+    let mut failed = "";
+    seats.create(seat("ready", "{\"standby\": true}")) or { failed = why(err); };
+    std::test::assert(
+        std::str::starts_with(failed, "conflict")
+            && std::str::contains(failed, "node laptop has not registered"),
+        "a seat on standby on a node not registered is refused: " + failed,
+    );
+
+    // a node from before registers no features: none on record, and no
+    // seat on standby is put on it
+    expect(
+        plane(e, "POST", "/node/v1/register", token, registration("")),
+        200,
+        "a node from before",
+    );
+    std::test::assert_eq_str(
+        (e.store.fleet("laptop") or st::FleetRow { }).features,
+        "",
+        "no features on record",
+    );
+    failed = "";
+    seats.create(seat("ready", "{\"standby\": true}")) or { failed = why(err); };
+    std::test::assert(
+        std::str::starts_with(failed, "conflict")
+            && std::str::contains(
+                failed,
+                "seat ready is on standby, and node laptop registered without standby seats",
+            )
+            && std::str::contains(failed, "upgrade the node"),
+        "refused, saying why and what to do: " + failed,
+    );
+    // a seat that is not on standby is put there as ever
+    seats.create(seat("plain", "{\"standby\": false}")) or {
+        std::test::assert(false, "a seat not on standby: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    // and so is a static engine's seat whose config says standby: only a
+    // managed engine's stands by, and the node serves this one as any
+    let mut canned = api::SeatCreate {
+        node: "laptop",
+        id: "canned",
+        engine: "static",
+        account: "acct",
+        config: std::json::Value::parse("{\"text\": \"ok\", \"standby\": true}")
+        or std::json::Value::null(),
+    };
+    canned.serves.push(st::SeatModel { model: "s" }) or discard;
+    seats.create(canned) or {
+        std::test::assert(false, "a static seat that says standby: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+
+    // the features a node registers: the ones voice knows, each once; one
+    // it does not know is read past, and a list that is no list refused
+    expect(
+        plane(e, "POST", "/node/v1/register", token, registration("\"standby\"")),
+        400,
+        "features that are no list",
+    );
+    let knowing = plane(
+        e,
+        "POST",
+        "/node/v1/register",
+        token,
+        registration("[\"warp\", \"standby\", \"standby\"]"),
+    );
+    expect(knowing, 200, "a node naming its features, one voice does not know among them");
+    std::test::assert_eq_str(
+        (e.store.fleet("laptop") or st::FleetRow { }).features,
+        "[\"standby\"]",
+        "the api keeps what it knows, once",
+    );
+
+    // now a seat on standby is put there, and assigned as it is
+    seats.create(seat("ready", "{\"standby\": true}")) or {
+        std::test::assert(false, "a seat on standby on a node that keeps them: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let assignment = plane(e, "GET", "/node/v1/assignment", token, "");
+    expect(assignment, 200, "the assignment");
+    std::test::assert_eq_str(
+        assigned_enabled(assignment.body, "ready"),
+        "true",
+        "assigned enabled, its config saying standby: " + assignment.body,
+    );
+    let version = std::json::find_int_field(assignment.body, "version");
+
+    // its node reports it standby, and the inputs it verified (a field
+    // the api reads past today): it serves nothing
+    let states = "{\"assignment_version\": " + to_string(version)
+        + ", \"seats\": [{\"id\": \"ready\", \"status\": \"standby\", \"reason\": \"fetched and ready\", \"in_flight\": 0, \"verified\": \""
+        + std::str::repeat("ab", 32)
+        + "\"},{\"id\": \"plain\", \"status\": \"up\", \"in_flight\": 0}, {\"id\": \"canned\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, states), 204, "a seat reported standby");
+    let viewed = seats.get(api::SeatRef { node: "laptop", seat: "ready" }) or api::SeatView {
+        status: api::SeatStatus::down
+    };
+    std::test::assert(viewed.status == api::SeatStatus::standby, "the admin plane says standby");
+    let ready = e.store.seat("laptop", "ready") or st::SeatRow { };
+    let plain = e.store.seat("laptop", "plain") or st::SeatRow { };
+    std::test::assert(
+        !(api::seat_ready(e.store, ready) or true),
+        "a seat on standby takes no request",
+    );
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, ready) or "",
+        "seat ready is on standby",
+        "and says so",
+    );
+    std::test::assert(
+        api::seat_ready(e.store, plain) or false,
+        "the seat beside it, up, takes requests",
+    );
+    let avail = api::availability(e.store, "m") or api::Availability { };
+    std::test::assert(avail.available, "the model is served by the one up");
+    // the static seat whose config says standby, reported up, serves: only
+    // a managed engine's seat stands by
+    let static_seat = e.store.seat("laptop", "canned") or st::SeatRow { };
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, static_seat) or "unread",
+        "",
+        "a static seat that says standby, up, takes requests",
+    );
+    std::test::assert(
+        (api::availability(e.store, "s") or api::Availability { }).available,
+        "and its model is available",
+    );
+
+    // the healthy seat put on standby: its node, its next fetch still to
+    // come, says the new assignment applied and the seat still up; it is
+    // not ready from the moment its config says standby
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "plain",
+            has_config: true,
+            config: std::json::Value::parse("{\"standby\": true}") or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "a healthy seat put on standby: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let flipped = plane(e, "GET", "/node/v1/assignment", token, "");
+    let next = std::json::find_int_field(flipped.body, "version");
+    std::test::assert(next > version, "a new assignment");
+    let cached = "{\"assignment_version\": " + to_string(next)
+        + ", \"seats\": [{\"id\": \"ready\", \"status\": \"standby\", \"in_flight\": 0}, {\"id\": \"plain\", \"status\": \"up\", \"in_flight\": 0}, {\"id\": \"canned\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, cached), 204, "the seat still reported up");
+    let put_by = e.store.seat("laptop", "plain") or st::SeatRow { };
+    std::test::assert(
+        !(api::seat_ready(e.store, put_by) or true),
+        "a seat whose config says standby is never ready, whatever its node reports",
+    );
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, put_by) or "",
+        "seat plain is on standby",
+        "and says why",
+    );
+    std::test::assert(
+        !(api::availability(e.store, "m") or api::Availability { available: true }).available,
+        "the model has no seat that would take a request",
+    );
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "plain",
+            has_config: true,
+            config: std::json::Value::parse("{\"standby\": false}") or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "taken off standby: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+
+    // the node goes back to a release from before: the seat on standby is
+    // assigned disabled, which every node honours, and says why
+    let back = plane(e, "POST", "/node/v1/register", token, registration(""));
+    expect(back, 200, "the node registers again, from before");
+    std::test::assert_eq_str(
+        assigned_enabled(back.body, "ready"),
+        "false",
+        "a node from before is never handed a seat on standby to start: " + back.body,
+    );
+    std::test::assert_eq_str(
+        assigned_enabled(back.body, "plain"),
+        "true",
+        "the seat beside it as ever",
+    );
+    std::test::assert_eq_str(
+        assigned_enabled(back.body, "canned"),
+        "true",
+        "and a static seat that says standby: it does not stand by",
+    );
+    let mut said = false;
+    let shown = seats.get(api::SeatRef { node: "laptop", seat: "ready" }) or api::SeatView {
+        status: api::SeatStatus::down
+    };
+    for p in shown.problems {
+        if std::str::contains(p, "registered without standby seats") { said = true; }
+    }
+    std::test::assert(said, "its view says why it is assigned disabled");
+    // it can still be disabled; its config cannot be changed to another
+    // standby there
+    seats.update(
+        api::SeatUpdate { node: "laptop", seat: "ready", has_enabled: true, enabled: false },
+    )
+    or {
+        std::test::assert(false, "a seat on standby can still be disabled: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    failed = "";
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "plain",
+            has_config: true,
+            config: std::json::Value::parse("{\"standby\": true}") or std::json::Value::null(),
+        },
+    ) or { failed = why(err); };
+    std::test::assert(
+        std::str::contains(failed, "seat plain is on standby"),
+        "a seat changed to standby on such a node is refused: " + failed,
+    );
+
+    // a re-place that adds tools (vLLM, no parser, to hermes): the node
+    // reports the seat fetching until the new server is up (node session.hl
+    // `serves_alike`, lib/work `admits_alike`), so discovery advertises no
+    // tools from it and admission takes it for nothing meanwhile; up on its
+    // own server, it carries them
+    catalog.create(api::CatalogModelCreate { id: "t" }) or discard;
+    let plain_vllm = "{\"placement\": \"p\", \"model\": \"t\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"id\": \"v\"}}";
+    let mut swap = api::SeatCreate {
+        node: "laptop",
+        id: "swap",
+        engine: "managed",
+        account: "acct",
+        config: std::json::Value::parse(plain_vllm) or std::json::Value::null(),
+    };
+    swap.serves.push(st::SeatModel { model: "t" }) or discard;
+    seats.create(swap) or {
+        std::test::assert(false, "a vLLM seat: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "swap",
+            has_config: true,
+            config: std::json::Value::parse(
+                std::str::replace(
+                    plain_vllm,
+                    "\"id\": \"v\"",
+                    "\"id\": \"w\", \"tool_call_parser\": \"hermes\"",
+                ),
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "re-placed on hermes: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let now_v = std::json::find_int_field(
+        plane(e, "GET", "/node/v1/assignment", token, "").body,
+        "version",
+    );
+    let fetching = "{\"assignment_version\": " + to_string(now_v)
+        + ", \"seats\": [{\"id\": \"swap\", \"status\": \"fetching\", \"in_flight\": 0, \"progress\": {\"done_bytes\": 3, \"total_bytes\": 7}}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, fetching), 204, "the re-placed seat fetching");
+    let during = api::availability(e.store, "t") or api::Availability {
+        available: true,
+        tools: true,
+    };
+    std::test::assert(
+        !during.available && !during.tools,
+        "no tools advertised, nor the model served, from a seat fetching its re-place",
+    );
+    // the assignment before's `up`, delivered late, on both paths: it
+    // changes nothing (store `put_seat_report`), so neither discovery nor
+    // admission (`seat_ready`, which admission's `eligible` asks) takes the
+    // seat back
+    let stale = "{\"assignment_version\": " + to_string(now_v - 1)
+        + ", \"seats\": [{\"id\": \"swap\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, stale), 204, "a late seats' report");
+    let stale_beat = "{\"in_flight\": 0, \"assignment_version\": " + to_string(now_v - 1)
+        + ", \"seats\": [{\"id\": \"swap\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/heartbeat", token, stale_beat), 204, "a late heartbeat");
+    let late = api::availability(e.store, "t") or api::Availability {
+        available: true,
+        tools: true,
+    };
+    let swapped = e.store.seat("laptop", "swap") or st::SeatRow { };
+    std::test::assert(
+        !late.available && !late.tools && !(api::seat_ready(e.store, swapped) or true),
+        "a late up of the assignment before takes the seat back neither for discovery nor admission",
+    );
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, swapped) or "",
+        "seat swap is fetching",
+        "still fetching, as its newer report says",
+    );
+    // the old server's up on a heartbeat that leaves its version out, as
+    // protocol 3 lets it: taken for liveness, never to make the seat ready
+    let unnamed = "{\"in_flight\": 0, \"seats\": [{\"id\": \"swap\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(
+        plane(e, "POST", "/node/v1/heartbeat", token, unnamed),
+        204,
+        "a heartbeat naming no version",
+    );
+    let unversioned = api::availability(e.store, "t") or api::Availability {
+        available: true,
+        tools: true,
+    };
+    std::test::assert(
+        !unversioned.available && !unversioned.tools
+            && !(api::seat_ready(e.store, swapped) or true),
+        "a heartbeat naming no version makes no seat ready: no tools advertised, none admitted",
+    );
+    // one taking the seat further from serving is taken all the same
+    let unnamed_down = "{\"in_flight\": 0, \"seats\": [{\"id\": \"swap\", \"status\": \"down\", \"reason\": \"its server ended\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/heartbeat", token, unnamed_down), 204, "an unversioned down");
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, swapped) or "",
+        "seat swap is down",
+        "an unversioned down is taken",
+    );
+    let up = "{\"assignment_version\": " + to_string(now_v)
+        + ", \"seats\": [{\"id\": \"swap\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, up), 204, "the new server up");
+    let after = api::availability(e.store, "t") or api::Availability { };
+    std::test::assert(after.available && after.tools, "up on hermes, it carries tools");
+    in_place(e, catalog, seats, token);
+}
+
+/// The assignment version the node is told now.
+fn told(e: api::DataPlane, token: String) -> Int {
+    return std::json::find_int_field(
+        plane(e, "GET", "/node/v1/assignment", token, "").body,
+        "version",
+    );
+}
+
+/// Seat `id` up at assignment version `version`, on a heartbeat.
+fn beat_up(e: api::DataPlane, token: String, id: String, version: Int) {
+    let body = "{\"in_flight\": 0, \"assignment_version\": " + to_string(version)
+        + ", \"seats\": [{\"id\": \"" + id + "\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(
+        plane(e, "POST", "/node/v1/heartbeat", token, body),
+        204,
+        id + " up at " + to_string(version),
+    );
+}
+
+/// A seat changed in place keeps the `up` its node reported of its config
+/// before, and that `up` counts for nothing (store.hl `status_for`): the
+/// node's acknowledgment of the change, reporting no seats, leaves it
+/// unavailable, its new tools unadvertised and its view pending, until the
+/// node reports it under the assignment that carries the change; a change
+/// that keeps what it serves is ready again on that word as well.
+fn in_place(e: api::DataPlane, catalog: api::Catalog, seats: api::Seats, token: String) {
+    catalog.create(api::CatalogModelCreate { id: "u" }) or discard;
+    let plain = "{\"placement\": \"q\", \"model\": \"u\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"id\": \"v\"}}";
+    let mut c = api::SeatCreate {
+        node: "laptop",
+        id: "inplace",
+        engine: "managed",
+        account: "acct",
+        config: std::json::Value::parse(plain) or std::json::Value::null(),
+    };
+    c.serves.push(st::SeatModel { model: "u" }) or discard;
+    seats.create(c) or {
+        std::test::assert(false, "a vLLM seat without a parser: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    beat_up(e, token, "inplace", told(e, token));
+    let plain_up = api::availability(e.store, "u") or api::Availability { };
+    std::test::assert(
+        plain_up.available && !plain_up.tools,
+        "up without a parser: served, no tools",
+    );
+    let hermes = std::str::replace(
+        plain,
+        "\"id\": \"v\"",
+        "\"id\": \"w\", \"tool_call_parser\": \"hermes\"",
+    );
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "inplace",
+            has_config: true,
+            config: std::json::Value::parse(hermes) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "changed to hermes: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let changed_v = told(e, token);
+    let ack = "{\"in_flight\": 0, \"assignment_version\": " + to_string(changed_v)
+        + ", \"seats\": []}";
+    expect(
+        plane(e, "POST", "/node/v1/heartbeat", token, ack),
+        204,
+        "the change acknowledged, no seats",
+    );
+    let acked = api::availability(e.store, "u") or api::Availability {
+        available: true,
+        tools: true,
+    };
+    let row = e.store.seat("laptop", "inplace") or st::SeatRow { };
+    std::test::assert(
+        !acked.available && !acked.tools && !(api::seat_ready(e.store, row) or true),
+        "the old config's up neither serves the model nor advertises the new tools",
+    );
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, row) or "",
+        "seat inplace has no state from its node for its config as it is yet",
+        "and admission says why",
+    );
+    let view = seats.get(api::SeatRef { node: "laptop", seat: "inplace" }) or {
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    std::test::assert(view.status == api::SeatStatus::pending, "its view is pending");
+    beat_up(e, token, "inplace", changed_v);
+    let hermes_up = api::availability(e.store, "u") or api::Availability { };
+    std::test::assert(
+        hermes_up.available && hermes_up.tools,
+        "up under the change: served, with tools",
+    );
+    // a change that keeps what it serves: ready again on its node's up
+    // under the change, as the node's carry rule lets it report at once
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "inplace",
+            has_config: true,
+            config: std::json::Value::parse(
+                std::str::replace(hermes, "\"id\": \"w\"", "\"id\": \"w2\""),
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "changed alike: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let alike_v = told(e, token);
+    std::test::assert(alike_v > changed_v, "a change is a new assignment");
+    beat_up(e, token, "inplace", alike_v);
+    let alike_up = api::availability(e.store, "u") or api::Availability { };
+    std::test::assert(
+        alike_up.available && alike_up.tools,
+        "a change alike, reported up under it: ready, with tools",
+    );
+}

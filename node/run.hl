@@ -57,6 +57,13 @@
 // (smoke.hl), which a restart would only repeat; that seat stays down with
 // why until it is assigned again.
 //
+// A managed seat whose config says `standby` (protocol.yaml
+// `ManagedConfig.standby`) is fetched and readied as any, and not started:
+// it says `standby`, runs no server and holds none of the node's memory for
+// models. Assigned `standby: false` it is started as any seat; assigned
+// `standby: true` while it runs, its server is stopped as the assignment
+// comes, whatever its fetch then does, and its weights kept.
+//
 // A seat's part of a placement across two nodes (its config's `cluster`,
 // span.hl) runs vLLM's multi-node executor in the runtime's container on
 // the host's network, its API on loopback alone. The leader's is `up` once
@@ -76,8 +83,19 @@ type RunJob { seat: String = ""; config: String = ""; }
 topic RunWanted { payload: RunJob; }
 
 /// The managed seats the assignment holds, one a line: the runner stops
-/// the server of any other.
-type ManagedSeats { ids: String = ""; }
+/// the server of any other. `standby`, those of them on standby, one a
+/// line: the runner stops their servers at once, whatever their fetches do.
+/// `wanted`, what each is assigned, a line each: the seat, a tab, its
+/// config's `wanted_key`: a fetch of anything else, begun before, starts
+/// nothing. `generation`, the session's count of the assignments it handed
+/// on: all the runner says after it took this one carries it, so the
+/// session tells its word of a server from before an assignment apart.
+type ManagedSeats {
+    ids: String = "";
+    standby: String = "";
+    wanted: String = "";
+    generation: Int = 0;
+}
 
 topic ManagedAssigned { payload: ManagedSeats; }
 
@@ -173,6 +191,16 @@ const RESTART_STABLE_NS: Int = 600000000000;
 const LOOP_ENDS: Int = 5;
 const LOOP_WINDOW_NS: Int = 1800000000000;
 
+/// What a seat on standby says once its fetch is done (`Runner.stand_by`),
+/// whether its server was stopped for it or never ran, so the word stays as
+/// assignments come.
+const STANDBY_REASON: String = "fetched and ready: its server starts when it is taken off standby";
+
+/// What a seat put on standby says as its server is stopped, its inputs the
+/// same and verified, before the runner says it fetched and ready (session.hl
+/// `stood_by`, `reported`).
+const STANDBY_STOPPED: String = "on standby: its server is stopped";
+
 /// The label a node's containers carry, its id the value.
 const OWNER_LABEL: String = "net.hale-lang.voice.node";
 
@@ -191,6 +219,15 @@ locus Runner {
         // said them: a seat outside them is never started
         assigned: String = "";
         heard: Bool = false;
+        // those of them on standby, one a line: none is started, whatever a
+        // fetch of what it was assigned before hands on
+        standing: String = "";
+        // what each is assigned, a line each: the seat, a tab, its config's
+        // `wanted_key`; a config with another is no longer wanted
+        wanted: String = "";
+        // the session's assignment it last took (`ManagedSeats.generation`),
+        // which all it says carries
+        generation: Int = 0;
         // the memory the GPU gives a server (hardware.hl), 0 for none
         gpu_memory: Int = 0;
         // the memory the node gives models (hardware.hl `model_memory`):
@@ -256,14 +293,33 @@ locus Runner {
     /// runtime, its variant, what its server is started with): the old
     /// server served while the new one was fetched, and is stopped, all of
     /// it, before the new one starts, so the two never hold memory at once.
+    ///
+    /// A seat on standby (lib/work `seat_standby`) is not started: its
+    /// server, if it runs one, is stopped, all of it, and it says
+    /// `standby`, its weights kept where they are. Assigned `standby: false`
+    /// again it is started as any seat. `standby` is no part of what a
+    /// server serves (`serving_identity`): the flip starts or stops one,
+    /// and never replaces it. Its server was stopped already as the
+    /// assignment came (`on_assigned`); this says it is fetched and ready.
     @unbounded
     fn on_wanted(j: RunJob) {
-        // a fetch that finished after its seat was withdrawn starts nothing
-        if !self.holds(j.seat) { return; }
+        // a fetch that finished after its seat was withdrawn starts nothing,
+        // and nor does one of a config the seat is no longer assigned (a
+        // slow fetch of what it was assigned before a flip or two): the
+        // fetch of what it is assigned now follows it
+        if !self.holds(j.seat) || !self.wants(j.seat, j.config) { return; }
         // a start still waiting takes the config asked for last, and a
         // restart waiting gives way to it
         self.queue = queue_without(self.queue, j.seat);
         self.drop_restart(j.seat);
+        if work::seat_standby(j.config) {
+            self.stand_by(j.seat, j.config);
+            return;
+        }
+        // a fetch of what the seat was assigned before it went on standby,
+        // finished since: started, it would run beside what the assignment
+        // keeps the memory for
+        if self.stands(j.seat) { return; }
         let mut next = Runs { };
         let mut replaced = false;
         for r in self.runs.items {
@@ -286,12 +342,23 @@ locus Runner {
         self.queue = self.queue + j.seat + "\t" + std::json::escape_string(j.config) + "\n";
     }
 
-    /// The assignment's managed seats: the server of any other is stopped.
+    /// The assignment's managed seats: the server of any other is stopped,
+    /// and so is that of a seat on standby, at once, with its start or
+    /// restart waiting: its fetch of what it is assigned now may take long,
+    /// or fail, and its server would hold its memory meanwhile. The stop
+    /// says nothing of the seat: the session, which handed on the
+    /// assignment, has the seat `standby` once its inputs are verified, or
+    /// as its fetch says until then (session.hl `carried`); the runner says
+    /// `standby` once the fetch of what it is assigned is done (`stand_by`).
     @unbounded
     fn on_assigned(m: ManagedSeats) {
         self.assigned = m.ids;
+        self.standing = m.standby;
+        self.wanted = m.wanted;
+        self.generation = m.generation;
         self.heard = true;
-        // seats waiting to start that the assignment no longer holds
+        // seats waiting to start that the assignment no longer holds, or
+        // puts on standby
         let mut queue = "";
         let qv = std::str::bytes_view(self.queue);
         let mut at_ = 0;
@@ -300,29 +367,72 @@ locus Runner {
             let line = std::str::slice(qv, at_, nl);
             at_ = nl + 1;
             let tab = std::str::index_of(line, "\t");
-            if tab > 0 && self.holds(line[0..tab]) { queue = queue + line + "\n"; }
+            if tab > 0 && self.holds(line[0..tab]) && !self.stands(line[0..tab]) {
+                queue = queue + line + "\n";
+            }
         }
         self.queue = queue;
-        // and restarts waiting, of seats it no longer holds
+        // and restarts waiting, of seats it no longer holds or puts on
+        // standby
         let mut kept = 0;
         let mut i = 0;
         while i < self.restarts.items.count() {
             let w = self.restarts.items.at(i) or Restart { };
             i = i + 1;
-            if !self.holds(w.seat) { continue; }
+            if !self.holds(w.seat) || self.stands(w.seat) { continue; }
             if kept < i - 1 { self.restarts.items.set(kept, w) or discard; }
             kept = kept + 1;
         }
         self.restarts.items.truncate(kept);
         let mut next = Runs { };
         for r in self.runs.items {
-            if std::str::contains("\n" + m.ids, "\n" + r.seat + "\n") {
+            if std::str::contains("\n" + m.ids, "\n" + r.seat + "\n") && !self.stands(r.seat) {
                 next.items.push(r) or discard;
             } else {
                 self.stop(r);
             }
         }
         self.runs = next;
+    }
+
+    /// True when the assignment puts managed seat `seat` on standby.
+    fn stands(seat: String) -> Bool {
+        return std::str::contains("\n" + self.standing, "\n" + seat + "\n");
+    }
+
+    /// True when `config` is what the assignment wants of seat `seat`
+    /// (`wanted_key`), or the assignment says nothing of it.
+    fn wants(seat: String, config: String) -> Bool {
+        return wanted_in(self.wanted, seat, config);
+    }
+
+    /// Seat `seat`, fetched and ready, on standby: the server it runs, if
+    /// any, stopped (`stop_run`), so it holds none of the memory for
+    /// models and a start after it counts none of it (`start`); the seat
+    /// says `standby`, of `config`'s inputs. Its laid-out weights and the
+    /// store are left as they are, so leaving standby fetches nothing
+    /// again.
+    @unbounded
+    fn stand_by(seat: String, config: String) {
+        let mut next = Runs { };
+        let mut stopped = false;
+        for r in self.runs.items {
+            if r.seat == seat {
+                self.stop(r);
+                stopped = true;
+            } else {
+                next.items.push(r) or discard;
+            }
+        }
+        if stopped { self.runs = next; }
+        FetchUpdated <- FetchState {
+            seat: seat,
+            status: "standby",
+            reason: STANDBY_REASON,
+            by_runner: true,
+            generation: self.generation,
+            inputs: input_key(config),
+        };
     }
 
     /// True when the assignment holds managed seat `seat` (or the session
@@ -387,10 +497,13 @@ locus Runner {
 
     /// Start a seat's server: its weights laid out, its runtime ready, its
     /// process begun; the seat is `starting` until it answers. `after` is
-    /// the end it is started again after (`Restart { }` for none).
+    /// the end it is started again after (`Restart { }` for none). A start
+    /// or restart that waited while the assignment moved on to another
+    /// config (`wants`) starts nothing: what it is assigned now is fetched,
+    /// and started, in its turn.
     @unbounded
     fn start(seat: String, config: String, after: Restart) {
-        if !self.holds(seat) { return; }
+        if !self.holds(seat) || !self.wants(seat, config) { return; }
         let runtime = std::json::find_field_raw(config, "runtime");
         let artifact = std::json::find_field_raw(runtime, "artifact");
         let server = std::json::find_string_field(runtime, "server");
@@ -438,7 +551,10 @@ locus Runner {
         // reserved for it (its variant and its prompt cache), or, placed
         // before voice sized that, its variant's need, and its server's own.
         // It is started only beside what the node's other seats hold, never
-        // past what the node gives models, as the placement judged it
+        // past what the node gives models, as the placement judged it. Only
+        // the servers running count: a seat on standby holds nothing, so it
+        // never keeps one from starting, and one taken off standby is
+        // judged against what runs then
         let reserved = std::json::find_int_field(config, "reserved_bytes");
         let need = footprint(
             if reserved > 0 {
@@ -450,9 +566,13 @@ locus Runner {
                 )
             },
         );
-        let mut held = 0;
-        for r in self.runs.items { held = held + r.footprint; }
-        let refused = start_refusal(server, need, held, self.model_memory, self.gpu_memory);
+        let refused = start_refusal(
+            server,
+            need,
+            running_footprint(self.runs),
+            self.model_memory,
+            self.gpu_memory,
+        );
         if len(refused) > 0 {
             self.tell(seat, "down", refused, "");
             return;
@@ -940,6 +1060,12 @@ locus Runner {
             context: r.context,
             load: r.load,
             by_runner: true,
+            generation: self.generation,
+            // the inputs this server serves, so its up is taken only for a
+            // seat assigned them (session.hl `fresh`), and the config it
+            // was started with, which serving decisions read while it serves
+            inputs: input_key(r.config),
+            config: r.config,
         };
     }
 
@@ -950,6 +1076,7 @@ locus Runner {
             reason: reason,
             endpoint: endpoint,
             by_runner: true,
+            generation: self.generation,
         };
     }
 }
@@ -1313,6 +1440,15 @@ const SEAT_OVERHEAD_BYTES: Int = 2147483648;
 /// reserved for it and its server's own.
 fn footprint(reserved: Int) -> Int {
     return reserved + SEAT_OVERHEAD_BYTES;
+}
+
+/// What the servers in `runs` hold together of the memory for models: the
+/// servers running (or starting), never a seat on standby, which runs none
+/// (`Runner.stand_by`).
+fn running_footprint(runs: Runs) -> Int {
+    let mut held = 0;
+    for r in runs.items { held = held + r.footprint; }
+    return held;
 }
 
 /// Why a seat of `server` that holds `need` is not started on a node whose
@@ -1809,26 +1945,56 @@ fn find_program(dir: String, program: String) -> String {
 /// cache it takes, the memory reserved for it, its part across two nodes).
 /// Two configs with the same are served by the same server; anything else
 /// in a config (its placement's id, a field voice adds later) never
-/// restarts one.
+/// restarts one. `standby` is not in it: whether the server runs at all is
+/// the runner's to start or stop (`Runner.on_wanted`), never a server of
+/// another kind to fetch and replace it with.
 @unbounded
 fn serving_identity(config: String) -> String {
-    let b = std::bytes::BytesBuilder { };
-    for key in [
-        "runtime",
-        "variant",
-        "model",
-        "contract",
-        "context_length",
-        "cache_tokens",
-        "reserved_bytes",
-        "cluster",
-    ] {
-        b.append_str(key);
-        b.append_str("=");
-        b.append_str(std::str::trim(std::json::find_field_raw(config, key)));
-        b.append_str("\n");
-    }
-    return std::str::clone(b.text_view());
+    return work::serving_identity(config);
+}
+
+/// What a managed seat's `config` asks of the runner, as one key: what its
+/// server serves (`serving_identity`) and whether it is on standby. The
+/// session names each seat's as it applies an assignment
+/// (`ManagedSeats.wanted`); a fetch of a config with another key, begun
+/// before, is of one no longer wanted.
+@unbounded
+fn wanted_key(config: String) -> String {
+    return digest_of(
+        serving_identity(config) + (if work::seat_standby(config) { "standby\n" } else { "" }),
+    );
+}
+
+/// What a managed seat's `config` has fetched and verified, as one key:
+/// what its server serves (`serving_identity`), which its weights, its
+/// runtime and what is readied from them all are; `standby` is no part of
+/// it (lib/work `inputs_key`, which the api computes alike). What the
+/// fetcher says of a fetch carries it (`FetchState.inputs`), and so does
+/// the runner's word of a server's readiness; the node reports the inputs
+/// it has verified for a seat by it (`SeatState.verified`).
+@unbounded
+fn input_key(config: String) -> String {
+    return work::inputs_key(config);
+}
+
+/// `what`'s sha256, in hex.
+fn digest_of(what: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(what)));
+}
+
+/// True when `config` is what `wanted` (`ManagedSeats.wanted`: a line a
+/// seat, the seat, a tab, its `wanted_key`) wants of seat `seat`, or
+/// `wanted` names no key for it.
+@unbounded
+fn wanted_in(wanted: String, seat: String, config: String) -> Bool {
+    let lines = "\n" + wanted;
+    let at = std::str::index_of(lines, "\n" + seat + "\t");
+    if at < 0 { return true; }
+    let from = at + len(seat) + 2;
+    let rest = lines[from..len(lines)];
+    let nl = std::str::index_of(rest, "\n");
+    let key = if nl >= 0 { rest[0..nl] } else { rest };
+    return key == wanted_key(config);
 }
 
 /// What a running seat does when it is asked for with `config`: "keep" it

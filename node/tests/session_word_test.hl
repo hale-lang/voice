@@ -1,0 +1,686 @@
+// What the session reports of a managed seat as its assignment changes
+// under the fetcher's and the runner's word (session.hl, "what the session
+// keeps, and of what"): every word says what produced it, the fetcher's the
+// inputs it fetched (run.hl `input_key`), the runner's the session's
+// assignment it had taken (`ManagedSeats.generation`) and, saying a server
+// ready, its inputs; the session keeps it only for what produced it, keeps
+// apart the inputs the fetcher has verified (`SeatState.verified`), which
+// alone let a seat be `standby`, and takes a load a word carries
+// whatever the word is, the newest. A real session, its assignments and
+// the word on its seats handed it on the bus as the plane, the fetcher and
+// the runner hand them; what it reports read as the plane reads it
+// (`SeatsApplied`).
+//
+// Each transition, on a seat of its own:
+//  1. a variant started, then put on standby on other weights: `standby`
+//     only once those are fetched (review finding);
+//  2. a server's late `up` while its seat is on standby, the seat then
+//     taken off it on the same variant: not up on it (review finding);
+//  3. a variant put on standby and back, each word in either order;
+//  4. an assignment that changes nothing a server serves;
+//  5. a variant replaced by another (a re-place): the old server serves,
+//     up, while the new inputs are fetched, `verified` the old ones'
+//     until the new are; a new word of the old server is not taken;
+//  6. a fetch of one variant failing after the seat moved to another;
+//  7. a seat removed and added again;
+//  8. a seat a local control holds and releases;
+//  9. a replacement partly fetched, then put on standby: fetching through
+//     it, not ready on the old server's up (review finding);
+// 10. the old server's last word, carrying its first load, coming after an
+//     assignment moved the seat on: its status dropped, its load reported,
+//     and an older load coming later never over it (review finding);
+// 11. a seat re-placed on another model: not up on the old server, no
+//     endpoint, no pulls, until its own server is up (review finding);
+// 12. a fetch begun before a flip to standby on the same inputs, done
+//     after it: verified and `standby`, never the start its config would
+//     have had (review finding);
+// 13. a re-place that adds tools (no parser to hermes): not kept up on
+//     the old server, unavailable and pulling nothing until the new one is
+//     up (review finding);
+// 14. one that drops tools: likewise;
+// 15. one between two parsers, the same capabilities: kept up, requests
+//     dispatched by the running server's config until the new one is up;
+// 16. a seat whose id is `tools` given a plan: its own queue kept, the
+//     partitions' tools queues dropped (review finding).
+import ".." as node;
+import "../../lib/work" as work;
+
+const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
+
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}]}";
+
+fn sha(s: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(s)));
+}
+
+/// A placed seat's config, valid to the node (fetch.hl `managed_problem`),
+/// on variant `variant` (its one file's bytes `variant` too), standby as
+/// given ("" for no field), its placement `placement`.
+fn cfg(variant: String, standby: String, placement: String) -> String {
+    return of_model(variant, standby, placement, "m");
+}
+
+/// `cfg` of catalog model `model`.
+fn of_model(variant: String, standby: String, placement: String, model: String) -> String {
+    return "{\"placement\": \"" + placement
+        + "\", \"model\": \"" + model + "\", \"variant\": {\"id\": \"" + variant
+        + "\", \"source\": {\"repo\": \"org/model\", \"revision\": \"" + REVISION
+        + "\"}, \"files\": [{\"path\": \"w.gguf\", \"bytes\": 7, \"sha256\": \"" + sha(variant)
+        + "\"}]}, \"runtime\": {\"id\": \"rt\", \"server\": \"llama-server\", \"artifact\": {\"kind\": \"archive\", \"url\": \"https://example.invalid/rt.tar.gz\", \"sha256\": \""
+        + sha("rt") + "\", \"bytes\": 2}}"
+        + (if len(standby) > 0 { ", \"standby\": " + standby } else { "" }) + "}";
+}
+
+fn a(variant: String) -> String { return cfg(variant, "", "p"); }
+
+fn on_standby(variant: String) -> String { return cfg(variant, "true", "p"); }
+
+/// `a`, under vLLM, its variant naming tool-call parser `parser` ("" for
+/// none): with one voice knows, it carries tools (lib/work
+/// `carries_tools`).
+fn under_vllm(variant: String, parser: String) -> String {
+    let c = std::str::replace(a(variant), "\"server\": \"llama-server\"", "\"server\": \"vllm\"");
+    if len(parser) == 0 { return c; }
+    return std::str::replace(
+        c,
+        "\"variant\": {\"id\": \"" + variant + "\"",
+        "\"variant\": {\"id\": \"" + variant + "\", \"tool_call_parser\": \"" + parser + "\"",
+    );
+}
+
+/// Seat `seat` as an assignment holds it, assigned `config`.
+fn seat_json(seat: String, config: String) -> String {
+    return "{\"id\": \"" + seat
+        + "\", \"engine\": \"managed\", \"account\": \"x\", \"serves\": [{\"model\": \"m\"}], \"config\": "
+        + config + "}";
+}
+
+/// True when the queues `p` consumes hold a `tools` one.
+fn has_tools(p: node::SeatPull) -> Bool {
+    for q in p.queues {
+        if std::str::ends_with(q, ".tools") { return true; }
+    }
+    return false;
+}
+
+/// The seats `lines` ("seat\tconfig" a line) as an assignment of `version`,
+/// each serving its config's model, as a placement's seat does.
+@unbounded
+fn assignment(version: Int, lines: String) -> String {
+    let mut seats = "";
+    let it = std::iter::Lines { };
+    let mut from = 0;
+    while from >= 0 {
+        let line = it.line_at(lines, from);
+        from = it.next_idx(lines, from);
+        let tab = std::str::index_of(line, "\t");
+        if tab < 0 { continue; }
+        if len(seats) > 0 { seats = seats + ", "; }
+        let config = line[(tab + 1)..len(line)];
+        seats = seats + "{\"id\": \"" + line[0..tab]
+            + "\", \"engine\": \"managed\", \"account\": \"x\", \"serves\": [{\"model\": \""
+            + std::json::find_string_field(config, "model") + "\"}], \"config\": " + config + "}";
+    }
+    return "{\"version\": " + to_string(version) + ", \"seats\": [" + seats + "]}";
+}
+
+/// `lines` with seat `seat` assigned `config` ("" removes it).
+@unbounded
+fn with_seat(lines: String, seat: String, config: String) -> String {
+    let mut out = "";
+    let it = std::iter::Lines { };
+    let mut from = 0;
+    while from >= 0 {
+        let line = it.line_at(lines, from);
+        from = it.next_idx(lines, from);
+        if len(line) > 0 && !std::str::starts_with(line, seat + "\t") { out = out + line + "\n"; }
+    }
+    return if len(config) > 0 { out + seat + "\t" + config + "\n" } else { out };
+}
+
+/// The plane, the fetcher and the runner, as far as the session hears them;
+/// what it reports, each report written to `file`.
+locus Around {
+    params { file: String = ""; }
+    bus {
+        publish node::AssignmentRead;
+        publish node::LocalApplied;
+        publish node::FetchUpdated;
+        subscribe node::SeatsApplied as on_applied;
+    }
+    fn assign(text: String) {
+        node::AssignmentRead <- node::AssignmentText { assignment: text };
+    }
+    fn local(text: String) {
+        node::LocalApplied <- node::LocalText { local: text };
+    }
+    fn say(f: node::FetchState) {
+        node::FetchUpdated <- f;
+    }
+    fn on_applied(s: node::AppliedSeats) {
+        std::io::fs::write_file(self.file, s.states) or discard;
+    }
+}
+
+main locus App {
+    params {
+        session: node::Session = node::Session { };
+        around: Around = Around { };
+        data: String = "";
+        // the seats assigned, "seat\tconfig" a line; the assignment's
+        // version, and the session's generation (an assignment or a local
+        // control taken)
+        lines: String = "";
+        version: Int = 0;
+        generation: Int = 0;
+    }
+    placement {
+        session: pinned;
+    }
+
+    @unbounded
+    fn put(seat: String, config: String) {
+        self.lines = with_seat(self.lines, seat, config);
+        self.version = self.version + 1;
+        self.generation = self.generation + 1;
+        self.around.assign(assignment(self.version, self.lines));
+        std::time::sleep(300ms);
+    }
+
+    /// The runner's word on `seat`, of a server of `config`'s inputs,
+    /// carrying `load` ("" for none), said after it took the current
+    /// assignment, or, `late`, the one before.
+    fn runner_load(
+        seat: String,
+        status: String,
+        endpoint: String,
+        late: Bool,
+        config: String,
+        load: String
+    ) {
+        self.around.say(
+            node::FetchState {
+                seat: seat,
+                status: status,
+                reason: "",
+                endpoint: endpoint,
+                key: if len(endpoint) > 0 { "k" } else { "" },
+                load: load,
+                by_runner: true,
+                generation: if late { self.generation - 1 } else { self.generation },
+                inputs: node::input_key(config),
+                // a server up says the config it was started with
+                config: if status == "up" { config } else { "" },
+            },
+        );
+        std::time::sleep(300ms);
+    }
+
+    fn runner(seat: String, status: String, endpoint: String, late: Bool, config: String) {
+        self.runner_load(seat, status, endpoint, late, config, "");
+    }
+
+    /// The fetcher's word on `seat`, of a fetch of `config` under way.
+    fn fetcher(seat: String, config: String, status: String, done: Int, total: Int) {
+        self.around.say(
+            node::FetchState {
+                seat: seat,
+                status: status,
+                done: done,
+                total: total,
+                inputs: node::input_key(config),
+            },
+        );
+        std::time::sleep(300ms);
+    }
+
+    /// The fetcher's word that its fetch of `config` is done, all of it
+    /// verified, as it hands the seat to the runner.
+    fn fetched(seat: String, config: String) {
+        let standby = std::str::contains(config, "\"standby\": true");
+        self.around.say(
+            node::FetchState {
+                seat: seat,
+                status: if standby { "standby" } else { "starting" },
+                done: 7,
+                total: 7,
+                inputs: node::input_key(config),
+                verified: true,
+            },
+        );
+        std::time::sleep(300ms);
+    }
+
+    /// What the session last reported of `seat`: field `name`, as JSON.
+    @unbounded
+    fn field(seat: String, name: String) -> String {
+        let states = std::io::fs::read_file(self.data + "/applied") or "";
+        let mut it = std::json::array_first(states);
+        while !it.done {
+            if std::json::find_string_field(it.element, "id") == seat {
+                return std::str::trim(std::json::find_field_raw(it.element, name));
+            }
+            it = std::json::array_next(it);
+        }
+        return "";
+    }
+
+    fn status(seat: String) -> String {
+        return std::json::unescape_string(
+            std::str::replace(self.field(seat, "status"), "\"", ""),
+        );
+    }
+
+    fn expect(seat: String, status: String, what: String) {
+        std::test::assert_eq_str(self.status(seat), status, seat + ": " + what);
+    }
+
+    /// The config seat `seat` serves by, as the session holds it.
+    fn serving(seat: String) -> String {
+        return node::serving_config(node::seat_of(self.session.seats, seat));
+    }
+
+    /// Whether seat `seat`, assigned `assigned`, takes tool requests as the
+    /// session holds it: the queues it consumes, on its own eligibility and
+    /// on a plan naming the model's tools queue, and the claim's check
+    /// (session.hl `on_pulled`, `work::carries_tools` of what it serves by),
+    /// all three, said as "queues/plan/claim".
+    fn tools(seat: String, assigned: String) -> String {
+        let serving = self.serving(seat);
+        let mut plan = work::ConsumePlan { version: 1 };
+        let mut sp = work::SeatPlan { seat: seat };
+        sp.consume.push("voice.work.m.m.internal.any") or discard;
+        sp.consume.push("voice.work.m.m.internal.tools") or discard;
+        plan.seats.push(sp) or discard;
+        let own = node::seat_pull_of(
+            "voice",
+            "laptop",
+            seat_json(seat, assigned),
+            "managed",
+            work::ConsumePlan { },
+            false,
+            serving,
+        );
+        let planned = node::seat_pull_of(
+            "voice",
+            "laptop",
+            seat_json(seat, assigned),
+            "managed",
+            plan,
+            true,
+            serving,
+        );
+        return (if has_tools(own) { "tools" } else { "none" }) + "/"
+            + (if has_tools(planned) { "tools" } else { "none" }) + "/"
+            + (if work::carries_tools("managed", serving) { "tools" } else { "none" });
+    }
+
+    run() {
+        std::time::sleep(300ms);
+        // 13. a vLLM seat up on v, which carries no tools, re-placed on w
+        // of the same model, whose variant names the hermes parser: what the
+        // coordinator admits by changes, so v's server is not kept serving:
+        // the seat is fetching, pulls nothing and is unavailable until w's
+        // server is up, then takes tools
+        self.put("s13", under_vllm("v", ""));
+        self.fetched("s13", under_vllm("v", ""));
+        self.runner("s13", "up", "http://127.0.0.1:47113/v1", false, under_vllm("v", ""));
+        std::test::assert_eq_str(
+            self.tools("s13", under_vllm("v", "")),
+            "none/none/none",
+            "s13: v carries no tools",
+        );
+        self.put("s13", under_vllm("w", "hermes"));
+        self.fetcher("s13", under_vllm("w", "hermes"), "fetching", 3, 7);
+        self.expect("s13", "fetching", "a re-place that adds tools is not kept up on v's server");
+        std::test::assert(
+            len(node::pull_off_reason(node::seat_of(self.session.seats, "s13"))) > 0,
+            "s13: and pulls nothing",
+        );
+        self.fetched("s13", under_vllm("w", "hermes"));
+        self.runner("s13", "starting", "", false, under_vllm("w", "hermes"));
+        self.runner("s13", "up", "http://127.0.0.1:47123/v1", false, under_vllm("w", "hermes"));
+        self.expect("s13", "up", "w up");
+        std::test::assert_eq_str(
+            self.tools("s13", under_vllm("w", "hermes")),
+            "tools/tools/tools",
+            "s13: tools once w's server is up",
+        );
+
+        // 14. up on v, which carries tools, re-placed on w, which drops
+        // them: no carry either, fetching until w's server is up
+        self.put("s14", under_vllm("v", "hermes"));
+        self.fetched("s14", under_vllm("v", "hermes"));
+        self.runner("s14", "up", "http://127.0.0.1:47114/v1", false, under_vllm("v", "hermes"));
+        self.put("s14", under_vllm("w", ""));
+        self.expect("s14", "fetching", "a re-place that drops tools is not kept up on v's server");
+        self.fetched("s14", under_vllm("w", ""));
+        self.runner("s14", "up", "http://127.0.0.1:47124/v1", false, under_vllm("w", ""));
+        self.expect("s14", "up", "w up");
+        std::test::assert_eq_str(
+            self.tools("s14", under_vllm("w", "")),
+            "none/none/none",
+            "s14: none from w's server",
+        );
+
+        // 15. up on v under one tool-call parser, re-placed on w under
+        // another: the same capabilities, so v's server serves while w is
+        // fetched, and requests are dispatched by its own config, with its
+        // own parser, until w's server is up
+        self.put("s15", under_vllm("v", "hermes"));
+        self.fetched("s15", under_vllm("v", "hermes"));
+        self.runner("s15", "up", "http://127.0.0.1:47115/v1", false, under_vllm("v", "hermes"));
+        self.put("s15", under_vllm("w", "qwen3_coder"));
+        self.fetcher("s15", under_vllm("w", "qwen3_coder"), "fetching", 3, 7);
+        self.expect("s15", "up", "the same capabilities: v serves while w is fetched");
+        std::test::assert_eq_str(
+            self.tools("s15", under_vllm("w", "qwen3_coder")),
+            "tools/tools/tools",
+            "s15: tools, as both carry them",
+        );
+        std::test::assert_eq_str(
+            self.serving("s15"),
+            under_vllm("v", "hermes"),
+            "s15: dispatched by v's config",
+        );
+        self.fetched("s15", under_vllm("w", "qwen3_coder"));
+        self.runner(
+            "s15",
+            "up",
+            "http://127.0.0.1:47125/v1",
+            false,
+            under_vllm("w", "qwen3_coder"),
+        );
+        std::test::assert_eq_str(
+            self.serving("s15"),
+            under_vllm("w", "qwen3_coder"),
+            "s15: then by w's",
+        );
+
+        // 16. a seat whose id is `tools`, which carries no tools, given a
+        // plan naming its own queue and the model's any queue: its own
+        // queue is kept, a seat's queue being no partition
+        let mut plan = work::ConsumePlan { version: 1 };
+        let mut sp = work::SeatPlan { seat: "tools" };
+        sp.consume.push(work::seat_subject("voice", "laptop", "tools")) or discard;
+        sp.consume.push(work::model_subject("voice", "m", "internal", "any")) or discard;
+        sp.consume.push(work::model_subject("voice", "m", "internal", "tools")) or discard;
+        sp.consume.push(work::provider_subject("voice", "m", "x", "internal", "tools")) or discard;
+        plan.seats.push(sp) or discard;
+        let named = node::seat_pull_of(
+            "voice",
+            "laptop",
+            "{\"id\": \"tools\", \"engine\": \"static\", \"account\": \"x\", \"serves\": [{\"model\": \"m\"}], \"config\": {\"text\": \"hi\"}}",
+            "static",
+            plan,
+            true,
+        );
+        let mut kept = "";
+        for q in named.queues { kept = kept + q + "\n"; }
+        std::test::assert_eq_str(
+            kept,
+            "voice.work.s.laptop.tools\nvoice.work.m.m.internal.any\n",
+            "s16: a seat called tools keeps its own queue; the partitions' tools queues go",
+        );
+
+        // 11. model m up on v; the seat re-placed on model n (its weights,
+        // its serves): the old server serves m, not n, so the seat is not up
+        // on it, holds no endpoint and pulls nothing until n's runner says
+        // its own server is up
+        self.put("s11", a("v"));
+        self.fetched("s11", a("v"));
+        self.runner("s11", "up", "http://127.0.0.1:47111/v1", false, a("v"));
+        self.expect("s11", "up", "m up");
+        self.put("s11", of_model("w", "", "p", "n"));
+        self.expect("s11", "fetching", "re-placed on another model: not up on the old server");
+        self.fetcher("s11", of_model("w", "", "p", "n"), "fetching", 3, 7);
+        self.expect("s11", "fetching", "n 3 of 7 fetched");
+        self.fetched("s11", of_model("w", "", "p", "n"));
+        self.runner("s11", "starting", "", false, of_model("w", "", "p", "n"));
+        self.expect("s11", "starting", "n's server starting");
+        self.runner("s11", "up", "http://127.0.0.1:47121/v1", false, of_model("w", "", "p", "n"));
+        self.expect("s11", "up", "n up on its own server");
+
+        // 12. a fetch of v begun as the seat ran, the seat put on standby on
+        // v, the first fetch then done: verified, and standby, never the
+        // start that fetch's config would have had
+        self.put("s12", a("v"));
+        self.fetcher("s12", a("v"), "fetching", 3, 7);
+        self.put("s12", on_standby("v"));
+        self.fetched("s12", a("v"));
+        self.expect("s12", "standby", "a fetch done says only verified; the seat is on standby");
+        std::test::assert_eq_str(
+            self.field("s12", "verified"),
+            "\"" + node::input_key(a("v")) + "\"",
+            "s12: v's inputs verified",
+        );
+
+        // 9. v serving while w downloads; w's bytes 3 of 7; then w on
+        // standby: fetching through it, never ready on v's up
+        self.put("s9", a("v"));
+        self.fetched("s9", a("v"));
+        self.runner("s9", "up", "http://127.0.0.1:47109/v1", false, a("v"));
+        self.put("s9", a("w"));
+        self.fetcher("s9", a("w"), "fetching", 3, 7);
+        self.put("s9", on_standby("w"));
+        self.expect("s9", "fetching", "w on standby with 4 bytes still to come is not ready");
+        self.fetched("s9", on_standby("w"));
+        self.expect("s9", "standby", "w fetched and verified: standby");
+
+        // 10. v starting; the seat moved to w on standby; v's last word, its
+        // up and its first load, comes late: the up dropped, the load kept
+        let load = "{\"id\": 1765000000123456, \"model\": \"m\", \"variant\": \"v\", \"runtime\": \"rt\", \"load_ms\": 41730}";
+        self.put("s10", a("v"));
+        self.fetched("s10", a("v"));
+        self.runner("s10", "starting", "", false, a("v"));
+        self.put("s10", on_standby("w"));
+        self.runner_load("s10", "up", "http://127.0.0.1:47110/v1", true, a("v"), load);
+        self.expect("s10", "fetching", "w fetching, v's up dropped");
+        std::test::assert_eq_str(
+            self.field("s10", "load"),
+            load,
+            "s10: v's load reported all the same",
+        );
+        let older = "{\"id\": 1765000000000001, \"model\": \"m\", \"variant\": \"v\", \"runtime\": \"rt\", \"load_ms\": 9000}";
+        self.runner_load("s10", "up", "http://127.0.0.1:47110/v1", true, a("v"), older);
+        std::test::assert_eq_str(
+            self.field("s10", "load"),
+            load,
+            "s10: an older load, coming later, is not reported over it",
+        );
+        self.fetched("s10", on_standby("w"));
+        self.expect("s10", "standby", "w fetched");
+        std::test::assert_eq_str(
+            self.field("s10", "load"),
+            load,
+            "s10: the load reported on every report",
+        );
+
+        // 1. variant v started; then on standby on variant w, other weights,
+        // before anything of w is fetched: fetching, never standby, until
+        // w is fetched
+        self.put("s1", a("v"));
+        self.fetched("s1", a("v"));
+        self.runner("s1", "up", "http://127.0.0.1:47101/v1", false, a("v"));
+        self.expect("s1", "up", "v started");
+        std::test::assert_eq_str(
+            self.field("s1", "verified"),
+            "\"" + node::input_key(a("v")) + "\"",
+            "s1: v's inputs verified, and said so",
+        );
+        self.put("s1", on_standby("w"));
+        self.expect(
+            "s1",
+            "fetching",
+            "standby on other weights is not standby until they are fetched",
+        );
+        self.fetcher("s1", on_standby("w"), "fetching", 3, 7);
+        self.expect("s1", "fetching", "fetching w");
+        self.fetcher("s1", on_standby("v"), "fetching", 7, 7);
+        self.expect("s1", "fetching", "v's fetch says nothing of w");
+        self.runner("s1", "standby", "", false, on_standby("w"));
+        self.expect("s1", "fetching", "the runner's word alone never says w fetched");
+        self.fetched("s1", on_standby("w"));
+        self.expect("s1", "standby", "w fetched and verified");
+        std::test::assert_eq_str(
+            self.field("s1", "verified"),
+            "\"" + node::input_key(a("w")) + "\"",
+            "s1: w's inputs verified, and said so",
+        );
+
+        // 2. variant v up; on standby on v; the old server's `up`, said
+        // before the runner took that assignment, comes late; then off
+        // standby on v: never up until the runner says its new server is
+        self.put("s2", a("v"));
+        self.fetched("s2", a("v"));
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", false, a("v"));
+        self.expect("s2", "up", "v started");
+        self.put("s2", on_standby("v"));
+        self.expect(
+            "s2",
+            "standby",
+            "on standby on the same, verified weights: standby at once",
+        );
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true, a("v"));
+        self.expect("s2", "standby", "a late up of the old server is dropped");
+        self.put("s2", a("v"));
+        std::test::assert(
+            self.status("s2") != "up",
+            "s2: off standby, not up on the old server's word: " + self.status("s2"),
+        );
+        self.runner("s2", "up", "http://127.0.0.1:47102/v1", true, a("v"));
+        std::test::assert(
+            self.status("s2") != "up",
+            "s2: nor on any word from before: " + self.status("s2"),
+        );
+        self.runner("s2", "starting", "", false, a("v"));
+        self.expect("s2", "starting", "its new server starting");
+        self.runner("s2", "up", "http://127.0.0.1:47112/v1", false, a("v"));
+        self.expect("s2", "up", "and up on its own word");
+
+        // 3. v on standby and back, the fetcher's and the runner's word in
+        // either order
+        self.put("s3", a("v"));
+        self.fetched("s3", a("v"));
+        self.runner("s3", "up", "http://127.0.0.1:47103/v1", false, a("v"));
+        self.put("s3", on_standby("v"));
+        self.fetcher("s3", on_standby("v"), "fetching", 7, 7);
+        self.expect("s3", "standby", "its weights held: standby");
+        self.fetched("s3", on_standby("v"));
+        self.runner("s3", "standby", "", false, on_standby("v"));
+        self.expect("s3", "standby", "fetched, and the runner says it ready");
+        self.put("s3", a("v"));
+        std::test::assert(
+            self.status("s3") != "up",
+            "s3: off standby, not up: " + self.status("s3"),
+        );
+        self.fetcher("s3", a("v"), "fetching", 7, 7);
+        self.expect("s3", "fetching", "off standby, its weights looked at");
+        self.fetched("s3", a("v"));
+        self.runner("s3", "starting", "", false, a("v"));
+        self.expect("s3", "starting", "its server starting");
+        self.runner("s3", "up", "http://127.0.0.1:47113/v1", false, a("v"));
+        self.expect("s3", "up", "up");
+        self.put("s3", on_standby("v"));
+        self.runner("s3", "standby", "", false, on_standby("v"));
+        self.fetcher("s3", on_standby("v"), "fetching", 7, 7);
+        self.expect("s3", "standby", "the runner's word before the fetcher's: standby");
+        self.fetcher("s3", on_standby("v"), "fetching", 5, 7);
+        self.expect("s3", "fetching", "its files found missing: not verified, not ready");
+        std::test::assert_eq_str(
+            self.field("s3", "verified"),
+            "",
+            "s3: and no inputs verified",
+        );
+
+        // 4. an assignment that changes nothing its server serves (another
+        // placement id): the server's word stands
+        self.put("s4", a("v"));
+        self.fetched("s4", a("v"));
+        self.runner("s4", "up", "http://127.0.0.1:47104/v1", false, a("v"));
+        self.put("s4", cfg("v", "", "renamed"));
+        self.expect("s4", "up", "the same server, assigned again, stays up");
+        self.runner("s4", "up", "http://127.0.0.1:47104/v1", true, a("v"));
+        self.expect("s4", "up", "its word from before still of it");
+
+        // 5. variant v replaced by w (a re-place): v's server serves the
+        // model, up, while w is fetched, the seat's inputs verified still
+        // v's; a new word of v's server is not of w, its word from before
+        // is dropped; once w is verified, w's server replaces v's
+        self.put("s5", a("v"));
+        self.fetched("s5", a("v"));
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", false, a("v"));
+        self.put("s5", a("w"));
+        self.expect("s5", "up", "v serves while w is fetched");
+        std::test::assert_eq_str(
+            self.field("s5", "verified"),
+            "\"" + node::input_key(a("v")) + "\"",
+            "s5: only v's inputs verified",
+        );
+        self.fetcher("s5", a("w"), "fetching", 3, 7);
+        self.expect("s5", "up", "still, while w's bytes come");
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", true, a("v"));
+        self.expect("s5", "up", "v's word from before dropped, its server still serving");
+        self.fetched("s5", a("w"));
+        std::test::assert_eq_str(
+            self.field("s5", "verified"),
+            "\"" + node::input_key(a("w")) + "\"",
+            "s5: w's inputs verified",
+        );
+        self.runner("s5", "starting", "", false, a("w"));
+        self.expect("s5", "starting", "w's server replaces v's");
+        self.runner("s5", "up", "http://127.0.0.1:47105/v1", false, a("v"));
+        self.expect("s5", "starting", "v's server's up, said since, is not of w");
+        self.runner("s5", "up", "http://127.0.0.1:47115/v1", false, a("w"));
+        self.expect("s5", "up", "w up");
+
+        // 6. a fetch of v under way; the seat moved to w: v's word, coming
+        // late, says nothing of w
+        self.put("s6", on_standby("v"));
+        self.fetcher("s6", on_standby("v"), "fetching", 3, 7);
+        self.put("s6", a("w"));
+        self.expect("s6", "fetching", "w waits to be fetched");
+        self.fetcher("s6", on_standby("v"), "down", 3, 7);
+        self.expect("s6", "fetching", "v's failure says nothing of w");
+        self.runner("s6", "standby", "", true, on_standby("v"));
+        self.expect("s6", "fetching", "nor the runner's word of v");
+
+        // 7. removed and added again: nothing of before is kept
+        self.put("s7", a("v"));
+        self.fetched("s7", a("v"));
+        self.runner("s7", "up", "http://127.0.0.1:47107/v1", false, a("v"));
+        self.put("s7", "");
+        self.expect("s7", "", "removed");
+        self.put("s7", a("v"));
+        self.expect("s7", "fetching", "added again: fetched before it is anything else");
+        std::test::assert_eq_str(self.field("s7", "verified"), "", "s7: nothing verified kept");
+        self.runner("s7", "up", "http://127.0.0.1:47107/v1", true, a("v"));
+        self.expect("s7", "fetching", "the old server's word dropped");
+
+        // 8. held by a local control and released: fetched and started anew
+        self.put("s8", a("v"));
+        self.fetched("s8", a("v"));
+        self.runner("s8", "up", "http://127.0.0.1:47108/v1", false, a("v"));
+        self.generation = self.generation + 1;
+        self.around.local("{\"paused\": false, \"paused_seats\": [\"s8\"], \"reason\": null}");
+        std::time::sleep(300ms);
+        self.expect("s8", "paused", "held");
+        self.generation = self.generation + 1;
+        self.around.local("{\"paused\": false, \"paused_seats\": [], \"reason\": null}");
+        std::time::sleep(300ms);
+        self.expect("s8", "fetching", "released: fetched before it is anything else");
+        self.runner("s8", "up", "http://127.0.0.1:47108/v1", true, a("v"));
+        self.expect("s8", "fetching", "the server stopped as it was held says nothing");
+    }
+}
+
+fn main() {
+    let data = "/tmp/voice-session-word-test-" + to_string(std::process::pid());
+    std::io::fs::mkdir(data) or discard;
+    App {
+        session: node::Session { id: "laptop", data: data, capabilities: CAPS },
+        around: Around { file: data + "/applied" },
+        data: data,
+    };
+    node::run_out("rm\n-rf\n" + data);
+}

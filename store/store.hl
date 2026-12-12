@@ -304,6 +304,10 @@ type SeatRow {
     concurrency: Int = 1;
     enabled: Bool = true;
     config: String = "{}";
+    // the node's assignment version that carries this seat as it is, set
+    // by the store as it makes or changes the seat (with the node's bump):
+    // a report of an older version makes it no readier (`put_seat_report`)
+    config_version: Int = 0;
     present: Bool = false;
 }
 
@@ -343,6 +347,10 @@ type FleetRow {
     // sent none (a node from before the field, which knows responses and
     // decision: lib/work `knows_endpoint`)
     endpoints: String = "";
+    // what it last registered it does beyond them, of what the api knows
+    // (protocol.yaml `Registration.features`), a JSON list; "" when none (a
+    // node from before the field: lib/work `has_feature`)
+    features: String = "";
     present: Bool = false;
 }
 
@@ -409,6 +417,11 @@ type SeatStateRow {
     // time of the report a row is put with, and kept by `put_seat_state`
     // while a report repeats the status and reason the row holds
     since: Time = `1970-01-01T00:00:00Z`;
+    // the assignment version of the report that wrote the row: a report
+    // naming none (-1 here) keeps the row's (`put_seat_state`). A ready
+    // status counts only while this is not below the seat's
+    // `config_version` (`status_for`)
+    report_version: Int = -1;
 }
 
 /// How many of the latest loads a load time is the median of.
@@ -514,6 +527,31 @@ type SeatRows { rows: bounded[SeatRow; 256]; }
 
 /// One node's seat states.
 type SeatStateRows { rows: bounded[SeatStateRow; 16]; }
+
+/// True when a seat of status `status` is ready, serving (`up`) or fetched
+/// and held to serve (`standby`): a status only a report of the assignment
+/// its node applied may take a seat to (`put_seat_report`).
+fn ready_status(status: String) -> Bool {
+    return status == "up" || status == "standby";
+}
+
+/// The status state `st` holds seat `s` at, as readiness counts it: its
+/// status, but "" (no state of the seat as it is) for a ready status a
+/// report of an assignment older than the one that carries the seat's
+/// config wrote (`report_version` below `config_version`), or one no
+/// versioned report wrote (-1, a row from before migration 55): a seat
+/// changed in place is not ready on its old config's word, until its node
+/// reports it under the new one. The one judgment every reader of a seat's
+/// readiness makes (the api's `seat_unready`, `part_up` and seat view, the
+/// brain's `hold_of`).
+fn status_for(st: SeatStateRow, s: SeatRow) -> String {
+    if ready_status(st.status)
+        && (st.report_version < 0 || st.report_version < s.config_version)
+    {
+        return "";
+    }
+    return st.status;
+}
 
 /// A page of changes; `more` when older ones match too.
 /// A page of the log. `cursor_known` is false when the query's cursor
@@ -1216,7 +1254,29 @@ interface Store {
     fn put_beat(node: String, when: Time, in_flight: Int) fallible(StoreError);
     fn seat_states(node: String) -> SeatStateRows fallible(StoreError);
     /// Replace one seat's state; a store writes it only when it changed.
+    /// A row naming no `report_version` (-1) keeps the one the row holds.
     fn put_seat_state(row: SeatStateRow) fallible(StoreError);
+    /// A report of node `node`'s seats (`rows`, each as `put_seat_state`
+    /// writes it) as it applied assignment `version`, taken in one write:
+    /// only when `version` is not older than the node's applied version,
+    /// which it raises to `version` in the same write, so a report that
+    /// comes after a newer one (a delayed heartbeat, a seats' report
+    /// retried) changes nothing. `version` -1 is a report that names none
+    /// (a heartbeat may leave it out): proof of no assignment, so it takes
+    /// a seat no nearer serving: its states are taken, the applied version
+    /// left, but one that would take a seat to a ready status (`up`,
+    /// `standby`, `ready_status`) it does not already hold is passed over,
+    /// a seat being made ready only by a report of the assignment it
+    /// applied. And a ready status is written only for a seat the store
+    /// holds whose `config_version` the report's version is not below: the
+    /// word of a seat's previous incarnation (removed and made again under
+    /// the same id) or previous config, delayed, never makes it ready. True
+    /// when taken; false when superseded, or the node has not registered.
+    fn put_seat_report(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError);
     /// Record a load its node reported. One the store holds already (the
     /// same node, seat and `id`: a node reports its seat's last load on
     /// every report until another replaces it) is kept as it was.
@@ -1840,9 +1900,12 @@ locus MemoryStore {
         let mut r = row;
         r.ref = ref;
         r.present = true;
-        self.seat_rows.set(r);
         if !self.seen(ref) { self.seat_order.push(ref); }
         self.bump(row.node);
+        // made in the node's new assignment, with no state of its own yet
+        r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
+        self.seat_rows.set(r);
+        self.seat_state_rows.set(SeatStateRow { ref: ref, node: row.node, seat: row.id });
         self.append(change);
         return true;
     }
@@ -1852,8 +1915,10 @@ locus MemoryStore {
         let mut r = row;
         r.ref = row.node + "/" + row.id;
         r.present = true;
-        self.seat_rows.set(r);
         self.bump(row.node);
+        // changed in the node's new assignment
+        r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
+        self.seat_rows.set(r);
         self.append(change);
     }
 
@@ -1863,6 +1928,10 @@ locus MemoryStore {
         r.ref = row.node + "/" + row.id;
         r.present = false;
         self.seat_rows.set(r);
+        // its state goes with it, as Postgres deletes the row in the same
+        // transaction: a seat made again under the same id has none until
+        // its node reports one
+        self.seat_state_rows.set(SeatStateRow { ref: r.ref, node: row.node, seat: row.id });
         // its load ids stay, as its loads do: a load of it reported again,
         // after it is made again under the same id, is still told; its
         // entry may go now only to make room (`unheld_first`)
@@ -2587,6 +2656,37 @@ locus MemoryStore {
     }
 
     @unbounded
+    fn put_seat_report(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError) {
+        let mut f = self.fleet_rows.get(node) or FleetRow { };
+        if !f.present { return false; }
+        if version >= 0 && version < f.applied_version { return false; }
+        if version > f.applied_version {
+            f.applied_version = version;
+            self.fleet_rows.set(f);
+        }
+        for r in rows.rows {
+            if version < 0 && ready_status(r.status) {
+                let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
+                if !cur.present || cur.status != r.status { continue; }
+            } else if ready_status(r.status) {
+                // ready only on a report of the assignment that carries the
+                // seat as it is, or a later one: never the word of its
+                // previous incarnation or config
+                let seat = self.seat_rows.get(r.ref) or SeatRow { };
+                if !seat.present || version < seat.config_version { continue; }
+            }
+            let mut w = r;
+            w.report_version = version;
+            self.put_seat_state(w) or raise;
+        }
+        return true;
+    }
+
+    @unbounded
     fn put_seat_state(row: SeatStateRow) fallible(StoreError) {
         let cur = self.seat_state_rows.get(row.ref) or SeatStateRow { };
         if cur.present
@@ -2599,12 +2699,16 @@ locus MemoryStore {
             && cur.context == row.context
             && (len(row.pull) == 0 || cur.pull == row.pull)
             && (row.prefill_rate <= 0 || cur.prefill_rate == row.prefill_rate)
+            && (row.report_version < 0 || cur.report_version == row.report_version)
         {
             return;
         }
         let mut r = row;
         r.present = true;
         if len(r.pull) == 0 { r.pull = cur.pull; }
+        if r.report_version < 0 {
+            r.report_version = if cur.present { cur.report_version } else { -1 };
+        }
         if r.prefill_rate <= 0 { r.prefill_rate = cur.prefill_rate; }
         if cur.present && cur.status == row.status && cur.reason == row.reason {
             r.since = cur.since;

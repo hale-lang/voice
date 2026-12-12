@@ -878,6 +878,7 @@ locus Seats {
         }
         self.check(row) or raise;
         check_placed(row) or raise;
+        check_standby(self.store, row) or raise;
         if c.has_concurrency { placed_concurrency(row) or raise; }
         let held = self.store.seats() or fail store_down(err);
         let mut on_node = 0;
@@ -928,6 +929,7 @@ locus Seats {
         if u.has_config { row.config = config_text(u.config, false) or raise; }
         self.check(row) or raise;
         if u.has_serves || u.has_config { check_placed(row) or raise; }
+        if u.has_config { check_standby(self.store, row) or raise; }
         if u.has_concurrency { placed_concurrency(row) or raise; }
         let after = seat_view(self.store, row, n) or raise;
         self.store.update_seat(
@@ -940,7 +942,11 @@ locus Seats {
             ) or raise,
         ) or fail store_down(err);
         tell_assignment(self.store, self.link, row.node) or fail store_down(err);
-        return seat_view(self.store, row, n) or raise;
+        // as the store now holds it, in the assignment that carries the
+        // change: pending until its node reports it so
+        let changed = self.known(row.node, row.id) or raise;
+        let carried = self.node_of(row.node) or raise;
+        return seat_view(self.store, changed, carried) or raise;
     }
 
     /// `removeSeat`: it takes no new requests.
@@ -1012,6 +1018,36 @@ fn check_placed(s: st::SeatRow) -> Bool fallible(CtlError) {
                 "serves",
             );
         }
+    }
+    return true;
+}
+
+/// A seat on standby (lib/work `seat_standby`: fetched and ready, not
+/// started) is put only on a node that registered it keeps standby seats
+/// (`Registration.features`): a node from before would start it as any
+/// seat. Refused otherwise, naming the node. Held when a seat is made and
+/// when its config changes, as `check_placed` is, so a seat whose node went
+/// back to a release from before can still be disabled or removed; such a
+/// seat is assigned disabled meanwhile (fleet.hl `standby_unknown`). Only a
+/// managed engine's seat stands by (fleet.hl `seat_stands_by`): another
+/// engine's, whatever its config says, is served as its engine serves it,
+/// and is never refused for it. On a node that has not registered, whose
+/// engines are not known, a config that says standby is refused.
+fn check_standby(store: st::Store, s: st::SeatRow) -> Bool fallible(CtlError) {
+    if !work::seat_standby(s.config) { return true; }
+    let f = store.fleet(s.node) or fail store_down(err);
+    if f.present && !seat_stands_by(f, s) { return true; }
+    if !work::has_feature(f.features, "standby") {
+        fail clash(
+            "seat " + s.id + " is on standby, and node " + s.node
+                + (
+                    if f.present {
+                        " registered without standby seats, so it would start it: upgrade the node"
+                    } else {
+                        " has not registered, so it has not said it keeps standby seats"
+                    }
+                ),
+        );
     }
     return true;
 }
@@ -1283,8 +1319,12 @@ fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead falli
         if f.applied_version >= n.assignment_version {
             let states = store.seat_states(n.id) or fail store_down(err);
             for st in states.rows {
-                if st.seat == s.id {
-                    v.status = seat_status_of(st.status);
+                // a ready status its node reported of the seat's config
+                // before stays pending until it reports the one it has
+                // (store.hl `status_for`)
+                let held = st::status_for(st, s);
+                if st.seat == s.id && len(held) > 0 {
+                    v.status = seat_status_of(held);
                     v.has_reason = len(st.reason) > 0;
                     v.reason = st.reason;
                     v.in_flight = st.in_flight;
@@ -1335,6 +1375,12 @@ fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead falli
         }
         if !offered {
             v.problems.push("node " + n.id + " does not offer engine " + s.engine) or discard;
+        }
+        if standby_unknown(f, s) {
+            v.problems.push(
+                "node " + n.id
+                    + " registered without standby seats: this seat on standby is assigned disabled until the node is upgraded",
+            ) or discard;
         }
     }
     let a = store.account(s.account) or fail store_down(err);

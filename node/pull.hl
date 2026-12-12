@@ -19,7 +19,8 @@
 // on each, waiting `STAND_MS`, and the first ticket to arrive is served.
 // Standing pulls may bring more tickets than the seat has free slots: the
 // extras are put back at once (`js_nak`, no delay). A pair's follower, a
-// seat not up and a seat its plan holds pull nothing.
+// seat not up and a seat its plan holds pull nothing; a seat on standby
+// (assignment.hl `stands_by`) consumes no queue at all.
 //
 // The pulls are pond's `JsPuller`s on the session's own connection, each a
 // queue of one seat, so a pull never holds a thread: what the server sends
@@ -192,11 +193,23 @@ fn add_queue(out: work::Subjects, subject: String) -> work::Subjects {
 /// default `internal`), the `m` partition and the `p` one under its own
 /// provider account, `any`, and `tools` too when it carries them; at most
 /// 64, each once. Both shapes, since only the brain knows a model's.
+/// Whether it carries tools is `serving`'s to say (the config of the server
+/// serving it, `seat_pull_of`; "" for the one it is assigned).
 @bounded_by(seat)
-fn eligible_queues(root: String, node: String, seat: String, kind: String) -> work::Subjects {
+fn eligible_queues(
+    root: String,
+    node: String,
+    seat: String,
+    kind: String,
+    serving: String = ""
+) -> work::Subjects {
     let id = std::json::find_string_field(seat, "id");
     let account = std::json::find_string_field(seat, "account");
-    let config = std::str::trim(std::json::find_field_raw(seat, "config"));
+    let config = if len(serving) > 0 {
+        serving
+    } else {
+        std::str::trim(std::json::find_field_raw(seat, "config"))
+    };
     let tools = work::carries_tools(kind, config);
     let mut classes = std::str::trim(std::json::find_field_raw(seat, "data_classes"));
     if !std::str::starts_with(classes, "[") { classes = "[\"internal\"]"; }
@@ -231,31 +244,53 @@ fn eligible_queues(root: String, node: String, seat: String, kind: String) -> wo
     return out;
 }
 
-/// What seat `seat` (its assignment's JSON) consumes: its part of `plan`
-/// when the node has one (`planned`) that names it, held or its queues in
-/// order; else its own eligibility (`eligible_queues`).
+/// What seat `seat` (its assignment's JSON) consumes: nothing on standby
+/// (`stands_by`: it runs no server, whatever a plan names for it, so it
+/// holds no puller); else its part of `plan` when the node has one
+/// (`planned`) that names it, held or its queues in order; else its own
+/// eligibility (`eligible_queues`).
+///
+/// What it carries is the server serving it's to say (`serving`, the
+/// seat's `serving_config`; "" for the config it is assigned): during a
+/// re-place, the earlier assignment's server, which may carry no tools
+/// where the new one would, or tools the new one drops. A seat whose
+/// serving server carries no tools consumes no `tools` queue, whatever a
+/// plan names for it.
+@unbounded
 fn seat_pull_of(
     root: String,
     node: String,
     seat: String,
     kind: String,
     plan: work::ConsumePlan,
-    planned: Bool
+    planned: Bool,
+    serving: String = ""
 ) -> SeatPull {
     let id = std::json::find_string_field(seat, "id");
+    if stands_by(kind, std::json::find_field_raw(seat, "config")) { return SeatPull { seat: id }; }
+    let config = if len(serving) > 0 {
+        serving
+    } else {
+        std::str::trim(std::json::find_field_raw(seat, "config"))
+    };
+    let tools = work::carries_tools(kind, config);
     if planned {
         for p in plan.seats {
             if p.seat == id {
-                return SeatPull {
-                    seat: id,
-                    queues: p.consume,
-                    plan_version: plan.version,
-                    hold: p.hold,
-                };
+                let mut out = SeatPull { seat: id, plan_version: plan.version, hold: p.hold };
+                for q in p.consume {
+                    // a partition's tools queue, read by the subject's
+                    // structure: a seat's own queue is kept whatever the
+                    // seat is called
+                    if tools || work::subject_need(root, q) != "tools" {
+                        out.queues.push(q) or discard;
+                    }
+                }
+                return out;
             }
         }
     }
-    let q = eligible_queues(root, node, seat, kind);
+    let q = eligible_queues(root, node, seat, kind, config);
     return SeatPull { seat: id, queues: q.items };
 }
 
@@ -267,7 +302,7 @@ fn seat_pull_of(
 fn pull_off_reason(s: NodeSeat) -> String {
     if len(s.id) == 0 { return "not assigned"; }
     if s.status != "up" { return "the seat is " + s.status; }
-    if rank_of(s.config) != 0 { return "the follower of a pair: its leader pulls"; }
+    if rank_of(serving_config(s)) != 0 { return "the follower of a pair: its leader pulls"; }
     return "";
 }
 
@@ -488,6 +523,8 @@ locus Pulls {
                     engine_kind(capabilities, applied.engine),
                     self.plan,
                     self.planned,
+                    // what the server serving it can serve
+                    serving_config(applied),
                 );
                 // what the seat was doing, and a decline it remembers
                 for held in self.seats.items {

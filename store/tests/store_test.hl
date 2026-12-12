@@ -10,6 +10,24 @@ fn t(text: String) -> Time {
     return std::time::parse_time(text) or `1970-01-01T00:00:00Z`;
 }
 
+/// A report of laptop/static alone, `status`.
+fn report_of(status: String) -> st::SeatStateRows {
+    let mut out = st::SeatStateRows { };
+    out.rows.push(
+        st::SeatStateRow { ref: "laptop/static", node: "laptop", seat: "static", status: status },
+    ) or discard;
+    return out;
+}
+
+/// laptop/static's status, as the store holds it.
+fn status_of(s: st::Store) -> String {
+    let rows = s.seat_states("laptop") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == "static" { return r.status; }
+    }
+    return "";
+}
+
 /// When laptop/static's state began, as the store holds it.
 fn since_of(s: st::Store) -> String {
     let rows = s.seat_states("laptop") or st::SeatStateRows { };
@@ -400,6 +418,7 @@ fn exercise(s: st::Store, label: String) {
             registered_at: at,
             protocol: 3,
             endpoints: "[\"responses\", \"decision\", \"transcription\", \"image\"]",
+            features: "[\"standby\"]",
         },
     ) or discard;
     s.put_beat("laptop", t("2026-10-17T12:00:05Z"), 2) or discard;
@@ -414,6 +433,7 @@ fn exercise(s: st::Store, label: String) {
         "[\"responses\", \"decision\", \"transcription\", \"image\"]",
         label + ": and the endpoints it knows, as sent",
     );
+    std::test::assert_eq_str(f.features, "[\"standby\"]", label + ": and its features");
     std::test::assert_eq_int(
         std::json::find_int_field(
             std::json::find_field_raw(f.capabilities, "hardware"),
@@ -438,18 +458,22 @@ fn exercise(s: st::Store, label: String) {
     let f3 = s.fleet("laptop") or st::FleetRow { };
     std::test::assert(
         f3.applied_version == 4 && f3.draining && f3.protocol == 3
-            && f3.endpoints == f.endpoints,
+            && f3.endpoints == f.endpoints && f3.features == f.features,
         label + ": what it reported since",
     );
-    // a node from before registers no endpoints: none on record
+    // a node from before registers no endpoints and no features: none on
+    // record
     let mut f4 = f3;
     f4.endpoints = "";
+    f4.features = "";
     s.put_fleet(f4) or discard;
+    let f5 = s.fleet("laptop") or st::FleetRow { };
     std::test::assert_eq_str(
-        (s.fleet("laptop") or st::FleetRow { }).endpoints,
+        f5.endpoints,
         "",
         label + ": a registration naming no endpoints leaves none on record",
     );
+    std::test::assert_eq_str(f5.features, "", label + ": nor features");
     s.put_fleet(f3) or discard;
     s.put_seat_state(
         st::SeatStateRow {
@@ -485,6 +509,85 @@ fn exercise(s: st::Store, label: String) {
             && fs.done_bytes == 5000000000
             && fs.total_bytes == 80000000000,
         label + ": a managed seat fetching, with how far",
+    );
+    // a seat on standby, fetched and not started (migration 55)
+    s.put_seat_state(
+        st::SeatStateRow {
+            ref: "laptop/static",
+            node: "laptop",
+            seat: "static",
+            status: "standby",
+            reason: "fetched and ready",
+        },
+    ) or discard;
+    let standing = s.seat_states("laptop") or st::SeatStateRows { };
+    std::test::assert_eq_str(
+        (standing.rows.at(0) or st::SeatStateRow { }).status,
+        "standby",
+        label + ": a seat on standby",
+    );
+    // a seats' report, taken with the version its node applied in one
+    // write: a newer one taken, raising it; one older, coming late,
+    // changing nothing; one of the same version taken; one naming none
+    // taken, the version left
+    let applied = (s.fleet("laptop") or st::FleetRow { }).applied_version;
+    std::test::assert(
+        s.put_seat_report("laptop", applied + 2, report_of("fetching")) or false,
+        label + ": a newer seats' report is taken",
+    );
+    std::test::assert(
+        (s.fleet("laptop") or st::FleetRow { }).applied_version == applied + 2
+            && status_of(s) == "fetching",
+        label + ": its states with the version it applied",
+    );
+    std::test::assert(
+        !(s.put_seat_report("laptop", applied + 1, report_of("up")) or true),
+        label + ": an older report, coming late, is not taken",
+    );
+    std::test::assert(
+        (s.fleet("laptop") or st::FleetRow { }).applied_version == applied + 2
+            && status_of(s) == "fetching",
+        label + ": and changes nothing: " + status_of(s),
+    );
+    std::test::assert(
+        (s.put_seat_report("laptop", applied + 2, report_of("up")) or false)
+            && status_of(s) == "up",
+        label + ": a report of the same version is taken",
+    );
+    std::test::assert(
+        (s.put_seat_report("laptop", -1, report_of("down")) or false)
+            && status_of(s) == "down"
+            && (s.fleet("laptop") or st::FleetRow { }).applied_version == applied + 2,
+        label + ": one naming no version is taken, the version left",
+    );
+    // one naming no version takes no seat to a ready status it does not
+    // hold: only a report of the assignment applied does
+    s.put_seat_report("laptop", -1, report_of("up")) or discard;
+    std::test::assert_eq_str(
+        status_of(s),
+        "down",
+        label + ": an unversioned up does not make a seat ready",
+    );
+    s.put_seat_report("laptop", -1, report_of("standby")) or discard;
+    std::test::assert_eq_str(status_of(s), "down", label + ": nor an unversioned standby");
+    std::test::assert(
+        (s.put_seat_report("laptop", applied + 2, report_of("up")) or false)
+            && status_of(s) == "up",
+        label + ": a versioned up does",
+    );
+    std::test::assert(
+        (s.put_seat_report("laptop", -1, report_of("up")) or false) && status_of(s) == "up",
+        label + ": an unversioned up of a seat already up is taken",
+    );
+    s.put_seat_report("laptop", -1, report_of("fetching")) or discard;
+    std::test::assert_eq_str(
+        status_of(s),
+        "fetching",
+        label + ": an unversioned report taking a seat further from serving is taken",
+    );
+    std::test::assert(
+        !(s.put_seat_report("nowhere", 9, report_of("up")) or true),
+        label + ": a node not registered takes none",
     );
     // `since`: the time of the report that changed the seat's status or
     // its reason, kept while reports repeat them
@@ -2139,6 +2242,179 @@ fn main() {
     delayed(pg, "postgres");
     churned(pg, "postgres");
     recreated(pg, "postgres");
+
+    // two reports of one node at once, on two connections (`Race`)
+    let at = t("2026-12-12T00:00:00Z");
+    let added = pg.insert_node(
+        st::NodeRow { id: "racer", name: "Racer", token_digest: "abcd", created_at: at },
+        ch("create", "nodes/racer"),
+    ) or {
+        std::test::assert(false, "the racer node: " + err.message);
+        false
+    };
+    std::test::assert(added, "the racer node is added");
+    pg.put_fleet(
+        st::FleetRow {
+            node: "racer",
+            version: "0.1.0",
+            capabilities: "{\"engines\": []}",
+            local: "{\"paused\": false, \"paused_seats\": []}",
+            registered_at: at,
+            protocol: 3,
+        },
+    ) or discard;
+    // its seat, made in the node's second assignment (the node is made in its
+    // first): every report below names it or a later one
+    let mut seat = st::SeatRow { node: "racer", id: "s", engine: "managed", account: "a0" };
+    seat.serves.items.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    let made = pg.insert_seat(seat, ch("create", "nodes/racer/seats/s")) or false;
+    std::test::assert(
+        made && (pg.seat("racer", "s") or st::SeatRow { }).config_version == 2,
+        "the racer's seat is made in its node's second assignment",
+    );
+    let dir = "/tmp/voice-store-race-" + to_string(std::process::pid());
+    std::io::fs::mkdir(dir) or discard;
+    let url = std::env::var("VOICE_TEST_DATABASE_URL");
+    Race {
+        url: url,
+        dir: dir,
+        first: Holder { url: url, dir: dir, name: "first", version: 2 },
+        second: Holder { url: url, dir: dir, name: "second", version: 5 },
+        third: Holder { url: url, dir: dir, name: "third", deletes: true },
+    };
+    std::process::run("rm\n-rf\n" + dir) or discard;
+}
+
+// ---- two reports of one node at once, on two connections ------------------
+
+/// A report of racer/s alone, `status`.
+fn race_report(status: String) -> st::SeatStateRows {
+    let mut out = st::SeatStateRows { };
+    out.rows.push(st::SeatStateRow { ref: "racer/s", node: "racer", seat: "s", status: status })
+    or discard;
+    return out;
+}
+
+/// racer/s's status and its node's applied version, as Postgres holds them.
+fn race_state(pg: st::PgStore) -> String {
+    let rows = pg.seat_states("racer") or st::SeatStateRows { };
+    let mut status = "";
+    for r in rows.rows {
+        if r.seat == "s" { status = r.status; }
+    }
+    return status + " at " + to_string((pg.fleet("racer") or st::FleetRow { }).applied_version);
+}
+
+/// Waits until file `path` exists, at most ten seconds.
+fn wait_for(path: String) {
+    let mut i = 0;
+    while i < 100 && !std::io::fs::file_exists(path) {
+        std::time::sleep(100ms);
+        i = i + 1;
+    }
+}
+
+/// One connection's report, `fetching` of assignment `version`, held open
+/// in its transaction (so holding its node's row) until the other
+/// connection's report waits on it, then committed: begun when its `go`
+/// file is there, saying `held` once it holds.
+locus Holder {
+    params {
+        url: String = "";
+        dir: String = "";
+        name: String = "";
+        version: Int = 0;
+        // the seat's deletion held open instead, as the store deletes a
+        // seat (pg_store.hl `delete_seat_locked`): its row and its state's
+        deletes: Bool = false;
+    }
+    run() {
+        let pg = st::PgStore { url: self.url };
+        std::test::assert(pg.ready(), "the holder's connection answers");
+        wait_for(self.dir + "/" + self.name + ".go");
+        pg.conn.begin();
+        if self.deletes {
+            let a = db::Args { };
+            a.add("racer");
+            a.add("s");
+            pg.conn.exec_params("DELETE FROM seat WHERE node = $1 AND id = $2", a);
+            pg.conn.exec_params("DELETE FROM seat_state WHERE node = $1 AND seat = $2", a);
+        } else {
+            pg.put_seat_report_locked("racer", self.version, race_report("fetching")) or discard;
+        }
+        std::io::fs::write_file(self.dir + "/" + self.name + ".held", "held") or discard;
+        std::time::sleep(1500ms);
+        pg.conn.commit();
+        std::io::fs::write_file(self.dir + "/" + self.name + ".committed", "committed") or discard;
+    }
+}
+
+/// The reviewers' orders, each a report on this connection waiting on a
+/// row another holds: an unversioned `up` while a version 2 `fetching`
+/// commits (it must write nothing over it: the conflict's update re-reads
+/// the row), a version 4 `up` while a version 5 `fetching` commits (it must
+/// be refused: the node's row re-read under its lock), and an unversioned
+/// `up` while the seat's deletion commits (it must make no row again: an
+/// unversioned ready state only updates one).
+main locus Race {
+    params {
+        url: String = "";
+        dir: String = "";
+        first: Holder = Holder { };
+        second: Holder = Holder { };
+        third: Holder = Holder { };
+    }
+    placement {
+        first: pinned;
+        second: pinned;
+        third: pinned;
+    }
+    run() {
+        let pg = st::PgStore { url: self.url };
+        std::test::assert(pg.ready(), "the racer's connection answers");
+        pg.put_seat_report("racer", 2, race_report("up")) or discard;
+        std::test::assert_eq_str(race_state(pg), "up at 2", "racer up at version 2");
+        // 1. an unversioned up waits while version 2's fetching commits
+        std::io::fs::write_file(self.dir + "/first.go", "go") or discard;
+        wait_for(self.dir + "/first.held");
+        pg.put_seat_report("racer", -1, race_report("up")) or discard;
+        wait_for(self.dir + "/first.committed");
+        std::test::assert_eq_str(
+            race_state(pg),
+            "fetching at 2",
+            "postgres: an unversioned up that waited on a newer report writes nothing over it",
+        );
+        // 2. a versioned up of 4 waits while version 5's fetching commits
+        pg.put_seat_report("racer", 3, race_report("up")) or discard;
+        std::test::assert_eq_str(race_state(pg), "up at 3", "racer up at version 3");
+        std::io::fs::write_file(self.dir + "/second.go", "go") or discard;
+        wait_for(self.dir + "/second.held");
+        let taken = pg.put_seat_report("racer", 4, race_report("up")) or true;
+        wait_for(self.dir + "/second.committed");
+        std::test::assert(
+            !taken,
+            "postgres: a report a newer one overtook while it waited is not taken",
+        );
+        std::test::assert_eq_str(
+            race_state(pg),
+            "fetching at 5",
+            "postgres: and writes nothing",
+        );
+        // 3. an unversioned up waits on the seat's row while its deletion
+        // commits: an unversioned ready state only updates a row holding
+        // it, so the seat is not made again
+        pg.put_seat_report("racer", 5, race_report("up")) or discard;
+        std::test::assert_eq_str(race_state(pg), "up at 5", "racer up at version 5");
+        std::io::fs::write_file(self.dir + "/third.go", "go") or discard;
+        wait_for(self.dir + "/third.held");
+        pg.put_seat_report("racer", -1, race_report("up")) or discard;
+        wait_for(self.dir + "/third.committed");
+        std::test::assert_eq_str(
+            race_state(pg),
+            " at 5",
+            "postgres: an unversioned up that waited on a seat's deletion makes no row again",
+        );
+    }
 }
 
 /// A load of `ms` by seat `seat` on node `loader`, its id `id`, as the
@@ -2299,16 +2575,41 @@ fn delayed(s: st::Store, label: String) {
 }
 
 /// Seat `id` on node `loader`, held by the store.
+/// Seat `seat` of node `loader`'s status, as the store holds it; "" for
+/// none.
+fn loader_status(s: st::Store, seat: String) -> String {
+    let rows = s.seat_states("loader") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == seat { return r.status; }
+    }
+    return "";
+}
+
+/// loader/`seat`'s status as readiness counts it (`status_for`): "" for
+/// a ready status reported for its config before.
+fn loader_counted(s: st::Store, seat: String) -> String {
+    let rows = s.seat_states("loader") or st::SeatStateRows { };
+    let row = s.seat("loader", seat) or st::SeatRow { };
+    for r in rows.rows {
+        if r.seat == seat { return st::status_for(r, row); }
+    }
+    return "";
+}
+
 fn held_seat(s: st::Store, id: String) {
     let mut row = st::SeatRow {
         node: "loader",
         id: id,
         engine: "managed",
-        account: "loading",
+        account: "a0",
         config: "{\"placement\": \"qwen\"}",
     };
     row.serves.items.push(st::SeatModel { model: "qwen3-8b" }) or discard;
-    s.insert_seat(row, ch("create", "nodes/loader/seats/" + id)) or discard;
+    let added = s.insert_seat(row, ch("create", "nodes/loader/seats/" + id)) or {
+        std::test::assert(false, "the seat " + id + ": " + err.message);
+        false
+    };
+    std::test::assert(added, "the seat " + id + " is added");
 }
 
 /// A held seat keeps serving its first server and reports its load on
@@ -2327,14 +2628,16 @@ fn churned(s: st::Store, label: String) {
         ch("create", "nodes/loader"),
     )
     or discard;
+    // the account its seats bill to, made here, or held already where
+    // `bounded` has filled the store's accounts (the Postgres store)
     s.insert_account(
         st::AccountRow {
-            id: "loading",
-            name: "Loading",
+            id: "a0",
+            name: "A",
             billing: "none",
             created_at: `2026-12-01T00:00:00Z`,
         },
-        ch("create", "accounts/loading"),
+        ch("create", "accounts/a0"),
     ) or discard;
     held_seat(s, "steady-held");
     s.put_seat_load(load_of("steady-held", "gguf-iq4_xs", 1, 7000)) or discard;
@@ -2345,7 +2648,7 @@ fn churned(s: st::Store, label: String) {
         s.put_seat_load(load_of(id, "gguf-iq4_xs", 1000 + i, 1000 + i)) or discard;
         s.put_seat_load(load_of("steady-held", "gguf-iq4_xs", 1, 7000)) or discard;
         s.delete_seat(
-            st::SeatRow { node: "loader", id: id, engine: "managed", account: "loading" },
+            st::SeatRow { node: "loader", id: id, engine: "managed", account: "a0" },
             ch("delete", "nodes/loader/seats/" + id),
         ) or discard;
         i = i + 1;
@@ -2377,15 +2680,143 @@ fn churned(s: st::Store, label: String) {
 /// id, and its first load is reported again: still two loads, the median
 /// as it was.
 fn recreated(s: st::Store, label: String) {
+    // the node, where `churned` has not made it already
+    s.insert_node(
+        st::NodeRow {
+            id: "loader",
+            name: "loader",
+            token_digest: "ab01",
+            created_at: `2026-12-01T00:00:00Z`,
+        },
+        ch("create", "nodes/loader"),
+    )
+    or discard;
+    s.put_fleet(
+        st::FleetRow {
+            node: "loader",
+            version: "0.1.0",
+            capabilities: "{\"engines\": []}",
+            local: "{\"paused\": false, \"paused_seats\": []}",
+            registered_at: t("2026-12-12T00:00:00Z"),
+        },
+    ) or discard;
     held_seat(s, "again");
     s.put_seat_load(load_of("again", "gguf-iq3_m", 21, 41730)) or discard;
     s.put_seat_load(load_of("again", "gguf-iq3_m", 22, 90000)) or discard;
+    let mut up = st::SeatStateRows { };
+    up.rows.push(
+        st::SeatStateRow { ref: "loader/again", node: "loader", seat: "again", status: "up" },
+    ) or discard;
+    // the version that carries it, which it is stamped with
+    let v = (s.node("loader") or st::NodeRow { }).assignment_version;
+    std::test::assert(
+        (s.seat("loader", "again") or st::SeatRow { }).config_version == v,
+        label + ": a seat made carries the node's assignment version",
+    );
+    // a state no versioned report wrote (as every row from before
+    // migration 55): its up counts for nothing
+    s.put_seat_state(
+        st::SeatStateRow { ref: "loader/again", node: "loader", seat: "again", status: "up" },
+    ) or discard;
+    std::test::assert(
+        loader_status(s, "again") == "up" && loader_counted(s, "again") == "",
+        label + ": an up no versioned report wrote does not count",
+    );
+    s.put_seat_report("loader", v, up) or discard;
+    std::test::assert(
+        loader_status(s, "again") == "up" && loader_counted(s, "again") == "up",
+        label + ": a report of the assignment that carries a seat makes it ready",
+    );
     let before = load_time(s, "gguf-iq3_m");
     s.delete_seat(
-        st::SeatRow { node: "loader", id: "again", engine: "managed", account: "loading" },
+        st::SeatRow { node: "loader", id: "again", engine: "managed", account: "a0" },
         ch("delete", "nodes/loader/seats/again"),
     ) or discard;
+    // its state goes with it, and the seat made again under the same id is
+    // made ready by no unversioned report: there is no row for it to update
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "",
+        label + ": a removed seat's state goes with it",
+    );
     held_seat(s, "again");
+    s.put_seat_report("loader", -1, up) or discard;
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "",
+        label + ": a seat made again is not made ready by an unversioned report",
+    );
+    // made again in a later assignment than any the node's word of the
+    // seat before could name: that word, delayed, and then the node's
+    // acknowledgment of the new assignment, with no seats, leave it
+    // unready
+    let again = (s.seat("loader", "again") or st::SeatRow { }).config_version;
+    std::test::assert(again > v, label + ": a seat made again carries a later version");
+    s.put_seat_report("loader", v, up) or discard;
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "",
+        label + ": the delayed word of a seat before does not make the one made again ready",
+    );
+    s.put_seat_report("loader", again, st::SeatStateRows { }) or discard;
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "",
+        label + ": the acknowledgment of the new assignment leaves it unready",
+    );
+    s.put_seat_report("loader", again, up) or discard;
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "up",
+        label + ": the seat made again is ready on its node's word of the new assignment",
+    );
+    std::test::assert_eq_str(
+        loader_counted(s, "again"),
+        "up",
+        label + ": and counts as ready",
+    );
+    // a change to it is carried by a later version still: the node's word
+    // of the config before, made standby, takes it nowhere
+    let mut changed = st::SeatRow {
+        node: "loader",
+        id: "again",
+        engine: "managed",
+        account: "a0",
+        config: "{\"placement\": \"qwen\", \"standby\": true}",
+    };
+    changed.serves.items.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    s.update_seat(changed, ch("update", "nodes/loader/seats/again")) or discard;
+    // changed in place: the `up` its node reported of the config before
+    // is kept, and counts for nothing, the node's acknowledgment of the
+    // change, reporting no seats, notwithstanding
+    let changed_at = (s.seat("loader", "again") or st::SeatRow { }).config_version;
+    s.put_seat_report("loader", changed_at, st::SeatStateRows { }) or discard;
+    std::test::assert(
+        loader_status(s, "again") == "up" && loader_counted(s, "again") == "",
+        label + ": a seat changed in place is not ready on its config before's up",
+    );
+    // nor on that up repeated with no version, which keeps the row's
+    s.put_seat_report("loader", -1, up) or discard;
+    std::test::assert_eq_str(
+        loader_counted(s, "again"),
+        "",
+        label + ": nor on an unversioned up, which keeps the version it was reported at",
+    );
+    let mut standby = st::SeatStateRows { };
+    standby.rows.push(
+        st::SeatStateRow { ref: "loader/again", node: "loader", seat: "again", status: "standby" },
+    ) or discard;
+    s.put_seat_report("loader", again, standby) or discard;
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "up",
+        label + ": a report of a seat's config before does not make it standby",
+    );
+    s.put_seat_report("loader", changed_at, standby) or discard;
+    std::test::assert(
+        loader_status(s, "again") == "standby" && loader_counted(s, "again") == "standby",
+        label + ": a report of the config it carries does, and it counts",
+    );
     s.put_seat_load(load_of("again", "gguf-iq3_m", 21, 41730)) or discard;
     let after = load_time(s, "gguf-iq3_m");
     std::test::assert(
@@ -2406,7 +2837,7 @@ fn bounded_replay() {
     held_seat(s, "gone");
     s.put_seat_load(load_of("gone", "gguf-iq2_m", 9, 3000)) or discard;
     s.delete_seat(
-        st::SeatRow { node: "loader", id: "gone", engine: "managed", account: "loading" },
+        st::SeatRow { node: "loader", id: "gone", engine: "managed", account: "a0" },
         ch("delete", "nodes/loader/seats/gone"),
     ) or discard;
     s.put_seat_load(load_of("gone", "gguf-iq2_m", 9, 3000)) or discard;

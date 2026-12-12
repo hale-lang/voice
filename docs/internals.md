@@ -740,7 +740,23 @@ local API from `node.yaml` (status, capabilities, local controls). It
 registers on the api's node plane with its enrollment token, applies the
 assignment that comes back (refusing a seat outside what it offers, and
 holding one its local controls pause), reports every seat's state and
-heartbeats with the assignment version it applied. On NATS it takes
+heartbeats with the assignment version it applied. The api takes a
+report's seat states with that version in one write (store
+`put_seat_report`), only when it is not older than the version it holds:
+a report a newer one overtook, delayed or retried, changes no seat's state
+(a seat its newer report has `fetching` is never taken back to `up`), its
+loads still recorded once each; one naming no version (a heartbeat may
+leave it out) is taken for liveness and for states that take a seat no
+nearer serving, never to make one `up` or `standby`; and a seat is made
+ready only by a report of the assignment that carries it as it is (its
+`config_version`), or a later one, so the delayed word of a seat removed
+and made again under the same id never makes the new one ready. A seat's
+state keeps the version of the report that wrote it, and a ready status
+counts (for admission, discovery's availability and tools, the seat's
+view and the brain's board) only while that is not below the seat's
+`config_version` (store.hl `status_for`): a seat changed in place is not
+ready on its old config's `up` until its node reports it under the
+change. On NATS it takes
 `assign`, pulls its seats' work (below), and serves each request it is
 granted on its seat, streaming the standard's events and the result to the
 reply subject the ticket named (`protocol.yaml`); a `cancel` stops it. It
@@ -831,6 +847,118 @@ subject the ticket goes to and never holds it. Otherwise the request
 is refused `503 no_eligible_seat`, naming the seat whose node predates
 the endpoint and that its node needs upgrading; `responses` and
 `decision` requests are never held this way.
+
+A managed seat may be on standby (`ManagedConfig.standby`, which a dynamic
+placement's seats carry, [`design/dynamic-placement.md`](./design/dynamic-placement.md)):
+the fetcher fetches, verifies and readies it as any, and the runner does
+not start it (`Runner.stand_by`): it is `standby`, runs no server, consumes
+no queue whatever a plan names for it (`seat_pull_of` gives it none), and
+holds none of the memory for models, which a start judges against the
+servers running alone (`running_footprint`), so a seat on standby never
+keeps another from starting, and one taken off standby is judged against
+what runs then. An assignment that sets it `false` has it started as any
+seat; one that sets it `true` while it runs has its server stopped, all of
+it, its weights left laid out and in the store: at once, as the session
+applies the assignment (it hands the runner the seats on standby with the
+assignment's managed seats, `ManagedSeats.standby`, and the runner stops
+their servers and drops their starts and restarts waiting), whatever the
+fetch of what it is now assigned then does, so a fetch that fails (no
+room for another variant, say) never leaves the old server holding its
+memory. Nor does a fetch of anything a seat was assigned before start
+it: with each assignment the session hands the runner what each managed
+seat is assigned (`ManagedSeats.wanted`, a key of what its server serves
+and whether it is on standby, run.hl `wanted_key`), and the runner starts
+nothing, neither a fetch finishing nor a start or restart waiting, for a
+config with another key (`wants`): a slow fetch of variant A, outstanding
+while the seat goes on standby and comes off it on variant B, finishes
+and starts nothing, and B starts once its own fetch is done. From then the session reports it `standby`, never the
+`up` its server said (`reported`), or its fetch while one goes on, never
+kept `up` (`fetch_kept`). The session keeps each seat's last word from
+the fetcher and the runner by the seat's id while its assignment changes
+under it, so every word says what produced it and is kept only for that:
+the fetcher's carries the inputs it fetched (`FetchState.inputs`, run.hl
+`input_key`), and is taken only while the seat is assigned those inputs;
+the runner's carries the session's assignment it had taken
+(`FetchState.generation`, `ManagedSeats.generation`), and is taken only
+when said after the assignment since which the seat asks of the runner
+what it asks now (`NodeSeat.since`, `fresh`): an old server's `up`,
+coming late, is dropped. What an assignment keeps of the word held before
+it is what holds for what it assigns (`adopted`, `carried`): all of it
+when the seat asks the same; on standby on the same inputs, `standby`,
+its inputs verified and its server stopped (`stood_by`); off standby on
+the same inputs, the fetcher's word or the runner's `standby` until the
+runner starts it; on other inputs while both assignments run a server
+of the same models served and with nothing the coordinator admits or
+discovers by changed (a re-place, `serves_alike`, lib/work
+`admits_alike`: the model, the contract, tools, reasoning, the part
+across nodes, the runtime's server, cache and context, the api reading
+each of those from a seat's config for `/v1/models`, admission and the
+queue plan), the old server's `up` while the new inputs are fetched,
+as the runner keeps it serving the model until the new one replaces it
+(a seat moved to another model is not up on a server of the old one,
+since its pulls follow the new assignment). While a server serves a seat,
+the seat serves by the config that server was started with, which the
+runner's `up` carries (`FetchState.config`, `NodeSeat.running`,
+`serving_config`), not by what it is assigned: the queues it consumes and
+whether one is `tools` (pull.hl `seat_pull_of`, `eligible_queues`, a
+plan's partition `tools` queues, read by the subject's structure, lib/work
+`subject_need`, left out when the server carries none; a seat's own queue
+kept whatever it is called), the claim's check that it carries tools,
+the config a request is dispatched with, the conversations its engine
+holds, how many it serves at once and whether it is a pair's follower;
+the new server's own `up` makes the new config the one. A re-place that
+would change tools is not carried at all (`admits_alike`), so the two
+agree on them; what still differs while the old server serves (another
+parser of the same capability, other weights) is the running server's to
+say;
+else (other inputs, a seat new to the node or a local control's)
+`fetching`, nothing kept but its last load, until the fetcher verifies
+what it is assigned now. Apart
+from all word, the session keeps the inputs the fetcher has verified for
+each seat (`verified_after`): set when a fetch is done, all of it
+fetched and verified (`FetchState.verified`, as the fetcher hands the
+seat to the runner), taken back when a fetch of those very inputs finds
+bytes missing or fails, never touched by the runner's word. A fetch done
+says only that: whether the seat is then `standby` or `starting` is the
+current assignment's to say (`as_assigned`), so a fetch begun before a
+flip to standby on the same inputs, done after it, leaves the seat
+`standby`, never the start its own config would have had. A seat is
+`standby` only on the inputs its config names as verified (`reported`);
+`up` is a server of the seat serving the model, during a re-place the
+old inputs' server, whatever is verified; and the runner's `up` or
+`standby` is taken only of a server of the inputs the seat is assigned
+(`fresh`), so a new word of the old server is not. The node reports the
+verified inputs beside the
+status (`SeatState.verified`, lib/work `inputs_key`, which the api
+computes alike of the config it assigned), and the api is to judge a
+fetch complete by it, never by status: a seat up on a server of other
+inputs while its own are fetched is no fetch done. So a seat moved to
+standby on other weights, or on weights partly fetched, is `fetching`,
+never `standby`, until they are all fetched, and one taken off standby
+is `up` only on its new server's word. A load is kept apart from the word
+that carried it (`with_sample`): a runner's word whose status is dropped
+still has its load taken, and of two, the newest by its id
+(`newer_load`). It keeps the last load it reported (`SeatState.load`)
+through all of it, as any report does; one taken off standby is started by the
+runner as any seat, so its server's start to `up` is one load, of the
+model, variant and runtime its config names. `standby` is no part of
+what a server serves (`serving_identity`), so a flip is a start or a stop,
+never a replacement: the fetcher finds every file held and downloads
+nothing. A node from before would start every seat, so the node registers
+what it does beyond its endpoints (`Registration.features`, lib/work
+`FEATURES`: `standby`), and the api keeps the features it knows with the
+node (`node_state.features`; one it does not know is read past, so a node
+upgraded first still registers). A seat on standby is refused `409` on a
+node that has not registered `standby` (api/nodes.hl `check_standby`,
+naming the node and that it needs upgrading), and one a node registered
+again from before is assigned to it disabled, its view saying why
+(api/fleet.hl `standby_unknown`). A managed engine's seat whose config
+says `standby` is never ready for a request, whatever its node last
+reported (`seat_ready`): the node stops its pulls as the assignment comes,
+before it reports. Only a managed engine's seat stands by, on the node and
+in the api alike (fleet.hl `seat_stands_by`, by the engine kind the node
+declared): a static or openai-compatible seat whose config says `standby`
+is served as any, never refused or held for it.
 
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an

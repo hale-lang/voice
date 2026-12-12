@@ -136,11 +136,15 @@ fn no_capabilities() -> NodeCapabilities {
 /// `Registration`. `local` is the node's own controls. `endpoints` is the
 /// JSON list of the `Serve.endpoint`s the node knows, as the store keeps it
 /// (`node_state.endpoints`); "" when it declared none, a node from before
-/// the field, which knows `responses` and `decision`.
+/// the field, which knows `responses` and `decision`. `features` is the JSON
+/// list of what it does beyond them that this coordinator knows (lib/work
+/// `FEATURES`), as the store keeps it (`node_state.features`); "" when it
+/// declared none.
 type Registration {
     protocol: Int = 0;
     version: String = "";
     endpoints: String = "";
+    features: String = "";
     capabilities: NodeCapabilities = NodeCapabilities { };
     local: LocalControls = LocalControls { paused: false };
 }
@@ -335,6 +339,7 @@ locus NodePlane {
                 registered_at: now,
                 protocol: r.protocol,
                 endpoints: r.endpoints,
+                features: r.features,
             },
         ) or fail store_failed(err);
         self.store.put_beat(n.id, now, 0) or fail store_failed(err);
@@ -360,11 +365,13 @@ locus NodePlane {
     fn heartbeat(h: Heartbeat, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
         self.store.put_beat(n.id, now_seconds(), h.in_flight) or fail store_failed(err);
-        self.put_states(n.id, h.seats) or raise;
+        let taken = self.put_states(n.id, h.seats, h.assignment_version) or raise;
         if h.assignment_version >= 0 && h.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
-        self.correct_conversations(n.id, h.seats);
+        // what the seats' engines hold, from a heartbeat a newer report
+        // has not overtaken
+        if taken { self.correct_conversations(n.id, h.seats); }
     }
 
     /// Where each conversation is, corrected by what node `node`'s seats
@@ -398,17 +405,13 @@ locus NodePlane {
     /// `reportSeatStates`: the seats as the node applied an assignment.
     fn seat_states(s: SeatStates, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
-        let mut f = self.store.fleet(n.id) or fail store_failed(err);
-        if s.assignment_version > f.applied_version {
-            f.applied_version = s.assignment_version;
-            self.store.put_fleet(f) or fail store_failed(err);
-        }
         self.store.put_beat(
             n.id,
             now_seconds(),
             (self.store.beat(n.id) or st::Beat { }).in_flight,
         ) or fail store_failed(err);
-        self.put_states(n.id, s.seats) or raise;
+        // its states and the version it applied, in one write
+        self.put_states(n.id, s.seats, s.assignment_version) or raise;
         if s.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
@@ -495,12 +498,25 @@ locus NodePlane {
     /// status and reason are the ones it holds. The last load a seat's
     /// node says it measured is recorded as the node said it, once: a node
     /// says it again on every report until another replaces it.
-    fn put_states(node: String, seats: bounded[SeatState; 16]) -> Bool fallible(ApiError) {
+    ///
+    /// The states are those of the assignment the report says the node
+    /// applied (`version`, -1 for a report that names none), and are taken
+    /// with it in one write (store `put_seat_report`): a report that comes
+    /// after a newer one (a delayed heartbeat, a seats' report retried)
+    /// changes no state, so a seat its newer report has fetching is never
+    /// taken back to up by an older one. Its loads are taken all the same,
+    /// each recorded once by its id. True when its states were taken.
+    fn put_states(
+        node: String,
+        seats: bounded[SeatState; 16],
+        version: Int
+    ) -> Bool fallible(ApiError) {
         let at = now_seconds();
+        let mut rows = st::SeatStateRows { };
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
             if !configured.present { continue; }
-            let row = st::SeatStateRow {
+            rows.rows.push(st::SeatStateRow {
                 ref: node + "/" + st.id,
                 node: node,
                 seat: st.id,
@@ -514,8 +530,13 @@ locus NodePlane {
                 pull: st.pull,
                 prefill_rate: st.prefill_rate,
                 since: at,
-            };
-            self.store.put_seat_state(row) or fail store_failed(err);
+            })
+            or discard;
+        }
+        let taken = self.store.put_seat_report(node, version, rows) or fail store_failed(err);
+        for st in seats {
+            let configured = self.store.seat(node, st.id) or fail store_failed(err);
+            if !configured.present { continue; }
             if len(st.load_problem) > 0 { self.read_load_past(node, st); }
             if st.has_load {
                 self.store.put_seat_load(
@@ -531,7 +552,7 @@ locus NodePlane {
                 ) or fail store_failed(err);
             }
         }
-        return true;
+        return taken;
     }
 
     /// A seat's load that is not whole, read past: logged the first time
@@ -556,6 +577,7 @@ locus NodePlane {
 fn is_seat_status(s: String) -> Bool {
     return s == "starting"
         || s == "fetching"
+        || s == "standby"
         || s == "up"
         || s == "down"
         || s == "disabled"
@@ -567,7 +589,9 @@ fn is_seat_status(s: String) -> Bool {
 
 /// The node's whole desired state: every seat configured on it, each with
 /// the requests it serves at once (`seat_concurrency`), and, for a node
-/// from before that reads one, their sum as its cap (at least 1).
+/// from before that reads one, their sum as its cap (at least 1). A seat on
+/// standby (`seat_stands_by`) is assigned disabled to a node that has not
+/// registered `standby` (`standby_unknown`), which would start it.
 fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st::StoreError) {
     let f = store.fleet(n.id) or raise;
     let mut out = AssignmentRead { version: n.assignment_version };
@@ -586,7 +610,7 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
                 engine: s.engine,
                 account: s.account,
                 concurrency: seat_concurrency(s),
-                enabled: s.enabled,
+                enabled: s.enabled && !standby_unknown(f, s),
                 config: s.config,
             };
             a.serves = s.serves.items;
@@ -596,6 +620,24 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
     }
     out.max_in_flight = capacity_of(out.seats);
     return out;
+}
+
+/// True when seat `s` stands by (`seat_stands_by`) and its node, as it
+/// last registered (`f`), did not say it keeps standby seats
+/// (`Registration.features`): a node from before would start every seat it
+/// is assigned.
+fn standby_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
+    return seat_stands_by(f, s) && !work::has_feature(f.features, "standby");
+}
+
+/// True when seat `s` stands by on its node, as the node last declared its
+/// engine (`f`, its registration): a seat of a managed engine whose config
+/// says `standby` (lib/work `seat_standby`), as the node judges it (node
+/// assignment.hl `stands_by`). A seat of any other engine is served as its
+/// engine serves it, whatever its config says, and so is one whose node
+/// has declared no engine by its id.
+fn seat_stands_by(f: st::FleetRow, s: st::SeatRow) -> Bool {
+    return work::seat_standby(s.config) && engine_kind_of(f.capabilities, s.engine) == "managed";
 }
 
 /// `pending` until it first registers, `up` while its last sign of life
@@ -717,7 +759,7 @@ fn seat_state_list(body: String, name: String) -> SeatStateList fallible(ApiErro
         let status = required_string(e, "status") or raise;
         if !is_seat_status(status) {
             fail invalid(
-                "a seat's status is starting, fetching, up, down, disabled, paused or refused",
+                "a seat's status is starting, fetching, standby, up, down, disabled, paused or refused",
                 name
             );
         }
@@ -875,6 +917,7 @@ fn read_registration(body: String) -> Registration fallible(ApiError) {
         protocol: std::json::find_int_field(body, "protocol"),
         version: required_string(body, "version") or raise,
         endpoints: read_endpoints(body) or raise,
+        features: read_features(body) or raise,
         capabilities: node_capabilities(
             std::str::trim(std::json::find_field_raw(body, "capabilities")),
         ) or raise,
@@ -917,6 +960,33 @@ fn read_endpoints(body: String) -> String fallible(ApiError) {
         );
     }
     return st::jnames(names.items);
+}
+
+/// `Registration.features`, as the store keeps it: the JSON list of the
+/// features the node declared that this coordinator knows (lib/work
+/// `FEATURES`), each once, at most 8 declared; "" when it declared none (a
+/// node from before the field, which does none). One this coordinator does
+/// not know is read past, never refused: a feature is what the node offers,
+/// and a node upgraded before its coordinator still registers, offering
+/// nothing the coordinator would ask of it.
+fn read_features(body: String) -> String fallible(ApiError) {
+    let kind = kind_of(body, "features");
+    if kind == "missing" || kind == "null" { return ""; }
+    if kind != "array" { fail invalid("`features` is a list of features", "features"); }
+    let names = names_of(std::json::find_field_raw(body, "features"), "features") or raise;
+    if names.items.count() > 8 {
+        fail invalid("`features` names at most 8 features", "features");
+    }
+    let mut known = st::Names { };
+    for f in names.items {
+        if !std::str::contains(f, "\n")
+            && std::str::contains("\n" + work::FEATURES + "\n", "\n" + f + "\n")
+            && !has_name(known.items, f)
+        {
+            known.items.push(f) or discard;
+        }
+    }
+    return if known.items.count() > 0 { st::jnames(known.items) } else { "" };
 }
 
 fn read_heartbeat(body: String) -> Heartbeat fallible(ApiError) {

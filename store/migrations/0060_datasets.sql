@@ -12,3 +12,4 @@ create table dataset (
 create unique index dataset_once on dataset (project, format, sha256);
 create index dataset_by_sha on dataset (sha256);
 create index dataset_listed on dataset (project, created_at, id);
+alter table node_state add column adopt_sent text not null default '';  -- the digests its assignment last named to adopt (Assignment.adopt), one a line: moved on with its assignment_version, in one transaction, whenever the list it should name differs

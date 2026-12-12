@@ -359,7 +359,11 @@ locus NodePlane {
             },
         ) or fail store_failed(err);
         self.store.put_beat(n.id, now, 0) or fail store_failed(err);
-        let a = assignment_of(self.store, n) or fail store_failed(err);
+        // what it is to adopt, made current before its assignment is read:
+        // the answer carries it, at the version it moved on to
+        self.store.reconcile_adopt(n.id) or fail store_failed(err);
+        let current = self.own(ctx) or raise;
+        let a = assignment_of(self.store, current) or fail store_failed(err);
         return RegisteredRead {
             protocol: r.protocol,
             heartbeat_interval_ms: HEARTBEAT_MS,
@@ -453,12 +457,12 @@ locus NodePlane {
 
     /// `reportInventory`: the files the node's store holds whole, and
     /// those its inboxes hold, replacing what it reported before
-    /// (downloads.hl). A report that changes what the node is to adopt (a
-    /// file a dataset declares come into an inbox, or taken into its store)
-    /// moves its assignment on and sends it again (datasets.hl).
+    /// (downloads.hl). What the node is to adopt is reconciled after it
+    /// (datasets.hl): a file a dataset declares come into an inbox, or one
+    /// taken into its store, moves its assignment on and sends it again,
+    /// and so does a list a crash left unsent, whatever this report changed.
     fn inventory(i: InventoryText, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
-        let before = self.store.adopt_wanted(n.id) or fail store_failed(err);
         self.store.put_inventory(
             st::InventoryRow {
                 node: n.id,
@@ -469,11 +473,7 @@ locus NodePlane {
                 reported_at: now_seconds(),
             },
         ) or fail store_failed(err);
-        let after = self.store.adopt_wanted(n.id) or fail store_failed(err);
-        if after != before {
-            self.store.move_assignments(n.id + "\n") or fail store_failed(err);
-            tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
-        }
+        reconciled(self.store, self.link, n.id) or fail store_failed(err);
     }
 
     /// `reportQuota`: the windows of the account the seat spends.
@@ -650,8 +650,9 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
     }
     out.max_in_flight = capacity_of(out.seats);
     // the inbox files it is to take into its store: those a dataset
-    // declares (datasets.hl)
-    out.adopt = store.adopt_wanted(n.id) or raise;
+    // declares, as last reconciled, so they change only with the version
+    // (datasets.hl)
+    out.adopt = store.adopt_sent(n.id) or raise;
     return out;
 }
 
@@ -1362,6 +1363,19 @@ fn registered_head(r: RegisteredRead) -> String {
 /// What the coordinator publishes on `voice.node.<id>.assign`.
 fn assign_message(a: AssignmentRead) -> String {
     return "{\"type\": \"assign\", \"assignment\": " + assignment_json(a) + "}";
+}
+
+/// Node `node`'s adopt list reconciled (`Store.reconcile_adopt`; every
+/// node's when ""), and each node it moved on sent its assignment.
+fn reconciled(store: st::Store, link: Link, node: String) fallible(st::StoreError) {
+    let moved = store.reconcile_adopt(node) or raise;
+    let mut rest = moved;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        if nl < 0 { break; }
+        tell_assignment(store, link, rest[0..nl]) or raise;
+        rest = rest[(nl + 1)..len(rest)];
+    }
 }
 
 /// The node's new assignment, to it over the link, once it has

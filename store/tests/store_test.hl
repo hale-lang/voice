@@ -1956,17 +1956,95 @@ fn datasets(s: st::Store, label: String) {
         label + ": the first by sha256",
     );
 
-    // assignments moved on by name
-    let va = (s.node("node-a") or st::NodeRow { }).assignment_version;
-    let vb = (s.node("node-b") or st::NodeRow { }).assignment_version;
-    let vc = (s.node("node-c") or st::NodeRow { }).assignment_version;
-    s.move_assignments("node-a\nnode-b\n") or discard;
-    std::test::assert(
-        (s.node("node-a") or st::NodeRow { }).assignment_version == va + 1
-            && (s.node("node-b") or st::NodeRow { }).assignment_version == vb + 1
-            && (s.node("node-c") or st::NodeRow { }).assignment_version == vc,
-        label + ": the nodes named have their assignments moved on, the others not",
+    // reconciled: a registered node's adopt list, where it differs from
+    // the one sent, recorded and its assignment moved on with it, once
+    s.reconcile_adopt("") or discard;
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "x",
+        "",
+        label + ": a node never registered is not reconciled",
     );
+    let mut k = 0;
+    while k < 3 {
+        let id = "node-" + (if k == 0 { "a" } else if k == 1 { "b" } else { "c" });
+        s.put_fleet(
+            st::FleetRow {
+                node: id,
+                version: "0.1.0",
+                capabilities: "{\"engines\": []}",
+                local: "{\"paused\": false, \"paused_seats\": []}",
+                registered_at: at,
+                protocol: 3,
+            },
+        ) or discard;
+        k = k + 1;
+    }
+    let va = version(s, "node-a");
+    let vb = version(s, "node-b");
+    let vc = version(s, "node-c");
+    std::test::assert_eq_str(s.adopt_sent("node-b") or "x", "", label + ": nothing sent yet");
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "",
+        "node-b\n",
+        label + ": a node whose list differs from the one sent is moved on",
+    );
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n",
+        label + ": its list recorded as sent",
+    );
+    std::test::assert_eq_int(version(s, "node-b"), vb + 1, label + ": its assignment moved on");
+    std::test::assert_eq_int(version(s, "node-a"), va, label + ": another node not");
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "x",
+        "",
+        label + ": reconciled again, nothing moves",
+    );
+    std::test::assert_eq_int(version(s, "node-b"), vb + 1, label + ": once");
+    std::test::assert_eq_str(
+        s.reconcile_adopt("") or "",
+        "node-a\n",
+        label + ": every node: node-a's 64 sent; node-b's as it was; the revoked node-c never",
+    );
+    std::test::assert_eq_int(version(s, "node-c"), vc, label + ": a revoked node is not moved on");
+    std::test::assert_eq_int(len(s.adopt_sent("node-a") or ""), 64 * 65, label + ": 64 sent");
+
+    // a dataset written and its reconcile lost (a crash between them):
+    // the next reconcile, whatever asks it, names the file
+    s.insert_dataset(dataset_of("ds_d7", "p4", "chat", "d", 7, at)) or discard;
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n",
+        label + ": a dataset written alone changes no assignment",
+    );
+    std::test::assert_eq_str(
+        s.reconcile_adopt("") or "",
+        "node-b\n",
+        label + ": the next reconcile heals it",
+    );
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n" + d + "\n",
+        label + ": naming the file",
+    );
+    // removed, and its reconcile lost: healed the same way
+    s.delete_dataset("ds_d7", "p4") or discard;
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "",
+        "node-b\n",
+        label + ": a removal is healed by the next reconcile",
+    );
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n",
+        label + ": no longer naming it",
+    );
+    std::test::assert_eq_int(version(s, "node-b"), vb + 3, label + ": each change one move");
+}
+
+/// Node `id`'s assignment version.
+fn version(s: st::Store, id: String) -> Int {
+    return (s.node(id) or st::NodeRow { }).assignment_version;
 }
 
 /// A request in flight reads back as it was put, the conversation it is a

@@ -3532,18 +3532,68 @@ locus PgStore {
         return std::str::from_bytes(out.snapshot() or b"");
     }
 
-    fn move_assignments(nodes: String) fallible(StoreError) {
+    fn adopt_sent(node: String) -> String fallible(StoreError) {
         self.lock.enter();
         let a = db::Args { };
-        a.add(nodes);
-        self.write(
-            "UPDATE node SET assignment_version = assignment_version + 1 WHERE id = ANY (string_to_array($1, E'\\n'))",
+        a.add(node);
+        let line = self.row(
+            "SELECT row_to_json(t) FROM (SELECT adopt_sent FROM node_state WHERE node = $1) t",
             a,
         ) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
+        return pg_text(line, "adopt_sent");
+    }
+
+    fn reconcile_adopt(node: String) -> String fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.reconcile_adopt_locked(node) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// The nodes' state rows locked first, in order, then the lists read
+    /// and written by a statement of their own: under read committed it
+    /// reads what every write before the lock committed, so a reconcile
+    /// that waited on another's lock never records an older list over it,
+    /// and finds nothing left to move on when the other already did.
+    fn reconcile_adopt_locked(node: String) -> String fallible(StoreError) {
+        self.begin() or raise;
+        self.held = true;
+        let a = db::Args { };
+        a.add(node);
+        self.step(
+            "SELECT 1 FROM node_state WHERE ($1 = '' OR node = $1) ORDER BY node FOR UPDATE",
+            a,
+        ) or raise;
+        let b = db::Args { };
+        b.add(node);
+        b.add(to_string(ADOPT_MAX));
+        let all = self.rows(
+            "WITH want AS (SELECT ns.node, coalesce((SELECT string_agg(x.s, E'\\n' ORDER BY x.s) || E'\\n' FROM (SELECT DISTINCT d.sha256 AS s FROM node_inventory i CROSS JOIN LATERAL unnest(string_to_array(i.inbox, E'\\n')) AS c(l) JOIN dataset d ON d.sha256 = left(c.l, 64) AND d.bytes::text = substr(c.l, 66) WHERE i.node = ns.node AND c.l <> '' AND strpos(i.blobs, c.l || E'\\n') = 0 ORDER BY 1 LIMIT $2::int) x), '') AS list FROM node_state ns JOIN node n ON n.id = ns.node AND n.status <> 'revoked' WHERE ($1 = '' OR ns.node = $1)), sent AS (UPDATE node_state SET adopt_sent = want.list FROM want WHERE node_state.node = want.node AND node_state.adopt_sent <> want.list RETURNING node_state.node), moved AS (UPDATE node SET assignment_version = assignment_version + 1 WHERE id IN (SELECT node FROM sent) RETURNING id) SELECT row_to_json(t) FROM (SELECT id FROM moved ORDER BY id) t",
+            b,
+        ) or raise;
+        self.held = false;
+        let st = self.conn.commit();
+        if !st.ok {
+            self.conn.rollback();
+            fail StoreError { message: "commit: " + st.err.detail };
+        }
+        let out = std::bytes::BytesBuilder { initial_cap: 64 };
+        let v = std::str::bytes_view(all);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let row = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(row) > 0 { out.append_str(pg_text(row, "id") + "\n"); }
+        }
+        return std::str::from_bytes(out.snapshot() or b"");
     }
 
     /// One statement on its own, over a fresh connection once when the

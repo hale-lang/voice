@@ -1744,10 +1744,19 @@ interface Store {
     /// does not hold, by sha256, at most `ADOPT_MAX`, one a line; "" for
     /// none.
     fn adopt_wanted(node: String) -> String fallible(StoreError);
-    /// Each node `nodes` names (one a line) has its `assignment_version`
-    /// moved on by one: what it is assigned changed with no configuration
-    /// written (the digests it is to adopt).
-    fn move_assignments(nodes: String) fallible(StoreError);
+    /// The digests node `node`'s assignment names to adopt
+    /// (`Assignment.adopt`): the list `reconcile_adopt` last recorded as
+    /// sent, one a line; "" for none.
+    fn adopt_sent(node: String) -> String fallible(StoreError);
+    /// Each registered node's adopt list (`node` alone, or every one when
+    /// ""), not revoked, made what it should be: where `adopt_wanted`
+    /// differs from `adopt_sent`, the wanted list is recorded as sent and
+    /// the node's `assignment_version` moved on, in one transaction, so its
+    /// assignment changes only with its version. Two at once move a node on
+    /// once. The nodes moved on, one a line, by id; "" for none. Called
+    /// after every write that may change a list, it heals one a crash left
+    /// unmoved.
+    fn reconcile_adopt(node: String) -> String fallible(StoreError);
     /// The newest link checks, newest first, at most 64.
     fn link_checks() -> LinkCheckRows fallible(StoreError);
     /// Add a check; both its nodes' `assignment_version`s move on with it,
@@ -1875,6 +1884,12 @@ locus AccountTable { capacity { pool rows of AccountRow indexed_by id; } }
 @form(hashmap)
 locus NodeTable { capacity { pool rows of NodeRow indexed_by id; } }
 
+/// What a node's assignment last named to adopt (`Store.adopt_sent`).
+type AdoptSentRow { node: String = ""; sent: String = ""; }
+
+@form(hashmap)
+locus AdoptSentTable { capacity { pool rows of AdoptSentRow indexed_by node; } }
+
 /// The memory store's datasets, by id (`MemoryStore.dataset_order` has
 /// their ids, made first first).
 @form(hashmap)
@@ -1982,6 +1997,8 @@ locus MemoryStore {
         // second), as Postgres pages them
         dataset_rows: DatasetTable = DatasetTable { };
         dataset_order: IdOrder = IdOrder { };
+        // each node's adopt list as its assignment last named it
+        adopt_sent_rows: AdoptSentTable = AdoptSentTable { };
     }
 
     fn kind() -> String { return "memory"; }
@@ -3909,16 +3926,28 @@ locus MemoryStore {
         return out;
     }
 
+    fn adopt_sent(node: String) -> String fallible(StoreError) {
+        return (self.adopt_sent_rows.get(node) or AdoptSentRow { }).sent;
+    }
+
     @unbounded
-    fn move_assignments(nodes: String) fallible(StoreError) {
-        let v = std::str::bytes_view(nodes);
-        let mut start = 0;
-        while start < v.n {
-            let nl = line_end(v, start);
-            let id = std::str::slice(v, start, nl);
-            start = nl + 1;
-            if len(id) > 0 { self.bump(id); }
+    fn reconcile_adopt(node: String) -> String fallible(StoreError) {
+        let mut out = "";
+        let mut i = 0;
+        while i < self.node_order.len() {
+            let id = self.node_order.get(i) or "";
+            i = i + 1;
+            if len(node) > 0 && id != node { continue; }
+            let n = self.node_rows.get(id) or NodeRow { };
+            let f = self.fleet_rows.get(id) or FleetRow { };
+            if !n.present || n.revoked || !f.present { continue; }
+            let want = self.adopt_wanted(id) or raise;
+            if want == (self.adopt_sent_rows.get(id) or AdoptSentRow { }).sent { continue; }
+            self.adopt_sent_rows.set(AdoptSentRow { node: id, sent: want });
+            self.bump(id);
+            out = out + id + "\n";
         }
+        return out;
     }
 
     @unbounded

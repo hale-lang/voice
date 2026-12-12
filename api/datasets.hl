@@ -13,11 +13,17 @@
 // yet taken. A node takes a file from its inbox into its store only when
 // its assignment names the digest (`Assignment.adopt`, fleet.hl
 // `assignment_of`), and the api names only what a dataset declares
-// (`Store.adopt_wanted`). So a dataset made sends each node whose inbox
-// holds its file its assignment again (its version moved on), and a node's
-// report that changes what it is to adopt does the same (fleet.hl
-// `NodePlane.inventory`); once the node adopts the file, it reports it in
-// its store, and the dataset is `held`.
+// (`Store.adopt_wanted`). What an assignment names is the list last
+// recorded as sent (`Store.adopt_sent`), and it is reconciled after every
+// write that may change it (`Store.reconcile_adopt`, fleet.hl
+// `reconciled`): a dataset made, made again or removed (every node's), a
+// node's report or registration (its own). Where the list a node should be
+// named differs from the one sent, the new one is recorded and its
+// assignment version moved on in one transaction, and it is sent again. So
+// nothing depends on a write and its follow-up both happening: a crash
+// between them is healed by the next reconcile, a retry of the request
+// included. Once the node adopts the file, it reports it in its store, and
+// the dataset is `held`.
 
 /// The most bytes a dataset declares: 4 GiB, the most a node's inbox takes
 /// (node/inbox.hl).
@@ -157,6 +163,8 @@ fn nodes_at(places: String, line: String, place: String) -> DatasetNodes {
         let mut next = DatasetNodes { };
         let mut placed = false;
         for n in out.items {
+            // a node listed once, however many lines name it
+            if n == id { placed = true; }
             if !placed && id < n {
                 next.items.push(id) or discard;
                 placed = true;
@@ -271,9 +279,10 @@ locus Datasets {
     }
 
     /// `createDataset`: the dataset `a` declares in the caller's project,
-    /// or the project's of the same format and sha256 already there. One
-    /// made now sends each node whose inbox holds its file its assignment
-    /// again, which names the file to adopt.
+    /// or the project's of the same format and sha256 already there. Either
+    /// way every node's adopt list is reconciled after: one whose inbox
+    /// holds the file is named it and sent its assignment again, also when
+    /// the request that made the dataset stopped before it could.
     fn create(a: DatasetAsk, ctx: std::api::Context) -> DatasetMade fallible(ApiError) {
         let project = self.project_of(ctx) or raise;
         self.declared_source(a.source) or raise;
@@ -290,37 +299,16 @@ locus Datasets {
         };
         let kept = self.store.insert_dataset(row) or fail metering_failed(err);
         let line = dataset_line(kept);
-        if kept.id != row.id {
-            if kept.bytes != row.bytes {
-                fail conflict(
-                    "dataset " + kept.id + " of this project is this " + kept.format
-                        + " file's sha256 at " + to_string(kept.bytes) + " bytes, not "
-                        + to_string(row.bytes) + ": one digest is one file",
-                );
-            }
-            let there = self.store.dataset_places(line + "\n") or fail metering_failed(err);
-            return DatasetMade { created: false, body: dataset_json(kept, there) };
+        if kept.id != row.id && kept.bytes != row.bytes {
+            fail conflict(
+                "dataset " + kept.id + " of this project is this " + kept.format
+                    + " file's sha256 at " + to_string(kept.bytes) + " bytes, not "
+                    + to_string(row.bytes) + ": one digest is one file",
+            );
         }
-        // read after the row is written, so a node that reported the file
-        // meanwhile is either read here or reads the row with its report
+        reconciled(self.store, self.link, "") or fail metering_failed(err);
         let places = self.store.dataset_places(line + "\n") or fail metering_failed(err);
-        self.reassign(places, line) or raise;
-        return DatasetMade { created: true, body: dataset_json(kept, places) };
-    }
-
-    /// Each node whose inbox holds the file `line` (of `places`) has its
-    /// assignment moved on and sent again: what it is to adopt changed.
-    fn reassign(places: String, line: String) fallible(ApiError) {
-        let inbox = nodes_at(places, line, "inbox");
-        if inbox.items.count() == 0 { return; }
-        let mut named = "";
-        for id in inbox.items {
-            named = named + id + "\n";
-        }
-        self.store.move_assignments(named) or fail metering_failed(err);
-        for id in inbox.items {
-            tell_assignment(self.store, self.link, id) or fail metering_failed(err);
-        }
+        return DatasetMade { created: kept.id == row.id, body: dataset_json(kept, places) };
     }
 
     /// `getDataset`: dataset `id`, the caller's project's; another
@@ -335,18 +323,16 @@ locus Datasets {
 
     /// `deleteDataset`: dataset `id`, the caller's project's, gone. No job
     /// names a dataset yet (they come with fine-tuning jobs), so nothing
-    /// holds one back. A node keeps what it adopted; a node whose inbox
-    /// holds the file is sent its assignment again, which no longer names
-    /// it unless another dataset declares it.
+    /// holds one back. A node keeps what it adopted. Every node's adopt list
+    /// is reconciled after, found or not: a node whose inbox holds the file
+    /// is sent an assignment that no longer names it unless another dataset
+    /// declares it, also when the request that removed it stopped before it
+    /// could, and its retry finds nothing to remove.
     fn delete(id: String, ctx: std::api::Context) fallible(ApiError) {
         let project = self.project_of(ctx) or raise;
-        let r = self.store.dataset(id) or fail metering_failed(err);
-        if !r.present || r.project != project { fail not_found("no dataset " + id); }
         let gone = self.store.delete_dataset(id, project) or fail metering_failed(err);
+        reconciled(self.store, self.link, "") or fail metering_failed(err);
         if !gone { fail not_found("no dataset " + id); }
-        let line = dataset_line(r);
-        let places = self.store.dataset_places(line + "\n") or fail metering_failed(err);
-        self.reassign(places, line) or raise;
     }
 
     /// `listDatasets`: the caller's project's datasets, a page at a time
@@ -369,9 +355,13 @@ locus Datasets {
         let limit = dataset_limit(path) or raise;
         let after = dataset_cursor(path) or raise;
         let page = self.store.dataset_page(project, after, limit) or fail metering_failed(err);
+        // each file once, however many of the page's datasets declare it
         let mut lines = "";
         for r in page.rows {
-            lines = lines + dataset_line(r) + "\n";
+            let line = dataset_line(r);
+            if !std::str::contains("\n" + lines, "\n" + line + "\n") {
+                lines = lines + line + "\n";
+            }
         }
         let places = if len(lines) > 0 {
             self.store.dataset_places(lines) or fail metering_failed(err)

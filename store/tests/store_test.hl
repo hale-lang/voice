@@ -1840,15 +1840,21 @@ fn datasets(s: st::Store, label: String) {
 
     // removed by its project alone
     std::test::assert(
-        !(s.delete_dataset("ds_3", "p2") or true),
+        !(s.delete_dataset("ds_3", "p2") or st::DatasetRemoved { removed: true }).removed,
         label + ": another project's dataset is not removed",
     );
-    std::test::assert(s.delete_dataset("ds_3", "p1") or false, label + ": its own is");
+    std::test::assert(
+        (s.delete_dataset("ds_3", "p1") or st::DatasetRemoved { }).removed,
+        label + ": its own is",
+    );
     std::test::assert(
         !(s.dataset("ds_3") or st::DatasetRow { present: true }).present,
         label + ": and is gone",
     );
-    std::test::assert(!(s.delete_dataset("ds_3", "p1") or true), label + ": once");
+    std::test::assert(
+        !(s.delete_dataset("ds_3", "p1") or st::DatasetRemoved { removed: true }).removed,
+        label + ": once",
+    );
 
     // where files are: node-a holds a's file in its store; node-b has it
     // in its inbox, with b's, and holds c's; node-c holds a's and is revoked
@@ -2642,6 +2648,7 @@ fn main() {
     let tuning = st::MemoryStore { };
     jobs_exercise(tuning, tuning, "memory");
     trained_rollup(tuning, "memory");
+    job_budgets(tuning, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2763,13 +2770,17 @@ fn main() {
         first: Holder { url: url, dir: dir, name: "first", version: 2 },
         second: Holder { url: url, dir: dir, name: "second", version: 5 },
         third: Holder { url: url, dir: dir, name: "third", deletes: true },
+        removing: JobHolder { url: url, dir: dir, name: "removing", sql: RACE_REMOVING },
+        making: JobHolder { url: url, dir: dir, name: "making", sql: RACE_MAKING },
+        reserving: JobHolder { url: url, dir: dir, name: "reserving", sql: RACE_RESERVING },
     };
     std::process::run("rm\n-rf\n" + dir) or discard;
     pg.conn.exec(
-        "TRUNCATE fine_tuning_checkpoint, fine_tuning_event, fine_tuning_job, usage, usage_hourly, seat_state, seat, node, account RESTART IDENTITY CASCADE",
+        "TRUNCATE fine_tuning_checkpoint, fine_tuning_event, fine_tuning_job, dataset, usage, usage_hourly, seat_state, seat, node, account RESTART IDENTITY CASCADE",
     );
     jobs_exercise(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
     trained_rollup(pg, "postgres");
+    job_budgets(pg, "postgres");
 }
 
 /// Migration 56 over placements two api instances placed at once before
@@ -2885,6 +2896,47 @@ locus Holder {
     }
 }
 
+/// Another api instance's transaction, on a connection of its own: once
+/// `<name>.go` is there, `sql`'s statements (a line each) run in it, then
+/// `<name>.held` is written, and it commits 1.5 s later, writing
+/// `<name>.committed`.
+locus JobHolder {
+    params {
+        url: String = "";
+        dir: String = "";
+        name: String = "";
+        sql: String = "";
+    }
+    run() {
+        if len(self.sql) == 0 { return; }
+        let pg = st::PgStore { url: self.url };
+        std::test::assert(pg.ready(), "the jobs' holder's connection answers");
+        wait_for(self.dir + "/" + self.name + ".go");
+        pg.conn.begin();
+        let mut rest = self.sql;
+        while len(rest) > 0 {
+            let nl = std::str::index_of(rest, "\n");
+            let one = if nl < 0 { rest } else { rest[0..nl] };
+            rest = if nl < 0 { "" } else { rest[(nl + 1)..len(rest)] };
+            let r = pg.conn.query_params(one, db::Args { });
+            std::test::assert(r.ok, "the holder's " + self.name + ": " + r.err.detail);
+        }
+        std::io::fs::write_file(self.dir + "/" + self.name + ".held", "held") or discard;
+        std::time::sleep(1500ms);
+        pg.conn.commit();
+        std::io::fs::write_file(self.dir + "/" + self.name + ".committed", "committed") or discard;
+    }
+}
+
+/// A dataset's removal, as `delete_dataset` holds it.
+const RACE_REMOVING: String = "SELECT 1 FROM dataset WHERE id = 'ds_race_1' FOR UPDATE\nDELETE FROM dataset WHERE id = 'ds_race_1'";
+
+/// A job's insert on a dataset, as `insert_job` holds it.
+const RACE_MAKING: String = "SELECT 1 FROM dataset WHERE id = 'ds_race_2' FOR SHARE\nINSERT INTO fine_tuning_job (id, project, key, model, training_file, training_sha256, training_bytes, method, seed, status, created_at) VALUES ('ftjob-race-made', 'racing', 'k', 'base', 'ds_race_2', repeat('2', 64), 10, '{\"type\": \"supervised\"}', 7, 'queued', now())";
+
+/// A reservation of the project's, as `reserve_job` holds it.
+const RACE_RESERVING: String = "SELECT pg_advisory_xact_lock(7205, hashtext('budget/racing'))\nUPDATE fine_tuning_job SET status = 'running', reserved_micros = 80 WHERE id = 'ftjob-race-1'";
+
 /// The reviewers' orders, each a report on this connection waiting on a
 /// row another holds: an unversioned `up` while a version 2 `fetching`
 /// commits (it must write nothing over it: the conflict's update re-reads
@@ -2899,6 +2951,10 @@ main locus Race {
         first: Holder = Holder { };
         second: Holder = Holder { };
         third: Holder = Holder { };
+        // the jobs' races' other connections (`job_races`)
+        removing: JobHolder = JobHolder { };
+        making: JobHolder = JobHolder { };
+        reserving: JobHolder = JobHolder { };
         // the interests' races' two callers (`interest_races`)
         a: RaceWriter = RaceWriter { url: self.url, who: "a" };
         b: RaceWriter = RaceWriter { url: self.url, who: "b" };
@@ -2913,6 +2969,9 @@ main locus Race {
         first: pinned;
         second: pinned;
         third: pinned;
+        removing: pinned;
+        making: pinned;
+        reserving: pinned;
         a: pinned;
         b: pinned;
     }
@@ -2962,6 +3021,96 @@ main locus Race {
             "postgres: an unversioned up that waited on a seat's deletion makes no row again",
         );
         self.interest_races();
+        self.job_races();
+    }
+
+    /// The fine-tuning jobs' races, each against another connection's
+    /// transaction held open (`JobHolder`): a job made while its dataset's
+    /// removal is uncommitted waits for it and is refused; a dataset
+    /// removed while a job's insert on it is uncommitted waits for it and
+    /// stays, naming the job; a reservation made while another of the
+    /// project's is uncommitted waits for it and counts it.
+    fn job_races() {
+        let pg = st::PgStore { url: self.url };
+        std::test::assert(pg.ready(), "postgres: the jobs' races' store answers");
+        job_dataset(pg, "ds_race_1", "racing", "1", 10);
+        job_dataset(pg, "ds_race_2", "racing", "2", 10);
+        job_dataset(pg, "ds_race_3", "racing", "3", 10);
+        for id in ["ftjob-race-1", "ftjob-race-2"] {
+            let mut row = job_row(id, "racing", "2026-12-12T09:00:00Z");
+            row.training_file = "ds_race_3";
+            row.training_sha256 = std::str::repeat("3", 64);
+            row.training_bytes = 10;
+            pg.insert_job(row, job_said("created")) or discard;
+            let mut validating = row;
+            validating.status = "validating_files";
+            pg.write_job(validating, "", st::SeatRow { }, st::JobEvents { }, st::UsageRow { })
+            or discard;
+        }
+        // 1. a job made as its dataset's removal is held open
+        std::io::fs::write_file(self.dir + "/removing.go", "go") or discard;
+        wait_for(self.dir + "/removing.held");
+        let mut row = job_row("ftjob-race-orphan", "racing", "2026-12-12T09:00:00Z");
+        row.training_file = "ds_race_1";
+        row.training_sha256 = std::str::repeat("1", 64);
+        row.training_bytes = 10;
+        let made = pg.insert_job(row, job_said("created")) or "failed";
+        wait_for(self.dir + "/removing.committed");
+        std::test::assert_eq_str(
+            made,
+            "training_file",
+            "postgres: a job made while its dataset's removal commits is refused",
+        );
+        std::test::assert(
+            !(pg.job("ftjob-race-orphan") or st::JobRow { present: true }).present,
+            "postgres: and is not queued",
+        );
+        // 2. a dataset removed as a job's insert on it is held open
+        std::io::fs::write_file(self.dir + "/making.go", "go") or discard;
+        wait_for(self.dir + "/making.held");
+        let removed = pg.delete_dataset(
+            "ds_race_2",
+            "racing",
+        ) or st::DatasetRemoved { removed: true };
+        wait_for(self.dir + "/making.committed");
+        std::test::assert(
+            !removed.removed && removed.job == "ftjob-race-made",
+            "postgres: a dataset removed while a job on it commits stays, naming it: "
+                + removed.job,
+        );
+        std::test::assert(
+            (pg.dataset("ds_race_2") or st::DatasetRow { }).present,
+            "postgres: and is still there",
+        );
+        // 3. a reservation made as another of its project's is held open
+        std::io::fs::write_file(self.dir + "/reserving.go", "go") or discard;
+        wait_for(self.dir + "/reserving.held");
+        let mut second = job_row("ftjob-race-2", "racing", "2026-12-12T09:00:00Z");
+        second.training_file = "ds_race_3";
+        second.status = "running";
+        second.reserved_micros = 80;
+        let r = pg.reserve_job(
+            second,
+            st::SeatRow { },
+            st::JobEvents { },
+            st::JobBudget {
+                budgeted: true,
+                allowance_micros: 100,
+                currency: "USD",
+                window_start: t("2026-12-12T00:00:00Z"),
+            },
+        ) or st::JobReserve { written: true };
+        wait_for(self.dir + "/reserving.committed");
+        std::test::assert(
+            r.refused && !r.written && r.left == 20,
+            "postgres: a reservation that waited on another of its project's counts it, and is refused: "
+                + to_string(r.left),
+        );
+        std::test::assert_eq_str(
+            (pg.job("ftjob-race-2") or st::JobRow { }).status,
+            "validating_files",
+            "postgres: and writes nothing",
+        );
     }
 
     /// The interests' races (`round`): two callers at once, A written by
@@ -5147,7 +5296,7 @@ fn job_row(id: String, project: String, at: String) -> st::JobRow {
         project: project,
         key: "k",
         model: "base",
-        training_file: "ds_1",
+        training_file: "ds_" + project,
         training_sha256: std::str::repeat("a", 64),
         training_bytes: 100,
         method: "{\"type\": \"supervised\", \"supervised\": {\"hyperparameters\": {\"n_epochs\": \"auto\", \"batch_size\": \"auto\", \"learning_rate_multiplier\": \"auto\"}}}",
@@ -5155,6 +5304,22 @@ fn job_row(id: String, project: String, at: String) -> st::JobRow {
         status: "queued",
         created_at: t(at),
     };
+}
+
+/// Dataset `id` of `project`, its file `bytes` long, its sha256 `c` 64
+/// times.
+fn job_dataset(s: st::Store, id: String, project: String, c: String, bytes: Int) {
+    s.insert_dataset(
+        st::DatasetRow {
+            id: id,
+            project: project,
+            format: "chat",
+            sha256: std::str::repeat(c, 64),
+            bytes: bytes,
+            source: "{\"kind\": \"inbox\"}",
+            created_at: t("2026-12-12T08:30:00Z"),
+        },
+    ) or discard;
 }
 
 fn job_said(message: String) -> st::JobEventRow {
@@ -5230,21 +5395,59 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
     job_seat(s, "node-b", "other-1", "other");
 
     // added once, read whole
-    std::test::assert(
+    // the datasets its jobs name, each its project's
+    job_dataset(s, "ds_work", "work", "a", 100);
+    job_dataset(s, "ds_play", "play", "a", 100);
+    job_dataset(s, "ds_2", "work", "b", 50);
+    std::test::assert_eq_str(
         s.insert_job(
             job_row("ftjob-1", "work", "2026-12-12T09:00:01Z"),
             job_said("created"),
-        ) or false,
+        ) or "failed",
+        "",
         label + ": a job is added",
     );
-    std::test::assert(
-        !(
-            s.insert_job(
-                job_row("ftjob-1", "work", "2026-12-12T09:00:01Z"),
-                job_said("again"),
-            ) or true
-        ),
+    std::test::assert_eq_str(
+        s.insert_job(
+            job_row("ftjob-1", "work", "2026-12-12T09:00:01Z"),
+            job_said("again"),
+        ) or "failed",
+        "taken",
         label + ": its id is never taken twice",
+    );
+    // a job is made only on its datasets as they are: one another
+    // connection removed is refused, as is one at another digest
+    job_dataset(s, "ds_gone", "work", "c", 10);
+    let gone = other.delete_dataset("ds_gone", "work") or st::DatasetRemoved { };
+    std::test::assert(gone.removed, label + ": a dataset no job names is removed");
+    let mut orphan = job_row("ftjob-orphan", "work", "2026-12-12T09:00:01Z");
+    orphan.training_file = "ds_gone";
+    orphan.training_sha256 = std::str::repeat("c", 64);
+    orphan.training_bytes = 10;
+    std::test::assert_eq_str(
+        s.insert_job(orphan, job_said("created")) or "failed",
+        "training_file",
+        label + ": a job on a dataset removed meanwhile is refused",
+    );
+    let mut moved = job_row("ftjob-moved", "work", "2026-12-12T09:00:01Z");
+    moved.validation_file = "ds_2";
+    moved.validation_sha256 = std::str::repeat("d", 64);
+    moved.validation_bytes = 50;
+    std::test::assert_eq_str(
+        s.insert_job(moved, job_said("created")) or "failed",
+        "validation_file",
+        label + ": and one on a dataset at another digest",
+    );
+    std::test::assert(
+        !(s.job("ftjob-orphan") or st::JobRow { present: true }).present
+            && !(s.job("ftjob-moved") or st::JobRow { present: true }).present,
+        label + ": neither is written",
+    );
+    // a dataset a job that has not ended names stays, naming the job
+    let held = other.delete_dataset("ds_work", "work") or st::DatasetRemoved { removed: true };
+    std::test::assert(
+        !held.removed && held.job == "ftjob-1",
+        label + ": a dataset a queued job names is not removed: " + held.job,
     );
     let mut meta = job_row("ftjob-2", "work", "2026-12-12T09:00:01Z");
     meta.metadata = "{\"team\": \"x\"}";
@@ -5369,11 +5572,20 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
             "validating_files",
             st::SeatRow { node: "node-a", id: "tune-1", config: train_config, present: true },
             events,
+            st::UsageRow { },
         ) or false,
         label + ": validated, it runs",
     );
     std::test::assert(
-        !(s.write_job(running, "validating_files", st::SeatRow { }, st::JobEvents { }) or true),
+        !(
+            s.write_job(
+                running,
+                "validating_files",
+                st::SeatRow { },
+                st::JobEvents { },
+                st::UsageRow { },
+            ) or true
+        ),
         label + ": a writer of a stale status writes nothing",
     );
     std::test::assert_eq_str(
@@ -5507,6 +5719,7 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
             "running",
             st::SeatRow { node: "node-a", id: "tune-1", config: freed, present: true },
             st::JobEvents { },
+            st::UsageRow { },
         ) or false,
         label + ": it ends",
     );
@@ -5534,6 +5747,7 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
             "",
             st::SeatRow { node: "node-a", id: "tune-2", config: freed, present: true },
             st::JobEvents { },
+            st::UsageRow { },
         ) or false,
         label + ": a write of the job itself lands",
     );
@@ -5581,4 +5795,89 @@ fn trained_rollup(s: st::Store, label: String) {
         30000,
         label + ": and so does a summary",
     );
+}
+
+/// A job's reservation (`reserve_job`) is held to what its project's budget
+/// leaves: its allowance less the ledger in its window and the reservation
+/// of every other job of the project with a run, however many (here more
+/// than a page of them); a reservation past it is refused, saying what is
+/// left, and writes nothing.
+fn job_budgets(s: st::Store, label: String) {
+    job_dataset(s, "ds_bud", "bud", "e", 10);
+    let mut n = 0;
+    while n < 101 {
+        let id = "ftjob-bud-" + to_string(1000 + n);
+        let mut row = job_row(id, "bud", "2026-12-12T09:00:00Z");
+        row.training_file = "ds_bud";
+        row.training_sha256 = std::str::repeat("e", 64);
+        row.training_bytes = 10;
+        s.insert_job(row, job_said("created")) or discard;
+        let mut on = row;
+        on.status = "running";
+        on.reserved_micros = 1;
+        s.write_job(on, "", st::SeatRow { }, st::JobEvents { }, st::UsageRow { }) or discard;
+        n = n + 1;
+    }
+    s.insert_usage(
+        st::UsageRow {
+            id: "u-bud",
+            created_at: t("2026-12-12T09:30:00Z"),
+            project: "bud",
+            key: "k",
+            requested_model: "base",
+            status: "served",
+            price_micros: 10,
+            currency: "USD",
+            served: "{}",
+            record: "{\"id\": \"u-bud\"}",
+        },
+    ) or discard;
+    let budget = st::JobBudget {
+        budgeted: true,
+        allowance_micros: 160,
+        currency: "USD",
+        window_start: t("2026-12-12T00:00:00Z"),
+    };
+    for id in ["ftjob-bud-x", "ftjob-bud-y"] {
+        let mut row = job_row(id, "bud", "2026-12-12T09:00:00Z");
+        row.training_file = "ds_bud";
+        row.training_sha256 = std::str::repeat("e", 64);
+        row.training_bytes = 10;
+        s.insert_job(row, job_said("created")) or discard;
+        let mut validating = row;
+        validating.status = "validating_files";
+        s.write_job(validating, "", st::SeatRow { }, st::JobEvents { }, st::UsageRow { })
+        or discard;
+    }
+    let mut x = job_row("ftjob-bud-x", "bud", "2026-12-12T09:00:00Z");
+    x.training_file = "ds_bud";
+    x.status = "running";
+    x.reserved_micros = 60;
+    let past = s.reserve_job(x, st::SeatRow { }, st::JobEvents { }, budget) or st::JobReserve { };
+    std::test::assert(
+        past.refused && !past.written && past.left == 49,
+        label
+            + ": a reservation past what the budget leaves (160 less 10 spent and 101 jobs' 1) is refused: "
+            + to_string(past.left),
+    );
+    std::test::assert_eq_str(
+        (s.job("ftjob-bud-x") or st::JobRow { }).status,
+        "validating_files",
+        label + ": and writes nothing",
+    );
+    x.reserved_micros = 49;
+    let fits = s.reserve_job(x, st::SeatRow { }, st::JobEvents { }, budget) or st::JobReserve { };
+    std::test::assert(fits.written, label + ": one it covers is written");
+    let mut y = job_row("ftjob-bud-y", "bud", "2026-12-12T09:00:00Z");
+    y.training_file = "ds_bud";
+    y.status = "running";
+    y.reserved_micros = 1;
+    let none = s.reserve_job(y, st::SeatRow { }, st::JobEvents { }, budget) or st::JobReserve { };
+    std::test::assert(
+        none.refused && none.left == 0,
+        label + ": and the next finds nothing left",
+    );
+    let free = s.reserve_job(y, st::SeatRow { }, st::JobEvents { }, st::JobBudget { })
+    or st::JobReserve { };
+    std::test::assert(free.written, label + ": a project with no budget reserves anything");
 }

@@ -18,7 +18,7 @@ const SEAT: String = "tune-1";
 /// The stand-in: `--config PATH [--validate]`, what it does by the plan the
 /// test wrote for its run (`<data>/plan.<run>`): `ok`, `refuse` (its
 /// dataset refused), `crash` (killed mid-run once), `hang` (runs until it
-/// is stopped).
+/// is stopped), `many` (205 steps, more than a report carries, then done).
 const STUB: String = "#!/bin/sh
 cfg=\"$2\"; dir=$(dirname \"$cfg\"); run=$(basename \"$dir\"); data=\"$dir/../..\"
 plan=$(cat \"$data/plan.$run\" 2>/dev/null || echo ok)
@@ -42,6 +42,13 @@ if [ \"$plan\" = crash ] && [ ! -e \"$dir/crashed\" ]; then
   touch \"$dir/crashed\"
   echo '{\"type\":\"step\",\"step\":1,\"total_steps\":3,\"loss\":2.5,\"trained_tokens\":100,\"epoch\":0.3}' >> \"$p\"
   kill -9 $$
+fi
+if [ \"$plan\" = many ]; then
+  i=1
+  while [ $i -le 205 ]; do
+    echo '{\"type\":\"step\",\"step\":'$i',\"total_steps\":205,\"loss\":1.0,\"trained_tokens\":'$i',\"epoch\":1}' >> \"$p\"
+    i=$((i+1))
+  done
 fi
 [ -e \"$dir/crashed\" ] && echo '{\"type\":\"resumed\",\"step\":1}' >> \"$p\"
 echo '{\"type\":\"step\",\"step\":1,\"total_steps\":3,\"loss\":2.5,\"trained_tokens\":100,\"epoch\":0.3}' >> \"$p\"
@@ -324,6 +331,44 @@ main locus App {
             "it resumed: " + reports_of(self.data, "ftjob-crash"),
         );
         std::test::assert_eq_int(calls_of(self.data, "ftjob-crash"), 2, "started twice");
+
+        // more lines than a report carries when its stage ends: the pages
+        // go first, as running, each once the one before was taken, and
+        // the end only with the page that reaches its last line
+        std::io::fs::write_file(self.data + "/plan.ftjob-many", "many") or discard;
+        let many = config(self.base, self.ds, "ftjob-many", "train");
+        c.assign("tune-4\t" + std::json::escape_string(many) + "\n");
+        c.ready("tune-4", node::input_key(many));
+        let ended = waited(self.data, "ftjob-many", "done", 30);
+        let sent = reports_of(self.data, "ftjob-many");
+        // validated, 205 steps, 3 more steps, checkpoint, done: lines 0 to 210
+        std::test::assert(
+            std::json::find_int_field(ended, "line_count") == 211
+                && std::str::contains(ended, "\"line\": 210, "),
+            "its end says its lines, and carries the last: " + ended,
+        );
+        let mut ends = 0;
+        let mut short = "";
+        let mut rest = sent;
+        while len(rest) > 0 {
+            let nl = std::str::index_of(rest, "\n");
+            let line = rest[0..nl];
+            rest = rest[(nl + 1)..len(rest)];
+            if std::json::find_string_field(line, "state") == "done" {
+                ends = ends + 1;
+                if !std::str::contains(line, "\"line\": 210, ") { short = line; }
+            }
+        }
+        std::test::assert(
+            ends >= 1 && len(short) == 0,
+            "no end is sent short of its last line: " + short,
+        );
+        for n in [0, 100, 199, 200, 209] {
+            std::test::assert(
+                std::str::contains(sent, "{\"line\": " + to_string(n) + ", "),
+                "line " + to_string(n) + " went before it",
+            );
+        }
 
         // a stage its directory kept the end of, as a node that restarted
         // finds it: reported again, never run again

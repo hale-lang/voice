@@ -610,8 +610,12 @@ happening: a request that stopped between them is healed by the next
 reconcile, its own retry included, and a report that repeats the last one
 still reconciles. Datasets are the callers', never in the change log;
 removing one leaves what a node adopted in its store. A dataset a
-fine-tuning job that has not ended names is not removed (`409`): its node
-takes the file in only while a dataset declares it.
+fine-tuning job that has not ended names is not removed (`409`), the jobs
+read with the dataset's row held (`Store.delete_dataset`, `FOR UPDATE`) as
+a job's insert holds it (`FOR SHARE`): a job made meanwhile is read, or
+waits and finds the dataset gone and is refused, never queued on a file no
+dataset declares. Its node takes the file in only while a dataset declares
+it.
 
 ### Fine-tuning jobs
 
@@ -672,17 +676,25 @@ training node's inbox, being taken in; or which file to `scp` into the
 inbox of which training nodes.
 
 **A run's reports** (`PUT /node/v1/runs/{id}`, `RunReport`) carry the
-trainer's progress lines from the first the job does not hold, each kept
+trainer's progress lines from the first the job does not hold, at most 200
+a report, each kept
 once as an event (its `line`), a step as its training loss (`metrics`, as
 OpenAI's events say it), a validation as its loss on the validation file,
 a checkpoint as one (`/checkpoints`) with the losses measured at it, and
-the tokens trained so far as the latest step says. `validated`: the
+the tokens trained so far as the latest step says. A report that ends a
+stage says how many lines the run wrote (`line_count`), and is taken only
+once the job holds them all: one short of them is answered `held` with the
+line expected next, ending nothing, so no line is left behind the end and
+none billed before it. `validated`: the
 training file's count, its epochs resolved as the trainer resolves "auto",
 its budget reserved for its tokens times its epochs at its base's training
 price (`ModelPrice.training_per_mtok_micros`), checked against what its
-project's budget leaves in its window (the ledger's spend there and the
-other jobs' reservations), and its stage set to `train`, the node told; or
-the job failed (`budget_exhausted`). `done`: the adapter's two files, in
+project's budget leaves in its window (the ledger's spend there and every
+other job of the project with a run reserved, summed in the store) and
+written in one transaction holding the project's budget (`reserve_job`, the
+advisory lock `budget/<project>`), so two jobs of one project, on two api
+instances, never both reserve what it leaves once; and its stage set to
+`train`, the node told; or the job failed (`budget_exhausted`). `done`: the adapter's two files, in
 the node's store; the trained recipe made (`origin: trained`, its id the
 job's, over the base's variant, the run and node that trained it; a
 trained variant keeps no training figure, so no trained recipe is a base)
@@ -692,11 +704,12 @@ classed (`invalid_training_file`, `invalid_base_model`,
 `invalid_trainer_config`, `training_failed`, `run_failed`). A run the api
 no longer holds as that seat's is answered `held: false`. Each end
 (`end_job`) is one write at the status its writer read: the job, the run
-taken out of its seat (on standby again, its node told), the events; then
+taken out of its seat (on standby again, its node told), the events, and
 its usage, recorded once (`usage.trained_tokens`, its id the job's): the
 tokens trained, charged at the training price when it succeeded or was
-cancelled, nothing when it failed; then the placement it leaves free is
-handed the next job. A cancel ends a job the same way; removing a training
+cancelled, nothing when it failed. A usage row the ledger refuses ends
+nothing, so the report sent again ends the job and bills it. Then the
+placement it leaves free is handed the next job. A cancel ends a job the same way; removing a training
 placement fails its job (`run_lost`); a dataset a job that has not ended
 names is not removed (`409`).
 
@@ -1611,7 +1624,9 @@ resumes. The trainer reports each run through the plane
 every 10 s between, with the progress lines (`progress.jsonl`, whole lines
 alone) from the line the coordinator last said it expects
 (`RunAck.next_line`, `RunAcked`), at most 200 a report, and again a second
-after one that left lines behind. A run that leaves the assignment, or that
+after one that left lines behind. A stage's end is sent only with the page
+that reaches the run's last line, with how many it wrote (`line_count`):
+the pages before it go as `running`, each once the one before was taken. A run that leaves the assignment, or that
 the coordinator no longer holds, has its trainer stopped; one that left
 the assignment has its directory removed, the adapter it trained kept in
 the store.

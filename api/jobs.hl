@@ -414,9 +414,19 @@ locus Jobs {
                 "suffix",
             );
         }
+        // made with its datasets held: one removed since it was read above
+        // is refused here, never queued with a file no dataset declares
         let added = self.store.insert_job(row, job_event("info", "Created fine-tuning job: " + id))
         or fail metering_failed(err);
-        if !added { fail entropy_failed("a fine-tuning job's id was drawn twice"); }
+        if added == "taken" { fail entropy_failed("a fine-tuning job's id was drawn twice"); }
+        if len(added) > 0 {
+            fail invalid(
+                "no dataset "
+                    + (if added == "training_file" { a.training_file } else { a.validation_file })
+                    + " in this project: it was removed as the job was made",
+                added,
+            );
+        }
         self.assign();
         return job_json(self.job_of(id, "") or raise);
     }
@@ -560,7 +570,8 @@ locus Jobs {
 
     /// `reportRun`: run `id`'s report from node `node` (protocol.yaml
     /// `RunReport`): its progress lines added to the job's events, each
-    /// once; then what its state says: the count validated (the budget
+    /// once; then, once the job holds every line the run wrote
+    /// (`line_count`), what its state says: the count validated (the budget
     /// reserved and the stage moved on to `train`, or the job failed past
     /// its budget), the adapter trained (the trained recipe and its catalog
     /// model made, the job `succeeded`), or the run failed, as the trainer's
@@ -569,7 +580,13 @@ locus Jobs {
     fn report(id: String, raw: String, node: String) -> String fallible(ApiError) {
         let body = std::str::trim(raw);
         object_body(body) or raise;
-        if len(only_keys(body, ",seat,stage,state,lines,validation,adapter,error,exit_code,")) > 0 {
+        if len(
+            only_keys(
+                body,
+                ",seat,stage,state,lines,line_count,validation,adapter,error,exit_code,",
+            ),
+        ) > 0
+        {
             fail invalid("a run report has no such field", "");
         }
         let seat = required_string(body, "seat") or raise;
@@ -592,6 +609,20 @@ locus Jobs {
         ) or raise;
         let next = self.store.add_job_progress(j.id, read.events, read.checkpoints)
         or fail metering_failed(err);
+        // a stage's end is taken only with every progress line the run
+        // wrote (`line_count`): one whose lines stop short is held, its
+        // next line answered, until the rest arrive
+        if state != "running" {
+            if std::json::string_field(body, "line_count").kind != "number" {
+                fail invalid(
+                    "a report that ends a stage says its `line_count`, the lines its progress holds",
+                    "line_count",
+                );
+            }
+            if next < std::json::find_int_field(body, "line_count") {
+                return "{\"held\": true, \"next_line\": " + to_string(next) + "}";
+            }
+        }
         let mut row = j;
         if read.trained_tokens >= 0 {
             row.has_trained_tokens = true;
@@ -647,7 +678,13 @@ locus Jobs {
         } else if row.trained_tokens != j.trained_tokens
             || row.has_trained_tokens != j.has_trained_tokens
         {
-            self.store.write_job(row, j.status, st::SeatRow { }, st::JobEvents { })
+            self.store.write_job(
+                row,
+                j.status,
+                st::SeatRow { },
+                st::JobEvents { },
+                st::UsageRow { },
+            )
             or fail metering_failed(err);
         }
         return "{\"held\": true, \"next_line\": " + to_string(next) + "}";
@@ -675,23 +712,6 @@ locus Jobs {
         );
         let m = self.store.model(j.model) or fail metering_failed(err);
         let reserve = training_price(m, tokens * row.epochs);
-        let left = budget_left(self.store, j.project, j.id) or fail metering_failed(err);
-        if left >= 0 && reserve > left {
-            end_job(
-                self.store,
-                self.link,
-                row,
-                JobEnd {
-                    status: "failed",
-                    code: "budget_exhausted",
-                    error: "training " + to_string(tokens) + " tokens " + to_string(row.epochs)
-                        + " times costs " + to_string(reserve) + " micros, past what project "
-                        + j.project + "'s budget leaves (" + to_string(left) + ")",
-                    message: "Fine-tuning job failed: its project's budget does not cover its tokens",
-                },
-            ) or fail metering_failed(err);
-            return;
-        }
         row.status = st::JOB_RUNNING;
         row.reserved_micros = reserve;
         let s = self.store.seat(j.node, j.seat) or fail metering_failed(err);
@@ -712,12 +732,38 @@ locus Jobs {
                 + to_string(tokens * row.epochs) + " tokens reserved (" + to_string(reserve)
                 + " micros)",
         )) or discard;
-        if (
-            self.store.write_job(row, st::JOB_VALIDATING, seat, events) or fail metering_failed(err)
-        )
-            && seat.present
-        {
+        // what its project's budget leaves, read and reserved in one write
+        // with the project's budget held (store `reserve_job`)
+        let r = self.store.reserve_job(
+            row,
+            seat,
+            events,
+            job_budget(self.store, j.project) or fail metering_failed(err),
+        ) or fail metering_failed(err);
+        if r.written && seat.present {
             tell_assignment(self.store, self.link, j.node) or fail metering_failed(err);
+        }
+        if r.refused {
+            let mut failed = j;
+            failed.examples = examples;
+            failed.tokens = tokens;
+            failed.epochs = row.epochs;
+            failed.has_trained_tokens = row.has_trained_tokens;
+            failed.trained_tokens = row.trained_tokens;
+            let left = r.left;
+            end_job(
+                self.store,
+                self.link,
+                failed,
+                JobEnd {
+                    status: "failed",
+                    code: "budget_exhausted",
+                    error: "training " + to_string(tokens) + " tokens " + to_string(row.epochs)
+                        + " times costs " + to_string(reserve) + " micros, past what project "
+                        + j.project + "'s budget leaves (" + to_string(left) + ")",
+                    message: "Fine-tuning job failed: its project's budget does not cover its tokens",
+                },
+            ) or fail metering_failed(err);
         }
     }
 

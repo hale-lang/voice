@@ -231,8 +231,32 @@ fn report(
         "/node/v1/runs/" + job,
         token,
         "{\"seat\": " + api::jq(seat) + ", \"stage\": " + api::jq(stage) + ", \"state\": "
-            + api::jq(state) + more + "}",
+            + api::jq(state) + more
+            + (
+                if state != "running" && !std::str::contains(more, "line_count") {
+                    ", \"line_count\": 0"
+                } else {
+                    ""
+                }
+            ) + "}",
     );
+}
+
+/// Progress lines `from` to `to` (inclusive), each a step, as a report's
+/// `lines` member.
+fn step_lines(from: Int, to: Int) -> String {
+    let b = std::bytes::BytesBuilder { initial_cap: 4096 };
+    let mut n = from;
+    while n <= to {
+        if n > from { b.append_str(", "); }
+        b.append_str(
+            "{\"line\": " + to_string(n) + ", \"event\": {\"type\": \"step\", \"step\": "
+                + to_string(n)
+                + ", \"total_steps\": 1000, \"loss\": 1.0, \"trained_tokens\": 5000, \"epoch\": 1}}",
+        );
+        n = n + 1;
+    }
+    return ", \"lines\": [" + std::str::from_bytes(b.snapshot() or b"") + "]";
 }
 
 fn run_stage(store: st::Store, seat: String) -> String {
@@ -589,10 +613,58 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
 
     // ---- done: the trained recipe and its catalog model, the job succeeded,
     // its usage recorded once, its placement free for the next
-    let adapter = ", \"lines\": [{\"line\": 4, \"event\": {\"type\": \"done\", \"adapter\": [\"adapter_model.safetensors\", \"adapter_config.json\"]}}], \"adapter\": [{\"path\": \"adapter_model.safetensors\", \"bytes\": 40000000, \"sha256\": \""
+    let files = ", \"adapter\": [{\"path\": \"adapter_model.safetensors\", \"bytes\": 40000000, \"sha256\": \""
         + std::str::repeat("e", 64)
         + "\"}, {\"path\": \"adapter_config.json\", \"bytes\": 900, \"sha256\": \""
         + std::str::repeat("f", 64) + "\"}]";
+    // a done report whose lines stop short of the run's (201 of them after
+    // the four held: a page of 200, the last left behind) is held, not
+    // ended, its next line answered
+    let short = report(
+        e,
+        token,
+        first,
+        "tune-1",
+        "train",
+        "done",
+        step_lines(4, 203) + ", \"line_count\": 205" + files,
+    );
+    expect(short, 200, "a done report short of its lines");
+    std::test::assert(
+        std::str::contains(short.body, "\"held\": true")
+            && std::str::contains(short.body, "\"next_line\": 204"),
+        "held, the line it expects next: " + short.body,
+    );
+    std::test::assert(
+        job_of(store, first).status == "running"
+            && !(store.usage(first) or st::UsageRow { present: true }).present,
+        "not ended, nothing billed, until the last line arrives",
+    );
+    let adapter = ", \"lines\": [{\"line\": 204, \"event\": {\"type\": \"done\", \"adapter\": [\"adapter_model.safetensors\", \"adapter_config.json\"]}}], \"line_count\": 205"
+        + files;
+    // a usage row the ledger refuses ends nothing: the job ends in the
+    // write that records its usage, so the report sent again ends it
+    if label == "postgres" {
+        pg.conn.exec(
+            "CREATE FUNCTION test_usage_refused() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'usage refused (test)'; END $$",
+        );
+        pg.conn.exec(
+            "CREATE TRIGGER test_usage_refused BEFORE INSERT ON usage FOR EACH ROW EXECUTE FUNCTION test_usage_refused()",
+        );
+        let refused_usage = report(e, token, first, "tune-1", "train", "done", adapter);
+        pg.conn.exec("DROP TRIGGER test_usage_refused ON usage");
+        pg.conn.exec("DROP FUNCTION test_usage_refused()");
+        std::test::assert(
+            refused_usage.status >= 500,
+            "postgres: a done report whose usage the ledger refuses fails: "
+                + to_string(refused_usage.status),
+        );
+        std::test::assert(
+            job_of(store, first).status == "running"
+                && !(store.usage(first) or st::UsageRow { present: true }).present,
+            "postgres: and the job has not ended: " + job_of(store, first).status,
+        );
+    }
     expect(report(e, token, first, "tune-1", "train", "done", adapter), 200, "the done report");
     let done = job_of(store, first);
     let name = "ft:small:care:" + first[6..14];

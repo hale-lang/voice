@@ -255,27 +255,6 @@ fn job_event(level: String, message: String) -> st::JobEventRow {
     return st::JobEventRow { created_at: now_seconds(), level: level, message: message };
 }
 
-/// The job not ended that names dataset `id` (as its training or
-/// validation file), "" for none: its node takes the file in only while a
-/// dataset declares it.
-fn job_naming(store: st::Store, id: String) -> String fallible(st::StoreError) {
-    let active = store.active_jobs("") or raise;
-    for j in active.rows {
-        if j.training_file == id || j.validation_file == id { return j.id; }
-    }
-    let mut after = "";
-    let mut more = true;
-    while more {
-        let page = store.queued_jobs(after, 32) or raise;
-        more = page.more;
-        for j in page.rows {
-            after = j.id;
-            if j.training_file == id || j.validation_file == id { return j.id; }
-        }
-    }
-    return "";
-}
-
 // ---- what a queued job waits for --------------------------------------
 
 /// Each queued job, the oldest 200, with what it waits for written when it
@@ -496,8 +475,9 @@ fn end_job(
     let mut events = st::JobEvents { };
     events.rows.push(job_event(if e.status == "failed" { "error" } else { "info" }, e.message))
     or discard;
-    if !(store.write_job(row, j.status, seat, events) or raise) { return false; }
-    record_job_usage(store, row) or raise;
+    // its usage in the write that ends it: a job never ends without it
+    let usage = job_usage(store, row) or raise;
+    if !(store.write_job(row, j.status, seat, events, usage) or raise) { return false; }
     if seat.present { tell_assignment(store, link, j.node) or raise; }
     assign_runs(store, link) or raise;
     return true;
@@ -511,13 +491,13 @@ fn training_price(m: st::ModelRow, tokens: Int) -> Int {
     return (tokens * m.price.training_per_mtok_micros + 999999) / 1000000;
 }
 
-/// Job `j`'s usage, recorded once as it ends (its id the job's): the
-/// trained tokens its last report gave, whatever its outcome, as a request
-/// cut off records what it generated. A job that trained its adapter
-/// (`served`), or that its caller cancelled, is charged for them, as
-/// OpenAI charges the tokens trained before a cancel; one that failed is
-/// charged nothing, as a failed request is not.
-fn record_job_usage(store: st::Store, j: st::JobRow) fallible(st::StoreError) {
+/// Job `j`'s usage as it ends, recorded once in the write that ends it (its
+/// id the job's): the trained tokens its last report gave, whatever its
+/// outcome, as a request cut off records what it generated. A job that
+/// trained its adapter (`served`), or that its caller cancelled, is charged
+/// for them, as OpenAI charges the tokens trained before a cancel; one that
+/// failed is charged nothing, as a failed request is not.
+fn job_usage(store: st::Store, j: st::JobRow) -> st::UsageRow fallible(st::StoreError) {
     let m = store.model(j.model) or raise;
     let p = store.placement(j.placement) or raise;
     let account = if p.present { text_of(p.body, "account") } else { "" };
@@ -554,66 +534,49 @@ fn record_job_usage(store: st::Store, j: st::JobRow) fallible(st::StoreError) {
     } else {
         wall
     };
-    store.insert_usage(
-        st::UsageRow {
-            id: j.id,
-            created_at: j.finished_at,
-            project: j.project,
-            key: j.key,
-            account: account,
-            requested_model: j.model,
-            served_model: if ran { j.model } else { "" },
-            node: j.node,
-            seat: if ran { j.node + "/" + j.seat } else { "" },
-            status: status,
-            trained_tokens: trained,
-            price_micros: price,
-            currency: currency,
-            served: served,
-            record: "{\"id\": " + jq(j.id) + ", \"created_at\": " + jtime(j.finished_at)
-                + ", \"project\": " + jq(j.project) + ", \"key\": " + jq(j.key)
-                + ", \"requested_model\": " + jq(j.model) + ", \"resolved_model\": " + jq(j.model)
-                + ", \"requested_account\": " + jstring_or_null(len(j.account) > 0, j.account)
-                + ", \"endpoint\": \"fine_tuning.jobs\", \"status\": " + jq(status)
-                + ", \"served\": " + served
-                + ", \"input_tokens\": 0, \"cached_input_tokens\": 0, \"cache_write_input_tokens\": 0, \"output_tokens\": 0, \"reasoning_tokens\": 0, \"audio_ms\": 0, \"images\": 0, \"trained_tokens\": "
-                + to_string(trained) + ", \"price_micros\": " + to_string(price)
-                + ", \"currency\": " + jq(currency) + ", \"timing\": "
-                + timing_json(wall * 1000, queue * 1000, false, 0, 0)
-                + ", \"attempts\": [], \"conversation\": null, \"instance\": null, \"internal\": false, \"metadata\": "
-                + (if len(j.metadata) > 0 { j.metadata } else { "{}" }) + "}",
-        },
-    ) or raise;
+    return st::UsageRow {
+        id: j.id,
+        created_at: j.finished_at,
+        project: j.project,
+        key: j.key,
+        account: account,
+        requested_model: j.model,
+        served_model: if ran { j.model } else { "" },
+        node: j.node,
+        seat: if ran { j.node + "/" + j.seat } else { "" },
+        status: status,
+        trained_tokens: trained,
+        price_micros: price,
+        currency: currency,
+        served: served,
+        record: "{\"id\": " + jq(j.id) + ", \"created_at\": " + jtime(j.finished_at)
+            + ", \"project\": " + jq(j.project) + ", \"key\": " + jq(j.key)
+            + ", \"requested_model\": " + jq(j.model) + ", \"resolved_model\": " + jq(j.model)
+            + ", \"requested_account\": " + jstring_or_null(len(j.account) > 0, j.account)
+            + ", \"endpoint\": \"fine_tuning.jobs\", \"status\": " + jq(status)
+            + ", \"served\": " + served
+            + ", \"input_tokens\": 0, \"cached_input_tokens\": 0, \"cache_write_input_tokens\": 0, \"output_tokens\": 0, \"reasoning_tokens\": 0, \"audio_ms\": 0, \"images\": 0, \"trained_tokens\": "
+            + to_string(trained) + ", \"price_micros\": " + to_string(price)
+            + ", \"currency\": " + jq(currency) + ", \"timing\": "
+            + timing_json(wall * 1000, queue * 1000, false, 0, 0)
+            + ", \"attempts\": [], \"conversation\": null, \"instance\": null, \"internal\": false, \"metadata\": "
+            + (if len(j.metadata) > 0 { j.metadata } else { "{}" }) + "}",
+    };
 }
 
-/// What project `project`'s budget leaves to reserve now, in micros of its
-/// currency: its allowance in the window it is in, less what the ledger
-/// recorded in that window and what its other jobs' runs reserved (all but
-/// `except`'s); -1 for a project with no budget.
-fn budget_left(store: st::Store, project: String, except: String) -> Int fallible(st::StoreError) {
+/// Project `project`'s budget as a reservation is held to it (store
+/// `reserve_job`): its allowance in the window it is in now; none for a
+/// project with no budget.
+fn job_budget(store: st::Store, project: String) -> st::JobBudget fallible(st::StoreError) {
     let p = store.project(project) or raise;
-    if !p.present || !p.budgeted { return -1; }
+    if !p.present || !p.budgeted { return st::JobBudget { }; }
     let b = budget_view(p.budget, now_seconds());
-    let mut by = st::Names { };
-    by.items.push("project") or discard;
-    let totals = store.usage_totals(
-        st::UsageTotalsQuery {
-            by: by,
-            project: project,
-            has_from: true,
-            from: b.window_start,
-            include_internal: true,
-        },
-    ) or raise;
-    let mut left = b.allowance_micros;
-    for t in totals.rows {
-        if t.currency == b.currency { left = left - t.price_micros; }
-    }
-    let active = store.active_jobs("") or raise;
-    for a in active.rows {
-        if a.project == project && a.id != except { left = left - a.reserved_micros; }
-    }
-    return if left < 0 { 0 } else { left };
+    return st::JobBudget {
+        budgeted: true,
+        allowance_micros: b.allowance_micros,
+        currency: b.currency,
+        window_start: b.window_start,
+    };
 }
 
 /// The epochs a run trains on `examples` (the training file's lines):

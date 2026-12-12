@@ -1819,8 +1819,12 @@ interface Store {
         after: DatasetAfter,
         limit: Int
     ) -> DatasetPage fallible(StoreError);
-    /// Remove dataset `id` of `project`; false when it has none.
-    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError);
+    /// Remove dataset `id` of `project`, unless a fine-tuning job that has
+    /// not ended names it (as its training or validation file): then that
+    /// job, and nothing removed. Taken in one write with the dataset's row
+    /// held, as a job's insert holds it (`insert_job`), so a job is never
+    /// made on a dataset removed meanwhile, on any api instance.
+    fn delete_dataset(id: String, project: String) -> DatasetRemoved fallible(StoreError);
     /// Where the files `lines` names are (`<sha256> <bytes>` a line): for
     /// each, every node not revoked whose last report lists it at that
     /// size, in its store (`held`) or else among its inboxes' files
@@ -1830,9 +1834,13 @@ interface Store {
 
     // ---- fine-tuning jobs (jobs.hl; the callers', no change log)
 
-    /// Add `row`, `queued`, with its first event; false, and nothing
-    /// written, when its id is taken.
-    fn insert_job(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError);
+    /// Add `row`, `queued`, with its first event, in one write that holds
+    /// the datasets it names (its training and validation files) while it
+    /// checks each is still its project's at the digest and size `row`
+    /// gives: "" when it was added; else, nothing written, `taken` when its
+    /// id is, or `training_file` or `validation_file`, the dataset that is
+    /// no longer there (`delete_dataset` removed it meanwhile).
+    fn insert_job(row: JobRow, event: JobEventRow) -> String fallible(StoreError);
     /// Job `id`; `present` false when there is none.
     fn job(id: String) -> JobRow fallible(StoreError);
     /// A page of the jobs of `project` (every project's when ""), the newest
@@ -1855,16 +1863,31 @@ interface Store {
     /// on any api instance.
     fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError);
     /// Write job `row.id`'s changing fields from `row`, only while its
-    /// status is `expect` ("" for any), and with it `events`; and, when
+    /// status is `expect` ("" for any), and with it `events`; when
     /// `seat.present`, that seat's config, only while it carries the job's
-    /// run, its node's assignment moved on. False, and nothing written, when
-    /// the job is not at `expect`.
+    /// run, its node's assignment moved on; and, when `usage.id` is not "",
+    /// its usage row (`insert_usage`), so a job that ends records its usage
+    /// in the write that ends it, or neither is written. False, and nothing
+    /// written, when the job is not at `expect`.
     fn write_job(
         row: JobRow,
         expect: String,
         seat: SeatRow,
-        events: JobEvents
+        events: JobEvents,
+        usage: UsageRow
     ) -> Bool fallible(StoreError);
+    /// Write job `row.id` as `write_job` does (from `validating_files`, no
+    /// usage), its reservation `row.reserved_micros`, only when `budget`
+    /// leaves that much: its allowance less what the ledger recorded in its
+    /// window (in its currency) and every other job of its project with a
+    /// run reserved, read and written with the project's budget held, so
+    /// two jobs of one project never both reserve what it leaves once.
+    fn reserve_job(
+        row: JobRow,
+        seat: SeatRow,
+        events: JobEvents,
+        budget: JobBudget
+    ) -> JobReserve fallible(StoreError);
     /// What queued job `id` waits for (`waiting`, JSON), with `event` when
     /// it is not ""'s message; false, and nothing written, when the job is
     /// no longer queued or already says it.
@@ -4011,9 +4034,20 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError) {
+    fn delete_dataset(id: String, project: String) -> DatasetRemoved fallible(StoreError) {
         let held = self.dataset_rows.get(id) or DatasetRow { };
-        if !held.present || held.project != project { return false; }
+        if !held.present || held.project != project { return DatasetRemoved { }; }
+        // a job that has not ended and names it holds it
+        let mut j = 0;
+        while j < self.job_order.len() {
+            let r = self.job_rows.get(self.job_order.get(j) or "") or JobRow { };
+            j = j + 1;
+            if (r.status == JOB_QUEUED || job_active(r.status))
+                && (r.training_file == id || r.validation_file == id)
+            {
+                return DatasetRemoved { job: r.id };
+            }
+        }
         self.dataset_rows.remove(id) or discard;
         let mut kept = 0;
         let mut i = 0;
@@ -4028,7 +4062,7 @@ locus MemoryStore {
         while self.dataset_order.len() > kept {
             self.dataset_order.pop() or discard;
         }
-        return true;
+        return DatasetRemoved { removed: true };
     }
 
     /// True when a dataset declares the file `line` (`<sha256> <bytes>`).
@@ -4123,9 +4157,24 @@ locus MemoryStore {
     // and the other finds it taken.
 
     @unbounded
-    fn insert_job(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError) {
+    fn insert_job(row: JobRow, event: JobEventRow) -> String fallible(StoreError) {
         let cur = self.job_rows.get(row.id) or JobRow { };
-        if cur.present { return false; }
+        if cur.present { return "taken"; }
+        // its datasets, still its project's at the digests it names
+        let t = self.dataset_rows.get(row.training_file) or DatasetRow { };
+        if !t.present || t.project != row.project || t.sha256 != row.training_sha256
+            || t.bytes != row.training_bytes
+        {
+            return "training_file";
+        }
+        if len(row.validation_file) > 0 {
+            let v = self.dataset_rows.get(row.validation_file) or DatasetRow { };
+            if !v.present || v.project != row.project || v.sha256 != row.validation_sha256
+                || v.bytes != row.validation_bytes
+            {
+                return "validation_file";
+            }
+        }
         if self.job_order.len() >= JOB_HELD {
             fail StoreError { kind: "full", message: "the memory store holds at most 4096 jobs" };
         }
@@ -4136,7 +4185,7 @@ locus MemoryStore {
         self.job_rows.set(r);
         self.job_order.push(r.id);
         self.add_job_event(r.id, event);
-        return true;
+        return "";
     }
 
     fn job(id: String) -> JobRow fallible(StoreError) {
@@ -4252,7 +4301,8 @@ locus MemoryStore {
         row: JobRow,
         expect: String,
         seat: SeatRow,
-        events: JobEvents
+        events: JobEvents,
+        usage: UsageRow
     ) -> Bool fallible(StoreError) {
         let cur = self.job_rows.get(row.id) or JobRow { };
         if !cur.present || (len(expect) > 0 && cur.status != expect) { return false; }
@@ -4288,7 +4338,48 @@ locus MemoryStore {
         for e in events.rows {
             self.add_job_event(row.id, e);
         }
+        if len(usage.id) > 0 { self.insert_usage(usage) or raise; }
         return true;
+    }
+
+    @unbounded
+    fn reserve_job(
+        row: JobRow,
+        seat: SeatRow,
+        events: JobEvents,
+        budget: JobBudget
+    ) -> JobReserve fallible(StoreError) {
+        let cur = self.job_rows.get(row.id) or JobRow { };
+        if !cur.present || cur.status != JOB_VALIDATING { return JobReserve { }; }
+        if budget.budgeted {
+            let mut by = Names { };
+            by.items.push("project") or discard;
+            let totals = self.usage_totals(
+                UsageTotalsQuery {
+                    by: by,
+                    project: row.project,
+                    has_from: true,
+                    from: budget.window_start,
+                    include_internal: true,
+                },
+            ) or raise;
+            let mut left = budget.allowance_micros;
+            for t in totals.rows {
+                if t.currency == budget.currency { left = left - t.price_micros; }
+            }
+            let mut i = 0;
+            while i < self.job_order.len() {
+                let r = self.job_rows.get(self.job_order.get(i) or "") or JobRow { };
+                i = i + 1;
+                if r.project == row.project && r.id != row.id && job_active(r.status) {
+                    left = left - r.reserved_micros;
+                }
+            }
+            if left < 0 { left = 0; }
+            if row.reserved_micros > left { return JobReserve { refused: true, left: left }; }
+        }
+        let written = self.write_job(row, JOB_VALIDATING, seat, events, UsageRow { }) or raise;
+        return JobReserve { written: written };
     }
 
     @unbounded

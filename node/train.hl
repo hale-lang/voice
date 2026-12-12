@@ -42,7 +42,9 @@
 // It reports each run on the node plane (`PUT /node/v1/runs/{id}`, through
 // the plane): at each change of state and at most every 10 s between, with
 // the progress lines from the first the coordinator does not hold yet, at
-// most 200 a report.
+// most 200 a report. A stage's end is sent only with the page that reaches
+// the run's last line, saying how many it wrote (`line_count`): the pages
+// before it go as `running`, each sent once the one before was taken.
 
 /// A training seat whose inputs the fetcher verified: its id, and the key
 /// of the inputs verified (run.hl `input_key`).
@@ -250,7 +252,7 @@ locus Trainer {
         if r.held && (len(r.mark) > 0 || r.state != "running") && due_report(r, now) {
             let body = self.report_body(r);
             r.sent = now;
-            r.sending = r.state;
+            r.sending = std::json::find_string_field(body, "state");
             r.full = count_of(body, "\"line\": ") >= RUN_LINES;
             RunReported <- RunReportMsg { id: r.id, body: body };
         }
@@ -511,14 +513,19 @@ locus Trainer {
 
     /// Run `r`'s report (`RunReport`): its seat, stage and state, the
     /// progress lines from the first the coordinator does not hold (at most
-    /// `RUN_LINES`), and what its stage made once it ended.
+    /// `RUN_LINES`), and, once its stage ended and this page reaches the
+    /// last line the run wrote, that end: what its stage made and how many
+    /// lines it wrote (`line_count`). Until then a stage that ended still
+    /// reports `running`, so its last lines are never left behind its end.
     @unbounded
     fn report_body(r: TrainRun) -> String {
+        let path = run_dir(self.data, r.id) + "/progress.jsonl";
+        let page = progress_lines(path, r.acked, RUN_LINES);
+        let end = progress_end(path);
+        let ended = r.state != "running" && len(r.state) > 0 && page_end(page, r.acked) >= end;
         return "{\"seat\": " + q(r.seat) + ", \"stage\": " + q(r.stage) + ", \"state\": "
-            + q(if r.state == "running" || len(r.state) == 0 { "running" } else { r.state })
-            + ", \"lines\": "
-            + progress_lines(run_dir(self.data, r.id) + "/progress.jsonl", r.acked, RUN_LINES)
-            + (if r.state != "running" { r.outcome } else { "" }) + "}";
+            + q(if ended { r.state } else { "running" }) + ", \"lines\": " + page
+            + (if ended { ", \"line_count\": " + to_string(end) + r.outcome } else { "" }) + "}";
     }
 }
 
@@ -688,6 +695,38 @@ fn progress_lines(path: String, from: Int, most: Int) -> String {
         n = n + 1;
     }
     return "[" + std::str::from_bytes(out.snapshot() or b"") + "]";
+}
+
+/// One past the last whole event `path` holds, as `progress_lines` numbers
+/// them; 0 for none.
+@unbounded
+fn progress_end(path: String) -> Int {
+    let text = std::io::fs::read_file(path) or "";
+    let mut n = 0;
+    let mut end = 0;
+    let mut start = 0;
+    while start < len(text) {
+        let nl = index_of(text[start..len(text)], "\n");
+        if nl < 0 { break; }
+        let line = std::str::trim(text[start..(start + nl)]);
+        start = start + nl + 1;
+        if std::json::valid_object(line) { end = n + 1; }
+        n = n + 1;
+    }
+    return end;
+}
+
+/// One past the last line of `page` (`progress_lines`' list); `from`, the
+/// line it began at, when it holds none.
+@unbounded
+fn page_end(page: String, from: Int) -> Int {
+    let mut end = from;
+    let mut it = std::json::array_first(page);
+    while !it.done {
+        end = std::json::find_int_field(it.element, "line") + 1;
+        it = std::json::array_next(it);
+    }
+    return end;
 }
 
 /// The last whole event of `path`, "" for none.

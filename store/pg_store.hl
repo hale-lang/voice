@@ -2001,29 +2001,12 @@ locus PgStore {
     }
 
     fn insert_usage_locked(row: UsageRow) fallible(StoreError) {
-        let a = db::Args { };
-        a.add(row.id);
-        a.add(std::time::iso8601(row.created_at));
-        a.add(row.project);
-        a.add(row.key);
-        if len(row.account) > 0 { a.add(row.account); } else { a.add_null(); }
-        a.add(row.requested_model);
-        a.add(row.status);
-        add_json(a, row.served);
-        a.add(to_string(row.input_tokens));
-        a.add(to_string(row.output_tokens));
-        a.add(to_string(row.price_micros));
-        a.add(row.currency);
-        a.add(row.record);
-        a.add(to_string(row.cached_input_tokens));
-        a.add(to_string(row.reasoning_tokens));
-        a.add(to_string(row.audio_ms));
-        a.add(to_string(row.images));
-        a.add(to_string(row.trained_tokens));
-        self.write(
-            "INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens, audio_ms, images, trained_tokens) VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8::jsonb, $9::bigint, $10::bigint, $11::bigint, $12, $13::jsonb, $14::bigint, $15::bigint, $16::bigint, $17::bigint, $18::bigint) ON CONFLICT (id) DO NOTHING",
-            a,
-        ) or raise;
+        self.write(USAGE_INSERT, usage_args(row)) or raise;
+    }
+
+    /// `row` inserted inside the open transaction.
+    fn usage_step(row: UsageRow) fallible(StoreError) {
+        self.step(USAGE_INSERT, usage_args(row)) or raise;
     }
 
     fn usage(id: String) -> UsageRow fallible(StoreError) {
@@ -3543,20 +3526,51 @@ locus PgStore {
         return dataset_page_of(all, most);
     }
 
-    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError) {
+    fn delete_dataset(id: String, project: String) -> DatasetRemoved fallible(StoreError) {
         self.lock.enter();
-        let a = db::Args { };
-        a.add(id);
-        a.add(project);
-        let line = self.row(
-            "WITH gone AS (DELETE FROM dataset WHERE id = $1 AND project = $2 RETURNING 1) SELECT row_to_json(t) FROM (SELECT count(*) AS n FROM gone) t",
-            a,
-        ) or {
+        let taken = self.delete_dataset_locked(id, project) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
-        return std::json::find_int_field(line, "n") > 0;
+        return taken;
+    }
+
+    /// The dataset's row held (`FOR UPDATE`) before the jobs that name it
+    /// are read: a job's insert holds it too (`FOR SHARE`), so one made
+    /// meanwhile has committed, and is read here, or waits for this to
+    /// commit and finds the row gone.
+    fn delete_dataset_locked(id: String, project: String) -> DatasetRemoved fallible(StoreError) {
+        self.begin() or raise;
+        let a = db::Args { };
+        a.add(id);
+        a.add(project);
+        let held = self.step(
+            "SELECT 1 FROM dataset WHERE id = $1 AND project = $2 FOR UPDATE",
+            a,
+        ) or raise;
+        if held == 0 {
+            self.rollback();
+            return DatasetRemoved { };
+        }
+        let j = db::Args { };
+        j.add(id);
+        let r = self.conn.query_params(
+            "SELECT row_to_json(t) FROM (SELECT id FROM fine_tuning_job WHERE status IN ('queued', 'validating_files', 'running') AND (training_file = $1 OR validation_file = $1) ORDER BY seq LIMIT 1) t",
+            j,
+        );
+        if !r.ok {
+            self.rollback();
+            fail StoreError { message: r.err.kind + ": " + r.err.detail };
+        }
+        let job = std::json::find_string_field(std::str::trim(r.csv), "id");
+        if len(job) > 0 {
+            self.rollback();
+            return DatasetRemoved { job: job };
+        }
+        self.step("DELETE FROM dataset WHERE id = $1 AND project = $2", a) or raise;
+        self.commit_plain() or raise;
+        return DatasetRemoved { removed: true };
     }
 
     /// Read in Postgres, each file looked for in each report's text: a
@@ -3683,7 +3697,7 @@ locus PgStore {
 
     // ---- fine-tuning jobs
 
-    fn insert_job(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError) {
+    fn insert_job(row: JobRow, event: JobEventRow) -> String fallible(StoreError) {
         self.lock.enter();
         let taken = self.insert_job_locked(row, event) or {
             self.lock.leave();
@@ -3693,8 +3707,42 @@ locus PgStore {
         return taken;
     }
 
-    fn insert_job_locked(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError) {
+    fn insert_job_locked(row: JobRow, event: JobEventRow) -> String fallible(StoreError) {
         self.begin() or raise;
+        // its datasets held (`FOR SHARE`, as `delete_dataset` holds them
+        // for update) and checked still the project's at the digests it
+        // names, in the transaction that inserts it
+        for which in ["training_file", "validation_file"] {
+            let file = if which == "training_file" {
+                row.training_file
+            } else {
+                row.validation_file
+            };
+            if len(file) == 0 { continue; }
+            let d = db::Args { };
+            d.add(file);
+            d.add(row.project);
+            d.add(
+                if which == "training_file" { row.training_sha256 } else { row.validation_sha256 },
+            );
+            d.add(
+                to_string(
+                    if which == "training_file" {
+                        row.training_bytes
+                    } else {
+                        row.validation_bytes
+                    },
+                ),
+            );
+            let held = self.step(
+                "SELECT 1 FROM dataset WHERE id = $1 AND project = $2 AND sha256 = $3 AND bytes = $4::bigint FOR SHARE",
+                d,
+            ) or raise;
+            if held == 0 {
+                self.rollback();
+                return which;
+            }
+        }
         let a = db::Args { };
         a.add(row.id);
         a.add(row.project);
@@ -3720,11 +3768,11 @@ locus PgStore {
         ) or raise;
         if n == 0 {
             self.rollback();
-            return false;
+            return "taken";
         }
         self.insert_job_events(row.id, "[" + job_event_json(event) + "]") or raise;
         self.commit_plain() or raise;
-        return true;
+        return "";
     }
 
     fn job(id: String) -> JobRow fallible(StoreError) {
@@ -3882,10 +3930,15 @@ locus PgStore {
         row: JobRow,
         expect: String,
         seat: SeatRow,
-        events: JobEvents
+        events: JobEvents,
+        usage: UsageRow
     ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.write_job_locked(row, expect, seat, events) or {
+        self.begin() or {
+            self.lock.leave();
+            fail err;
+        };
+        let taken = self.write_job_locked(row, expect, seat, events, usage) or {
             self.lock.leave();
             fail err;
         };
@@ -3893,13 +3946,70 @@ locus PgStore {
         return taken;
     }
 
+    fn reserve_job(
+        row: JobRow,
+        seat: SeatRow,
+        events: JobEvents,
+        budget: JobBudget
+    ) -> JobReserve fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.reserve_job_locked(row, seat, events, budget) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// The project's budget held (an advisory lock, `budget/<project>`)
+    /// while what it leaves is read, the ledger in its window and every
+    /// other job of the project with a run, and the reservation written.
+    fn reserve_job_locked(
+        row: JobRow,
+        seat: SeatRow,
+        events: JobEvents,
+        budget: JobBudget
+    ) -> JobReserve fallible(StoreError) {
+        self.begin() or raise;
+        if budget.budgeted {
+            let k = db::Args { };
+            k.add("budget/" + row.project);
+            self.step("SELECT pg_advisory_xact_lock(7205, hashtext($1))", k) or raise;
+            let a = db::Args { };
+            a.add(row.project);
+            a.add(std::time::iso8601(budget.window_start));
+            a.add(budget.currency);
+            a.add(row.id);
+            let r = self.conn.query_params(
+                "SELECT row_to_json(t) FROM (SELECT (SELECT coalesce(sum(price_micros), 0) FROM usage_hourly WHERE project = $1 AND currency = $3 AND hour >= date_trunc('hour', $2::timestamptz, 'UTC'))::bigint AS spent, (SELECT coalesce(sum(reserved_micros), 0) FROM fine_tuning_job WHERE project = $1 AND id <> $4 AND status IN ('validating_files', 'running'))::bigint AS reserved) t",
+                a,
+            );
+            if !r.ok {
+                self.rollback();
+                fail StoreError { message: r.err.kind + ": " + r.err.detail };
+            }
+            let mut left = budget.allowance_micros - std::json::find_int_field(r.csv, "spent")
+                - std::json::find_int_field(r.csv, "reserved");
+            if left < 0 { left = 0; }
+            if row.reserved_micros > left {
+                self.rollback();
+                return JobReserve { refused: true, left: left };
+            }
+        }
+        let written = self.write_job_locked(row, JOB_VALIDATING, seat, events, UsageRow { })
+        or raise;
+        return JobReserve { written: written };
+    }
+
+    /// Inside the open transaction, which it commits when it wrote the
+    /// job, and rolls back when it did not.
     fn write_job_locked(
         row: JobRow,
         expect: String,
         seat: SeatRow,
-        events: JobEvents
+        events: JobEvents,
+        usage: UsageRow
     ) -> Bool fallible(StoreError) {
-        self.begin() or raise;
         let a = db::Args { };
         a.add(row.id);
         a.add(expect);
@@ -3945,6 +4055,7 @@ locus PgStore {
             }
             self.insert_job_events(row.id, "[" + out.text() + "]") or raise;
         }
+        if len(usage.id) > 0 { self.usage_step(usage) or raise; }
         self.commit_plain() or raise;
         return true;
     }
@@ -4172,6 +4283,33 @@ locus PgStore {
 }
 
 // ---- rows and their columns ----------------------------------------------
+
+/// A usage row's insert: once, by its id (`ON CONFLICT DO NOTHING`).
+const USAGE_INSERT: String = "INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens, audio_ms, images, trained_tokens) VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8::jsonb, $9::bigint, $10::bigint, $11::bigint, $12, $13::jsonb, $14::bigint, $15::bigint, $16::bigint, $17::bigint, $18::bigint) ON CONFLICT (id) DO NOTHING";
+
+/// `row`'s arguments for `USAGE_INSERT`.
+fn usage_args(row: UsageRow) -> db::Args {
+    let a = db::Args { };
+    a.add(row.id);
+    a.add(std::time::iso8601(row.created_at));
+    a.add(row.project);
+    a.add(row.key);
+    if len(row.account) > 0 { a.add(row.account); } else { a.add_null(); }
+    a.add(row.requested_model);
+    a.add(row.status);
+    add_json(a, row.served);
+    a.add(to_string(row.input_tokens));
+    a.add(to_string(row.output_tokens));
+    a.add(to_string(row.price_micros));
+    a.add(row.currency);
+    a.add(row.record);
+    a.add(to_string(row.cached_input_tokens));
+    a.add(to_string(row.reasoning_tokens));
+    a.add(to_string(row.audio_ms));
+    a.add(to_string(row.images));
+    a.add(to_string(row.trained_tokens));
+    return a;
+}
 
 /// A node's seats' report, taken in one statement (`put_seat_report`):
 /// $1 the node, $2 the assignment version it applied (-1 for none named),

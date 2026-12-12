@@ -4189,6 +4189,7 @@ Schema: [RunReport](#schema-runreport)
 | `stage` | string, one of `validate`, `train` | yes |  |  |
 | `state` | string, one of `running`, `validated`, `done`, `failed` | yes |  |  |
 | `lines` | array of [RunLine](#schema-runline) |  | The trainer's progress lines (its `progress.jsonl`), in order, from the first the coordinator does not hold (`RunAck.next_line`); each counted from 0, the run's first. A line sent again is taken once. | items ≤ 200 |
+| `line_count` | integer |  | With a state that ends the stage: how many lines the run's progress holds, one past the last's number (0 for none). The coordinator ends the stage only once it holds every one of them. | ≥ 0 |
 | `validation` | [RunValidation](#schema-runvalidation) |  |  |  |
 | `adapter` | array of object |  | The adapter's two files, as PEFT writes them, each as its node's store holds it. | items ≥ 2; items ≤ 2 |
 | `adapter[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
@@ -9154,7 +9155,11 @@ file's count; `done` (stage `train` done): `adapter`, its files in
 the node's store; `failed`: `error` and the trainer's `exit_code`
 (2 its config refused, 3 the dataset refused, 4 the base refused,
 1 training failed; runtimes/README.md, `unsloth`). `running`:
-progress alone.
+progress alone. A stage's end is sent only with the page of lines
+that reaches the run's last (`line_count`): the pages before it go
+as `running`, each once the one before was taken, and the
+coordinator holds an end whose lines stop short (`RunAck.next_line`)
+until the rest arrive, so no line is left behind the end.
 
 Type: object
 
@@ -9164,6 +9169,7 @@ Type: object
 | `stage` | string, one of `validate`, `train` | yes |  |  |
 | `state` | string, one of `running`, `validated`, `done`, `failed` | yes |  |  |
 | `lines` | array of [RunLine](#schema-runline) |  | The trainer's progress lines (its `progress.jsonl`), in order, from the first the coordinator does not hold (`RunAck.next_line`); each counted from 0, the run's first. A line sent again is taken once. | items ≤ 200 |
+| `line_count` | integer |  | With a state that ends the stage: how many lines the run's progress holds, one past the last's number (0 for none). The coordinator ends the stage only once it holds every one of them. | ≥ 0 |
 | `validation` | [RunValidation](#schema-runvalidation) |  |  |  |
 | `adapter` | array of object |  | The adapter's two files, as PEFT writes them, each as its node's store holds it. | items ≥ 2; items ≤ 2 |
 | `adapter[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |

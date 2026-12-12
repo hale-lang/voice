@@ -2257,7 +2257,19 @@ lock and, once it commits, finds the job no longer `queued` and gets no row
 back, so it writes no run and takes the next. Every later change of a job
 (`write_job`: its validation and reservation, its end, a cancel) is written
 only while its status is the one its writer read, with its seat's config
-only while the seat still carries its run, in one transaction.
+only while the seat still carries its run, in one transaction; its end
+writes its usage row in that transaction too, so a job never ends without
+it. Its reservation (`reserve_job`) holds the project's budget, the
+advisory lock `pg_advisory_xact_lock(7205, hashtext('budget/<project>'))`,
+while it reads what the budget leaves (the ledger's `usage_hourly` in the
+window, in its currency, and the `reserved_micros` of every other job of
+the project with a run) and writes the reservation.
+
+A job's insert holds the datasets it names (`SELECT ... FOR SHARE`) and
+checks each is still its project's at the sha256 and size the job names; a
+dataset's removal holds its row (`FOR UPDATE`) and reads the jobs that have
+not ended and name it before it deletes, so of the two, whichever commits
+second sees the first.
 
 A job's events are voice's own (`line` null) and its trainer's progress
 lines (`line` from 0, the line of the run's `progress.jsonl`), each line

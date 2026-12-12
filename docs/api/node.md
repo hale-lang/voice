@@ -107,9 +107,8 @@ most 8), each with a name (`^[a-z0-9][a-z0-9-]{0,62}$`) and a kind. This
 build reads one kind, `inbox`: a directory the operator copies JSONL
 files into, `inbox` in the data directory unless its `path` names
 another (absolute, with no `.` or `..` part, never in the node's store,
-`blobs/`). The node makes a missing one, readable by the node's user
-alone (0700), and refuses at start one on another filesystem than the
-data directory, since it moves each file into the store by renaming it:
+`blobs/`), on any filesystem. The node makes a missing one, readable by
+the node's user alone (0700):
 
 ```json
 "sources": [{ "name": "inbox", "kind": "inbox" },
@@ -122,16 +121,21 @@ directory, and none another name links to. Once a file held its size
 and modification time from one look to the next, the node hashes it,
 once, and reports it with its store (protocol `Inventory.inbox`), and
 leaves it where it is: a plain scp that paused holds still too. It
-moves a file into its store only once the coordinator names its digest
+takes a file into its store only once the coordinator names its digest
 (protocol `Assignment.adopt`), which it does for a dataset pinned to
-it: renamed to `blobs/<sha256>`, hashed again, and kept, read-only,
-only when that still matches; a file that changed goes back to the
-inbox and is reported by its new digest, and one whose digest the store
-already holds is removed. A file over 4 GiB stays, unhashed, and the
-log says why. Sending to a name that begins with `.` and renaming it
+it, and takes it by copy, never by moving the file, which a paused
+writer may still hold open: the copy (a clone of the file's blocks where
+the filesystem makes one) is hashed and kept as `blobs/<sha256>`,
+read-only, only when it matches; a copy that does not is dropped and
+the file hashed afresh. The file stays in the inbox, a digest the store
+holds already too, and is removed once it stayed as it was (size and
+mtime) for an hour after it was taken and still hashes to the digest
+taken; one that changes meanwhile is a new file, reported by its own
+digest. A file over 4 GiB stays, unhashed, and the log says why. Sending to a name that begins with `.` and renaming it
 once whole (`rsync` does) keeps a half-sent file from being reported.
 What each inbox holds, with each file's digest, and what it took lately
-are in `/node/v1/status` (`inbox`). `git` and `s3` are reserved for
+are in `/node/v1/status` (`inbox`), with the files taken and not yet
+removed. `git` and `s3` are reserved for
 kinds to come; the node refuses them at start, as it does any other
 kind. The node declares each source's name and kind with its
 capabilities (protocol `Capabilities.sources`), never its path.
@@ -308,6 +312,7 @@ Type: object
 | `seats` | array of [Seat](#schema-seat) & [SeatState](#schema-seatstate) | yes | The assigned seats, each with its state on this node and how it pulls its work (`pull`: its plan's version, the queues it consumes in order, and whether it sweeps them, waits on each with a standing pull, is full, held or off). |  |
 | `inbox` | object |  | What the node's inboxes hold and took lately (the capabilities file's `sources`), each file with its digest, so the operator who sent it can name it. Both empty until an inbox held one. |  |
 | `inbox.waiting` | array of [InboxFile](#schema-inboxfile) | yes | The files the inboxes hold, hashed and reported as candidates, not yet taken into the store. | items ≤ 512 |
+| `inbox.originals` | array of [InboxOriginal](#schema-inboxoriginal) | yes | The files taken into the store (or found held there) and still in their inbox: each is removed once it stayed as it was for an hour after it was taken and still hashes to the digest taken. One that changes meanwhile leaves this list, a new file. | items ≤ 512 |
 | `inbox.adopted` | array of [InboxAdoption](#schema-inboxadoption) | yes | What the inboxes took lately, the newest first. | items ≤ 16 |
 
 <a id="schema-inboxfile"></a>
@@ -325,6 +330,23 @@ Type: object
 | `sha256` | string | yes | Its digest when it was hashed, as its size and mtime were then. | pattern `^[0-9a-f]{64}$` |
 | `bytes` | integer | yes |  | ≥ 1 |
 
+<a id="schema-inboxoriginal"></a>
+
+### InboxOriginal
+
+One file an inbox source holds that the store took.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `source` | string | yes | The inbox's name, as the capabilities file gives it. |  |
+| `name` | string | yes | The file's name in the inbox. |  |
+| `sha256` | string | yes | The digest the store took it as. | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes |  | ≥ 1 |
+| `mtime` | integer | yes | Its modification time as it was taken, in unix seconds. |  |
+| `held_since` | integer | yes | When it was taken, in unix seconds; removable an hour after. |  |
+
 <a id="schema-inboxadoption"></a>
 
 ### InboxAdoption
@@ -340,7 +362,7 @@ Type: object
 | `sha256` | string | yes | Its digest, the name it has in the store (`blobs/<sha256>`). | pattern `^[0-9a-f]{64}$` |
 | `bytes` | integer | yes |  | ≥ 1 |
 | `adopted_at` | string (date-time) | yes |  |  |
-| `outcome` | string, one of `kept`, `held`, `changed` | yes | `kept`: moved into the store. `held`: the store held its digest already, so it was removed from the inbox. `changed`: its bytes no longer hashed to the digest named, so it went back to the inbox (or, when a new file took its name meanwhile, was removed) and is reported by its new digest. |  |
+| `outcome` | string, one of `kept`, `held`, `changed` | yes | `kept`: copied into the store. `held`: the store held its digest already. Either way the file stays in the inbox until it stayed as it was for an hour (`originals`). `changed`: its copy did not hash to the digest named, so nothing was kept, and the file is hashed afresh. |  |
 
 <a id="schema-health"></a>
 

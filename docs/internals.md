@@ -1237,9 +1237,9 @@ file"), each a name and a kind; the node declares the two with its
 capabilities (`Capabilities.sources`) and keeps the rest (a path, later a
 credential) to itself. The one kind read now is `inbox`, a directory
 (`<data>/inbox` unless the file names an absolute path, never inside
-`blobs/`) that the node makes when it is missing, 0700, and refuses at
-start when `df -P` puts it on another filesystem than the data directory;
-`git` and `s3` are reserved and refused at start, as any other kind is.
+`blobs/`, on any filesystem) that the node makes when it is missing,
+0700; `git` and `s3` are reserved and refused at start, as any other kind
+is.
 `Inbox` ([`node/inbox.hl`](../node/inbox.hl), a thread of its own) looks
 at each inbox every 10 s: the names ending `.jsonl` and not beginning with
 `.` (64 a look), described by one `stat` that never follows a link (GNU's
@@ -1256,21 +1256,30 @@ migration 59). The file stays where it is: a plain scp that paused through
 a look holds still as a whole file does, so holding still never makes a
 file a dataset. The node takes a file only when its assignment names the
 digest (`Assignment.adopt`, the session hands the list to the inbox as
-`AdoptWanted`, and the inbox looks at once): the file is renamed to
-`blobs/<sha256>.inbox`, a name the inventory never reports, hashed again
-there, and renamed to `blobs/<sha256>` and made read-only (`chmod a-w`)
-only when that still matches; then the inbox publishes `BlobKept`, the
-fetcher's own event, and the plane sends the inventory again, the file one
-of its `blobs`. One that no longer matches goes back to the inbox under
-its name (or is removed, when a new file took the name meanwhile) and is
-hashed afresh; one whose digest the store holds already is removed from
-the inbox. Moved, not linked: scp to a name that exists rewrites that
-inode, so a hard link would let a second upload under the same name change
-a blob under its digest. A file over 4 GiB, or one linked elsewhere,
-stays, and is logged once. `inbox.json`, written beside and renamed over,
-holds the files waiting, each with its digest, and the newest 16 adoptions
-(source, name, digest, size, when, `kept`, `held` or `changed`), which
-`/node/v1/status` serves as `inbox`. A coordinator from before refuses an
+`AdoptWanted`, and the inbox looks at once): the file is copied to
+`blobs/<sha256>.inbox`, a name the inventory never reports (`cp
+--reflink=auto` on Linux; `cp -c`, clonefile(2), on macOS, then a plain
+`cp` when the clone is refused; a clone shares the file's blocks, so an
+inbox on a cloning filesystem such as APFS, btrfs or XFS costs its bytes
+once, and one elsewhere twice until the original goes), the copy hashed,
+and renamed to `blobs/<sha256>` and made read-only (`chmod a-w`) only when
+it matches; then the inbox publishes `BlobKept`, the fetcher's own event,
+and the plane sends the inventory again, the copy one of its `blobs`. A
+copy that does not match is removed and the file hashed afresh. Copied,
+never moved or linked: a paused writer holds the file open, and a rename
+would carry its descriptor into the store (B is A's lines and one more: a
+plain scp of B paused after A's lines hashes as A, and once moved its last
+line would land in the blob named for A), as a hard link would let a
+second upload under the same name rewrite the blob. The original is never
+removed as it is taken, nor when its digest is held already: once taken it
+is an original (`inbox.json`'s `originals`, its size, mtime, digest and
+when), removed only when it stayed as it was for `INBOX_QUIET_S`, an hour,
+and still hashes to the digest taken; one that changes meanwhile leaves the
+list, a new file and a candidate by its own digest. A file over 4 GiB, or
+one linked elsewhere, stays, and is logged once. `inbox.json`, written
+beside and renamed over, holds the files waiting, each with its digest, the
+originals, and the newest 16 adoptions (source, name, digest, size, when,
+`kept`, `held` or `changed`), which `/node/v1/status` serves as `inbox`. A coordinator from before refuses an
 inventory with `inbox` (`400`): the plane reports the store alone to it
 until it registers again. The node never reads a dataset's lines here:
 they are judged before a run trains on them.
@@ -1952,7 +1961,8 @@ controls. Everything else about what it runs comes from the coordinator, so
 it needs no database. Beside them, what the node fetched (`blobs/`, by
 sha256, with a `.part` and its `.ranges` for a file still being fetched), the
 default inbox (`inbox/`) and what the inboxes hold and took (`inbox.json`:
-the files waiting, by digest, and the newest 16 adoptions), the
+the files waiting, by digest, the originals taken and not yet removed, and
+the newest 16 adoptions), the
 archives it unpacked (`runtimes/<sha256>`), each running server's log and,
 for an archive's process, its pid file (`run/<seat>.log`, `run/<seat>.pid`),
 an sd-server seat's key file (`run/<seat>.key`, 0600, mounted read-only

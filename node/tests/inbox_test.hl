@@ -1,26 +1,34 @@
 // The inbox (inbox.hl): a file that held still from one look to the next
-// is hashed and reported as a candidate, and left where it is, so a file
-// paused part-way is reported with its partial digest and never taken; once
-// whole and still again, its new digest is reported. Only a digest the
-// assignment names is taken: moved into the store, hashed again there and
-// kept as `blobs/<sha256>`, read-only, only when it still matches; a file
-// changed between its report and its adoption is not kept under the old
-// digest, but goes back to the inbox and is hashed afresh. A named digest
-// the store holds already is removed from the inbox. Its digest is the
+// is hashed and reported as a candidate, and left where it is. Only a
+// digest the assignment names is taken, and taken by copy: the copy is
+// hashed and kept as `blobs/<sha256>`, read-only, only when it matches,
+// so a writer still holding the file open never reaches the store. B is
+// A's lines and one more: a plain scp of B paused after A's lines is
+// reported as A, taken as A, and when the writer resumes the blob for A
+// stays A and B is a candidate of its own. The original is never removed
+// as it is taken, nor when its digest is held already: only once it stayed
+// as it was for an hour and still hashes to the digest taken; one that
+// changes meanwhile is a new file. A copy that does not hash to the digest
+// named is not kept, and the file is hashed afresh. Its digest is the
 // sha256 of its bytes, whatever they are (a NUL, CRLF, a byte past ASCII).
 // A link, a directory, a dot-name, another suffix, a file another name
 // links to and an empty file are never candidates. `inbox.json` keeps what
-// waits and the newest adoptions.
+// waits, the originals taken and not yet removed, and the newest
+// adoptions.
 import ".." as node;
+
+/// The time the looks are taken at, unix seconds.
+const T: Int = 1800000000;
 
 fn look(
     data: String,
     inboxes: String,
     os: String,
     adopt: String,
+    now: Int,
     before: node::InboxLook
 ) -> node::InboxLook {
-    return node::inbox_look(data, inboxes, os, adopt, before);
+    return node::inbox_look(data, inboxes, os, adopt, now, before);
 }
 
 /// The newest adoption `inbox.json` keeps.
@@ -54,69 +62,47 @@ fn main() {
     let inboxes = "inbox\t" + inbox + "\n";
     std::test::assert_eq_str(
         node::inbox_state(data),
-        "{\"waiting\": [], \"adopted\": []}",
+        "{\"waiting\": [], \"originals\": [], \"adopted\": []}",
         "nothing held or taken yet",
     );
+    let a = "8ed676019450990c1925393e276cf3aa6b3bfcabb018f4219bb42e5ac817b0d5";
+    let b = "39d963ad7af4e2332b78846a1fb01b8036cad4be7d20353097151ed24b5600e3";
 
-    // a plain scp paused part-way: still through a look, so hashed and
-    // reported with its partial digest, and never taken
-    std::io::fs::write_file(inbox + "/chat.jsonl", "{\"c\": 3}\n") or discard;
-    let partial = "8ed676019450990c1925393e276cf3aa6b3bfcabb018f4219bb42e5ac817b0d5";
-    let mut l = look(data, inboxes, os, "", node::InboxLook { });
+    // a plain scp of B, paused after A's lines, its descriptor held open:
+    // still through a look, so reported as A, and never taken on its own
+    let writer = std::io::file::open(inbox + "/chat.jsonl", "w") or {
+        std::test::assert(false, "the writer opens the file");
+        return;
+    };
+    writer.write_bytes(b"{\"c\": 3}\n") or discard;
+    let mut l = look(data, inboxes, os, "", T, node::InboxLook { });
     std::test::assert_eq_str(l.candidates, "", "a file seen once is not reported yet");
-    l = look(data, inboxes, os, "", l);
-    std::test::assert_eq_str(
-        l.candidates,
-        partial + " 9\n",
-        "held still: reported, its partial digest",
-    );
-    l = look(data, inboxes, os, "", l);
+    l = look(data, inboxes, os, "", T, l);
+    std::test::assert_eq_str(l.candidates, a + " 9\n", "held still: reported as A");
+    l = look(data, inboxes, os, "", T, l);
     std::test::assert(len(l.kept) == 0, "and never taken on its own");
-    std::test::assert(std::io::fs::file_exists(inbox + "/chat.jsonl"), "it stays in the inbox");
-    std::test::assert(
-        !std::io::fs::file_exists(data + "/blobs/" + partial),
-        "the store holds nothing",
-    );
+    std::test::assert(!std::io::fs::file_exists(data + "/blobs/" + a), "the store holds nothing");
     std::test::assert_eq_int(count(data, "waiting"), 1, "it waits, with its digest");
-    std::test::assert(
-        std::str::contains(std::json::find_field_raw(node::inbox_state(data), "waiting"), partial),
-        "named by it",
-    );
 
-    // the scp resumes and ends: grown, it is no candidate until still again,
-    // then reported with its whole digest
-    std::io::fs::write_file_append(inbox + "/chat.jsonl", "{\"d\": 4}\n") or discard;
-    l = look(data, inboxes, os, "", l);
-    std::test::assert_eq_str(l.candidates, "", "a file that grew is waited on");
-    l = look(data, inboxes, os, "", l);
-    let whole = "39d963ad7af4e2332b78846a1fb01b8036cad4be7d20353097151ed24b5600e3";
-    std::test::assert_eq_str(l.candidates, whole + " 18\n", "still again: its new digest");
-
-    // an adopt of the partial digest takes nothing: no file has it now
-    l = look(data, inboxes, os, partial + "\n", l);
-    std::test::assert(len(l.kept) == 0, "a digest no file has is not taken");
-    std::test::assert(std::io::fs::file_exists(inbox + "/chat.jsonl"), "the file stays");
-
-    // the coordinator names its digest: moved, hashed again, kept
-    l = look(data, inboxes, os, whole + "\n", l);
-    std::test::assert_eq_str(l.kept, whole + "\n", "named: taken, and told");
+    // the coordinator names A (a dataset pinned to A's digest): a copy is
+    // taken, hashed and kept; the file stays, the writer's
+    l = look(data, inboxes, os, a + "\n", T, l);
+    std::test::assert_eq_str(l.kept, a + "\n", "named: taken, and told");
     std::test::assert_eq_str(l.candidates, "", "no longer a candidate");
-    std::test::assert(!std::io::fs::file_exists(inbox + "/chat.jsonl"), "it left the inbox");
-    std::test::assert_eq_str(
-        std::io::fs::read_file(data + "/blobs/" + whole) or "",
-        "{\"c\": 3}\n{\"d\": 4}\n",
-        "the store holds its bytes under their digest",
+    std::test::assert(
+        std::io::fs::file_exists(inbox + "/chat.jsonl"),
+        "the original stays in the inbox",
     );
     std::test::assert(
-        !std::io::fs::file_exists(data + "/blobs/" + whole + ".inbox"),
-        "nothing left where it was hashed again",
+        !std::io::fs::file_exists(data + "/blobs/" + a + ".inbox"),
+        "nothing left where the copy was hashed",
     );
     let mode = std::str::trim(
         node::run_out(
             if os == "darwin" {
-                "stat\n-f\n%Lp\n" + data + "/blobs/" + whole
+                "stat\n-f\n%Lp\n" + data + "/blobs/" + a
             } else {
-                "stat\n-c\n%a\n" + data + "/blobs/" + whole
+                "stat\n-c\n%a\n" + data + "/blobs/" + a
             },
         ),
     );
@@ -125,27 +111,97 @@ fn main() {
     std::test::assert(
         std::json::find_string_field(rec, "source") == "inbox"
             && std::json::find_string_field(rec, "name") == "chat.jsonl"
-            && std::json::find_string_field(rec, "sha256") == whole
-            && std::json::find_int_field(rec, "bytes") == 18
+            && std::json::find_string_field(rec, "sha256") == a
+            && std::json::find_int_field(rec, "bytes") == 9
             && std::json::find_string_field(rec, "outcome") == "kept"
             && len(std::json::find_string_field(rec, "adopted_at")) > 0,
         "its adoption is kept, with its name, digest, size and when: " + rec,
     );
-    std::test::assert_eq_int(count(data, "waiting"), 0, "nothing waits");
+    std::test::assert_eq_int(count(data, "originals"), 1, "the original waits to be removed");
+    std::test::assert_eq_int(count(data, "waiting"), 0, "and is no longer waiting");
+
+    // the writer resumes: B's last line lands in the original, never the
+    // blob
+    writer.write_bytes(b"{\"d\": 4}\n") or discard;
+    std::test::assert_eq_str(
+        std::io::fs::read_file(data + "/blobs/" + a) or "",
+        "{\"c\": 3}\n",
+        "the blob for A stays A",
+    );
+    std::test::assert_eq_str(
+        std::io::fs::read_file(inbox + "/chat.jsonl") or "",
+        "{\"c\": 3}\n{\"d\": 4}\n",
+        "the original is B now",
+    );
+    l = look(data, inboxes, os, a + "\n", T + 10, l);
+    std::test::assert_eq_int(count(data, "originals"), 0, "an original that changed is a new file");
+    std::test::assert_eq_str(l.kept, "", "and A, still named, takes nothing of it");
+    l = look(data, inboxes, os, a + "\n", T + 20, l);
+    std::test::assert_eq_str(l.candidates, b + " 18\n", "still again: B, a candidate of its own");
+    std::test::assert(!std::io::fs::file_exists(data + "/blobs/" + b), "not taken unnamed");
+
+    // B named too, and taken; the original is removed only once it stayed
+    // as it was for an hour, and still hashes to B
+    l = look(data, inboxes, os, a + "\n" + b + "\n", T + 30, l);
+    std::test::assert_eq_str(l.kept, b + "\n", "B taken");
+    std::test::assert_eq_str(
+        std::io::fs::read_file(data + "/blobs/" + b) or "",
+        "{\"c\": 3}\n{\"d\": 4}\n",
+        "under its own digest",
+    );
+    l = look(data, inboxes, os, a + "\n" + b + "\n", T + 30 + 3599, l);
+    std::test::assert(
+        std::io::fs::file_exists(inbox + "/chat.jsonl"),
+        "not removed before its hour",
+    );
+    l = look(data, inboxes, os, a + "\n" + b + "\n", T + 30 + 3600, l);
+    std::test::assert(
+        !std::io::fs::file_exists(inbox + "/chat.jsonl"),
+        "removed once it stayed as it was for an hour",
+    );
+    std::test::assert_eq_int(count(data, "originals"), 0, "and forgotten");
+    std::test::assert_eq_str(
+        std::io::fs::read_file(data + "/blobs/" + b) or "",
+        "{\"c\": 3}\n{\"d\": 4}\n",
+        "the store's copy is as it was",
+    );
+
+    // the same bytes sent again under another name: a named digest the
+    // store holds is taken as held, and the file is left, under the same
+    // rule
+    std::io::fs::write_file(inbox + "/again.jsonl", "{\"c\": 3}\n") or discard;
+    l = look(data, inboxes, os, "", T + 4000, l);
+    l = look(data, inboxes, os, a + "\n", T + 4000, l);
+    std::test::assert_eq_str(l.kept, a + "\n", "a held digest is told too");
+    rec = newest(data);
+    std::test::assert(
+        std::json::find_string_field(rec, "name") == "again.jsonl"
+            && std::json::find_string_field(rec, "outcome") == "held",
+        "kept as held: " + rec,
+    );
+    std::test::assert(
+        std::io::fs::file_exists(inbox + "/again.jsonl"),
+        "and not removed at once",
+    );
+    l = look(data, inboxes, os, a + "\n", T + 4000 + 3600, l);
+    std::test::assert(
+        !std::io::fs::file_exists(inbox + "/again.jsonl"),
+        "removed after its hour, still A",
+    );
 
     // changed between its report and its adoption, at the same size and
-    // time: not kept under the digest reported, back in the inbox, and
-    // hashed afresh
+    // time: the copy does not hash to the digest named, so nothing is kept,
+    // the file is as it is, and it is hashed afresh
     std::io::fs::write_file(inbox + "/swap.jsonl", "{\"e\": 5}\n") or discard;
-    l = look(data, inboxes, os, "", l);
-    l = look(data, inboxes, os, "", l);
+    l = look(data, inboxes, os, "", T + 8000, l);
+    l = look(data, inboxes, os, "", T + 8000, l);
     let reported = l.candidates;
     std::test::assert(std::str::ends_with(reported, " 9\n"), "reported: " + reported);
     let old = reported[0..64];
     node::run_out("cp\n-p\n" + inbox + "/swap.jsonl\n" + data + "/swap.ref");
     std::io::fs::write_file(inbox + "/swap.jsonl", "{\"f\": 6}\n") or discard;
     node::run_out("touch\n-r\n" + data + "/swap.ref\n" + inbox + "/swap.jsonl");
-    l = look(data, inboxes, os, old + "\n", l);
+    l = look(data, inboxes, os, old + "\n", T + 8000, l);
     std::test::assert_eq_str(l.kept, "", "a file changed since it was hashed is not kept");
     std::test::assert(
         !std::io::fs::file_exists(data + "/blobs/" + old),
@@ -153,69 +209,71 @@ fn main() {
     );
     std::test::assert(
         !std::io::fs::file_exists(data + "/blobs/" + old + ".inbox"),
-        "nor left half-taken",
+        "nor its copy left",
     );
     std::test::assert_eq_str(
         std::io::fs::read_file(inbox + "/swap.jsonl") or "",
         "{\"f\": 6}\n",
-        "it is back in the inbox, as it is now",
+        "the file is as it is",
     );
-    rec = newest(data);
-    std::test::assert(
-        std::json::find_string_field(rec, "name") == "swap.jsonl"
-            && std::json::find_string_field(rec, "outcome") == "changed",
-        "and said so: " + rec,
+    std::test::assert_eq_str(
+        std::json::find_string_field(newest(data), "outcome"),
+        "changed",
+        "and said so",
     );
-    l = look(data, inboxes, os, old + "\n", l);
+    l = look(data, inboxes, os, old + "\n", T + 8000, l);
     std::test::assert(len(l.kept) == 0, "named by its old digest, it is still not taken");
     std::test::assert(
         std::str::contains(l.candidates, " 9\n") && !std::str::contains(l.candidates, old),
         "it is reported by its new digest: " + l.candidates,
     );
+    let swapped = l.candidates[0..64];
+
+    // taken, then rewritten at the same size and time: at its hour it no
+    // longer hashes to what was taken, so it stays, a new file
+    l = look(data, inboxes, os, swapped + "\n", T + 9000, l);
+    std::test::assert_eq_str(l.kept, swapped + "\n", "taken");
+    node::run_out("cp\n-p\n" + inbox + "/swap.jsonl\n" + data + "/swap.ref");
+    std::io::fs::write_file(inbox + "/swap.jsonl", "{\"g\": 7}\n") or discard;
+    node::run_out("touch\n-r\n" + data + "/swap.ref\n" + inbox + "/swap.jsonl");
+    l = look(data, inboxes, os, swapped + "\n", T + 9000 + 3600, l);
+    std::test::assert(
+        std::io::fs::file_exists(inbox + "/swap.jsonl"),
+        "an original that no longer hashes to what was taken stays",
+    );
+    std::test::assert_eq_int(count(data, "originals"), 0, "a new file, no longer an original");
+    l = look(data, inboxes, os, swapped + "\n", T + 9000 + 3600, l);
+    std::test::assert(
+        std::str::contains(l.candidates, " 9\n") && !std::str::contains(l.candidates, swapped),
+        "and a candidate by its own digest: " + l.candidates,
+    );
+    std::io::fs::unlink(inbox + "/swap.jsonl") or discard;
 
     // a NUL, CRLF and a byte past ASCII: hashed as the bytes they are
-    std::io::fs::unlink(inbox + "/swap.jsonl") or discard;
     std::io::fs::write_bytes(inbox + "/bytes.jsonl", b"{\"a\": 1}\r\n\x00\xff\r\n{\"b\": 2}\r\n")
     or discard;
-    l = look(data, inboxes, os, "", l);
-    l = look(data, inboxes, os, "", l);
+    l = look(data, inboxes, os, "", T, l);
+    l = look(data, inboxes, os, "", T, l);
     let raw = "81e845027fbb1431cf0b88d18668eb4e3db2218c062eea9f469bf44f2c06b0c6";
     std::test::assert_eq_str(
         l.candidates,
         raw + " 24\n",
         "its sha256 is its bytes', as sha256sum says",
     );
-    l = look(data, inboxes, os, raw + "\n", l);
+    l = look(data, inboxes, os, raw + "\n", T, l);
     std::test::assert_eq_int(
         std::io::fs::file_size(data + "/blobs/" + raw) or 0,
         24,
         "taken, every byte of it",
     );
-
-    // the same bytes sent again under another name: a named digest the
-    // store holds is removed from the inbox
-    std::io::fs::write_file(inbox + "/again.jsonl", "{\"c\": 3}\n{\"d\": 4}\n") or discard;
-    l = look(data, inboxes, os, "", l);
-    l = look(data, inboxes, os, whole + "\n", l);
-    std::test::assert_eq_str(l.kept, whole + "\n", "a held digest is told too");
-    std::test::assert(!std::io::fs::file_exists(inbox + "/again.jsonl"), "and leaves the inbox");
-    std::test::assert_eq_str(
-        std::io::fs::read_file(data + "/blobs/" + whole) or "",
-        "{\"c\": 3}\n{\"d\": 4}\n",
-        "the store's copy is as it was",
-    );
-    rec = newest(data);
-    std::test::assert(
-        std::json::find_string_field(rec, "name") == "again.jsonl"
-            && std::json::find_string_field(rec, "outcome") == "held",
-        "kept as held, the newest first: " + rec,
-    );
+    l = look(data, inboxes, os, raw + "\n", T + 3600, l);
+    std::test::assert(!std::io::fs::file_exists(inbox + "/bytes.jsonl"), "and removed in time");
 
     // two files of the same bytes: one candidate
-    std::io::fs::write_file(inbox + "/one.jsonl", "{\"g\": 7}\n") or discard;
-    std::io::fs::write_file(inbox + "/two.jsonl", "{\"g\": 7}\n") or discard;
-    l = look(data, inboxes, os, "", l);
-    l = look(data, inboxes, os, "", l);
+    std::io::fs::write_file(inbox + "/one.jsonl", "{\"h\": 8}\n") or discard;
+    std::io::fs::write_file(inbox + "/two.jsonl", "{\"h\": 8}\n") or discard;
+    l = look(data, inboxes, os, "", T, l);
+    l = look(data, inboxes, os, "", T, l);
     std::test::assert_eq_int(len(l.candidates), 67, "a digest is reported once: " + l.candidates);
     std::test::assert_eq_int(count(data, "waiting"), 2, "each file waits, by its name");
     std::io::fs::unlink(inbox + "/one.jsonl") or discard;
@@ -232,9 +290,9 @@ fn main() {
     std::io::fs::write_file(inbox + "/linked.jsonl", "{\"v\": 1}\n") or discard;
     node::run_out("ln\n" + inbox + "/linked.jsonl\n" + data + "/elsewhere");
     std::io::fs::write_file(inbox + "/empty.jsonl", "") or discard;
-    l = look(data, inboxes, os, "", l);
-    l = look(data, inboxes, os, "", l);
-    l = look(data, inboxes, os, "", l);
+    l = look(data, inboxes, os, "", T, l);
+    l = look(data, inboxes, os, "", T, l);
+    l = look(data, inboxes, os, "", T, l);
     std::test::assert_eq_str(l.candidates, "", "none of them is a candidate");
     for name in [
         "link.jsonl",
@@ -254,8 +312,8 @@ fn main() {
 
     // a dot-name renamed into place once whole is a candidate from then on
     node::run_out("mv\n" + inbox + "/.partial.jsonl\n" + inbox + "/partial.jsonl");
-    l = look(data, inboxes, os, "", l);
-    l = look(data, inboxes, os, "", l);
+    l = look(data, inboxes, os, "", T, l);
+    l = look(data, inboxes, os, "", T, l);
     std::test::assert_eq_int(len(l.candidates), 67, "renamed from a dot-name: a candidate");
 
     // the newest `INBOX_RECENT` adoptions kept
@@ -271,21 +329,47 @@ fn main() {
         "the newest first",
     );
 
+    // the originals as `inbox.json` keeps them, and back
+    let o = node::InboxOriginal {
+        source: "inbox",
+        name: "a b.jsonl",
+        size: 9,
+        mtime: "1797051392",
+        sha: a,
+        since: T,
+    };
+    let kept = node::originals_json(node::original_line(o) + "\n");
+    std::test::assert(std::json::valid(kept), "a JSON list: " + kept);
+    let back = node::original_of(
+        node::original_lines("{\"originals\": " + kept + "}"),
+        "inbox",
+        "a b.jsonl",
+    );
+    std::test::assert(
+        back.size == 9 && back.mtime == "1797051392" && back.sha == a && back.since == T,
+        "read back as written",
+    );
+    std::test::assert_eq_str(
+        node::original_of(node::original_line(o) + "\n", "inbox", "a").sha,
+        "",
+        "by its whole name",
+    );
+
     // the digests an assignment names
     std::test::assert_eq_str(
         node::adopt_lines(
-            "{\"version\": 3, \"adopt\": [\"" + raw + "\", \"nope\", \"" + whole + "\"]}",
+            "{\"version\": 3, \"adopt\": [\"" + raw + "\", \"nope\", \"" + b + "\"]}",
         ),
-        raw + "\n" + whole + "\n",
+        raw + "\n" + b + "\n",
         "each a digest, what is not one read past",
     );
     std::test::assert_eq_str(node::adopt_lines("{\"version\": 3}"), "", "none named");
 
     // the candidates as the inventory reports them
     std::test::assert_eq_str(
-        node::with_inbox("{\"blobs\": []}", raw + " 24\n" + whole + " 18\n"),
+        node::with_inbox("{\"blobs\": []}", raw + " 24\n" + b + " 18\n"),
         "{\"blobs\": [], \"inbox\": [{\"sha256\": \"" + raw + "\", \"bytes\": 24}, {\"sha256\": \""
-            + whole + "\", \"bytes\": 18}]}",
+            + b + "\", \"bytes\": 18}]}",
         "beside the store",
     );
     std::test::assert_eq_str(

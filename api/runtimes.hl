@@ -107,6 +107,9 @@ type RuntimeCreate {
     load_format: LoadFormat = LoadFormat::fastsafetensors;
     has_compute_capabilities: Bool = false;
     compute_capabilities: bounded[String; 8];
+    // whether its server loads a LoRA adapter over the weights it serves
+    // (a trained recipe's variant, trained.hl): vLLM's `--enable-lora`
+    adapters: Bool = false;
 }
 
 /// `Runtime`. A shipped runtime has no `created_at`.
@@ -124,6 +127,7 @@ type Runtime {
     load_format: LoadFormat = LoadFormat::fastsafetensors;
     has_compute_capabilities: Bool = false;
     compute_capabilities: bounded[String; 8];
+    adapters: Bool = false;
     origin: Origin = Origin::operator;
     has_created_at: Bool = false;
     created_at: Time = `1970-01-01T00:00:00Z`;
@@ -321,6 +325,7 @@ fn runtime_view(body: String, origin: Origin, dated: Bool, at: Time) -> Runtime 
         platforms: c.platforms,
         has_compute_capabilities: c.has_compute_capabilities,
         compute_capabilities: c.compute_capabilities,
+        adapters: c.adapters,
     };
 }
 
@@ -459,6 +464,21 @@ fn runtime_body(c: RuntimeCreate) -> String {
     if c.server == "tensorfold" && !c.has_compute_capabilities {
         return "!compute_capabilities\ta tensorfold runtime names the compute capabilities its kernels are built for";
     }
+    // a LoRA adapter over the weights, a trained recipe's (trained.hl):
+    // vLLM loads one (`--enable-lora`) over safetensors weights; the other
+    // servers voice starts load none yet
+    if c.adapters {
+        if c.server != "vllm" {
+            return "!adapters\ta runtime that loads adapters is vllm's: voice serves an adapter with vLLM's --enable-lora";
+        }
+        let mut safetensors = false;
+        for f in c.formats {
+            if f == ModelFormat::safetensors { safetensors = true; }
+        }
+        if !safetensors {
+            return "!adapters\ta runtime that loads adapters reads safetensors, the weights an adapter is served over";
+        }
+    }
     let mut r = Runtime {
         id: c.id,
         license: c.license,
@@ -470,6 +490,7 @@ fn runtime_body(c: RuntimeCreate) -> String {
         has_load_format: c.has_load_format,
         load_format: c.load_format,
         has_compute_capabilities: c.has_compute_capabilities,
+        adapters: c.adapters,
     };
     for cc in c.compute_capabilities {
         r.compute_capabilities.push(cc) or discard;
@@ -551,7 +572,8 @@ fn runtime_create_json(
             } else {
                 ""
             }
-        ) + compute_capabilities_field(r) + "}";
+        ) + compute_capabilities_field(r) + (if r.adapters { ", \"adapters\": true" } else { "" })
+        + "}";
 }
 
 /// `, "compute_capabilities": [...]` when the runtime names them, "" when not.

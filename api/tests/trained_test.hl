@@ -1,0 +1,481 @@
+// Trained recipes: a LoRA adapter over a published recipe's safetensors
+// variant, allowed on the admin plane (`origin: trained`), its base's
+// license, context and figures taken, its variant derived; refused when it
+// is not one (a pickle, no base, a base not safetensors, an adapter of
+// other files). A runtime that loads adapters is vLLM's; the fit picks one
+// for a trained variant, and a placement is made only on nodes whose
+// store holds the adapter. A catalog model made from one is generative,
+// listed unavailable until it is placed and up. Over the memory store,
+// and over Postgres when VOICE_TEST_DATABASE_URL names a database migrated
+// to the head (ids carry the run, so a database used before serves again).
+import ".." as api;
+import "../../store" as st;
+
+const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+fn license() -> api::License {
+    return api::License { name: "apache-2.0", url: "https://www.apache.org/licenses/LICENSE-2.0" };
+}
+
+fn blank() -> api::Recipe { return api::Recipe { id: "refused" }; }
+
+/// A sha256 of 64 hex digits that names this run (`run`) and `tag`.
+fn sha(tag: String, run: String) -> String {
+    let s = tag + run;
+    return s + std::str::repeat("0", 64 - len(s));
+}
+
+fn file(path: String, bytes: Int, digest: String) -> String {
+    return "{\"path\": \"" + path + "\", \"bytes\": " + to_string(bytes) + ", \"sha256\": \""
+        + digest + "\"}";
+}
+
+/// The base: a published recipe with a safetensors variant and a GGUF.
+fn base(id: String) -> api::RecipeCreate {
+    let text = "[{\"id\": \"safetensors-bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/base\", \"revision\": \""
+        + REVISION + "\"}, \"files\": [" + file("config.json", 700, std::str::repeat("1", 64))
+        + ", " + file("model.safetensors", 1500000000, std::str::repeat("2", 64))
+        + "], \"memory_bytes\": 1600000000, \"tool_call_parser\": \"hermes\"}, {\"id\": \"gguf-q8_0\", \"format\": \"gguf\", \"quantization\": \"q8_0\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/base-gguf\", \"revision\": \""
+        + REVISION + "\"}, \"files\": [" + file("m.gguf", 640000000, std::str::repeat("3", 64))
+        + "], \"memory_bytes\": 700000000}]";
+    return api::RecipeCreate {
+        id: id,
+        license: license(),
+        has_context_length: true,
+        context_length: 40960,
+        has_kv_bytes_per_token: true,
+        kv_bytes_per_token: 114688,
+        has_parameters: true,
+        parameters: 600000000,
+        variants: std::json::Value::parse(text) or std::json::Value::null(),
+    };
+}
+
+/// An adapter of `files`, JSON.
+fn adapter(files: String) -> std::json::Value {
+    return std::json::Value::parse("{\"files\": [" + files + "]}") or std::json::Value::null();
+}
+
+/// The adapter of this run: its weights (`w`) and its settings (`c`).
+fn adapter_files(w: String, c: String) -> String {
+    return file("adapter_model.safetensors", 40000000, w) + ", "
+        + file("adapter_config.json", 800, c);
+}
+
+/// A trained recipe over `base`'s safetensors variant.
+fn trained(id: String, base_id: String, files: String) -> api::RecipeCreate {
+    return api::RecipeCreate {
+        id: id,
+        has_origin: true,
+        origin: api::RecipeMade::trained,
+        has_base: true,
+        base: api::RecipeBase { recipe: base_id, variant: "safetensors-bf16" },
+        adapter: adapter(files),
+        has_trained: true,
+        trained: api::TrainedBy { node: "trainer" },
+    };
+}
+
+/// Why `c` is refused, as `<param>: <message>`; "" when it is taken.
+fn refused(recipes: api::Recipes, c: api::RecipeCreate) -> String {
+    let mut why = "";
+    recipes.create(c) or {
+        why = api::ctl_problem(err).param + ": " + api::ctl_message(err);
+    };
+    return why;
+}
+
+/// A node that registered, declaring a GB10's hardware, its store holding
+/// `blobs` (`<sha256> <bytes>` a line; "" for none reported).
+fn node(store: st::Store, id: String, blobs: String) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 120000000000, \"accelerators\": "
+                + GB10 + ", \"disk_free_bytes\": 3500000000000}}",
+            local: "{}",
+            present: true,
+        },
+    ) or discard;
+    if len(blobs) > 0 {
+        store.put_inventory(
+            st::InventoryRow { node: id, blobs: blobs, files: 2, reported_at: api::now_seconds() },
+        ) or discard;
+    }
+}
+
+/// A vLLM runtime for the GB10, loading adapters when `adapters`.
+fn vllm(id: String, adapters: Bool) -> api::RuntimeCreate {
+    let mut c = api::RuntimeCreate {
+        id: id,
+        license: license(),
+        server: "vllm",
+        accelerator: api::RuntimeAccelerator::cuda,
+        artifact: api::RuntimeArtifact {
+            kind: api::ArtifactKind::container,
+            has_image: true,
+            image: "nvcr.io/nvidia/vllm",
+            has_digest: true,
+            digest: "sha256:" + std::str::repeat("5", 64),
+        },
+        adapters: adapters,
+    };
+    c.formats.push(api::ModelFormat::safetensors) or discard;
+    c.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    return c;
+}
+
+/// The runtime rules, the fit's choice of runtime, and what voice ships:
+/// none of the store.
+fn rules() {
+    let store = st::MemoryStore { };
+    let runtimes = api::Runtimes { store: store };
+    let mut llama = vllm("llama-adapters", true);
+    llama.server = "llama-server";
+    llama.formats = vllm("x", false).formats;
+    let mut why = "";
+    runtimes.create(llama) or {
+        why = api::ctl_problem(err).param + ": " + api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        why,
+        "adapters: a runtime that loads adapters is vllm's: voice serves an adapter with vLLM's --enable-lora",
+        "only vLLM loads adapters",
+    );
+    let made = runtimes.create(vllm("vllm-lora", true)) or api::Runtime { };
+    std::test::assert(made.adapters, "a vLLM runtime loads adapters when it says so");
+    std::test::assert(
+        std::str::contains(api::runtime_json(made), "\"adapters\": true"),
+        "and keeps it: " + api::runtime_json(made),
+    );
+    let plain = runtimes.create(vllm("vllm-plain", false)) or api::Runtime { };
+    std::test::assert(
+        !plain.adapters && !std::str::contains(api::runtime_json(plain), "adapters"),
+        "one that does not say loads none",
+    );
+    let shipped = api::shipped_runtimes(here("runtimes"));
+    std::test::assert(
+        std::str::contains(api::shipped_line(shipped, "vllm-26.09"), "\"adapters\": true"),
+        "voice's vLLM runtime loads adapters",
+    );
+    std::test::assert(
+        !std::str::contains(api::shipped_line(shipped, "llama-server-b12977-cuda"), "adapters"),
+        "llama-server's loads none",
+    );
+
+    // the fit: a trained variant only on a runtime that loads adapters
+    let v = "{\"id\": \"safetensors-bf16\", \"format\": \"safetensors\", \"files\": ["
+        + file("model.safetensors", 1500000000, std::str::repeat("2", 64))
+        + "], \"memory_bytes\": 1680000000, \"adapter\": {\"files\": ["
+        + adapter_files(std::str::repeat("a", 64), std::str::repeat("c", 64)) + "]}}";
+    let hw = "{\"os\": \"linux\", \"arch\": \"arm64\", \"model_memory_bytes\": 120000000000, \"accelerators\": "
+        + GB10 + ", \"disk_free_bytes\": 3500000000000}";
+    let j = api::judging_add(api::Judging { }, "trainer", hw, 0);
+    let mut without = api::RuntimeList { };
+    without.data.push(plain) or discard;
+    let none = api::judge_variant(v, j, without, "generative");
+    std::test::assert(
+        !none.fits
+            && none.reason == "no runtime that loads adapters reads safetensors on linux/arm64 with cuda",
+        "no runtime that loads adapters, none fits: " + none.reason,
+    );
+    let mut both = api::RuntimeList { };
+    both.data.push(plain) or discard;
+    both.data.push(made) or discard;
+    let picked = api::judge_variant(v, j, both, "generative");
+    std::test::assert(
+        picked.fits && picked.runtime == "vllm-lora",
+        "the one that loads adapters is picked: " + picked.reason,
+    );
+    let published = api::judge_variant(
+        std::str::replace(v, "\"adapter\"", "\"elsewhere\""),
+        j,
+        without,
+        "generative",
+    );
+    std::test::assert(published.fits, "a published variant takes any: " + published.reason);
+    let other = api::judge_variant(v, j, both, "decision");
+    std::test::assert(
+        !other.fits && std::str::contains(other.reason, "served over a generative model"),
+        "and only as a generative model: " + other.reason,
+    );
+
+    // voice ships none
+    std::test::assert(
+        std::str::starts_with(
+            api::shipped_recipe_body(
+                "{\"id\": \"t\", \"origin\": \"trained\", \"base\": {\"recipe\": \"qwen3-0.6b\", \"variant\": \"safetensors-bf16\"}}",
+            ),
+            "!origin\tvoice ships no trained recipe",
+        ),
+        "a shipped file that is a trained recipe is refused",
+    );
+}
+
+fn here(sub: String) -> String {
+    return if std::io::fs::file_exists(sub) { sub } else { "../" + sub };
+}
+
+/// Every rule the store is read and written for, over `store`; ids carry
+/// `run`.
+fn exercise(store: st::Store, label: String, run: String) {
+    let recipes = api::Recipes { store: store };
+    let runtimes = api::Runtimes { store: store };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: api::Seats { store: store, link: api::NatsLink { } },
+    };
+    api::Accounts { store: store }.create(
+        api::AccountCreate { id: "local", name: "Local" },
+    ) or discard;
+    runtimes.create(vllm("vllm-lora-" + run, true)) or discard;
+    let base_id = "base-" + run;
+    let id = "style-" + run;
+    let w = sha("a1", run);
+    let c = sha("c1", run);
+    recipes.create(base(base_id)) or discard;
+
+    // ---- the recipe ------------------------------------------------------------
+    let made = recipes.create(trained(id, base_id, adapter_files(w, c))) or blank();
+    std::test::assert_eq_str(made.id, id, label + ": a trained recipe is allowed");
+    std::test::assert(
+        made.origin == api::RecipeOrigin::trained && made.has_base
+            && made.base.recipe == base_id
+            && made.base.variant == "safetensors-bf16"
+            && made.has_trained
+            && made.trained.node == "trainer"
+            && !made.trained.has_run,
+        label + ": as trained, over its base, by the node that trained it",
+    );
+    std::test::assert(
+        made.license.name == "apache-2.0" && made.context_length == 40960
+            && made.kv_bytes_per_token == 114688
+            && made.parameters == 600000000
+            && made.contract == api::ModelContract::generative,
+        label + ": its base's license, context, KV figure and parameters, and generative",
+    );
+    let got = recipes.get(api::RecipeRef { recipe: id }) or blank();
+    let v = std::str::trim(api::variant_body_of(got.variants.text, "safetensors-bf16"));
+    std::test::assert(
+        std::json::find_int_field(v, "memory_bytes") == 1600000000 + 2 * (40000000 + 800)
+            && std::json::find_string_field(v, "tool_call_parser") == "hermes"
+            && std::str::contains(v, "model.safetensors")
+            && std::str::contains(std::json::find_field_raw(v, "adapter"), w)
+            && std::str::contains(std::json::find_field_raw(v, "adapter"), c),
+        label + ": its one variant, its base's with its adapter, holding both: " + v,
+    );
+    std::test::assert(
+        !std::str::contains(got.variants.text, "gguf"),
+        label + ": and no other of its base's",
+    );
+    let listed = recipes.list(api::RecipeAsk { }) or api::RecipeList { };
+    let mut seen = false;
+    for s in listed.data {
+        if s.id == id {
+            seen = s.origin == api::RecipeOrigin::trained && s.has_base && s.base.recipe == base_id;
+        }
+    }
+    std::test::assert(seen, label + ": listed as trained, with its base");
+    std::test::assert(
+        std::str::contains(
+            api::RecipeList::api_encode(listed),
+            "\"origin\":\"trained\",",
+        ) || std::str::contains(api::RecipeList::api_encode(listed), "\"origin\": \"trained\""),
+        label + ": `origin: trained` on the wire",
+    );
+
+    // ---- refused -----------------------------------------------------------------
+    let pickle = refused(
+        recipes,
+        trained(
+            "pickle-" + run,
+            base_id,
+            file("adapter_model.bin", 40000000, w) + ", " + file("adapter_config.json", 800, c),
+        ),
+    );
+    std::test::assert(
+        std::str::starts_with(pickle, "adapter: ") && std::str::contains(pickle, "never a pickle"),
+        label + ": a pickled adapter is refused: " + pickle,
+    );
+    std::test::assert_eq_str(
+        refused(recipes, trained("orphan-" + run, "no-such-" + run, adapter_files(w, c))),
+        "base: no recipe no-such-" + run + ": voice ships none, nor has the operator allowed one",
+        label + ": a missing base is refused",
+    );
+    let mut on_gguf = trained("gguf-" + run, base_id, adapter_files(w, c));
+    on_gguf.base.variant = "gguf-q8_0";
+    std::test::assert_eq_str(
+        refused(recipes, on_gguf),
+        "base: variant gguf-q8_0 of recipe " + base_id
+            + " is gguf; vLLM serves an adapter over safetensors weights",
+        label + ": a base that is not safetensors is refused",
+    );
+    for files in [
+        file("adapter_model.safetensors", 40000000, w),
+        adapter_files(w, c) + ", " + file("tokenizer.json", 9, sha("e1", run)),
+        file("adapter_model.safetensors", 40000000, w) + ", "
+            + file("adapter_model.safetensors", 40000000, c),
+    ] {
+        std::test::assert_eq_str(
+            refused(recipes, trained("set-" + run, base_id, files)),
+            "adapter: an adapter is two files, adapter_model.safetensors and adapter_config.json, as PEFT writes them: its weights as safetensors and its settings as JSON, never a pickle",
+            label + ": an adapter of another set of files is refused",
+        );
+    }
+    let mut licensed = trained("licensed-" + run, base_id, adapter_files(w, c));
+    licensed.has_license = true;
+    licensed.license = license();
+    std::test::assert(
+        std::str::starts_with(refused(recipes, licensed), "license: `license` is its base's"),
+        label + ": its license is its base's, never given",
+    );
+    let mut untold = trained("untold-" + run, base_id, adapter_files(w, c));
+    untold.has_trained = false;
+    std::test::assert(
+        std::str::starts_with(refused(recipes, untold), "trained: "),
+        label + ": it says what trained it",
+    );
+    std::test::assert_eq_str(
+        refused(recipes, trained("twice-" + run, id, adapter_files(w, c))),
+        "base: recipe " + id + " is trained itself; an adapter is trained over published weights",
+        label + ": an adapter is trained over published weights",
+    );
+    let mut stray = base("stray-" + run);
+    stray.has_base = true;
+    stray.base = api::RecipeBase { recipe: base_id, variant: "safetensors-bf16" };
+    std::test::assert(
+        std::str::starts_with(refused(recipes, stray), "origin: "),
+        label + ": a published recipe names no base",
+    );
+    let mut failed = "";
+    recipes.remove(api::RecipeRef { recipe: base_id }) or {
+        failed = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        failed,
+        "trained recipe " + id + " is trained over recipe " + base_id,
+        label + ": a base a trained recipe names is not removed",
+    );
+
+    // ---- the catalog ---------------------------------------------------------------
+    let model = "tuned-" + run;
+    catalog.create(api::CatalogModelCreate { id: model, has_recipe: true, recipe: id }) or discard;
+    let m = catalog.get(
+        api::ModelRef { model: model },
+    ) or api::CatalogModel { kind: api::ModelKind::local };
+    std::test::assert(
+        m.id == model && m.contract == api::ModelContract::generative && m.context_length == 40960
+            && !m.available
+            && m.seats.count() == 0,
+        label
+            + ": a model made from it is generative, its base's context, unavailable until placed",
+    );
+
+    // ---- placed only where its adapter is held -------------------------------------
+    let trainer = "trainer-" + run;
+    let other = "other-" + run;
+    node(store, trainer, c + " 800\n" + w + " 40000000\n");
+    node(store, other, w + " 40000000\n");
+    let mut there = api::PlacementCreate { id: "away-" + run, model: model, account: "local" };
+    there.nodes.push(other) or discard;
+    failed = "";
+    placements.create(there) or {
+        failed = api::ctl_problem(err).param + ": " + api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        failed,
+        "nodes: node " + other + " does not hold the adapter of trained recipe " + id
+            + ", which a node takes only from its own store: node " + trainer + " holds it",
+        label
+            + ": not on a node whose store lacks a file of its adapter, naming the one that holds it",
+    );
+    let mut home = api::PlacementCreate { id: "home-" + run, model: model, account: "local" };
+    home.nodes.push(trainer) or discard;
+    let mut why = "";
+    let p = placements.create(home) or {
+        why = api::ctl_message(err);
+        api::Placement { }
+    };
+    std::test::assert(
+        p.id == "home-" + run && p.variant == "safetensors-bf16"
+            && std::str::starts_with(p.runtime, "vllm-lora-"),
+        label + ": placed on the node that holds it, on a runtime that loads adapters: " + why,
+    );
+    let seat = store.seat(trainer, "home-" + run) or st::SeatRow { };
+    std::test::assert(
+        std::str::contains(seat.config, "\"adapter\"") && std::str::contains(seat.config, w)
+            && std::str::contains(seat.config, "\"adapters\": true"),
+        label + ": its seat's config carries the adapter, pinned",
+    );
+    let placed = catalog.get(
+        api::ModelRef { model: model },
+    ) or api::CatalogModel { kind: api::ModelKind::local };
+    std::test::assert(
+        placed.seats.count() == 1 && !placed.available,
+        label + ": placed, it is served once its seat is up",
+    );
+
+    // an adapter no node holds
+    let lone = "lone-" + run;
+    recipes.create(
+        trained(lone, base_id, adapter_files(sha("b1", run), sha("d1", run))),
+    ) or discard;
+    catalog.create(
+        api::CatalogModelCreate { id: "lone-model-" + run, has_recipe: true, recipe: lone },
+    ) or discard;
+    let mut nowhere = api::PlacementCreate {
+        id: "nowhere-" + run,
+        model: "lone-model-" + run,
+        account: "local",
+    };
+    nowhere.nodes.push(trainer) or discard;
+    failed = "";
+    placements.create(nowhere) or {
+        failed = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        failed,
+        "node " + trainer + " does not hold the adapter of trained recipe " + lone
+            + ", which a node takes only from its own store: no node holds the adapter",
+        label + ": nor anywhere, when no node holds it",
+    );
+
+    // the fit page says the same (its first page, which the memory store
+    // holds it on)
+    if label != "memory" { return; }
+    let fits = placements.fits(api::RecipeAsk { }) or api::RecipeFits { };
+    let mut said = "";
+    for rf in fits.data {
+        if rf.recipe.id == id {
+            for vf in rf.variants {
+                for t in vf.on {
+                    if (t.nodes.at(0) or "") == other { said = t.reason; }
+                }
+            }
+        }
+    }
+    std::test::assert(
+        std::str::contains(said, "does not hold the adapter of trained recipe " + id),
+        label + ": the fit says why it does not fit a node without it: " + said,
+    );
+}
+
+fn main() {
+    rules();
+    let run = to_string(std::time::nanos(std::time::current()) % 1000000000);
+    exercise(st::MemoryStore { }, "memory", run);
+    if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+    let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
+    std::test::assert(pg.ready(), "the test database answers");
+    exercise(pg, "postgres", run);
+}

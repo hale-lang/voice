@@ -41,6 +41,7 @@ export type Recipe = Schemas['Recipe'];
 export type RecipeSummary = Schemas['RecipeSummary'];
 export type Runtime = Schemas['Runtime'];
 export type Placement = Schemas['Placement'];
+export type Dataset = Schemas['Dataset'];
 
 type GetPaths = PathsWithMethod<paths, 'get'>;
 

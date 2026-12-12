@@ -14,7 +14,7 @@ const [bundlePath, base, tokenFile] = process.argv.slice(2);
 const operator = { authorization: `Bearer ${fs.readFileSync(tokenFile, 'utf8').trim()}` };
 const spec = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
 const ajv = new Ajv2020({ strict: false, allErrors: true }); addFormats(ajv); ajv.addKeyword('discriminator');
-const sample = { project: 'work', key: 'k_ci', model: 'echo-1', account: 'claude-work', node: 'laptop', peer: 'laptop', seat: 'static', request_id: 'resp_01j8z3q4v7m2k9x0', recipe: 'live-sample', placement: 'live-sample', runtime: 'live-sample', arrangement: 'live-sample' };
+const sample = { project: 'work', key: 'k_ci', model: 'echo-1', account: 'claude-work', node: 'laptop', peer: 'laptop', seat: 'static', request_id: 'resp_01j8z3q4v7m2k9x0', recipe: 'live-sample', placement: 'live-sample', runtime: 'live-sample', arrangement: 'live-sample', dataset: 'ds_none' };
 let fails = 0, n = 0;
 const fail = (l, m) => { fails++; console.log('FAIL', l, m); };
 const strip = s => { const c = structuredClone(s); delete c.$schema; return c; };
@@ -45,12 +45,12 @@ const key = await setup('/admin/v1/projects/work/keys', { name: 'ci' });
 const nodeToken = (await setup('/admin/v1/nodes', { id: 'laptop', name: 'Laptop' })).enrollment_token;
 await setup('/admin/v1/nodes/laptop/seats', { id: 'static', engine: 'static', account: 'claude-work', serves: [{ model: 'echo-1' }], config: { text: 'hello from voice' } });
 sample.key = key.id;
-// the node registers with the hardware it measured, and a local model
-// whose recipe fits it is placed there (the one the delete withdraws);
-// a second model is left for the create
+// the node registers with the hardware it measured and an inbox datasets
+// reach it through, and a local model whose recipe fits it is placed there
+// (the one the delete withdraws); a second model is left for the create
 const hardware = { os: 'linux', arch: 'arm64', memory_bytes: 137438953472, model_memory_bytes: 120000000000, accelerators: [{ kind: 'cuda', name: 'NVIDIA GB10', memory_bytes: 137438953472, unified: true }], disk_free_bytes: 3500000000000 };
 {
-  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware }, local: { paused: false, paused_seats: [], reason: null } }) });
+  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware, sources: [{ name: 'inbox', kind: 'inbox' }] }, local: { paused: false, paused_seats: [], reason: null } }) });
   if (r.status !== 200) { console.log('FAIL setup register', r.status, (await r.text()).slice(0, 200)); process.exit(1); }
 }
 await setup('/admin/v1/recipes', recipe('live-placed'));
@@ -70,6 +70,14 @@ await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', no
   sample.change = page.data[0].id;
 }
 const auth = { authorization: `Bearer ${key.secret}` };
+// a dataset of the key's project, which the reads and the delete name (the
+// create makes another)
+{
+  const r = await fetch(base + '/v1/datasets', { method: 'POST', body: JSON.stringify({ format: 'chat', sha256: 'd'.repeat(64), bytes: 1024, source: { kind: 'inbox' }, name: 'live' }), headers: { 'content-type': 'application/json', ...auth } });
+  const text = await r.text();
+  if (r.status !== 201) { console.log('FAIL setup dataset', r.status, text.slice(0, 200)); process.exit(1); }
+  sample.dataset = JSON.parse(text).id;
+}
 
 // the bodies the real handlers take; anything else gets the generic one
 const bodies = {
@@ -96,6 +104,9 @@ const bodies = {
   updateSeat: { concurrency: 4 },
   createChatCompletion: { model: 'echo-1', messages: [{ role: 'user', content: 'hi' }] },
   createImage: { model: 'live-image', prompt: 'a lighthouse at dusk' },
+  // the setup's dataset again: answered as the one there (200; the setup
+  // made it, 201)
+  createDataset: { format: 'chat', sha256: 'd'.repeat(64), bytes: 1024, source: { kind: 'inbox' }, metadata: { team: 'live' } },
   setToolSettings: { web_fetch: { enabled: true, max_calls: 4, denylist: ['192.0.2.0/24', 'admin.example.com'] } },
 };
 
@@ -111,8 +122,9 @@ const nodeBodies = {
   reportCapabilities: capabilities,
   reportLocalControls: local,
   reportQuota: { seat: 'static', windows: [] },
-  // what its store holds: a file the live recipe pins, and one no variant lists
-  reportInventory: { blobs: [{ sha256: 'a'.repeat(64), bytes: 4920000000 }, { sha256: 'b'.repeat(64), bytes: 1000 }] },
+  // what its store holds: a file the live recipe pins, and one no variant
+  // lists; and in its inbox, the live dataset's file, which it is named to adopt
+  reportInventory: { blobs: [{ sha256: 'a'.repeat(64), bytes: 4920000000 }, { sha256: 'b'.repeat(64), bytes: 1000 }], inbox: [{ sha256: 'd'.repeat(64), bytes: 1024 }] },
   // no check holds a rank of this node's: what it reports is dropped
   reportLinkCheck: { id: 'lc-live', ok: true, bus_bytes_per_second: 0 },
   nodeDraining: { reason: 'live check' },

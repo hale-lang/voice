@@ -438,7 +438,7 @@ fn exercise(s: st::Store, label: String) {
         st::FleetRow {
             node: "laptop",
             version: "0.1.0",
-            capabilities: "{\"engines\": [], \"hardware\": {\"memory_bytes\": 4}}",
+            capabilities: "{\"engines\": [], \"hardware\": {\"memory_bytes\": 4}, \"sources\": [{\"name\": \"inbox\", \"kind\": \"inbox\"}]}",
             local: "{\"paused\": false, \"paused_seats\": []}",
             registered_at: at,
             protocol: 3,
@@ -466,6 +466,13 @@ fn exercise(s: st::Store, label: String) {
         ),
         4,
         label + ": its capabilities",
+    );
+    let source = std::json::array_first(std::json::find_field_raw(f.capabilities, "sources"));
+    std::test::assert(
+        std::json::find_string_field(source.element, "name") == "inbox"
+            && std::json::find_string_field(source.element, "kind") == "inbox"
+            && std::json::array_next(source).done,
+        label + ": with the sources it declares",
     );
     let b = s.beat("laptop") or st::Beat { };
     // the memory store keeps the time it is given; Postgres writes its own
@@ -1652,11 +1659,14 @@ fn inventories(s: st::Store, label: String) {
         std::time::iso8601(at),
         label + ": with when",
     );
+    std::test::assert_eq_str(got.inbox, "", label + ": no inbox files reported, none kept");
     let later = `2026-11-05T01:00:00Z`;
+    let waiting = std::str::repeat("b", 64) + " 9\n" + std::str::repeat("c", 64) + " 18\n";
     s.put_inventory(
         st::InventoryRow {
             node: "node-a",
             blobs: std::str::repeat("a", 64) + " 7\n",
+            inbox: waiting,
             files: 1,
             bytes: 7,
             reported_at: later,
@@ -1668,9 +1678,373 @@ fn inventories(s: st::Store, label: String) {
             && std::time::iso8601(next.reported_at) == std::time::iso8601(later),
         label + ": the next report replaces it",
     );
+    std::test::assert_eq_str(next.inbox, waiting, label + ": with its inbox files, as reported");
+    std::test::assert_eq_str(
+        (s.inventory_summary("node-a") or st::InventoryRow { inbox: "x" }).inbox,
+        "",
+        label + ": which its summary leaves out",
+    );
     s.put_inventory(st::InventoryRow { node: "node-a", blobs: "", reported_at: later }) or discard;
     let none = s.inventory("node-a") or st::InventoryRow { };
     std::test::assert(none.present && len(none.blobs) == 0, label + ": an empty store is a report");
+}
+
+/// Dataset `id` of `project`: `format`, the sha256 of 64 `c`s, `bytes`,
+/// made at `at`.
+fn dataset_of(
+    id: String,
+    project: String,
+    format: String,
+    c: String,
+    bytes: Int,
+    at: Time
+) -> st::DatasetRow {
+    return st::DatasetRow {
+        id: id,
+        project: project,
+        format: format,
+        sha256: std::str::repeat(c, 64),
+        bytes: bytes,
+        source: "{\"kind\": \"inbox\"}",
+        name: "support-replies",
+        metadata: "{\"team\": \"support\"}",
+        created_at: at,
+    };
+}
+
+/// The sha256 of a dataset numbered `n`: its number in hex, padded to 64.
+fn numbered_sha(n: Int) -> String {
+    let digits = "0123456789abcdef";
+    let mut out = "";
+    let mut rest = n;
+    let mut i = 0;
+    while i < 8 {
+        out = digits[(rest % 16)..(rest % 16 + 1)] + out;
+        rest = rest / 16;
+        i = i + 1;
+    }
+    return std::str::repeat("e", 56) + out;
+}
+
+/// Datasets: made once per project, format and sha256, the one there
+/// answered when made again; read back whole; paged by when each was made
+/// and its id, a project's or every one's; removed by their project alone.
+/// Where a file is, by the nodes' last reports: held in a node's store, or
+/// among its inbox files, at its size, never on a revoked node. What a
+/// node is to adopt: its inbox files a dataset declares at their size and
+/// its store does not hold, by sha256, at most 64. Assignments moved on by
+/// name.
+fn datasets(s: st::Store, label: String) {
+    let at = t("2026-12-11T10:00:00Z");
+    let mut nodes = 0;
+    while nodes < 3 {
+        let id = "node-" + (if nodes == 0 { "a" } else if nodes == 1 { "b" } else { "c" });
+        s.insert_node(
+            st::NodeRow {
+                id: id,
+                name: id,
+                token_digest: "ab0" + to_string(nodes),
+                created_at: at,
+            },
+            ch("create", "nodes/" + id),
+        )
+        or discard;
+        nodes = nodes + 1;
+    }
+    let made = s.insert_dataset(
+        dataset_of("ds_1", "p1", "chat", "a", 100, at),
+    ) or st::DatasetRow { };
+    std::test::assert(made.present && made.id == "ds_1", label + ": a dataset is made");
+    let got = s.dataset("ds_1") or st::DatasetRow { };
+    std::test::assert(
+        got.present && got.project == "p1" && got.format == "chat"
+            && got.sha256 == std::str::repeat("a", 64) && got.bytes == 100
+            && got.name == "support-replies"
+            && std::str::contains(got.source, "\"inbox\"")
+            && std::str::contains(got.metadata, "\"support\"")
+            && std::time::iso8601(got.created_at) == std::time::iso8601(at),
+        label + ": and read back whole",
+    );
+    let again = s.insert_dataset(
+        dataset_of("ds_2", "p1", "chat", "a", 100, t("2026-12-11T10:00:05Z")),
+    ) or st::DatasetRow { };
+    std::test::assert(
+        again.present && again.id == "ds_1",
+        label + ": made again, the one there is answered",
+    );
+    std::test::assert(
+        !(s.dataset("ds_2") or st::DatasetRow { present: true }).present,
+        label + ": and nothing is written",
+    );
+    let other_format = s.insert_dataset(
+        dataset_of("ds_3", "p1", "preference", "a", 100, at),
+    ) or st::DatasetRow { };
+    std::test::assert(other_format.id == "ds_3", label + ": another format is another dataset");
+    let other_project = s.insert_dataset(
+        dataset_of("ds_4", "p2", "chat", "a", 100, at),
+    ) or st::DatasetRow { };
+    std::test::assert(other_project.id == "ds_4", label + ": as is another project's");
+    std::test::assert(
+        !(s.dataset("ds_none") or st::DatasetRow { present: true }).present,
+        label + ": none for an id there is not",
+    );
+
+    // a project's many, three a second: every one reached by the cursor,
+    // each once, in order
+    let mut i = 0;
+    while i < 120 {
+        // each its own sha256; ids falling within a second
+        s.insert_dataset(
+            st::DatasetRow {
+                id: "ds_m" + to_string(1000 + 119 - i),
+                project: "many",
+                format: "chat",
+                sha256: numbered_sha(500 + i),
+                bytes: 1 + i,
+                source: "{\"kind\": \"inbox\"}",
+                created_at: std::time::time_from_unix(std::time::unix(at) + i / 3),
+            },
+        ) or discard;
+        i = i + 1;
+    }
+    let mut seen = 0;
+    let mut pages = 0;
+    let mut after = st::DatasetAfter { };
+    let mut last_at = 0;
+    let mut last_id = "";
+    let mut ordered = true;
+    let mut more = true;
+    while more && pages < 10 {
+        let page = s.dataset_page("many", after, 50) or st::DatasetPage { };
+        pages = pages + 1;
+        for r in page.rows {
+            seen = seen + 1;
+            let r_at = std::time::unix(r.created_at);
+            if r.project != "many" || r_at < last_at || (r_at == last_at && !(last_id < r.id)) {
+                ordered = false;
+            }
+            last_at = r_at;
+            last_id = r.id;
+        }
+        more = page.more;
+        after = st::DatasetAfter { created_at: last_at, id: last_id };
+    }
+    std::test::assert_eq_int(seen, 120, label + ": a project's datasets, paged, each once");
+    std::test::assert(ordered, label + ": in the order of when each was made, then its id");
+    std::test::assert_eq_int(pages, 3, label + ": 50 a page");
+    let everyone = s.dataset_page("", st::DatasetAfter { }, 100) or st::DatasetPage { };
+    std::test::assert(
+        everyone.rows.count() == 100 && everyone.more,
+        label + ": every project's, a page of 100 and more",
+    );
+
+    // removed by its project alone
+    std::test::assert(
+        !(s.delete_dataset("ds_3", "p2") or true),
+        label + ": another project's dataset is not removed",
+    );
+    std::test::assert(s.delete_dataset("ds_3", "p1") or false, label + ": its own is");
+    std::test::assert(
+        !(s.dataset("ds_3") or st::DatasetRow { present: true }).present,
+        label + ": and is gone",
+    );
+    std::test::assert(!(s.delete_dataset("ds_3", "p1") or true), label + ": once");
+
+    // where files are: node-a holds a's file in its store; node-b has it
+    // in its inbox, with b's, and holds c's; node-c holds a's and is revoked
+    let a = std::str::repeat("a", 64);
+    let b = std::str::repeat("b", 64);
+    let c = std::str::repeat("c", 64);
+    let d = std::str::repeat("d", 64);
+    s.put_inventory(
+        st::InventoryRow {
+            node: "node-a",
+            blobs: a + " 100\n",
+            files: 1,
+            bytes: 100,
+            reported_at: at,
+        },
+    ) or discard;
+    s.put_inventory(
+        st::InventoryRow {
+            node: "node-b",
+            blobs: c + " 7\n",
+            inbox: a + " 100\n" + b + " 5\n" + c + " 7\n" + d + " 7\n",
+            files: 1,
+            bytes: 7,
+            reported_at: at,
+        },
+    ) or discard;
+    s.put_inventory(
+        st::InventoryRow {
+            node: "node-c",
+            blobs: a + " 100\n",
+            files: 1,
+            bytes: 100,
+            reported_at: at,
+        },
+    ) or discard;
+    let revoked = s.node("node-c") or st::NodeRow { };
+    let mut gone = revoked;
+    gone.revoked = true;
+    gone.revoked_at = at;
+    s.update_node(gone, ch("revoke", "nodes/node-c")) or discard;
+    let places = s.dataset_places(a + " 100\n" + b + " 5\n" + a + " 99\n") or "";
+    std::test::assert(
+        std::str::contains(places, a + " 100 node-a held\n"),
+        label + ": a file held in a node's store: " + places,
+    );
+    std::test::assert(
+        std::str::contains(places, a + " 100 node-b inbox\n")
+            && std::str::contains(places, b + " 5 node-b inbox\n"),
+        label + ": a file among a node's inbox files",
+    );
+    std::test::assert(!std::str::contains(places, "node-c"), label + ": never on a revoked node");
+    std::test::assert(!std::str::contains(places, " 99 "), label + ": only at its size");
+    std::test::assert_eq_str(
+        s.dataset_places(d + " 1\n") or "x",
+        "",
+        label + ": none where none is",
+    );
+
+    // what node-b is to adopt: a's file (declared, in its inbox, not held);
+    // not b's (no dataset), nor c's (held), nor d's (declared at 6, in its
+    // inbox at 7)
+    s.insert_dataset(dataset_of("ds_c", "p1", "chat", "c", 7, at)) or discard;
+    s.insert_dataset(dataset_of("ds_d", "p1", "chat", "d", 6, at)) or discard;
+    std::test::assert_eq_str(
+        s.adopt_wanted("node-b") or "",
+        a + "\n",
+        label + ": a node adopts what a dataset declares, in its inbox and not held",
+    );
+    s.insert_dataset(dataset_of("ds_b", "p2", "preference", "b", 5, at)) or discard;
+    std::test::assert_eq_str(
+        s.adopt_wanted("node-b") or "",
+        a + "\n" + b + "\n",
+        label + ": by sha256, whichever project declares it",
+    );
+    std::test::assert_eq_str(s.adopt_wanted("node-a") or "x", "", label + ": none with no inbox");
+    std::test::assert_eq_str(s.adopt_wanted("node-z") or "x", "", label + ": none never reported");
+
+    // at most 64: 70 declared candidates
+    let mut many = "";
+    let mut j = 0;
+    while j < 70 {
+        let sha = numbered_sha(j);
+        many = many + sha + " 11\n";
+        s.insert_dataset(
+            st::DatasetRow {
+                id: "ds_n" + to_string(j),
+                project: "p3",
+                format: "chat",
+                sha256: sha,
+                bytes: 11,
+                source: "{\"kind\": \"inbox\"}",
+                created_at: at,
+            },
+        ) or discard;
+        j = j + 1;
+    }
+    s.put_inventory(
+        st::InventoryRow { node: "node-a", blobs: "", inbox: many, reported_at: at },
+    ) or discard;
+    let capped = s.adopt_wanted("node-a") or "";
+    std::test::assert_eq_int(len(capped), 64 * 65, label + ": at most 64 named");
+    std::test::assert(
+        std::str::starts_with(capped, numbered_sha(0) + "\n")
+            && std::str::ends_with(capped, numbered_sha(63) + "\n"),
+        label + ": the first by sha256",
+    );
+
+    // reconciled: a registered node's adopt list, where it differs from
+    // the one sent, recorded and its assignment moved on with it, once
+    s.reconcile_adopt("") or discard;
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "x",
+        "",
+        label + ": a node never registered is not reconciled",
+    );
+    let mut k = 0;
+    while k < 3 {
+        let id = "node-" + (if k == 0 { "a" } else if k == 1 { "b" } else { "c" });
+        s.put_fleet(
+            st::FleetRow {
+                node: id,
+                version: "0.1.0",
+                capabilities: "{\"engines\": []}",
+                local: "{\"paused\": false, \"paused_seats\": []}",
+                registered_at: at,
+                protocol: 3,
+            },
+        ) or discard;
+        k = k + 1;
+    }
+    let va = version(s, "node-a");
+    let vb = version(s, "node-b");
+    let vc = version(s, "node-c");
+    std::test::assert_eq_str(s.adopt_sent("node-b") or "x", "", label + ": nothing sent yet");
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "",
+        "node-b\n",
+        label + ": a node whose list differs from the one sent is moved on",
+    );
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n",
+        label + ": its list recorded as sent",
+    );
+    std::test::assert_eq_int(version(s, "node-b"), vb + 1, label + ": its assignment moved on");
+    std::test::assert_eq_int(version(s, "node-a"), va, label + ": another node not");
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "x",
+        "",
+        label + ": reconciled again, nothing moves",
+    );
+    std::test::assert_eq_int(version(s, "node-b"), vb + 1, label + ": once");
+    std::test::assert_eq_str(
+        s.reconcile_adopt("") or "",
+        "node-a\n",
+        label + ": every node: node-a's 64 sent; node-b's as it was; the revoked node-c never",
+    );
+    std::test::assert_eq_int(version(s, "node-c"), vc, label + ": a revoked node is not moved on");
+    std::test::assert_eq_int(len(s.adopt_sent("node-a") or ""), 64 * 65, label + ": 64 sent");
+
+    // a dataset written and its reconcile lost (a crash between them):
+    // the next reconcile, whatever asks it, names the file
+    s.insert_dataset(dataset_of("ds_d7", "p4", "chat", "d", 7, at)) or discard;
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n",
+        label + ": a dataset written alone changes no assignment",
+    );
+    std::test::assert_eq_str(
+        s.reconcile_adopt("") or "",
+        "node-b\n",
+        label + ": the next reconcile heals it",
+    );
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n" + d + "\n",
+        label + ": naming the file",
+    );
+    // removed, and its reconcile lost: healed the same way
+    s.delete_dataset("ds_d7", "p4") or discard;
+    std::test::assert_eq_str(
+        s.reconcile_adopt("node-b") or "",
+        "node-b\n",
+        label + ": a removal is healed by the next reconcile",
+    );
+    std::test::assert_eq_str(
+        s.adopt_sent("node-b") or "",
+        a + "\n" + b + "\n",
+        label + ": no longer naming it",
+    );
+    std::test::assert_eq_int(version(s, "node-b"), vb + 3, label + ": each change one move");
+}
+
+/// Node `id`'s assignment version.
+fn version(s: st::Store, id: String) -> Int {
+    return (s.node(id) or st::NodeRow { }).assignment_version;
 }
 
 /// A request in flight reads back as it was put, the conversation it is a
@@ -2240,6 +2614,7 @@ fn main() {
     system(st::MemoryStore { }, "memory");
     links(st::MemoryStore { }, "memory");
     inventories(st::MemoryStore { }, "memory");
+    datasets(st::MemoryStore { }, "memory");
     flights(st::MemoryStore { }, "memory");
     peeks(st::MemoryStore { }, "memory");
     let rolled = st::MemoryStore { };
@@ -2287,6 +2662,10 @@ fn main() {
     links(pg, "postgres");
     pg.conn.exec("TRUNCATE node_inventory, link_check, seat, node RESTART IDENTITY CASCADE");
     inventories(pg, "postgres");
+    pg.conn.exec(
+        "TRUNCATE dataset, node_inventory, link_check, seat, node RESTART IDENTITY CASCADE",
+    );
+    datasets(pg, "postgres");
     pg.conn.exec("TRUNCATE in_flight RESTART IDENTITY");
     flights(pg, "postgres");
     pg.conn.exec("TRUNCATE peek");

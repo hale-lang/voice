@@ -2271,6 +2271,7 @@ fn main() {
         dir: dir,
         first: Holder { url: url, dir: dir, name: "first", version: 2 },
         second: Holder { url: url, dir: dir, name: "second", version: 5 },
+        third: Holder { url: url, dir: dir, name: "third", deletes: true },
     };
     std::process::run("rm\n-rf\n" + dir) or discard;
 }
@@ -2314,13 +2315,24 @@ locus Holder {
         dir: String = "";
         name: String = "";
         version: Int = 0;
+        // the seat's deletion held open instead, as the store deletes a
+        // seat (pg_store.hl `delete_seat_locked`): its row and its state's
+        deletes: Bool = false;
     }
     run() {
         let pg = st::PgStore { url: self.url };
         std::test::assert(pg.ready(), "the holder's connection answers");
         wait_for(self.dir + "/" + self.name + ".go");
         pg.conn.begin();
-        pg.put_seat_report_locked("racer", self.version, race_report("fetching")) or discard;
+        if self.deletes {
+            let a = db::Args { };
+            a.add("racer");
+            a.add("s");
+            pg.conn.exec_params("DELETE FROM seat WHERE node = $1 AND id = $2", a);
+            pg.conn.exec_params("DELETE FROM seat_state WHERE node = $1 AND seat = $2", a);
+        } else {
+            pg.put_seat_report_locked("racer", self.version, race_report("fetching")) or discard;
+        }
         std::io::fs::write_file(self.dir + "/" + self.name + ".held", "held") or discard;
         std::time::sleep(1500ms);
         pg.conn.commit();
@@ -2328,22 +2340,25 @@ locus Holder {
     }
 }
 
-/// The reviewer's two orders, each a report on this connection waiting on
-/// the node's row another holds: an unversioned `up` while a version 2
-/// `fetching` commits (it must write nothing over it: the conflict's
-/// update re-reads the row), and a version 4 `up` while a version 5
-/// `fetching` commits (it must be refused: the node's row re-read under
-/// its lock).
+/// The reviewers' orders, each a report on this connection waiting on a
+/// row another holds: an unversioned `up` while a version 2 `fetching`
+/// commits (it must write nothing over it: the conflict's update re-reads
+/// the row), a version 4 `up` while a version 5 `fetching` commits (it must
+/// be refused: the node's row re-read under its lock), and an unversioned
+/// `up` while the seat's deletion commits (it must make no row again: an
+/// unversioned ready state only updates one).
 main locus Race {
     params {
         url: String = "";
         dir: String = "";
         first: Holder = Holder { };
         second: Holder = Holder { };
+        third: Holder = Holder { };
     }
     placement {
         first: pinned;
         second: pinned;
+        third: pinned;
     }
     run() {
         let pg = st::PgStore { url: self.url };
@@ -2375,6 +2390,20 @@ main locus Race {
             race_state(pg),
             "fetching at 5",
             "postgres: and writes nothing",
+        );
+        // 3. an unversioned up waits on the seat's row while its deletion
+        // commits: an unversioned ready state only updates a row holding
+        // it, so the seat is not made again
+        pg.put_seat_report("racer", 5, race_report("up")) or discard;
+        std::test::assert_eq_str(race_state(pg), "up at 5", "racer up at version 5");
+        std::io::fs::write_file(self.dir + "/third.go", "go") or discard;
+        wait_for(self.dir + "/third.held");
+        pg.put_seat_report("racer", -1, race_report("up")) or discard;
+        wait_for(self.dir + "/third.committed");
+        std::test::assert_eq_str(
+            race_state(pg),
+            " at 5",
+            "postgres: an unversioned up that waited on a seat's deletion makes no row again",
         );
     }
 }
@@ -2537,6 +2566,16 @@ fn delayed(s: st::Store, label: String) {
 }
 
 /// Seat `id` on node `loader`, held by the store.
+/// Seat `seat` of node `loader`'s status, as the store holds it; "" for
+/// none.
+fn loader_status(s: st::Store, seat: String) -> String {
+    let rows = s.seat_states("loader") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == seat { return r.status; }
+    }
+    return "";
+}
+
 fn held_seat(s: st::Store, id: String) {
     let mut row = st::SeatRow {
         node: "loader",
@@ -2615,15 +2654,42 @@ fn churned(s: st::Store, label: String) {
 /// id, and its first load is reported again: still two loads, the median
 /// as it was.
 fn recreated(s: st::Store, label: String) {
+    s.put_fleet(
+        st::FleetRow {
+            node: "loader",
+            version: "0.1.0",
+            capabilities: "{\"engines\": []}",
+            local: "{\"paused\": false, \"paused_seats\": []}",
+            registered_at: t("2026-12-12T00:00:00Z"),
+        },
+    ) or discard;
     held_seat(s, "again");
     s.put_seat_load(load_of("again", "gguf-iq3_m", 21, 41730)) or discard;
     s.put_seat_load(load_of("again", "gguf-iq3_m", 22, 90000)) or discard;
+    let mut up = st::SeatStateRows { };
+    up.rows.push(
+        st::SeatStateRow { ref: "loader/again", node: "loader", seat: "again", status: "up" },
+    ) or discard;
+    s.put_seat_report("loader", 1, up) or discard;
     let before = load_time(s, "gguf-iq3_m");
     s.delete_seat(
         st::SeatRow { node: "loader", id: "again", engine: "managed", account: "loading" },
         ch("delete", "nodes/loader/seats/again"),
     ) or discard;
+    // its state goes with it, and the seat made again under the same id is
+    // made ready by no unversioned report: there is no row for it to update
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "",
+        label + ": a removed seat's state goes with it",
+    );
     held_seat(s, "again");
+    s.put_seat_report("loader", -1, up) or discard;
+    std::test::assert_eq_str(
+        loader_status(s, "again"),
+        "",
+        label + ": a seat made again is not made ready by an unversioned report",
+    );
     s.put_seat_load(load_of("again", "gguf-iq3_m", 21, 41730)) or discard;
     let after = load_time(s, "gguf-iq3_m");
     std::test::assert(

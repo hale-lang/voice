@@ -391,7 +391,11 @@ taken by two api instances at once are taken in order, and one a newer
 report overtook (delayed, or retried) writes no state. A report that
 names no version (a heartbeat may leave it out) is taken, the version
 left, but writes no seat to a ready status (`up`, `standby`) it does not
-already hold: only a report of the assignment applied makes a seat ready. The
+already hold: its ready states only update a row that holds that status as
+the update finds it, never insert one, so a seat deleted while the report
+waited is not made again; only a report of the assignment applied makes a
+seat ready. A seat's deletion removes its `seat_state` row in the same
+transaction. The
 seats' loads (`seat_load`) are recorded whatever the report's version,
 each once by its id.
 

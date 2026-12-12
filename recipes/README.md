@@ -186,3 +186,30 @@ removed through the API. A shipped recipe never changes either: other
 weights are another id. CI holds every file here to the contract
 (`spec/validate/curated.mjs`), and the api holds it to the same rules when
 it reads it.
+
+## Trained recipes
+
+A trained recipe (`origin: trained`) is a LoRA adapter trained over a
+published recipe: a fine-tuning run makes one, and until runs do, the
+operator allows one made by hand on the admin plane. It names its base (a
+generative recipe and one of its `safetensors` variants, never a trained
+one), its adapter (exactly `adapter_model.safetensors` and
+`adapter_config.json`, as PEFT writes them, each pinned by its size and
+sha256; never a pickle) and what trained it (`trained.node`, and
+`trained.run` when a run did), and nothing its base says: it takes the
+base's license (the adapter is a work made from the base's weights, so the
+base's license governs it, and the recipe says it as its own), context, KV
+cache figure, parameters and parsers, and is generative. Its one variant is
+derived: the base variant's files and fields, the adapter's files
+(`adapter`), and `memory_bytes` the base's and twice the adapter's (vLLM
+holds it in its CPU cache of adapters and in the GPU slot it keeps for one
+adapter of rank up to 16; `api/trained.hl` `trained_memory`). While a
+trained recipe names a base, the base is not removed. Voice ships none: its
+adapter is held by the node that trained it alone. An adapter has no source
+to fetch it from yet: a node takes its files only from its own store
+(`blobs/<sha256>`, where training puts them, or the operator by hand,
+reported in the node's inventory), so a trained recipe is placed only on
+nodes whose store holds every one, the node it was trained on, and a
+placement elsewhere is refused naming the nodes that hold it. It is served by
+a runtime that loads adapters (`runtimes/README.md`), vLLM, as the catalog
+model made from it, over the base's weights.

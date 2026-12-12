@@ -92,19 +92,25 @@ writer still holding the original's descriptor can change only the
 original, never the blob. In the case above the blob holds exactly A's
 bytes, which is A, and B is adopted under its own digest once it is whole.
 
-The node watches each `inbox` source on a thread of its own, every 10 s:
+The node watches each `inbox` source on a thread of its own, every 10 s.
+A scan looks at no more than 64 files: it walks the directory from a
+cursor that rotates across it, scan by scan, and keeps what it observed
+of each file across the rotation, so a directory of more files is covered
+in turn and no file is hidden by the per-scan cap.
 
 1. **It sees a file.** Only a regular file at the top of the directory
    whose name ends `.jsonl` and does not begin with `.`; never a link, a
    directory, or a file another name links to (more than one hard link):
    the node takes only a file the inbox alone names. A file over 4 GiB is
    logged and left alone.
-2. **It hashes the file once it holds still.** It keeps each name's size
-   and mtime from the scan before, and hashes a file (streamed, 1 MiB at a
-   read) only once both held through a whole scan. The digest is kept with
-   that size and mtime, so a file is hashed once: a scan that finds the
-   same name, size and mtime reuses it, and one that finds them changed
-   drops it and waits again.
+2. **It hashes the file once it holds still.** Each look at a file is one
+   `stat`, and what the node keeps of it is its **key**: name, inode,
+   device, size, mtime and ctime. It hashes a file (streamed, 1 MiB at a
+   read) only once its key held from one look to the next. The digest is
+   kept with that key, so a file is hashed once: a look that finds the
+   same key reuses it, and any change of it (a file replaced by another of
+   the same size and mtime is another inode, and its ctime moves) drops
+   the digest and waits for the file to hold still again.
 3. **It reports the file as a candidate.** The inventory
    (`PUT /node/v1/inventory`, [`protocol.yaml`](../../spec/protocol.yaml)
    `Inventory`) gains `inbox`: each candidate's sha256 and bytes, beside
@@ -126,18 +132,20 @@ The node watches each `inbox` source on a thread of its own, every 10 s:
    digest and size are the declared ones is it made read-only
    (`chmod a-w`; fetched files are not) and renamed to `blobs/<sha256>`;
    otherwise the copy is removed and the original stays a candidate, to be
-   hashed afresh once it holds still. The original is never touched by
-   adoption, and a digest the store already holds is never copied again.
+   hashed afresh once it holds still. A digest the store already holds is
+   never copied again.
 6. **It reports the blob.** Keeping the copy is keeping a blob
    (`BlobKept`, [`node/inventory.hl`](../../node/inventory.hl)), so the
    node sends its inventory again, the digest now in `blobs`.
-7. **It removes the original only once it is surely not in use.** An
-   original whose digest the store holds (adopted, or already held before
-   it arrived) is removed only when it has stayed unchanged in size and
-   mtime for a quiet period after that (1 h) **and** still hashes to the
-   held digest. One that changed is a new candidate under its new digest
-   once it holds still: B, in the case above. Nothing in the inbox is ever
-   unlinked at once.
+7. **It never deletes an inbox file.** The node cannot know that a sender
+   is done with a file, however long it has been still: an upload paused
+   for an hour may be the sender's only copy of a longer dataset. So the
+   original stays, whatever the store holds, and is the sender's or the
+   operator's to remove, once the dataset shows the node in `held_by`.
+   The node's status lists each original whose digest the store holds as
+   safe to remove: safe for the store, which no longer needs it; whether a
+   sender is still writing it is the sender's to know. One that changes is a new candidate under its new
+   digest once it holds still: B, in the case above.
 
 A file in the inbox that no dataset declares stays there, reported, and is
 never copied. Datasets are created on the caller plane and the files are
@@ -153,17 +161,17 @@ that filesystem can clone (APFS, btrfs, XFS with reflink), costs its bytes
 once: the clone shares them with the original until the original
 changes. Anywhere else (ext4, or another filesystem than the data
 directory's) an adopted file is on disk twice, the original and the blob,
-until the original is removed after its quiet hour. A copy the node's
-free disk cannot hold waits, and the node logs why.
+until the operator removes the original. A copy the node's free disk
+cannot hold waits, and the node logs why.
 
-The node logs each candidate, each adoption and each removal (the name,
-the digest, the size), and records in `inbox.json` in its data directory
-what its local API serves (`GET /node/v1/status`,
+The node logs each candidate and each adoption (the name, the digest,
+the size), and records in `inbox.json` in its data directory what its
+local API serves (`GET /node/v1/status`,
 [`node.yaml`](../../spec/node.yaml) `NodeStatus.inbox`): `waiting`, the
-files waiting, each with its digest; `originals`, the originals waiting
-out their quiet hour (`InboxOriginal`: source, name, size, mtime, digest,
-`taken_at`); and `adopted`, the last 16 adopted. The operator who sent a
-file reads its digest there.
+files waiting, each with its digest; `originals`, the inbox files whose
+digest the store holds, safe to remove (`InboxOriginal`); and `adopted`,
+the last 16 adopted. The operator who sent a file reads its digest there,
+and which originals may go.
 
 The node makes the inbox when it is missing, the node's user's alone
 (0700).
@@ -412,8 +420,8 @@ protocol.yaml, node.yaml, store.md) beside its code:
 2. **The node's inbox source:** `sources` in the capabilities file and
    `Capabilities.sources`; the watch, the hash once, the candidates in
    `Inventory.inbox`; adoption of what `Assignment.adopt` names, as a copy
-   checked once made, the inventory sent again, and the original removed
-   after its quiet period.
+   checked once made, and the inventory sent again; originals listed as
+   safe to remove, never deleted.
 3. **Datasets on the api:** the table and its migration
    ([`store.md`](../../spec/store.md)), `/v1/datasets`, the `adopt` list
    each node is assigned, `held_by` from the inventory
@@ -451,13 +459,19 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
     row, so the candidate matches A's digest and size, and is adopted as
     A; the sender then resumes and writes B's last row through its open
     descriptor, after the copy is hashed. The blob named for A holds
-    exactly A's bytes; the original is not removed (it changed), becomes
-    a candidate under B's digest once it holds still, and is adopted as B.
-    The same with A already in the store before B's upload began: the
-    original is never unlinked while it changes (slice 2).
-  - *The quiet period.* An adopted original is removed only after an hour
-    unchanged and a hash that still matches; one touched in that hour, or
-    one whose bytes changed under an unchanged mtime, stays (slice 2).
+    exactly A's bytes; the original stays, becomes a candidate under B's
+    digest once it holds still, and is adopted as B. The same with A
+    already in the store before B's upload began (slice 2).
+  - *A long pause.* An upload of B paused past A's last row for more than
+    an hour, A held: the original is never deleted, and B is adopted when
+    the sender finishes. No inbox file is deleted by the node, ever; an
+    adopted one is listed as safe to remove (slice 2).
+  - *A replaced file.* A file replaced by another of the same name, size
+    and mtime (a new inode, a new ctime) is hashed again, and its old
+    digest is never reported for it (slice 2).
+  - *More files than a scan looks at.* An inbox of more than 64 files:
+    every file is seen, held still, hashed and reported within the scans
+    of one rotation, none hidden by the cap (slice 2).
   - *Everything already on disk.* A training placement made on a node that
     already holds the base's files and the dataset's blob: its seat's
     first `verified` report assigns the waiting job, with no inventory

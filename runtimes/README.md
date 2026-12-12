@@ -334,7 +334,11 @@ each output's tokens as the template adds it as the conversation's last
 message, the end of its turn included (cut where the two renderings part
 from the prompt's tokens, as TRL's DPOTrainer cuts them). The two are one
 micro-batch, so each is cut at half `max_seq_len` and the recipe's training
-figure holds; an input that fills that half is refused. A pair's `tokens`
+figure holds; an input that fills that half is refused, and so is a pair
+whose two outputs are the same tokens once cut (answers that differ only
+past the cut teach no preference), its line named, before anything of it
+is counted. Validation keeps the very tokens training takes, so the two
+never disagree. A pair's `tokens`
 are its prompt's once and each output's, after cutting: what is counted as
 trained, so a job's trained tokens are those of its pairs times its epochs.
 Training is TRL's DPOTrainer, as Unsloth patches it, with the sigmoid loss

@@ -455,7 +455,10 @@ def tokenize_pair(tok, example, max_seq_len):
     those two sequences, so each is cut at half max_seq_len: the
     micro-batch's tokens stay within the recipe's one training figure. An
     input that fills that half leaves nothing of its outputs, and is
-    refused."""
+    refused; so is a pair whose two outputs are the same tokens once cut
+    (two answers that differ only past the cut), which would train no
+    preference and still be counted. These are the very ids training takes
+    (`validate` keeps them), so validation and training never disagree."""
     line, msgs, tools, preferred, non_preferred = example
     prompt = tok.render(msgs, tools, True)
     prompt_ids, _ = tok.encode(prompt)
@@ -475,7 +478,11 @@ def tokenize_pair(tok, example, max_seq_len):
                          "is at most %d tokens, and nothing of its outputs would be left" % (shared, half, half))
     room = half - shared
     truncated = any(len(o) > room for o in outputs)
-    return prompt_ids[:shared], outputs[0][:room], outputs[1][:room], truncated
+    preferred_ids, non_preferred_ids = outputs[0][:room], outputs[1][:room]
+    if preferred_ids == non_preferred_ids:
+        raise ValueError("its two answers are the same once cut to max_seq_len (each sequence at most %d tokens, "
+                         "the prompt's %d among them): the pair teaches no preference" % (half, shared))
+    return prompt_ids[:shared], preferred_ids, non_preferred_ids, truncated
 
 
 def _common_prefix(a, b):
@@ -1092,6 +1099,45 @@ def dpo_checks(check, tmp, dpo, tok):
         check("an input that fills half max_seq_len is refused", False)
     except ValueError as e:
         check("an input that fills half max_seq_len is refused", "fills half of max_seq_len" in str(e))
+
+    # two answers that differ only past the cut are the same pair once cut:
+    # refused, naming the line, and never counted; a difference the cut
+    # keeps is a pair
+    common = "x" * 400
+
+    def pair_line(a, b):
+        return json.dumps({"input": {"messages": [{"role": "user", "content": "q"}]},
+                           "preferred_output": [{"role": "assistant", "content": a}],
+                           "non_preferred_output": [{"role": "assistant", "content": b}]})
+
+    late = check_preference_line(1, pair_line(common + "a", common + "b").encode())
+    try:
+        tokenize_pair(tok, late, 256)
+        check("answers the same once cut are refused", False)
+    except ValueError as e:
+        check("answers the same once cut are refused", "the same once cut to max_seq_len" in str(e))
+    early = tokenize_pair(tok, check_preference_line(1, pair_line("a" + common, "b" + common).encode()), 256)
+    check("answers that differ within the cut are kept, cut", early[3] and early[1] != early[2]
+          and len(early[0]) + len(early[1]) == 128)
+    cut_run = os.path.join(tmp, "run-dpo-cut")
+    os.makedirs(cut_run)
+    cut_file = os.path.join(tmp, "cut.jsonl")
+    with open(cut_file, "w") as f:
+        f.write(pair_line("a" + common, "b" + common) + "\n" + pair_line(common + "a", common + "b") + "\n")
+    cut_cfg = parse_config(dict(dpo, run_dir=cut_run, output_dir=os.path.join(cut_run, "adapter"),
+                                training_file=cut_file, max_seq_len=256))
+    try:
+        validate(cut_cfg, tok, Progress(cut_run))
+        check("a file with a pair the cut makes one is refused", False)
+    except Refused as e:
+        check("a file with a pair the cut makes one is refused, naming its line",
+              e.code == EXIT_DATASET and [x["line"] for x in e.errors] == [2]
+              and "the same once cut" in e.errors[0]["error"] and "line 2" in str(e))
+    with open(os.path.join(cut_run, VALIDATION)) as f:
+        v = json.load(f)
+    check("and it is never counted", not v["ok"] and v["training_file"]["errors"][0]["line"] == 2
+          and v["training_file"]["sequences"] == 1
+          and v["training_file"]["tokens"] == len(early[0]) + len(early[1]) + len(early[2]))
 
     # the count: the prompt once, each output once; and the trainer's count
     # of a collated micro-batch is the same

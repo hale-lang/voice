@@ -39,7 +39,8 @@ fn main() {
         std::str::contains(ok, "\"id\": \"fixture-runtime\"")
             && std::str::contains(ok, "\"id\": \"fixture-archive\"")
             && std::str::contains(ok, "\"id\": \"fixture-tensorfold\"")
-            && std::str::contains(ok, "\"id\": \"fixture-sd-server\""),
+            && std::str::contains(ok, "\"id\": \"fixture-sd-server\"")
+            && std::str::contains(ok, "\"id\": \"fixture-unsloth\""),
         "the shipped fixtures are read",
     );
     std::test::assert_eq_str(
@@ -53,6 +54,14 @@ fn main() {
             && std::str::contains(defaults, "\"id\": \"llama-server-b12977-cuda\"")
             && std::str::contains(defaults, "\"id\": \"llama-server-b12977-metal\""),
         "voice's own three are read",
+    );
+    std::test::assert(
+        std::str::contains(defaults, "\"id\": \"unsloth-0.1.0-cuda\"")
+            && std::str::contains(
+                defaults,
+                "\"digest\": \"sha256:a71593a7b9125b5ebbc6b962e1f167b265b427093b0a4ff7ffe8cfeb9dda9e55\"",
+            ),
+        "and voice's trainer, pinned by its manifest list's digest",
     );
 
     let store = st::MemoryStore { };
@@ -74,7 +83,7 @@ fn main() {
         "a shipped archive reads back",
     );
     let listed = runtimes.list() or api::RuntimeList { };
-    std::test::assert_eq_int(listed.data.count(), 5, "voice's four and the operator's one");
+    std::test::assert_eq_int(listed.data.count(), 6, "voice's five and the operator's one");
 
     let mut failed = "";
     runtimes.create(container("mine-2", "latest")) or {
@@ -122,6 +131,7 @@ fn main() {
     };
     std::test::assert_eq_str(failed, "invalid", "a load_format is vllm's only");
     sd_server(digest);
+    unsloth(digest);
     failed = "";
     runtimes.create(container("fixture-runtime", digest)) or {
         failed = api::ctl_class(err);
@@ -205,6 +215,84 @@ fn sd_server(digest: String) {
         "!formats\tan sd-server runtime reads safetensors or gguf",
         "an sd-server runtime reads no mlx",
     );
+}
+
+/// An unsloth runtime is voice's trainer, its own image, run on one node,
+/// reading a base's safetensors alone: an archive, an engine archive, a
+/// span of two nodes or another format is refused, each saying so.
+fn unsloth(digest: String) {
+    let kept = api::runtime_body(trainer(digest));
+    std::test::assert(
+        !std::str::starts_with(kept, "!") && std::str::contains(kept, "\"server\": \"unsloth\""),
+        "an unsloth container reading safetensors is a runtime: " + kept,
+    );
+    let mut archive = trainer(digest);
+    archive.artifact = api::RuntimeArtifact {
+        kind: api::ArtifactKind::archive,
+        has_url: true,
+        url: "https://example.org/unsloth.tar.gz",
+        has_sha256: true,
+        sha256: std::str::repeat("c", 64),
+        has_bytes: true,
+        bytes: 100,
+    };
+    std::test::assert_eq_str(
+        api::runtime_body(archive),
+        "!artifact\tan unsloth runtime is a container, voice's own image",
+        "an unsloth archive is refused",
+    );
+    let mut engine = trainer(digest);
+    engine.artifact.has_archive = true;
+    engine.artifact.archive = api::EngineArchive {
+        url: "https://example.org/unsloth.tar.gz",
+        sha256: std::str::repeat("c", 64),
+        bytes: 100,
+    };
+    std::test::assert_eq_str(
+        api::runtime_body(engine),
+        "!artifact\tan unsloth runtime is a container, voice's own image",
+        "and so is an engine archive in its image",
+    );
+    let mut spanned = trainer(digest);
+    spanned.has_multi_node = true;
+    std::test::assert_eq_str(
+        api::runtime_body(spanned),
+        "!multi_node\tan unsloth runtime runs on one node",
+        "an unsloth runtime spans no two nodes",
+    );
+    let mut gguf = trainer(digest);
+    gguf.formats.push(api::ModelFormat::gguf) or discard;
+    std::test::assert_eq_str(
+        api::runtime_body(gguf),
+        "!formats\tan unsloth runtime reads safetensors alone",
+        "an unsloth runtime reads no gguf",
+    );
+}
+
+/// voice's trainer as a container on CUDA for linux/arm64, reading
+/// safetensors.
+fn trainer(digest: String) -> api::RuntimeCreate {
+    let mut c = api::RuntimeCreate {
+        id: "unsloth-test",
+        license: api::License {
+            name: "apache-2.0",
+            url: "https://www.apache.org/licenses/LICENSE-2.0",
+        },
+        server: "unsloth",
+        accelerator: api::RuntimeAccelerator::cuda,
+        artifact: api::RuntimeArtifact {
+            kind: api::ArtifactKind::container,
+            has_image: true,
+            image: "ghcr.io/hale-lang/voice-trainer",
+            has_digest: true,
+            digest: digest,
+        },
+    };
+    c.formats.push(api::ModelFormat::safetensors) or discard;
+    c.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    return c;
 }
 
 /// An sd-server container on CUDA for linux/arm64, reading safetensors and

@@ -3393,6 +3393,10 @@ fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreEr
         let on = store.fleet(s.node) or raise;
         if seat_stands_by(on, s) { return "seat " + s.id + " is on standby"; }
     }
+    // as its node is told it now (fleet.hl `assigned_disabled`): a seat
+    // assigned disabled is never ready on a report from before
+    let disabled = assigned_disabled(store.fleet(s.node) or raise, s);
+    if len(disabled) > 0 { return disabled; }
     let a = store.account(s.account) or raise;
     if !a.present || a.archived {
         return "seat " + s.id + "'s account " + s.account + " is archived";
@@ -3430,6 +3434,65 @@ fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreEr
                 return "seat " + s.id + " has no state from its node for its config as it is yet";
             }
             return if status == "up" { "" } else { "seat " + s.id + " is " + status };
+        }
+    }
+    return "seat " + s.id + " has no state from its node yet";
+}
+
+/// Why training seat `s` (lib/work `seat_trains`, a training placement's
+/// base) could not be given a run now, in a phrase naming the seat; "" when
+/// it could: it is assigned enabled as its node is told it now (fleet.hl
+/// `assigned_disabled`: its managed engine declared, `training` registered),
+/// its account is not archived, its node is up, not draining, has
+/// acknowledged its assignment now (a node that registered again has not,
+/// whatever it reported before, and nor has one with a change to a sibling
+/// seat pending) and holds it by no local control, and its node reported it
+/// `standby` for its config as it is (store.hl `status_for`: a report of an
+/// assignment older than the one that carries its config is no word of it),
+/// its base's weights and the trainer fetched and ready, having verified
+/// the inputs of that config (`verified_for`, lib/work `inputs_verified`).
+/// Its status alone never says so: a report of a standby seat may name no
+/// inputs, or those of a config it had before. A seat that is no training
+/// seat is never ready for a run.
+fn training_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreError) {
+    if !work::seat_trains(s.config) { return "seat " + s.id + " is no training seat"; }
+    // as its node is told it now: a seat assigned disabled is never ready
+    // on a report from before, as one of a node that registered again
+    // without `training`
+    let disabled = assigned_disabled(store.fleet(s.node) or raise, s);
+    if len(disabled) > 0 { return disabled; }
+    let a = store.account(s.account) or raise;
+    if !a.present || a.archived {
+        return "seat " + s.id + "'s account " + s.account + " is archived";
+    }
+    let n = store.node(s.node) or raise;
+    let of = "the node of seat " + s.id + " (" + s.node + ")";
+    if !n.present { return of + " is not registered"; }
+    let status = node_status(store, n, now_seconds()) or raise;
+    if status != "up" { return of + " is " + status; }
+    let f = store.fleet(n.id) or raise;
+    if f.draining { return of + " is draining"; }
+    if f.applied_version < n.assignment_version {
+        return of + " has not applied its assignment yet";
+    }
+    if locally_paused(f.local, s.id) {
+        return "seat " + s.id + " is held by a local control on its node";
+    }
+    let states = store.seat_states(n.id) or raise;
+    for r in states.rows {
+        if r.seat == s.id {
+            let now = st::status_for(r, s);
+            if len(now) == 0 {
+                return "seat " + s.id + " has no state from its node for its config as it is yet";
+            }
+            if now != "standby" { return "seat " + s.id + " is " + now; }
+            let verified = st::verified_for(r, s);
+            if !work::inputs_verified(verified, s.config) {
+                return "seat " + s.id
+                    + "'s node has not verified the inputs of its config: "
+                    + (if len(verified) == 0 { "it names none" } else { "it names another's" });
+            }
+            return "";
         }
     }
     return "seat " + s.id + " has no state from its node yet";

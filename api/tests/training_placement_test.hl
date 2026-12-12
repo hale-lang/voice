@@ -1,0 +1,651 @@
+// A training placement on the admin plane (docs/design/fine-tuning.md,
+// "Training placement"): base catalog models on one node, whose jobs voice
+// trains one run at a time. Each base is fitted by its training figure
+// (`RecipeVariant.training`) under the trainer, and the placement refused,
+// naming it, when it has none or does not fit; the node's memory it holds
+// is its largest base's figure; their files fit the node's disk together.
+// Each base has a training seat on standby, serving no model, on a node
+// that registered it keeps them; the placement claims no model, so it
+// stands beside a placement that serves its base, holding its memory; it
+// is removed with its seats, and the arranger, the catalog and the
+// assignment leave its seats out of serving.
+import ".." as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+fn blank() -> api::Placement { return api::Placement { id: "refused" }; }
+
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+/// A node that registered `features` (a JSON list, "" for none), its
+/// hardware `model_memory` bytes for models and `disk` free.
+fn node(store: st::Store, id: String, model_memory: Int, disk: Int, features: String) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": "
+                + to_string(model_memory) + ", \"accelerators\": " + GB10
+                + ", \"disk_free_bytes\": " + to_string(disk) + "}}",
+            features: features,
+            present: true,
+        },
+    ) or discard;
+}
+
+/// Recipe `id` of a base: a safetensors variant, `bf16`, one file of
+/// `bytes` (its sha256 `c` 64 times), taking `memory` to serve and
+/// `training` to train (no figure when 0); and a GGUF one, `q4`, of 1 GB,
+/// which llama-server serves. Catalog model `id` of it.
+fn base(
+    recipes: api::Recipes,
+    catalog: api::Catalog,
+    id: String,
+    c: String,
+    bytes: Int,
+    memory: Int,
+    training: Int
+) {
+    let text = "[{\"id\": \"bf16\", \"format\": \"safetensors\", \"quantization\": \"bf16\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": "
+        + to_string(bytes) + ", \"sha256\": \"" + std::str::repeat(c, 64)
+        + "\"}], \"memory_bytes\": " + to_string(memory)
+        + (
+            if training > 0 {
+                ", \"training\": {\"memory_bytes\": " + to_string(training)
+                    + ", \"max_seq_len\": 2048}"
+            } else {
+                ""
+            }
+        )
+        + "}, {\"id\": \"q4\", \"format\": \"gguf\", \"quantization\": \"q4_k_m\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "-GGUF\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \""
+        + id + ".gguf\", \"bytes\": 1000000000, \"sha256\": \"" + std::str::repeat(c + "0", 32)
+        + "\"}], \"memory_bytes\": 2000000000}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(api::CatalogModelCreate { id: id, has_recipe: true, recipe: id }) or discard;
+}
+
+/// A training placement `id` of `models` (a model a line) on `node`.
+fn training(id: String, node: String, models: String) -> api::PlacementCreate {
+    let mut c = api::PlacementCreate {
+        id: id,
+        kind: api::PlacementKind::training,
+        account: "local",
+    };
+    c.nodes.push(node) or discard;
+    let mut rest = models;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        c.models.push(api::PlacementModelCreate { model: rest[0..nl] }) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return c;
+}
+
+/// A pinned placement `id` of `model` on `node`.
+fn pinned(id: String, node: String, model: String) -> api::PlacementCreate {
+    let mut c = api::PlacementCreate { id: id, model: model, account: "local" };
+    c.nodes.push(node) or discard;
+    return c;
+}
+
+/// What placing `c` was refused with, `<class> <param>: <message>`; "" when
+/// it was placed.
+fn refused(placements: api::Placements, c: api::PlacementCreate) -> String {
+    let mut why = "";
+    placements.create(c) or {
+        let p = api::ctl_problem(err);
+        why = api::ctl_class(err) + " " + p.param + ": " + p.message;
+        blank()
+    };
+    return why;
+}
+
+fn seat_of(store: st::Store, node: String, id: String) -> st::SeatRow {
+    return store.seat(node, id) or st::SeatRow { };
+}
+
+fn main() {
+    let store = st::MemoryStore { };
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seats = api::Seats { store: store, link: api::NatsLink { } };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+    };
+    api::Accounts { store: store }.create(
+        api::AccountCreate { id: "local", name: "Local" },
+    ) or discard;
+    let both = "[\"standby\", \"training\"]";
+    let overhead = api::SEAT_OVERHEAD_BYTES;
+    base(recipes, catalog, "small", "a", 1500000000, 2000000000, 6000000000);
+    base(recipes, catalog, "medium", "b", 16000000000, 18000000000, 40000000000);
+    base(recipes, catalog, "huge", "c", 60000000000, 70000000000, 200000000000);
+    base(recipes, catalog, "serve-only", "d", 1500000000, 2000000000, 0);
+    base(recipes, catalog, "wide-1", "e", 60000000000, 70000000000, 80000000000);
+    base(recipes, catalog, "wide-2", "f", 60000000000, 70000000000, 80000000000);
+    catalog.create(
+        api::CatalogModelCreate { id: "fixture", has_recipe: true, recipe: "fixture-trainable" },
+    ) or discard;
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "small-heard",
+            has_recipe: true,
+            recipe: "small",
+            has_contract: true,
+            contract: api::ModelContract::transcription,
+        },
+    ) or discard;
+    node(store, "node-a", 128000000000, 3500000000000, both);
+
+    // ---- made: each base fitted by its training figure, the largest held,
+    // a training seat on standby each, serving none
+    let made = placements.create(training("tune", "node-a", "small\nmedium\n")) or blank();
+    std::test::assert_eq_str(made.id, "tune", "a training placement is made");
+    std::test::assert(made.kind == api::PlacementKind::training, "of its kind");
+    std::test::assert(
+        !made.has_model && !made.has_recipe && !made.has_variant && !made.has_seat
+            && !made.has_fit && !made.has_tenure && !made.has_active,
+        "with no model, seat or fit of its own, nor a tenure or an active model",
+    );
+    std::test::assert_eq_int(made.revision, 1, "at revision 1");
+    std::test::assert_eq_int(made.models.count(), 2, "both its bases");
+    let small = made.models.at(0) or api::PlacementModel { };
+    let medium = made.models.at(1) or api::PlacementModel { };
+    std::test::assert(
+        small.model == "small" && small.recipe == "small" && small.variant == "bf16"
+            && small.runtime == "fixture-unsloth"
+            && small.chosen_by == api::PlacementChooser::coordinator,
+        "each on its variant that carries a figure, under the trainer: " + small.variant + " "
+            + small.runtime,
+    );
+    std::test::assert(
+        small.seat == "node-a/tune-1" && medium.seat == "node-a/tune-2",
+        "each with its seat, in order",
+    );
+    std::test::assert(
+        small.reserved_bytes == 6000000000 && medium.reserved_bytes == 40000000000
+            && small.held_bytes == 6000000000 + overhead && small.cache_tokens == 0,
+        "each reserving its training figure, keeping no cache",
+    );
+    std::test::assert(
+        made.reserved_bytes == 40000000000 && made.held_bytes == 40000000000 + overhead,
+        "the placement holds its largest base's, one run at a time",
+    );
+    let fit = small.fit.at(0) or api::VariantFit { };
+    let gguf = small.fit.at(1) or api::VariantFit { };
+    std::test::assert(
+        small.fit.count() == 2 && fit.variant == "bf16" && fit.fits
+            && std::str::starts_with(
+                fit.reason,
+                "fixture-unsloth runs safetensors on cuda; 8.1 GB of ",
+            ),
+        "judged by its training figure: " + fit.reason,
+    );
+    std::test::assert(
+        gguf.variant == "q4" && !gguf.fits
+            && gguf.reason == "it carries no training figure (`training`): it is not trained",
+        "a variant with none said not to fit: " + gguf.reason,
+    );
+    let s1 = seat_of(store, "node-a", "tune-1");
+    let s2 = seat_of(store, "node-a", "tune-2");
+    std::test::assert(
+        s1.present && s2.present && work::seat_trains(s1.config) && work::seat_standby(s1.config)
+            && std::json::find_bool_field(s1.config, "standby"),
+        "its seats are training seats on standby: " + s1.config,
+    );
+    std::test::assert(
+        s1.serves.items.count() == 0 && s2.serves.items.count() == 0,
+        "serving no model",
+    );
+    let v = std::json::find_field_raw(s2.config, "variant");
+    std::test::assert(
+        std::json::find_string_field(s2.config, "placement") == "tune"
+            && std::json::find_string_field(s2.config, "model") == "medium"
+            && std::json::find_int_field(s2.config, "reserved_bytes") == 40000000000
+            && std::json::find_int_field(v, "memory_bytes") == 18000000000
+            && std::json::find_int_field(std::json::find_field_raw(v, "training"), "max_seq_len")
+            == 2048
+            && std::json::find_string_field(
+                std::json::find_field_raw(s2.config, "runtime"),
+                "server",
+            )
+            == "unsloth",
+        "each its base, its variant whole and the trainer pinned, reserving the figure: "
+            + s2.config,
+    );
+    let got = placements.get(api::PlacementRef { placement: "tune" }) or blank();
+    std::test::assert(
+        got.kind == api::PlacementKind::training && got.models.count() == 2
+            && got.reserved_bytes == 40000000000 && !got.has_tenure && !got.has_model
+            && got.revision == 1,
+        "and read back as it was made",
+    );
+    let read = got.models.at(0) or api::PlacementModel { };
+    std::test::assert(
+        read.fit.count() == 2 && read.reserved_bytes == 6000000000
+            && read.held_bytes == 6000000000 + overhead,
+        "each base with its training fit",
+    );
+
+    // ---- it serves nothing: no catalog model is served by its seats
+    let listed = catalog.get(
+        api::ModelRef { model: "small" },
+    ) or api::CatalogModel { kind: api::ModelKind::local };
+    std::test::assert(
+        listed.seats.count() == 0 && !listed.available,
+        "its base is served by none of its seats",
+    );
+
+    // ---- ready to train: on standby, and its node has verified the inputs
+    // of its config now, which its status alone never says
+    let applied = store.node("node-a") or st::NodeRow { };
+    let mut beating = store.fleet("node-a") or st::FleetRow { };
+    beating.applied_version = applied.assignment_version + 10;
+    store.put_fleet(beating) or discard;
+    store.put_beat("node-a", api::now_seconds(), 0) or discard;
+    let one = api::SeatRef { node: "node-a", seat: "tune-1" };
+    let others = work::inputs_key(s2.config);
+    let current = work::inputs_key(s1.config);
+    for said in ["", others, current] {
+        store.put_seat_state(
+            st::SeatStateRow {
+                ref: "node-a/tune-1",
+                node: "node-a",
+                seat: "tune-1",
+                report_version: applied.assignment_version,
+                report_version: applied.assignment_version,
+                status: "standby",
+                verified: said,
+            },
+        ) or discard;
+        let read = seats.get_read(one) or api::SeatRead { status: api::SeatStatus::offline };
+        let why = api::training_unready(store, s1) or "store down";
+        if said == current {
+            std::test::assert(
+                read.verified && len(why) == 0,
+                "on standby on the inputs of its config now, it is verified and ready: " + why,
+            );
+        } else {
+            std::test::assert(
+                !read.verified
+                    && std::str::starts_with(
+                        why,
+                        "seat tune-1's node has not verified the inputs of its config: ",
+                    ),
+                "on standby on " + (if len(said) == 0 { "no inputs" } else { "another config's" })
+                    + ", it is neither verified nor ready: " + why,
+            );
+        }
+    }
+    // its node goes back to a release from before and registers again
+    // without `training`, its last report still the verified standby: the
+    // node is told the seat is disabled, and it is not ready either
+    let mut downgraded = store.fleet("node-a") or st::FleetRow { };
+    let capable = downgraded.features;
+    downgraded.features = "[\"standby\"]";
+    store.put_fleet(downgraded) or discard;
+    let told = api::assignment_of(store, applied) or api::AssignmentRead { };
+    let mut enabled = true;
+    for a in told.seats {
+        if a.id == "tune-1" { enabled = a.enabled; }
+    }
+    std::test::assert(
+        !enabled,
+        "a node that did not register training is told its seat is disabled",
+    );
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 is a training seat, and node node-a registered without training seats, so it is assigned disabled",
+        "and the seat is not ready on its report from before",
+    );
+    let mut upgraded = store.fleet("node-a") or st::FleetRow { };
+    upgraded.features = capable;
+    store.put_fleet(upgraded) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "",
+        "registered with training again, it is ready again",
+    );
+    // a verified standby reported for an assignment older than the one
+    // that carries its config is no word of the seat as it is
+    std::test::assert(s1.config_version > 0, "its config came with an assignment");
+    store.put_seat_state(
+        st::SeatStateRow {
+            ref: "node-a/tune-1",
+            node: "node-a",
+            seat: "tune-1",
+            report_version: s1.config_version - 1,
+            status: "standby",
+            verified: current,
+        },
+    ) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 has no state from its node for its config as it is yet",
+        "a report from before its config is no readiness",
+    );
+    std::test::assert(
+        !(seats.get_read(one) or api::SeatRead { status: api::SeatStatus::offline }).verified,
+        "nor does its read say it verified",
+    );
+    store.put_seat_state(
+        st::SeatStateRow {
+            ref: "node-a/tune-1",
+            node: "node-a",
+            seat: "tune-1",
+            report_version: applied.assignment_version,
+            status: "standby",
+            verified: current,
+        },
+    ) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "",
+        "reported again for its config: ready",
+    );
+    let before = store.fleet("node-a") or st::FleetRow { };
+    // its node restarts and registers again, which leaves its applied
+    // version unknown (-1) until it acknowledges its assignment: its report
+    // from before is no readiness meanwhile
+    let mut restarted = before;
+    restarted.applied_version = -1;
+    store.put_fleet(restarted) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "the node of seat tune-1 (node-a) has not applied its assignment yet",
+        "a node registered again is not ready before it acknowledges its assignment",
+    );
+    store.put_fleet(before) or discard;
+    // a change to a sibling seat pending on its node: its own report is of
+    // its config as it is, and still the node has not taken the assignment
+    seats.update_read(
+        api::SeatUpdate { node: "node-a", seat: "tune-2", has_enabled: true, enabled: false },
+    ) or discard;
+    let pending = store.node("node-a") or st::NodeRow { };
+    std::test::assert(
+        pending.assignment_version > before.applied_version - 10,
+        "the change raised the node's assignment",
+    );
+    let mut behind = before;
+    behind.applied_version = pending.assignment_version - 1;
+    store.put_fleet(behind) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "the node of seat tune-1 (node-a) has not applied its assignment yet",
+        "a node with a sibling's change pending is not ready either",
+    );
+    seats.update_read(
+        api::SeatUpdate { node: "node-a", seat: "tune-2", has_enabled: true, enabled: true },
+    ) or discard;
+    let caught = store.node("node-a") or st::NodeRow { };
+    let mut acked = before;
+    acked.applied_version = caught.assignment_version;
+    store.put_fleet(acked) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "",
+        "acknowledged, it is ready",
+    );
+    // its node registers again without the managed engine its seat runs
+    // on (an empty engine list), training still registered: the seat is
+    // assigned disabled, and not ready
+    let mut engineless = acked;
+    engineless.capabilities = "{\"engines\": []}";
+    store.put_fleet(engineless) or discard;
+    let told_engineless = api::assignment_of(store, caught) or api::AssignmentRead { };
+    let mut runs = true;
+    for a in told_engineless.seats {
+        if a.id == "tune-1" { runs = a.enabled; }
+    }
+    std::test::assert(!runs, "a seat whose managed engine its node dropped is assigned disabled");
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 is a placement's, and node node-a registered without its managed engine managed, so it is assigned disabled",
+        "and is not ready",
+    );
+    // it registers features without `training` (none at all): it keeps no
+    // training seat, as a node from before the field does
+    let mut featureless = acked;
+    featureless.features = "";
+    store.put_fleet(featureless) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 is on standby, and node node-a registered without standby seats, so it is assigned disabled",
+        "a node that registers no features keeps no training seat",
+    );
+    // and whatever engines it declares: one that registers `standby` alone
+    // and no engine is training-incapable, beside its engine dropped
+    let mut standby_only = engineless;
+    standby_only.features = "[\"standby\"]";
+    std::test::assert(
+        api::training_unknown(standby_only, s1) && !api::training_unknown(acked, s1),
+        "a node that registers features without training keeps no training seat, whatever its engines",
+    );
+    store.put_fleet(acked) or discard;
+    store.put_seat_state(
+        st::SeatStateRow {
+            ref: "node-a/tune-1",
+            node: "node-a",
+            seat: "tune-1",
+            report_version: applied.assignment_version,
+            status: "fetching",
+            verified: current,
+        },
+    ) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 is fetching",
+        "nor is it ready while its node fetches",
+    );
+    std::test::assert(
+        std::str::contains(
+            api::seat_summary_json(
+                seats.get_read(one) or api::SeatRead { status: api::SeatStatus::offline },
+            ),
+            "\"verified\": true",
+        ),
+        "a node's list says it verified",
+    );
+
+    // ---- refused: a base with no figure, one that does not fit, named; and
+    // the shapes
+    std::test::assert_eq_str(
+        refused(placements, training("never", "node-a", "serve-only\n")),
+        "invalid models: model serve-only: no variant of recipe serve-only carries a training figure (`training`), so it is not trained",
+        "a base with no training figure is refused",
+    );
+    let mut named = training("named", "node-a", "");
+    named.models.push(
+        api::PlacementModelCreate { model: "fixture", has_variant: true, variant: "gguf-q8_0" },
+    ) or discard;
+    std::test::assert_eq_str(
+        refused(placements, named),
+        "invalid models: model fixture: variant gguf-q8_0 of recipe fixture-trainable carries no training figure (`training`), so it is not trained",
+        "a variant named that carries none is refused",
+    );
+    std::test::assert_eq_str(
+        refused(placements, training("heard", "node-a", "small-heard\n")),
+        "invalid models: model small-heard answers transcription: a training placement trains a model that answers text",
+        "a model that answers anything but text is refused, whatever its recipe",
+    );
+    let too_big = refused(placements, training("tune-big", "node-a", "small\nhuge\n"));
+    std::test::assert(
+        std::str::starts_with(
+            too_big,
+            "invalid models: model huge: no variant of recipe huge fits node node-a: bf16: fixture-unsloth runs safetensors on cuda; needs 202.1 GB of ",
+        ),
+        "a base whose figure does not fit is refused, naming it: " + too_big,
+    );
+    std::test::assert(!seat_of(store, "node-a", "tune-big-1").present, "with no seat made");
+    let mut lasting = training("lasting", "node-a", "small\n");
+    lasting.has_tenure = true;
+    lasting.tenure = 3600;
+    std::test::assert_eq_str(
+        refused(placements, lasting),
+        "invalid tenure: `tenure` is a dynamic placement's",
+        "a training placement has no tenure",
+    );
+    let mut two = training("two", "node-a", "small\n");
+    two.nodes.push("other") or discard;
+    std::test::assert_eq_str(
+        refused(placements, two),
+        "invalid nodes: a training placement is on one node",
+        "it is on one node",
+    );
+    std::test::assert_eq_str(
+        refused(placements, training("none", "node-a", "")),
+        "invalid models: `models` names the base catalog models its jobs may train there, 1 to 8",
+        "it names its bases",
+    );
+
+    // ---- beside what serves: it claims no model, and holds its memory
+    std::test::assert_eq_str(
+        refused(placements, pinned("small-on-node-a", "node-a", "small")),
+        "",
+        "a pinned placement of a base it trains is placed beside it",
+    );
+    std::test::assert_eq_str(
+        refused(placements, training("tune-again", "node-a", "small\n")),
+        "",
+        "and a training placement of a model served there beside that",
+    );
+    node(store, "mid", 45000000000, 3500000000000, both);
+    std::test::assert_eq_str(
+        refused(placements, training("mid-tune", "mid", "small\nmedium\n")),
+        "",
+        "both fit, one run at a time, though together they would not",
+    );
+    let crowded = refused(placements, pinned("small-on-mid", "mid", "small"));
+    std::test::assert(
+        std::str::starts_with(crowded, "invalid nodes: no variant of recipe small fits node mid")
+            && std::str::contains(
+                crowded,
+                "needs 4.1 GB of 2.9 GB free for models (42.1 GB held by its other placements)",
+            ),
+        "a pinned placement after it fits only beside its largest figure: " + crowded,
+    );
+
+    // ---- the disk: every base's files together
+    node(store, "disk", 128000000000, 100000000000, both);
+    std::test::assert_eq_str(
+        refused(placements, training("wide", "disk", "wide-1\nwide-2\n")),
+        "invalid models: its models need 120.0 GB of node disk's disk together, for the files it does not hold yet and what readying them makes, and it has 100.0 GB free",
+        "two bases whose files together pass the node's free disk are refused",
+    );
+
+    // ---- a node that has not registered training seats
+    node(store, "old", 128000000000, 3500000000000, "[\"standby\"]");
+    let old = refused(placements, training("old-tune", "old", "small\nmedium\n"));
+    std::test::assert(
+        std::str::starts_with(
+            old,
+            "conflict : seat old-tune-1 is a training seat, and node old registered without training seats",
+        ),
+        "a node that has not registered training is refused, 409: " + old,
+    );
+    std::test::assert(
+        !seat_of(store, "old", "old-tune-1").present
+            && !(store.placement("old-tune") or st::PlacementRow { }).present,
+        "with nothing made",
+    );
+    // one that went back to a release from before has its seats assigned
+    // disabled, which it would start as servers
+    node(store, "back", 128000000000, 3500000000000, both);
+    std::test::assert_eq_str(
+        refused(placements, training("back-tune", "back", "small\n")),
+        "",
+        "placed while it registered training",
+    );
+    store.put_fleet(
+        st::FleetRow {
+            node: "back",
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}]}",
+            features: "[\"standby\"]",
+            present: true,
+        },
+    ) or discard;
+    let back = store.node("back") or st::NodeRow { };
+    let assigned = api::assignment_of(store, back) or api::AssignmentRead { };
+    let seat = assigned.seats.at(0) or api::AssignedRead { };
+    std::test::assert(
+        seat.id == "back-tune-1" && !seat.enabled && seat.serves.count() == 0
+            && seat.concurrency == 1,
+        "its training seat is assigned disabled, serving none",
+    );
+
+    // ---- the arranger leaves it as it is, and places beside it
+    let plan = placements.plan_arrangement(api::ArrangementWants { }) or api::ArrangementPlan { };
+    let mut kept = "";
+    for k in plan.keep {
+        if k.placement == "tune" { kept = k.model + " / " + k.reason; }
+    }
+    let mut removed = false;
+    for r in plan.remove {
+        if r.placement == "tune" || r.placement == "mid-tune" { removed = true; }
+    }
+    std::test::assert(
+        std::str::starts_with(kept, "small, medium / a training placement") && !removed,
+        "a plan with no wants keeps it, never removes it: " + kept,
+    );
+
+    // ---- the scheduler never chooses its model: its seats run its jobs'
+    // runs, and a decision for it is refused, 409, nothing changed
+    let mut scheduled = "";
+    placements.schedule(
+        api::ScheduleDecision { placement: "tune", model: "small", revision: 1, asked_through: 0 },
+    ) or {
+        let p = api::ctl_problem(err);
+        scheduled = api::ctl_class(err) + " " + p.message;
+        blank()
+    };
+    std::test::assert_eq_str(
+        scheduled,
+        "conflict placement tune is a training placement: only a dynamic placement's model is chosen by the scheduler",
+        "a scheduler's decision for a training placement is refused",
+    );
+    std::test::assert(
+        work::seat_standby((store.seat("node-a", "tune-1") or st::SeatRow { }).config)
+            && (placements.get(api::PlacementRef { placement: "tune" }) or blank()).revision == 1,
+        "and changes nothing",
+    );
+
+    // ---- removed with its seats
+    let gone = placements.remove(api::PlacementRef { placement: "tune" }) or blank();
+    std::test::assert_eq_str(gone.id, "tune", "it is removed");
+    std::test::assert(
+        !seat_of(store, "node-a", "tune-1").present && !seat_of(store, "node-a", "tune-2").present,
+        "with its seats",
+    );
+    std::test::assert(
+        seat_of(store, "node-a", "small-on-node-a").present,
+        "and none another placement made",
+    );
+}

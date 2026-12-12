@@ -18,20 +18,23 @@ type PlacementRef { placement: String; }
 
 /// Who decides what a placement runs (`PlacementKind`): `pinned`, the one
 /// model it names, always; `dynamic`, voice's scheduler, one of its models
-/// at a time, from what callers ask for (docs/design/dynamic-placement.md).
-type PlacementKind = enum { pinned, dynamic };
+/// at a time, from what callers ask for (docs/design/dynamic-placement.md);
+/// `training`, the jobs a training placement is given, one run at a time,
+/// on the bases it names (docs/design/fine-tuning.md): it serves none.
+type PlacementKind = enum { pinned, dynamic, training };
 
 fn placement_kind_name(v: PlacementKind) -> String {
     return match v {
         PlacementKind::pinned -> "pinned",
-        PlacementKind::dynamic -> "dynamic"
+        PlacementKind::dynamic -> "dynamic",
+        PlacementKind::training -> "training"
     };
 }
 
-/// `PlacementModelCreate`: one model of a dynamic placement, as asked: a
-/// catalog model and, as a pinned placement names them for its own, the
-/// operator's choice of its variant and runtime; with no `variant` the
-/// coordinator picks.
+/// `PlacementModelCreate`: one model of a dynamic placement, or one base of
+/// a training placement, as asked: a catalog model and, as a pinned
+/// placement names them for its own, the operator's choice of its variant
+/// and runtime; with no `variant` the coordinator picks.
 type PlacementModelCreate {
     model: String;
     has_variant: Bool = false;
@@ -42,7 +45,8 @@ type PlacementModelCreate {
 
 /// `PlacementCreate`. With no `variant` the coordinator picks. A pinned
 /// placement names its `model`; a dynamic one its `models`, one node, and
-/// a `tenure` (`TENURE_DEFAULT` when it names none). A field that joins goes
+/// a `tenure` (`TENURE_DEFAULT` when it names none); a training one its
+/// `models`, the bases it may train, and one node. A field that joins goes
 /// last, so the others keep their numbers in the export (Voice.proto).
 type PlacementCreate {
     id: String;
@@ -65,8 +69,8 @@ const TENURE_DEFAULT: Int = 3600;
 const TENURE_MIN: Int = 900;
 const TENURE_MAX: Int = 86400;
 
-/// The longest id of a dynamic placement: its seats are `<id>-<n>`, `n` 1
-/// to 8, each a slug of at most 63.
+/// The longest id of a dynamic or training placement: its seats are
+/// `<id>-<n>`, `n` 1 to 8, each a slug of at most 63.
 const DYNAMIC_ID_MAX: Int = 61;
 
 /// Who chose a placement's variant (`Placement.chosen_by`).
@@ -93,6 +97,10 @@ type VariantFit {
 /// its recipe, the variant and runtime chosen and by whom, every variant's
 /// fit, the seat that serves it (on standby until the scheduler runs it),
 /// and what that seat reserves and holds of the node's memory once it runs.
+/// A training placement's base alike: its variant one that carries a
+/// training figure, under the trainer, each variant judged by that figure
+/// (`training_recipe`), its seat a training seat, standing by until a run
+/// is given it, which reserves the figure and keeps no cache.
 type PlacementModel {
     model: String = "";
     recipe: String = "";
@@ -116,7 +124,8 @@ type PlacementActive {
 
 /// `Placement`. A pinned placement's model, recipe, variant, runtime, who
 /// chose them, its seat and its fit are its own; a dynamic one has none of
-/// them but each of its `models`', and its `tenure` and `active` model. A
+/// them but each of its `models`', and its `tenure` and `active` model; a
+/// training one has its `models`, its bases, and neither of those. A
 /// field that joins goes last, so the others keep their numbers in the
 /// export (Voice.proto): the presence of those a dynamic placement leaves
 /// out (`has_model` ...) is said after them all.
@@ -138,8 +147,9 @@ type Placement {
     // the prompt cache its seat keeps, in tokens, and what the placement
     // holds of its node's memory for models: its variant and that cache; a
     // dynamic placement's, what its largest model's seat reserves, one
-    // running at a time. Left out of a placement made before voice sized
-    // them.
+    // running at a time; a training one's, its largest base's training
+    // figure, one run at a time. Left out of a placement made before voice
+    // sized them.
     has_cache_tokens: Bool = false;
     cache_tokens: Int = 0;
     has_reserved_bytes: Bool = false;
@@ -159,7 +169,8 @@ type Placement {
     has_seat: Bool = false;
     has_fit: Bool = false;
     // a dynamic placement's: its models, how long one the scheduler starts
-    // holds the node, and the one it runs (none until it starts one)
+    // holds the node, and the one it runs (none until it starts one); a
+    // training placement's models, its bases, and neither of the others
     has_models: Bool = false;
     models: bounded[PlacementModel; 8];
     has_tenure: Bool = false;
@@ -660,7 +671,7 @@ locus Placements {
 
     @bounded_by(all)
     fn create_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
-        if c.kind == PlacementKind::dynamic { return self.create_dynamic_in_gate(c) or raise; }
+        if c.kind != PlacementKind::pinned { return self.create_dynamic_in_gate(c) or raise; }
         if !is_slug(c.id) {
             fail bad(
                 "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 63",
@@ -869,47 +880,72 @@ locus Placements {
         return out;
     }
 
-    /// `createPlacement` of a dynamic placement (`c.kind`): the scheduler's
-    /// to run one of its models at a time on its one node. Each model is
-    /// fitted to the node as a pinned placement's model is (`choose_fit`,
-    /// its variant and runtime as `models` names them), beside what the
-    /// node's other placements hold, and the placement refused, naming the
-    /// model, when one does not fit. What it holds of the node's memory is
-    /// its largest model's footprint (its `reserved_bytes`, which
-    /// `held_by` counts), one running at a time. Every model is fetched, so
-    /// their files must fit the node's disk together (`disk_together`).
-    /// Each model has a seat, `<id>-<n>`, on standby (`ManagedConfig.standby`),
-    /// which a node that has not registered `standby` is refused (nodes.hl
-    /// `check_standby`), the first before any is made.
+    /// `createPlacement` of a dynamic or a training placement (`c.kind`),
+    /// several models on its one node: a dynamic one's the scheduler's to
+    /// run one at a time; a training one's the bases its jobs train, one run
+    /// at a time (docs/design/fine-tuning.md). Each model is fitted to the
+    /// node as a pinned placement's model is (`choose_fit`, its variant and
+    /// runtime as `models` names them), beside what the node's other
+    /// placements hold, and the placement refused, naming the model, when
+    /// one does not fit; a base by its training figure, under the trainer
+    /// (`training_recipe`). What it holds of the node's memory is its
+    /// largest model's footprint (its `reserved_bytes`, which `held_by`
+    /// counts), one running at a time. Every model is fetched, so their
+    /// files must fit the node's disk together (`disk_together`). Each model
+    /// has a seat, `<id>-<n>`, on standby (`ManagedConfig.standby`), which a
+    /// node that has not registered `standby` is refused (nodes.hl
+    /// `check_standby`), the first before any is made; a base's is a
+    /// training seat, which serves no model and which a node that has not
+    /// registered `training` is refused (`check_training`). A training
+    /// placement claims no model on its node, since it serves none, so it
+    /// is placed beside one that serves its base there, and they beside it.
     @bounded_by(c.models)
     fn create_dynamic_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
+        let training = c.kind == PlacementKind::training;
+        let kind = placement_kind_name(c.kind);
         if !is_slug(c.id) || len(c.id) > DYNAMIC_ID_MAX {
             fail bad(
-                "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 61 for a dynamic placement, whose seats are `<id>-<n>`",
+                "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 61 for a "
+                    + kind
+                    + " placement, whose seats are `<id>-<n>`",
                 "id"
             );
         }
         if len(c.model) > 0 {
-            fail bad("a dynamic placement names its `models`, not `model`", "model");
+            fail bad("a " + kind + " placement names its `models`, not `model`", "model");
         }
         if c.has_variant || c.has_runtime {
             fail bad(
-                "a dynamic placement names a variant or a runtime for each of its `models`",
+                "a " + kind + " placement names a variant or a runtime for each of its `models`",
                 if c.has_variant { "variant" } else { "runtime" }
             );
         }
         if c.models.count() == 0 {
             fail bad(
-                "`models` names the catalog models the scheduler may run there, 1 to 8",
+                if training {
+                    "`models` names the base catalog models its jobs may train there, 1 to 8"
+                } else {
+                    "`models` names the catalog models the scheduler may run there, 1 to 8"
+                },
                 "models"
             );
         }
-        if c.nodes.count() != 1 { fail bad("a dynamic placement is on one node", "nodes"); }
+        if c.nodes.count() != 1 { fail bad("a " + kind + " placement is on one node", "nodes"); }
         if len(c.account) == 0 {
-            fail bad("`account` names the account its seats spend", "account");
+            fail bad(
+                if training {
+                    "`account` names the account its runs spend"
+                } else {
+                    "`account` names the account its seats spend"
+                },
+                "account"
+            );
+        }
+        if training && c.has_tenure {
+            fail bad("`tenure` is a dynamic placement's", "tenure");
         }
         let tenure = if c.has_tenure { c.tenure } else { TENURE_DEFAULT };
-        if tenure < TENURE_MIN || tenure > TENURE_MAX {
+        if !training && (tenure < TENURE_MIN || tenure > TENURE_MAX) {
             fail bad("`tenure` is 900 to 86400 seconds, 15 minutes to 24 hours", "tenure");
         }
         let mut seen = "\n";
@@ -923,13 +959,17 @@ locus Placements {
         let lead = self.placeable(node) or raise;
         let hw = self.hardware_of(node, lead) or raise;
         let existing = self.store.placements() or fail store_down(err);
-        // what the node's other placements hold of its memory for models
+        // what the node's other placements hold of its memory for models; a
+        // model another serves there is refused, but a training placement's
+        // bases, which it serves none of, are no clash either way
         let mut held = 0;
         for r in existing.rows {
             if r.removed || !places_on(r.body, node) { continue; }
-            for x in c.models {
-                let beside = beside_row(r, x.model, 1, node);
-                if len(beside) > 0 { fail clash(beside); }
+            if !training {
+                for x in c.models {
+                    let beside = beside_row(r, x.model, 1, node);
+                    if len(beside) > 0 { fail clash(beside); }
+                }
             }
             held = held + (self.held_by(r) or raise);
         }
@@ -940,12 +980,12 @@ locus Placements {
         let all = self.runtimes.usable_in_gate() or raise;
         let mut out = Placement {
             id: c.id,
-            kind: PlacementKind::dynamic,
+            kind: c.kind,
             account: c.account,
             leader: node,
             has_models: true,
-            has_tenure: true,
-            tenure: tenure,
+            has_tenure: !training,
+            tenure: if training { 0 } else { tenure },
             created_at: now_seconds()
         };
         out.nodes.push(node) or discard;
@@ -963,9 +1003,16 @@ locus Placements {
                 );
             }
             let recipe = self.recipes.get_in_gate(m.recipe) or raise;
-            let contract = contract_of(m.contract);
+            let contract = if training { work::TRAINING } else { contract_of(m.contract) };
+            // a base is judged by its training figure, on the variants that
+            // carry one, as its seat reserves it
+            let judged = if training {
+                trainable(x, recipe, contract_of(m.contract)) or raise
+            } else {
+                recipe
+            };
             let chosen = choose_fit(
-                recipe,
+                judged,
                 judging,
                 all,
                 contract,
@@ -990,8 +1037,13 @@ locus Placements {
                 reserved_bytes: chosen.fitted.reserved_bytes,
                 held_bytes: footprint(chosen.fitted.reserved_bytes),
             };
-            pm.fit = chosen.fitted.judged.fit;
+            pm.fit = if training {
+                with_untrained(chosen.fitted.judged, recipe).fit
+            } else {
+                chosen.fitted.judged.fit
+            };
             out.models.push(pm) or discard;
+            // the recipe as it is, whose variant its seat fetches whole
             made.recipes.push(recipe) or discard;
             made.contracts.push(contract) or discard;
             if pm.reserved_bytes > out.reserved_bytes { out.reserved_bytes = pm.reserved_bytes; }
@@ -1175,7 +1227,7 @@ locus Placements {
         for s in states.rows {
             if len(s.verified) == 0 { continue; }
             let seat = self.store.seat(node, s.seat) or fail store_down(err);
-            if !seat.present || st::verified_for(s, seat) != work::inputs_key(seat.config) {
+            if !seat.present || !work::inputs_verified(st::verified_for(s, seat), seat.config) {
                 continue;
             }
             let v = std::json::find_field_raw(seat.config, "variant");
@@ -1235,7 +1287,8 @@ locus Placements {
 
     /// Seat `s`, made: on its node's managed engine, serving its model from
     /// `recipe` alone, its config (`managed_config`) its variant and
-    /// runtime (of `all`) pinned.
+    /// runtime (of `all`) pinned; a training seat (`s.contract` training)
+    /// serving none, its base's weights fetched for the runs it is given.
     fn make_seat(s: SeatMade, recipe: Recipe, all: RuntimeList) -> Bool fallible(CtlError) {
         let mut seat = SeatCreate {
             node: s.node,
@@ -1257,7 +1310,10 @@ locus Placements {
                 ),
             ) or fail bad("the placement's seat config is too large to keep", s.field),
         };
-        seat.serves.push(st::SeatModel { model: s.model }) or discard;
+        // a training seat serves no model: its runs are no requests
+        if s.contract != work::TRAINING {
+            seat.serves.push(st::SeatModel { model: s.model }) or discard;
+        }
         self.seats.create_read(seat) or raise;
         return true;
     }
@@ -1319,10 +1375,14 @@ locus Placements {
     fn schedule_in_gate(d: ScheduleDecision) -> Placement fallible(CtlError) {
         let row = self.store.placement(d.placement) or fail store_down(err);
         if !row.present || row.removed { fail missing("no placement " + d.placement); }
+        // a pinned placement runs its one model always, and a training
+        // placement's seats run its jobs' runs, never a model the
+        // scheduler starts
         if !dynamic_body(row.body) {
             fail clash(
-                "placement " + d.placement
-                    + " is pinned: only a dynamic placement's model is chosen by the scheduler",
+                "placement " + d.placement + " is "
+                    + (if training_kind(row.body) { "a training placement" } else { "pinned" })
+                    + ": only a dynamic placement's model is chosen by the scheduler",
             );
         }
         if d.revision < 1 { fail bad("`revision` is the placement's, 1 or more", "revision"); }
@@ -1794,19 +1854,22 @@ locus Placements {
     /// since; the catalog's only when the seat is gone. A dynamic placement
     /// is the operator's and its scheduler's, which a plan leaves as it is:
     /// marked so, with its models and their recipes, and the memory it
-    /// holds (its largest model's).
+    /// holds (its largest model's). So is a training placement, which
+    /// serves none of its bases (`training`), and the memory it holds (its
+    /// largest base's training figure).
     fn placed_now_in_gate() -> ArrangePlacedList fallible(CtlError) {
         let mut out = ArrangePlacedList { };
         let catalog = self.store.models() or fail store_down(err);
         let rows = self.store.placements() or fail store_down(err);
         for r in rows.rows {
-            if !r.removed && dynamic_body(r.body) {
+            if !r.removed && (dynamic_body(r.body) || training_kind(r.body)) {
                 let p = placement_of(r) or raise;
                 let mut d = ArrangePlaced {
                     id: p.id,
                     nodes: node_set(p.nodes),
                     held: self.held_by(r) or raise,
                     dynamic: true,
+                    training: training_kind(r.body),
                 };
                 for pm in p.models {
                     d.models.push(pm.model) or discard;
@@ -1955,14 +2018,23 @@ locus Placements {
 
 /// A row as the surface's `Placement`. The body is what `create` decided,
 /// and the scheduler since (`active`, `revision`); a body from before
-/// placements had kinds is a pinned placement's, at revision 1.
+/// placements had kinds is a pinned placement's, at revision 1. A dynamic
+/// and a training placement have `models` in place of a pinned one's own;
+/// a dynamic one its tenure too.
 fn placement_of(r: st::PlacementRow) -> Placement fallible(CtlError) {
     let b = r.body;
-    let dynamic = dynamic_body(b);
+    let training = training_kind(b);
+    let dynamic = dynamic_body(b) || training;
     let revision = std::json::find_int_field(b, "revision");
     let mut out = Placement {
         id: r.id,
-        kind: if dynamic { PlacementKind::dynamic } else { PlacementKind::pinned },
+        kind: if training {
+            PlacementKind::training
+        } else if dynamic {
+            PlacementKind::dynamic
+        } else {
+            PlacementKind::pinned
+        },
         has_model: !dynamic,
         model: r.model,
         account: std::json::find_string_field(b, "account"),
@@ -1987,7 +2059,7 @@ fn placement_of(r: st::PlacementRow) -> Placement fallible(CtlError) {
         has_held_bytes: std::json::find_int_field(b, "reserved_bytes") > 0,
         held_bytes: footprint(std::json::find_int_field(b, "reserved_bytes")),
         has_models: dynamic,
-        has_tenure: dynamic,
+        has_tenure: dynamic && !training,
         tenure: std::json::find_int_field(b, "tenure"),
         revision: if revision > 0 { revision } else { 1 },
         created_at: r.created_at
@@ -2074,7 +2146,8 @@ fn fits_json(fit: bounded[VariantFit; 8]) -> String {
 /// api answers, but for what is told and not kept (`held_bytes`). A pinned
 /// placement's model, recipe, variant, runtime, chooser, seat and fit; a
 /// dynamic one's models, each with its own, its tenure and its active model
-/// (null until the scheduler starts one); and either's kind and revision.
+/// (null until the scheduler starts one); a training one's models, each
+/// with its own; and each one's kind and revision.
 @bounded_by(p)
 fn placement_json(p: Placement) -> String {
     let nodes = st::JsonList { };
@@ -2091,7 +2164,7 @@ fn placement_json(p: Placement) -> String {
     )
         + ", \"revision\": " + to_string(p.revision) + ", \"created_at\": " + jtime(p.created_at)
         + "}";
-    if p.kind == PlacementKind::dynamic {
+    if p.kind != PlacementKind::pinned {
         let models = st::JsonList { };
         for m in p.models {
             models.add(
@@ -2103,9 +2176,11 @@ fn placement_json(p: Placement) -> String {
                     + to_string(m.reserved_bytes) + "}",
             );
         }
-        return head + ", \"account\": " + jq(p.account) + ", \"nodes\": [" + nodes.text() + "]"
-            + ", \"leader\": " + jq(p.leader) + ", \"models\": [" + models.text() + "]"
-            + ", \"tenure\": " + to_string(p.tenure) + ", \"active\": "
+        let several = head + ", \"account\": " + jq(p.account) + ", \"nodes\": ["
+            + nodes.text() + "]" + ", \"leader\": " + jq(p.leader) + ", \"models\": ["
+            + models.text() + "]";
+        if p.kind == PlacementKind::training { return several + tail; }
+        return several + ", \"tenure\": " + to_string(p.tenure) + ", \"active\": "
             + (
                 if p.has_active {
                     "{\"model\": " + jq(p.active.model) + ", \"since\": " + jtime(p.active.since)
@@ -2135,6 +2210,13 @@ fn dynamic_body(body: String) -> Bool {
     return std::json::find_string_field(body, "kind") == "dynamic";
 }
 
+/// True when a placement's body (`body`) is a training placement's: its
+/// models are bases its jobs train, which it serves none of.
+@bounded_by(body)
+fn training_kind(body: String) -> Bool {
+    return std::json::find_string_field(body, "kind") == "training";
+}
+
 /// One model a placement places, as its row keeps it.
 type PlacedModel {
     model: String = "";
@@ -2147,12 +2229,14 @@ type PlacedModel {
 type PlacedModels { items: bounded[PlacedModel; 8]; }
 
 /// The models placement row `r` places: a pinned placement's one, with its
-/// recipe, variant, runtime and leader's seat; each of a dynamic one's.
+/// recipe, variant, runtime and leader's seat; each of a dynamic one's;
+/// each base of a training one's, whose weights it fetches to its node and
+/// serves none of.
 @bounded_by(r)
 fn placed_models(r: st::PlacementRow) -> PlacedModels {
     let b = r.body;
     let mut out = PlacedModels { };
-    if !dynamic_body(b) {
+    if !dynamic_body(b) && !training_kind(b) {
         out.items.push(PlacedModel {
             model: r.model,
             recipe: std::json::find_string_field(b, "recipe"),
@@ -2188,8 +2272,10 @@ fn places_model(r: st::PlacementRow, model: String) -> Bool {
 
 /// Why placement row `r` keeps a placement of `model` on `parts` nodes off
 /// node `on`, "" when it does not: `beside_problem`, for each model it
-/// places.
+/// places. A training placement serves none of its bases, and takes part
+/// in no placement across nodes, so it keeps none off.
 fn beside_row(r: st::PlacementRow, model: String, parts: Int, on: String) -> String {
+    if training_kind(r.body) { return ""; }
     let theirs = placed_models(r);
     for t in theirs.items {
         let why = beside_problem(model, parts, r.id, t.model, spans(r.body), on);
@@ -2199,9 +2285,11 @@ fn beside_row(r: st::PlacementRow, model: String, parts: Int, on: String) -> Str
 }
 
 /// The recipe each model placement row `r` places is made from, a line
-/// `<recipe>\t<placement>` each, as a suggestion reads what a node serves.
+/// `<recipe>\t<placement>` each, as a suggestion reads what a node serves;
+/// none of a training placement, which serves none.
 fn serving_lines(r: st::PlacementRow) -> String {
     let mut out = "";
+    if training_kind(r.body) { return out; }
     let theirs = placed_models(r);
     for t in theirs.items {
         out = out + t.recipe + "\t" + r.id + "\n";
@@ -2318,6 +2406,104 @@ fn choose_fit(
     out.variant = chosen.variant;
     out.runtime = chosen.runtime;
     if a.has_runtime { out.chosen_by = PlacementChooser::operator; }
+    return out;
+}
+
+// ---- a training placement's bases --------------------------------------
+
+/// `recipe` as a training placement judges base `x` of it (catalog model
+/// `x.model`, whose own contract is `contract`): its variants that carry a
+/// training figure (`RecipeVariant.training`), each judged by it
+/// (`training_variants`). Refused, naming the model: a model that answers
+/// anything but text, a recipe none of whose variants carries one, and a
+/// variant the operator names that does not.
+fn trainable(
+    x: PlacementModelCreate,
+    recipe: Recipe,
+    contract: String
+) -> Recipe fallible(CtlError) {
+    if contract != "generative" {
+        fail bad(
+            "model " + x.model + " answers " + contract
+                + ": a training placement trains a model that answers text",
+            "models",
+        );
+    }
+    let variants = training_variants(recipe.variants.text);
+    if std::json::array_first(variants).done {
+        fail bad(
+            "model " + x.model + ": no variant of recipe " + recipe.id
+                + " carries a training figure (`training`), so it is not trained",
+            "models",
+        );
+    }
+    if x.has_variant {
+        let named = variant_body_of(recipe.variants.text, x.variant);
+        if named != "{}" && len(std::json::find_field_raw(named, "training")) == 0 {
+            fail bad(
+                "model " + x.model + ": variant " + x.variant + " of recipe " + recipe.id
+                    + " carries no training figure (`training`), so it is not trained",
+                "models",
+            );
+        }
+    }
+    let mut out = recipe;
+    out.variants = std::json::Value::parse(variants) or fail bad(
+        "model " + x.model + ": recipe " + recipe.id + "'s variants could not be read",
+        "models",
+    );
+    return out;
+}
+
+/// The variants of `variants` (a recipe's, as JSON) that carry a training
+/// figure, each as a training placement judges it: what it needs of the
+/// node's memory (`memory_bytes`) the figure's, every other member as it
+/// is, so it is fitted, reserved and held by what a run takes (`reserve`,
+/// `footprint`), and its files fetched as any variant's are.
+@unbounded
+fn training_variants(variants: String) -> String {
+    let out = st::JsonList { };
+    let mut it = std::json::array_first(variants);
+    while !it.done {
+        let v = std::str::trim(it.element);
+        it = std::json::array_next(it);
+        let t = std::json::find_field_raw(v, "training");
+        if len(t) == 0 { continue; }
+        let members = st::JsonList { };
+        let mut m = std::json::object_first(v);
+        while !m.done {
+            let key = std::json::obj_key_string(m, v);
+            if key == "memory_bytes" {
+                members.add(
+                    "\"memory_bytes\": " + to_string(std::json::find_int_field(t, "memory_bytes")),
+                );
+            } else {
+                members.add(jq(key) + ": " + std::str::trim(std::json::obj_value_raw(m, v)));
+            }
+            m = std::json::object_next(m, v);
+        }
+        out.add("{" + members.text() + "}");
+    }
+    return "[" + out.text() + "]";
+}
+
+/// `judged`, a base's variants judged by their training figure, with each
+/// variant of `recipe` that carries none after them, said not to fit: it
+/// is never trained.
+@bounded_by(judged)
+fn with_untrained(judged: Judged, recipe: Recipe) -> Judged {
+    let mut out = judged;
+    let mut it = std::json::array_first(recipe.variants.text);
+    while !it.done {
+        if len(std::json::find_field_raw(it.element, "training")) == 0 {
+            out.fit.push(VariantFit {
+                variant: std::json::find_string_field(it.element, "id"),
+                fits: false,
+                reason: "it carries no training figure (`training`): it is not trained",
+            }) or discard;
+        }
+        it = std::json::array_next(it);
+    }
     return out;
 }
 
@@ -3268,6 +3454,8 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
                     "no transcription runtime (vLLM)"
                 } else if contract == "image" {
                     "no image runtime (sd-server)"
+                } else if contract == work::TRAINING {
+                    "no training runtime (unsloth)"
                 } else if parts > 1 {
                     "no runtime that spans nodes"
                 } else {

@@ -86,7 +86,16 @@ type RecipeVariantSummary {
     file_count: Int = 0;
     total_bytes: Int = 0;
     memory_bytes: Int = 0;
+    // what training it takes, when it carries a figure for it
+    has_training: Bool = false;
+    training: RecipeVariantTraining = RecipeVariantTraining { };
 }
+
+/// `RecipeVariantTraining`: what training a safetensors variant of a
+/// generative recipe takes with voice's one method (QLoRA, rank 16), its
+/// node's memory for models (`memory_bytes`, as its seat holds it), at the
+/// sequence length it was measured at (`max_seq_len`).
+type RecipeVariantTraining { memory_bytes: Int = 0; max_seq_len: Int = 0; }
 
 /// `RecipeSummary`: a recipe as `listRecipes` lists it, each variant
 /// without its files (`getRecipe` has them).
@@ -435,6 +444,14 @@ fn variant_summary(v: String) -> RecipeVariantSummary {
         quantization: text_of(v, "quantization"),
         memory_bytes: count_of(v, "memory_bytes"),
     };
+    let t = std::json::find_field_raw(v, "training");
+    if len(t) > 0 {
+        out.has_training = true;
+        out.training = RecipeVariantTraining {
+            memory_bytes: count_of(t, "memory_bytes"),
+            max_seq_len: count_of(t, "max_seq_len"),
+        };
+    }
     let mut it = std::json::array_first(std::json::find_field_raw(v, "files"));
     while !it.done {
         out.file_count = out.file_count + 1;
@@ -662,7 +679,7 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     let at = "variants[" + to_string(n - 1) + "]";
     let keys = only_keys(
         v,
-        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,file_sets,prepare,prepared,",
+        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,file_sets,prepare,prepared,training,",
     );
     if len(keys) > 0 { return "!variants\t" + at + " has no field " + keys; }
     let id = text_of(v, "id");
@@ -822,6 +839,17 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         ""
     };
     if std::str::starts_with(prepared, "!") { return prepared; }
+    // what training it takes, for voice's one method (QLoRA, rank 16, at
+    // `max_seq_len`): a figure measured by hand, as `memory_bytes` is, on a
+    // safetensors variant of a generative recipe, which the trainer reads
+    // (docs/design/fine-tuning.md, "Training placement")
+    let training_given = len(std::json::find_field_raw(v, "training")) > 0;
+    let training = if training_given {
+        training_body(std::json::find_field_raw(v, "training"), at + ".training", format, contract)
+    } else {
+        ""
+    };
+    if std::str::starts_with(training, "!") { return training; }
     return "{\"id\": " + jq(id) + ", \"format\": " + jq(format) + ", \"quantization\": " + jq(q)
         + ", \"source\": " + source + ", \"files\": [" + files + "], \"memory_bytes\": "
         + to_string(memory) + (if comps_given { ", \"components\": " + components } else { "" })
@@ -832,7 +860,36 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         + (if class_given { ", \"tokenizer_class\": " + jq(class) } else { "" })
         + (if sets_given { ", \"file_sets\": [" + sets + "]" } else { "" })
         + (if prepare_given { ", \"prepare\": " + jq(prepare) } else { "" })
-        + (if prepared_given { ", \"prepared\": [" + prepared + "]" } else { "" }) + "}";
+        + (if prepared_given { ", \"prepared\": [" + prepared + "]" } else { "" })
+        + (if training_given { ", \"training\": " + training } else { "" }) + "}";
+}
+
+/// A variant's `training` block (`RecipeVariant.training`), checked, as the
+/// body keeps it; or `!variants\t<problem>`, `at` naming it: a safetensors
+/// variant's (`format`), of a generative recipe (`contract`), with what
+/// training it takes (`memory_bytes`) and the sequence length that was
+/// measured at (`max_seq_len`), each a whole number at least 1.
+fn training_body(t: String, at: String, format: String, contract: String) -> String {
+    if contract != "generative" {
+        return "!variants\t" + at
+            + " is a generative recipe's: voice trains a model that answers text";
+    }
+    if format != "safetensors" {
+        return "!variants\t" + at + " is a safetensors variant's, which the trainer reads";
+    }
+    if !std::json::valid_object(std::str::trim(t)) {
+        return "!variants\t" + at + " is an object: memory_bytes and max_seq_len";
+    }
+    let keys = only_keys(t, ",memory_bytes,max_seq_len,");
+    if len(keys) > 0 { return "!variants\t" + at + " has no field " + keys; }
+    let memory = count_of(t, "memory_bytes");
+    if memory < 1 { return "!variants\t" + at + ".memory_bytes is at least 1"; }
+    let seq = count_of(t, "max_seq_len");
+    if seq < 1 || seq > CONTEXT_MAX {
+        return "!variants\t" + at + ".max_seq_len is 1 to 16777216 tokens";
+    }
+    return "{\"memory_bytes\": " + to_string(memory) + ", \"max_seq_len\": " + to_string(seq)
+        + "}";
 }
 
 /// A variant's or a file set's `source`, checked, as the body keeps it; or

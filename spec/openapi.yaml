@@ -2609,6 +2609,29 @@ paths:
         started until the scheduler runs it. Refused `409` on a node that
         has not registered that it keeps standby seats
         (`Registration.features`), with nothing made.
+
+        A training placement (`kind: training`) hands one node to the jobs
+        voice trains (docs/design/fine-tuning.md): it names the base models
+        they may train there (`models`), one run at a time, and no tenure.
+        Each base is a generative model whose recipe has a safetensors
+        variant that carries a training figure (`RecipeVariant.training`),
+        fitted to the node by that figure under voice's trainer (a runtime
+        whose server is `unsloth`), beside what the node's other placements
+        hold; a base with no such variant, one named by a variant that
+        carries none, and one that does not fit are refused, naming it.
+        What it holds of the node's memory for models is its largest base's
+        figure, one run at a time, and its bases' files fit the node's disk
+        together, as a dynamic placement's models' do. Each base gets a
+        training seat, `<leader>/<id>-<n>` (protocol.yaml
+        `ManagedConfig.contract: training`), on standby: its node fetches
+        and verifies the base's weights and the trainer's image, and starts
+        nothing. A training seat serves no model, so no request reaches it
+        and no queue is made for it; nor does the placement keep a model
+        off the node: a placement that serves one of its bases there is
+        placed beside it, and it beside that one. Refused `409` on a node
+        that has not registered that it keeps training seats
+        (`Registration.features`), with nothing made. Withdrawing it
+        removes its seats.
       security:
         - operatorToken: []
       requestBody:
@@ -2696,7 +2719,10 @@ paths:
         which no other operation takes; the operator token is refused here
         (`403`). The model is one of the placement's `models`; the revision
         is the placement's the decision was made on; `asked_through` is the
-        last interest in the model the scheduler read there.
+        last interest in the model the scheduler read there. Only a dynamic
+        placement is scheduled: a pinned one, which runs its model always,
+        and a training one, whose seats run its jobs' runs, are refused
+        `409`, nothing changed.
 
         In one transaction: the revision is compared (a placement changed
         since is `409`, and so is a decision retried after it applied); the
@@ -7004,6 +7030,9 @@ components:
           type: array
           minItems: 1
           maxItems: 8
+          description: |
+            Its forms, at most 8. Only a `generative` recipe's carry a
+            `training` figure (`RecipeVariant.training`).
           items: { $ref: '#/components/schemas/RecipeVariant' }
         parameters:
           type: integer
@@ -7023,6 +7052,13 @@ components:
             the card says them; fewer than `parameters`, and only with it. A
             token reads that share of a variant's weights. Left out for a
             dense model.
+      if:
+        required: [contract]
+        properties: { contract: { enum: [decision, transcription, image] } }
+      then:
+        properties:
+          variants:
+            items: { not: { required: [training] } }
 
     Recipe:
       allOf:
@@ -7089,6 +7125,9 @@ components:
           minimum: 1
           description: Its files' bytes together, its file sets' among them, what a node fetches.
         memory_bytes: { type: integer, minimum: 1 }
+        training:
+          $ref: '#/components/schemas/RecipeVariantTraining'
+          description: What training it takes, when it carries a figure for it (`RecipeVariant.training`); left out when it is never trained.
 
     RecipeVariant:
       type: object
@@ -7381,6 +7420,41 @@ components:
               bytes: { type: integer, minimum: 1 }
               sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
               rank: { type: integer, minimum: 0, maximum: 1 }
+        training:
+          $ref: '#/components/schemas/RecipeVariantTraining'
+      if: { required: [training] }
+      then:
+        properties:
+          format: { const: safetensors }
+
+    RecipeVariantTraining:
+      type: object
+      description: |
+        What training the variant takes with voice's one method (QLoRA,
+        rank 16, at `max_seq_len`), measured by hand on the trainer as
+        `memory_bytes` is for serving: a fact of the weights and the
+        method, not a setting. A variant that carries it is one a training
+        placement (`PlacementCreate.kind: training`) may name as a base; a
+        variant without it is never trained. Only a safetensors variant of
+        a `generative` recipe carries one: the trainer reads safetensors,
+        and trains a model that answers text.
+      required: [memory_bytes, max_seq_len]
+      additionalProperties: false
+      properties:
+        memory_bytes:
+          type: integer
+          minimum: 1
+          description: |
+            What a run on it holds of its node's memory for models: its
+            4-bit weights, the adapter, its optimizer state and the
+            activations of a batch at `max_seq_len`. What its training seat
+            reserves (`PlacementModel.reserved_bytes`); with its process's
+            own 2 GiB, what it holds (`held_bytes`).
+        max_seq_len:
+          type: integer
+          minimum: 1
+          maximum: 16777216
+          description: The sequence length, in tokens, the figure was measured at, the longest a run on it trains.
 
     # ---- runtimes --------------------------------------------------------
 
@@ -7407,7 +7481,7 @@ components:
             url: { type: string, format: uri, maxLength: 512 }
         server:
           type: string
-          enum: [vllm, llama-server, decision, tensorfold, sd-server]
+          enum: [vllm, llama-server, decision, tensorfold, sd-server, unsloth]
           description: |
             The server program, which the node knows how to start and stop.
             `tensorfold`: TensorFold's native engine with its DeepSeek-V4.1
@@ -7427,6 +7501,12 @@ components:
             container alone (no `archive`, no `multi_node`), reading
             `safetensors` or `gguf`. An image recipe is placed only with an
             `sd-server` runtime, and no other recipe ever is.
+            `unsloth`: voice's trainer (`runtimes/unsloth`, docs/design/fine-tuning.md),
+            which serves no requests: it runs a training seat's runs
+            (`ManagedConfig.contract: training`), QLoRA on a base's
+            `safetensors` weights, on one node, as a container alone (no
+            `archive`, no `multi_node`). Only a training placement's seats
+            run it, and a training placement's seats run nothing else.
         formats:
           type: array
           minItems: 1
@@ -7549,6 +7629,16 @@ components:
             to the GPU rather than through lazily mapped pages, 6.8 s for
             gpt-oss-120b's 65 GB on a DGX Spark where the default took
             376 s, with the same output and memory. Only `vllm`'s.
+      if:
+        required: [server]
+        properties: { server: { const: unsloth } }
+      then:
+        properties:
+          formats: { items: { const: safetensors } }
+          artifact:
+            properties: { kind: { const: container } }
+            not: { required: [archive] }
+        not: { required: [multi_node] }
 
     Runtime:
       allOf:
@@ -7576,17 +7666,17 @@ components:
           pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
           description: |
             Chosen at creation, stable forever, never reused; the id of the
-            seat it creates on its leader. A dynamic placement's is at most
-            61 long: its seats are `<id>-<n>`.
+            seat it creates on its leader. A dynamic or training placement's
+            is at most 61 long: its seats are `<id>-<n>`.
           examples: [qwen3-8b-on-node-a]
         kind:
           $ref: '#/components/schemas/PlacementKind'
         account:
           type: string
-          description: The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it.
+          description: The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it; a training placement's runs do.
         model:
           type: string
-          description: A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic one names `models` instead.
+          description: A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic or training one names `models` instead.
         models:
           type: array
           minItems: 1
@@ -7596,7 +7686,10 @@ components:
             `model`: the catalog models the scheduler may run on its node,
             one at a time, each once, each a local model that names a
             recipe. Each is fitted to the node and gets a seat on standby,
-            in this order.
+            in this order. A training placement's too: the base models its
+            jobs may train there, one run at a time, each a generative
+            model whose recipe has a variant that carries a training figure
+            (`RecipeVariant.training`).
           items: { $ref: '#/components/schemas/PlacementModelCreate' }
         tenure:
           type: integer
@@ -7605,8 +7698,8 @@ components:
           description: |
             A dynamic placement's: how long, in seconds, a model its
             scheduler starts holds the node before it chooses again, 15
-            minutes to 24 hours; an hour when left out. A pinned placement
-            names none.
+            minutes to 24 hours; an hour when left out. A pinned or a
+            training placement names none.
         nodes:
           type: array
           minItems: 1
@@ -7624,32 +7717,38 @@ components:
             each holds half its weights, its whole cache for the context
             it is fitted to (vLLM keeps a latent-attention model's cache
             whole on every rank, so voice counts it whole on each), and
-            its server's own. A dynamic placement names one node.
+            its server's own. A dynamic or training placement names one
+            node.
           items: { $ref: '#/components/schemas/NodeIdValue' }
         variant:
           type: string
-          description: The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`.
+          description: The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`.
         runtime:
           type: string
-          description: The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`.
+          description: The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`.
 
     PlacementKind:
       type: string
-      enum: [pinned, dynamic]
+      enum: [pinned, dynamic, training]
       default: pinned
       description: |
         Who decides what a placement runs. `pinned`: the one model it names,
         always, its seat started as it is placed. `dynamic`: voice's
         scheduler, one of the models it names at a time, from what callers
         ask for (docs/design/dynamic-placement.md); its seats wait on
-        standby until the scheduler runs one. Left out, `pinned`.
+        standby until the scheduler runs one. `training`: the jobs it is
+        given, one run at a time, each on one of the base models it names
+        (docs/design/fine-tuning.md); it serves none of them, and its
+        seats, a training seat a base, wait on standby. Left out,
+        `pinned`.
 
     PlacementModelCreate:
       type: object
       description: |
-        One model of a dynamic placement: a catalog model and, as a pinned
-        placement names them for its own, the operator's choice of its
-        form and runtime. One list of these rather than parallel lists, so
+        One model of a dynamic placement, or one base of a training
+        placement: a catalog model and, as a pinned placement names them
+        for its own, the operator's choice of its form and runtime; a
+        base's form one that carries a training figure. One list of these rather than parallel lists, so
         each model's choice is said with it.
       required: [model]
       properties:
@@ -7668,7 +7767,11 @@ components:
       description: |
         One model of a dynamic placement, as it was placed: its fit, its
         seat, and what that seat holds of the node's memory for models once
-        it runs.
+        it runs. A training placement's base alike: its variant one that
+        carries a training figure, its runtime voice's trainer, each
+        variant's fit judged by that figure (one that carries none said
+        not to fit), and its seat a training seat, which reserves the
+        figure and keeps no cache.
       required: [model, recipe, variant, runtime, chosen_by, seat, fit, cache_tokens, reserved_bytes, held_bytes]
       properties:
         model: { type: string }
@@ -7689,19 +7792,22 @@ components:
           description: |
             The seat that serves it, `<leader>/<id>-<n>`, `n` its place in
             `models` from 1: on standby (protocol.yaml
-            `ManagedConfig.standby`) until the scheduler runs it.
+            `ManagedConfig.standby`) until the scheduler runs it. A training
+            placement's base's training seat, which serves no model and
+            stands by, its base's weights and the trainer fetched, for the
+            runs it is given.
         fit:
           type: array
           description: Each variant of its recipe, judged against the node as it declared its hardware when the placement was made.
           items: { $ref: '#/components/schemas/VariantFit' }
         cache_tokens:
           type: integer
-          minimum: 1
-          description: The prompt cache its seat keeps, in tokens, as a pinned placement's `cache_tokens`.
+          minimum: 0
+          description: The prompt cache its seat keeps, in tokens, as a pinned placement's `cache_tokens`; 0 for one that keeps none (a model that answers no text, a training placement's base).
         reserved_bytes:
           type: integer
           minimum: 1
-          description: What is reserved for its seat of the node's memory for models, as a pinned placement's `reserved_bytes`.
+          description: What is reserved for its seat of the node's memory for models, as a pinned placement's `reserved_bytes`; a training placement's base's, its training figure (`RecipeVariantTraining.memory_bytes`).
         held_bytes:
           type: integer
           minimum: 1
@@ -8483,7 +8589,9 @@ components:
           description: |
             A pinned placement always has its `model`, `recipe`, `variant`,
             `runtime`, `chosen_by`, `seat` and `fit`; a dynamic one has none
-            of them, each of its `models` its own, and its `tenure`.
+            of them, each of its `models` its own, and its `tenure`; a
+            training one has its `models`, its bases, each its own, and no
+            `tenure` or `active`.
           required: [leader, created_at]
           properties:
             kind:
@@ -8516,7 +8624,7 @@ components:
               items: { $ref: '#/components/schemas/VariantFit' }
             models:
               type: array
-              description: A dynamic placement's models, each as it was placed, in the order it named them.
+              description: A dynamic or training placement's models, each as it was placed, in the order it named them.
               items: { $ref: '#/components/schemas/PlacementModel' }
             active:
               description: |
@@ -8557,7 +8665,9 @@ components:
                 its GPU context and compute buffers; vLLM is given that sum as
                 its share of the GPU). A later placement on the node fits in
                 what the others leave. A dynamic placement's is its largest
-                model's, one running at a time.
+                model's, one running at a time; a training placement's its
+                largest base's training figure, one run at a time, and its
+                trainer's process takes the same 2 GiB.
             held_bytes:
               type: integer
               minimum: 1
@@ -8921,7 +9031,7 @@ components:
         account: { type: string }
         serves:
           type: array
-          minItems: 1
+          description: The models it serves; none for a training placement's seat.
           items: { $ref: './protocol.yaml#/components/schemas/SeatModel' }
         data_classes:
           type: array
@@ -8977,6 +9087,22 @@ components:
           $ref: '#/components/schemas/SeatLoadMs'
         loads:
           $ref: '#/components/schemas/SeatLoads'
+        verified:
+          $ref: '#/components/schemas/SeatVerified'
+
+    SeatVerified:
+      type: boolean
+      description: |
+        True when its node has said it verified every input of the seat's
+        config now (protocol.yaml `SeatState.verified` is the key of this
+        config's inputs, lib/work `inputs_key`): its variant's files, its
+        runtime's archive or image, and what is readied from them, all on
+        the node. False when the node names none, names the inputs of
+        another config (a re-place's old ones, a report from before a
+        change), or never does (a seat no node fetches for). Judged
+        whatever its `status` says: a seat `up` on a re-place's old server,
+        or `standby`, may be verified or not. A training placement's base is
+        ready for a run only on `standby` and verified.
 
     SeatLoadMs:
       type: integer
@@ -9086,6 +9212,8 @@ components:
               $ref: '#/components/schemas/SeatLoadMs'
             loads:
               $ref: '#/components/schemas/SeatLoads'
+            verified:
+              $ref: '#/components/schemas/SeatVerified'
 
     # ---- admin plane: changes --------------------------------------------
 

@@ -2638,6 +2638,7 @@ fn main() {
     interests(st::MemoryStore { }, "memory");
     schedules(st::MemoryStore { }, "memory");
     scheduler_tokens(st::MemoryStore { }, "memory");
+    trains(shared, shared, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2699,6 +2700,11 @@ fn main() {
     revisions(pg, "postgres");
     pg.conn.exec("TRUNCATE placement_claim, placement");
     claims(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
+    trains(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
+    std::test::assert(
+        !std::str::contains(claims_said(pg), " tune"),
+        "postgres: a training placement holds no claim: " + claims_said(pg),
+    );
     shared_before(pg);
     pg.conn.exec("TRUNCATE placement_claim, placement, interest");
     interests(pg, "postgres");
@@ -3621,6 +3627,57 @@ fn claims(a: st::Store, b: st::Store, label: String) {
         ),
         "",
         label + ": a removal gives its claims back",
+    );
+}
+
+/// A training placement claims no model (`placement_claims`): it serves
+/// none of its bases, so it is placed beside the placement that serves one
+/// on its node (after `claims`: flex-2 holds small on node-a), a placement
+/// that serves another of them is placed beside it, and its removal gives
+/// back no claim it never held.
+fn trains(a: st::Store, b: st::Store, label: String) {
+    let at = t("2026-12-11T10:00:00Z");
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "tune",
+                body: "{\"kind\": \"training\", \"nodes\": [\"node-a\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"big\"}]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": a training placement of a model another serves there is placed",
+    );
+    std::test::assert_eq_str(
+        placed(
+            a,
+            st::PlacementRow {
+                id: "big-on-a",
+                model: "big",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-a\"]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": and one that serves another of its bases there beside it",
+    );
+    b.remove_placement(
+        st::PlacementRow { id: "tune", removed_at: at },
+        ch("delete", "placements/tune"),
+    ) or discard;
+    std::test::assert_eq_str(
+        placed(
+            a,
+            st::PlacementRow {
+                id: "small-on-a-2",
+                model: "small",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-a\"]}",
+                created_at: at,
+            },
+        ),
+        "claimed: model small is placed on node node-a by flex-2",
+        label + ": its removal gives back none it never held",
     );
 }
 

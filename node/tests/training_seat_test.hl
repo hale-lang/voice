@@ -1,0 +1,131 @@
+// A training seat (protocol.yaml `ManagedConfig.contract: training`): a
+// training placement's base, whose weights and the trainer's image the node
+// fetches and verifies as any managed seat's, and then starts nothing: it
+// stands by whatever its config's `standby` says (lib/work `seat_trains`,
+// `seat_standby`), serves no model, consumes no queue, and says so once its
+// inputs are verified (run.hl `standby_reason`). Its runs are a later
+// release's.
+import ".." as node;
+import "../../lib/work" as work;
+import "../../lib/concurrency" as concurrency;
+
+const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
+
+/// A training seat's config as a training placement writes it: its base,
+/// one safetensors file, under voice's trainer, a container; `standby` as
+/// given, or no field.
+fn config(standby: String) -> String {
+    return "{\"placement\": \"tp\", \"model\": \"base\", \"contract\": \"training\", \"cache_tokens\": 0, \"reserved_bytes\": 6000000000, \"variant\": {\"id\": \"safetensors-bf16\", \"format\": \"safetensors\", \"source\": {\"repo\": \"org/base\", \"revision\": \""
+        + REVISION
+        + "\"}, \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 10, \"sha256\": \""
+        + std::str::repeat("c", 64)
+        + "\"}], \"memory_bytes\": 2000000000, \"training\": {\"memory_bytes\": 6000000000, \"max_seq_len\": 2048}}, \"runtime\": {\"id\": \"fixture-unsloth\", \"server\": \"unsloth\", \"formats\": [\"safetensors\"], \"artifact\": {\"kind\": \"container\", \"image\": \"ghcr.io/hale-lang/voice-trainer\", \"digest\": \"sha256:"
+        + std::str::repeat("7a", 32) + "\"}}"
+        + (if len(standby) > 0 { ", \"standby\": " + standby } else { "" }) + "}";
+}
+
+fn main() {
+    for standby in ["true", "false", ""] {
+        let c = config(standby);
+        std::test::assert(
+            work::seat_trains(c) && work::seat_standby(c),
+            "a training seat stands by, its config's standby " + standby,
+        );
+        std::test::assert(node::stands_by("managed", c), "as a managed seat on standby does");
+    }
+    std::test::assert_eq_str(work::seat_contract(config("")), "training", "its contract");
+    std::test::assert(
+        work::serves_contract("unsloth", "training")
+            && !work::serves_contract("unsloth", "generative")
+            && !work::serves_contract("vllm", "training")
+            && !work::serves_contract("llama-server", "training"),
+        "the trainer runs a training seat, and nothing else does",
+    );
+    std::test::assert_eq_int(concurrency::placed(config("")), 1, "one run at a time");
+    std::test::assert(
+        !work::carries_tools("managed", config("")),
+        "it carries no tools: it serves no request",
+    );
+    std::test::assert_eq_str(
+        node::standby_reason(config("")),
+        node::TRAINING_READY,
+        "ready, it says it is a training placement's base",
+    );
+    std::test::assert(len(node::managed_problem(config(""))) == 0, "the node takes its config");
+
+    // assigned, serving no model, it is fetched as any managed seat
+    let caps = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}]}";
+    let seat = "{\"id\": \"tp-1\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [], \"config\": "
+        + config("") + "}";
+    let applied = node::seat_of(
+        node::apply_assignment(
+            "{\"version\": 3, \"seats\": [" + seat + "]}",
+            caps,
+            node::LOCAL_DEFAULT,
+        ),
+        "tp-1",
+    );
+    std::test::assert(
+        applied.managed && applied.status == "fetching" && applied.concurrency == 1,
+        "a training seat is fetched: " + applied.status + " " + applied.reason,
+    );
+
+    // it consumes no queue, whatever a plan names for it
+    let mut plan = work::ConsumePlan { version: 3 };
+    let mut sp = work::SeatPlan { seat: "tp-1" };
+    sp.consume.push("voice.work.s.node-a.tp-1") or discard;
+    plan.seats.push(sp) or discard;
+    std::test::assert_eq_int(
+        node::seat_pull_of(
+            "voice",
+            "node-a",
+            seat,
+            "managed",
+            work::ConsumePlan { },
+            false,
+        ).queues.count(),
+        0,
+        "none of its own",
+    );
+    std::test::assert_eq_int(
+        node::seat_pull_of("voice", "node-a", seat, "managed", plan, true).queues.count(),
+        0,
+        "nor what a plan names",
+    );
+
+    // fetched and verified, it is standby, and only on its own inputs
+    let done = node::as_assigned(
+        node::FetchState { seat: "tp-1", status: "fetching", verified: true },
+        applied,
+    );
+    std::test::assert(
+        done.status == "standby" && done.reason == node::TRAINING_READY,
+        "its fetch done, it stands by: " + done.status + " " + done.reason,
+    );
+    std::test::assert_eq_str(
+        node::reported(applied, done, node::input_key(config(""))).status,
+        "standby",
+        "reported standby on its inputs verified",
+    );
+    std::test::assert_eq_str(
+        node::reported(applied, done, "").status,
+        "fetching",
+        "and fetching until they are",
+    );
+    // a server's word of it, were one ever to say up, is never served
+    let up = node::reported(
+        applied,
+        node::FetchState {
+            seat: "tp-1",
+            status: "up",
+            endpoint: "http://127.0.0.1:47100/v1",
+            key: "k",
+            by_runner: true,
+        },
+        node::input_key(config("")),
+    );
+    std::test::assert(
+        up.status == "standby" && up.endpoint == "" && up.key == "",
+        "an up is no training seat serving: " + up.status,
+    );
+}

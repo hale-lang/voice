@@ -58,7 +58,8 @@ The capabilities file ([`node.yaml`](../../spec/node.yaml), "The
 capabilities file") gains `sources`, each named, with a kind:
 
 - `inbox` (first): a directory on the node, `<data>/inbox` unless the file
-  names one. The operator scps files there. No credential.
+  names one: an absolute, clean path, never inside `blobs/`, on the data
+  directory's filesystem. The operator scps files there. No credential.
 - `git` (later): a host and the repos it allows, with `token_vault`. A
   dataset pins `repo`, `commit` (40 hex) and `path`.
 - `s3` (later): an S3-compatible endpoint and bucket, credentials in the
@@ -67,8 +68,10 @@ capabilities file") gains `sources`, each named, with a kind:
 
 The node declares each source's name and kind with its capabilities
 ([`protocol.yaml`](../../spec/protocol.yaml): `Capabilities.sources`), never
-its secret, and again when the file changes. The coordinator and the brain
-never see a credential. Later, the Hugging Face path reads as one more
+its path or its secret, and again when the file changes; the api keeps
+them with the node's capabilities. Until a kind is built, a source of it is
+refused at start (`git` and `s3` today), as is a kind the node does not
+know. The coordinator and the brain never see a credential. Later, the Hugging Face path reads as one more
 source kind; nothing is refactored for it now.
 
 ### The inbox
@@ -84,31 +87,39 @@ holds still, its digest matches and it is adopted.
 
 The node watches each `inbox` source on a thread of its own, every 10 s:
 
-1. **It sees a file.** Only a regular file at the top of the directory,
-   never a link, a directory or a name that begins with `.`.
+1. **It sees a file.** Only a regular file at the top of the directory
+   whose name ends `.jsonl` and does not begin with `.`; never a link, a
+   directory, or a file another name links to (more than one hard link),
+   since that name could rewrite the store's bytes under their digest. A
+   file over 4 GiB is logged and left alone.
 2. **It hashes the file once it holds still.** It keeps each name's size
-   and mtime from the scan before, and hashes a file only once both held
-   through a whole scan. The digest is kept with that size and mtime, so a
-   file is hashed once: a scan that finds the same name, size and mtime
-   reuses it, and one that finds them changed drops it and waits again.
+   and mtime from the scan before, and hashes a file (streamed, 1 MiB at a
+   read) only once both held through a whole scan. The digest is kept with
+   that size and mtime, so a file is hashed once: a scan that finds the
+   same name, size and mtime reuses it, and one that finds them changed
+   drops it and waits again.
 3. **It reports the file as a candidate, and does not move it.** The
    inventory (`PUT /node/v1/inventory`,
    [`protocol.yaml`](../../spec/protocol.yaml) `Inventory`) gains `inbox`:
-   each candidate's sha256 and bytes, beside the store's `blobs`. A
-   candidate counts as held by nothing.
+   each candidate's sha256 and bytes, beside the store's `blobs`. The api
+   keeps them with the node's inventory (`node_inventory.inbox`,
+   [`store.md`](../../spec/store.md) migration 59). A candidate counts as
+   held by nothing. A coordinator from before refuses an inventory with
+   `inbox` (`400`), and the node then reports its blobs alone until it
+   next registers.
 4. **The api names what to adopt.** The node's assignment
    (`Assignment.adopt`) lists the sha256 of each candidate the node
    reported that some dataset declares, and nothing else. The api
    recomputes the list, and sends the assignment again when it changes,
    when a dataset is created or a node reports its candidates.
 5. **The node adopts a named candidate, and checks it again.** It renames
-   the file to `blobs/<sha256>.adopting`, which the inventory does not
-   count, then hashes it again. Only if the digest still matches is it
-   renamed to `blobs/<sha256>` and made read-only, as a fetched file is
-   kept; otherwise the move is discarded, the file renamed back into the
-   inbox (under a new name if its own was taken meanwhile) to be hashed
-   again once it holds still. A candidate whose digest the store already
-   holds is removed from the inbox: its bytes are there.
+   the file to `blobs/<sha256>.inbox`, which the inventory never counts,
+   then hashes it again. Only if the digest still matches is it renamed to
+   `blobs/<sha256>` and made read-only (`chmod a-w`; fetched files are
+   not); otherwise the move is discarded: the file goes back into the inbox
+   under its name, to be hashed afresh at the next scan, or is removed if
+   a new file took that name meanwhile. A candidate whose digest the store
+   already holds is removed from the inbox: its bytes are there.
 6. **It reports the blob.** Adopting a file is keeping a blob (`BlobKept`,
    [`node/inventory.hl`](../../node/inventory.hl)), so the node sends its
    inventory again, the file now in `blobs` and no longer in `inbox`.
@@ -123,13 +134,16 @@ and the blob one inode, and scp to an existing name truncates and rewrites
 that inode: a second upload under the same name would change a blob's bytes
 under its digest. With a move the inbox stays a drop box, and a file sent
 again under the same name is a new file. The node logs each candidate and
-each adoption (the name, the digest, the size), and its local API lists the
-recent ones (`GET /node/v1/status`).
+each adoption (the name, the digest, the size), and records in `inbox.json`
+in its data directory the files waiting, each with its digest, and the
+last 16 adopted; its local API serves them (`GET /node/v1/status`,
+[`node.yaml`](../../spec/node.yaml) `NodeStatus.inbox`), so the operator
+who sent a file can read its digest there.
 
-The inbox must be on the same filesystem as `blobs/`, so that a move is a
-rename: an `inbox` source on another filesystem is refused at start, saying
-so. The node makes the directory when it is missing, the node's user's
-alone (0700).
+The inbox must be on the data directory's filesystem, so that a move is a
+rename: an `inbox` source elsewhere is refused at start, saying so. The
+node makes the directory when it is missing, the node's user's alone
+(0700).
 
 `practice` **Send under a hidden name and rename.** `rsync` writes to a
 dot-name and renames it at the end; scp to a dot-name and then `mv` does
@@ -430,9 +444,10 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
 
 ## Open questions
 
-1. **A dataset's size.** A cap on `bytes` and on a line's length, checked
-   at creation and again at validation. *Recommend* one each source
-   declares, set once a real dataset has been measured.
+1. **A dataset's size.** The inbox takes a file of at most 4 GiB. Still
+   open: a cap on `bytes` at creation and on a line's length at
+   validation. *Recommend* setting them once a real dataset has been
+   measured.
 2. **The inventory's cap.** A node reports at most 4096 blobs, the first by
    sha256; a dataset past it would not be seen as held. *Recommend* paging
    the report when a node nears it, not before.

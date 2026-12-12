@@ -263,6 +263,34 @@ fn refuse_writes(pg: st::PgStore, table: String) {
     );
 }
 
+/// Postgres fails a read the success's draft makes: `recipe`, the recipe
+/// table gone (its base's row read); `seats`, every read of the seats but
+/// the one of the run's own seat (`node-a/tune-1`), as the catalog model's
+/// view reads them all (a view over the table whose filter raises on any
+/// other seat; Postgres orders the lookup's own conditions before it).
+fn unreadable(pg: st::PgStore, what: String) {
+    if what == "recipe" {
+        pg.conn.exec("ALTER TABLE recipe RENAME TO recipe_away");
+        return;
+    }
+    pg.conn.exec("ALTER TABLE seat RENAME TO seat_away");
+    pg.conn.exec(
+        "CREATE FUNCTION test_one_seat(n text, i text) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF n = 'node-a' AND i = 'tune-1' THEN RETURN true; END IF; RAISE EXCEPTION 'seat read refused (test)'; END $$",
+    );
+    pg.conn.exec("CREATE VIEW seat AS SELECT * FROM seat_away WHERE test_one_seat(node, id)");
+}
+
+/// `unreadable` undone.
+fn readable(pg: st::PgStore, what: String) {
+    if what == "recipe" {
+        pg.conn.exec("ALTER TABLE recipe_away RENAME TO recipe");
+        return;
+    }
+    pg.conn.exec("DROP VIEW seat");
+    pg.conn.exec("DROP FUNCTION test_one_seat(text, text)");
+    pg.conn.exec("ALTER TABLE seat_away RENAME TO seat");
+}
+
 /// `refuse_writes` undone.
 fn allow_writes(pg: st::PgStore, table: String) {
     pg.conn.exec("DROP TRIGGER test_write_refused ON " + table);
@@ -679,6 +707,24 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
     // write that records its usage, so the report sent again ends it
     let name = "ft:small:care:" + first[6..14];
     if label == "postgres" {
+        // a store that does not answer as the success is drafted (its
+        // trained recipe's base read; its catalog model's change, which
+        // reads the seats) is no refusal: 5xx, nothing written, the job
+        // still running, and the report sent again goes on
+        for read in ["recipe", "seats"] {
+            unreadable(pg, read);
+            let unread = report(e, token, first, "tune-1", "train", "done", adapter);
+            readable(pg, read);
+            std::test::assert(
+                unread.status >= 500 && job_of(store, first).status == "running"
+                    && !(store.usage(first) or st::UsageRow { present: true }).present
+                    && !(store.recipe(first) or st::RecipeRow { present: true }).present,
+                "postgres: " + read
+                    + " unreadable as the success is drafted: 5xx, the job running: "
+                    + to_string(unread.status) + " " + job_of(store, first).status + " "
+                    + job_of(store, first).error,
+            );
+        }
         for table in ["fine_tuning_job", "usage", "recipe", "catalog_model"] {
             refuse_writes(pg, table);
             let refused_write = report(e, token, first, "tune-1", "train", "done", adapter);
@@ -734,6 +780,21 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
             "\"held\": false",
         ),
         "a done report again is not held",
+    );
+    // an end's usage takes its rate and its currency from one read of its
+    // base's price (`JobBill`), never the currency of another read: a bill
+    // in EUR at 4 a million prices and labels it so, whatever the catalog
+    // says by then
+    let euro = api::job_usage(
+        store,
+        done,
+        st::JobBill { charged: true, per_mtok_micros: 4000000, currency: "EUR" },
+    ) or st::UsageRow { };
+    std::test::assert(
+        euro.currency == "EUR" && euro.price_micros == 24060
+            && std::str::contains(euro.record, "\"currency\": \"EUR\"")
+            && std::str::contains(euro.record, "\"price_micros\": 24060"),
+        "an end's usage is priced and labelled by one bill: " + euro.record,
     );
     // its node applies the assignment the run's end moved on, and says so:
     // a seat is ready for a run only on the assignment its node applied

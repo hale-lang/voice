@@ -492,18 +492,13 @@ fn end_with(
     or discard;
     // its usage, and what its success publishes, in the write that ends
     // it: a job never ends without them, nor are they there without its end
-    let usage = job_usage(store, row) or raise;
+    // its base's price read once: the rate and the currency it bills in
+    // go together (`JobBill`), whatever the catalog says by the write
+    let bill = job_bill(store.model(row.model) or raise, row);
+    let usage = job_usage(store, row, bill) or raise;
     // billed for the tokens the job holds as the write ends it (the store
     // reads them with its row held), not for those `j` was read with
-    let outcome = store.finish_job(
-        row,
-        j.status,
-        seat,
-        events,
-        usage,
-        job_bill(store, row) or raise,
-        outputs,
-    ) or raise;
+    let outcome = store.finish_job(row, j.status, seat, events, usage, bill, outputs) or raise;
     if len(outcome) > 0 { return outcome; }
     if seat.present { tell_assignment(store, link, j.node) or raise; }
     assign_runs(store, link) or raise;
@@ -522,12 +517,13 @@ fn job_charged(j: st::JobRow) -> Bool {
 }
 
 /// How job `j`'s end is billed (store `finish_job`): charged as
-/// `job_charged` says, at its base's training price.
-fn job_bill(store: st::Store, j: st::JobRow) -> st::JobBill fallible(st::StoreError) {
-    let m = store.model(j.model) or raise;
+/// `job_charged` says, at its base's (`m`, read once) training price, in
+/// that price's currency.
+fn job_bill(m: st::ModelRow, j: st::JobRow) -> st::JobBill {
     return st::JobBill {
         charged: job_charged(j) && m.priced,
         per_mtok_micros: if m.priced { m.price.training_per_mtok_micros } else { 0 },
+        currency: if m.priced { m.price.currency } else { "USD" },
     };
 }
 
@@ -545,8 +541,11 @@ fn training_price(m: st::ModelRow, tokens: Int) -> Int {
 /// trained its adapter (`served`), or that its caller cancelled, is charged
 /// for them, as OpenAI charges the tokens trained before a cancel; one that
 /// failed is charged nothing, as a failed request is not.
-fn job_usage(store: st::Store, j: st::JobRow) -> st::UsageRow fallible(st::StoreError) {
-    let m = store.model(j.model) or raise;
+fn job_usage(
+    store: st::Store,
+    j: st::JobRow,
+    bill: st::JobBill
+) -> st::UsageRow fallible(st::StoreError) {
     let p = store.placement(j.placement) or raise;
     let account = if p.present { text_of(p.body, "account") } else { "" };
     let code = text_of(j.error, "code");
@@ -558,8 +557,12 @@ fn job_usage(store: st::Store, j: st::JobRow) -> st::UsageRow fallible(st::Store
         j.status
     };
     let trained = if j.has_trained_tokens { j.trained_tokens } else { 0 };
-    let price = if job_charged(j) { training_price(m, trained) } else { 0 };
-    let currency = if m.priced { m.price.currency } else { "USD" };
+    let price = if bill.charged {
+        (trained * bill.per_mtok_micros + 999999) / 1000000
+    } else {
+        0
+    };
+    let currency = bill.currency;
     let ran = len(j.node) > 0;
     // what served it, as a request's record says it: empty for a job no
     // placement took

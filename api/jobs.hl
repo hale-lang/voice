@@ -841,6 +841,9 @@ locus Jobs {
                 trained: TrainedBy { has_run: true, run: j.id, node: j.node },
             },
         ) or {
+            // a store that did not answer is no refusal: the report is
+            // answered 5xx, nothing written, and its node sends it again
+            if ctl_transient(err) { fail transient_failed(err); }
             return JobDraft {
                 refused: "its trained recipe was refused: " + ctl_problem(err).message,
             };
@@ -856,11 +859,13 @@ locus Jobs {
             return JobDraft { refused: "model " + name + " is another's" };
         }
         let model = self.catalog.trained_draft(name, recipe.view, m.priced, price) or {
+            if ctl_transient(err) { fail transient_failed(err); }
             return JobDraft {
                 refused: "its catalog model " + name + " was refused: " + ctl_problem(err).message,
             };
         };
         let change = self.catalog.created_change(model) or {
+            if ctl_transient(err) { fail transient_failed(err); }
             return JobDraft {
                 refused: "its catalog model " + name + " was refused: " + ctl_problem(err).message,
             };
@@ -877,6 +882,22 @@ locus Jobs {
             },
         };
     }
+}
+
+/// True when control-plane failure `e` is the store's, not a refusal: the
+/// request may be sent again (`Unavailable`, `NotReady`).
+fn ctl_transient(e: CtlError) -> Bool {
+    return match e {
+        CtlError::Unavailable(p) -> true,
+        CtlError::NotReady(h) -> true,
+        _ -> false
+    };
+}
+
+/// A transient control-plane failure (`ctl_transient`) as the data
+/// plane's `503`, which a node's report is sent again on.
+fn transient_failed(e: CtlError) -> ApiError {
+    return metering_failed(st::StoreError { message: ctl_problem(e).message });
 }
 
 /// What a job's success publishes (`Jobs.drafted`): its catalog model's

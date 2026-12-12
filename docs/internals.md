@@ -710,7 +710,10 @@ or model refused (its base withdrawn, an id taken, or voice holding as
 many recipes, or catalog models, as it may: 256 each, removed ones among
 them) fails the job (`trained_recipe_refused`), saying why and which
 node's store keeps its adapter, its seat freed; only a database's own
-failure is answered `5xx` for the report to be sent again. `failed`: the
+failure is answered `5xx` for the report to be sent again, and that
+includes one while the success is drafted (its base recipe's read, the
+catalog model's view): nothing is written, the job still runs, and a
+store that does not answer never ends and charges it. `failed`: the
 trainer's exit code
 classed (`invalid_training_file`, `invalid_base_model`,
 `invalid_trainer_config`, `training_failed`, `run_failed`). A run the api
@@ -720,7 +723,8 @@ taken out of its seat (on standby again, its node told), the events, and
 its usage, recorded once (`usage.trained_tokens`, its id the job's): the
 tokens the job holds as that write ends it, read with its row held (the
 store bills them, `JobBill`, so a progress report that committed after the
-ender read the job is billed too), charged at the training price when it
+ender read the job is billed too), at its base's training price read once,
+its rate and its currency carried together into the write, charged when it
 succeeded, was cancelled, or trained its adapter and only what the adapter
 publishes was refused (`trained_recipe_refused`: the compute was spent and
 the adapter is kept), nothing when its run failed. A usage row the ledger

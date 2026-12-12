@@ -1641,20 +1641,26 @@ says it pulls (`SeatSummary.pull`) and its prefill rate; the live view
 draws each model's backlog as a badge on the model and marks a held seat.
 A dynamic placement's schedule is on the Placements screen
 ([`design/dynamic-placement.md`](./design/dynamic-placement.md), "The
-UI"): its row says the model it runs, or idle, and how many callers wait
-for its models; opened, its inspector counts its tenure down from
-`active.since` and `tenure`, beside why the scheduler chose the model and
-what it would do now (`InterestSchedule.next`, said as start, switch at
-the tenure's end, keep for another tenure, or leave running with nothing
-asked for, and said late when an idle node's interest, or an ended
-tenure, has waited past a minute and a half), and the canvas lists each
-model's queue most weighed first, the interests waiting longest first, and
-the scheduler's recent decisions, read off the changes it wrote under the
-principal `scheduler` (start, switch or keep, from the placement's
-`active` before and after). Interest is not on the admin events, and its
-weight grows as it waits, so `GET /admin/v1/open-interest` is read every
-10 s while a dynamic placement is listed, and again on any placement's
-change (ui/apps/admin/src/screens/dynamic-schedule.ts).
+UI"), all of it from one read of `GET /admin/v1/open-interest`, so the
+model it runs, its tenure and the next choice never come from two reads:
+its row says the model it runs, or idle, and how many callers wait for
+its models; opened, its inspector counts its tenure down from the read's
+`tenure_left` on the browser's monotonic clock (not from `active_since`
+against the browser's clock, which may be off), beside why the scheduler
+chose the model (its decision that made it active then) and what it would
+do now (`InterestSchedule.next`, said as start, switch at the tenure's
+end, keep for another tenure, or leave running with nothing asked for,
+and said late once a decision has been due past a minute and a half: due
+from when both demand is waiting, its oldest listed interest first asked,
+and, for a model running, its tenure is over, on the api's clock as the
+read gives it); and the canvas lists each model's queue most weighed
+first, the interests waiting longest first, and the scheduler's recent
+decisions, read off the changes it wrote under the principal `scheduler`
+(start, switch or keep, from the placement's `active` before and after).
+Interest is not on the admin events, and its weight grows as it waits, so
+the read is made every 10 s while a dynamic placement is listed, and
+again on any placement's change
+(ui/apps/admin/src/screens/dynamic-schedule.ts).
 
 ## The contract
 

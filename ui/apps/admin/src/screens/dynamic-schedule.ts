@@ -2,9 +2,10 @@ import { lasted } from '../seat-since.ts';
 import type { Schemas } from '../api/client';
 
 /**
- * A dynamic placement's schedule as the Placements screen reads it: the
- * model its scheduler runs and how much of its tenure is left, counted
- * down from `active.since` and `tenure`; each of its models' queue of
+ * A dynamic placement's schedule as the Placements screen reads it, all
+ * from one read (`listInterestSchedules`): the model its scheduler runs
+ * and how much of its tenure is left, counted down from the read's
+ * `tenure_left` on the monotonic clock; each of its models' queue of
  * interest, most weighed first; what the scheduler would choose now
  * (`InterestSchedule.next`) in words; and the decisions it made, read off
  * the changes written under the principal `scheduler`.
@@ -48,24 +49,55 @@ export function tenureWords(seconds: number): string {
 }
 
 /**
- * The active model's tenure, now: `idle` with none active; `running`, with
- * the seconds left and when it ends; `over`, ended, and for how long. The
- * end is `active.since` plus `tenure`; a `since` ahead of this clock counts
- * as the whole tenure left, never more.
+ * When a schedule was read: the browser's wall clock and its monotonic
+ * clock at the fetch (`performance.now()`), and the api's clock less the
+ * wall clock then (`offset`, `clockOffset`). A countdown runs on the
+ * monotonic clock from the seconds the read said were left, so neither the
+ * browser's clock nor its changes move it.
+ */
+export type Snapshot = { wall: number; mono: number; offset: number };
+
+/**
+ * The api's clock less the browser's at a read made at `wall`, from a
+ * tenure the read says is running: its end (`active_since` + `tenure`) less
+ * the seconds left was the api's time then. 0 when none runs, the browser's
+ * clock then taken as the api's.
+ */
+export function clockOffset(data: Pick<InterestSchedule, 'active' | 'active_since' | 'tenure' | 'tenure_left'>[], wall: number): number {
+  for (const s of data) {
+    if (!s.active || !s.active_since || s.tenure_left <= 0) continue;
+    const since = Date.parse(s.active_since);
+    if (Number.isNaN(since)) continue;
+    return since + (s.tenure - s.tenure_left) * 1000 - wall;
+  }
+  return 0;
+}
+
+/** The api's time now, in ms, by a read and the monotonic ms since it (`elapsed`). */
+export function apiNow(snap: Snapshot, elapsed: number): number {
+  return snap.wall + snap.offset + Math.max(0, elapsed);
+}
+
+/**
+ * The active model's tenure, now, from the one read of the schedule:
+ * `idle` with none active; `running`, the seconds the read said were left
+ * less the monotonic seconds since it; `over`, ended (when, on the api's
+ * clock), and for how long.
  */
 export type Tenure =
   | { state: 'idle' }
-  | { state: 'running'; left: number; endsAt: number }
+  | { state: 'running'; left: number }
   | { state: 'over'; overFor: number; endedAt: number };
 
-export function tenureNow(active: { since: string } | null | undefined, tenure: number, now = Date.now()): Tenure {
-  if (!active) return { state: 'idle' };
-  const since = Date.parse(active.since);
-  if (Number.isNaN(since)) return { state: 'idle' };
-  const end = since + tenure * 1000;
-  const left = Math.min(tenure, Math.ceil((end - now) / 1000));
-  if (left > 0) return { state: 'running', left, endsAt: end };
-  return { state: 'over', overFor: Math.floor((now - end) / 1000), endedAt: end };
+export function tenureNow(s: Pick<InterestSchedule, 'active' | 'active_since' | 'tenure' | 'tenure_left'>, snap: Snapshot, elapsed: number): Tenure {
+  if (!s.active) return { state: 'idle' };
+  const leftMs = s.tenure_left * 1000 - Math.max(0, elapsed);
+  if (leftMs > 0) return { state: 'running', left: Math.min(s.tenure, Math.ceil(leftMs / 1000)) };
+  // ended since the read: its end is the read's time plus what was left;
+  // ended before it: `active_since` plus `tenure`, on the api's clock
+  const since = s.active_since ? Date.parse(s.active_since) : NaN;
+  const endedAt = s.tenure_left > 0 || Number.isNaN(since) ? snap.wall + snap.offset + s.tenure_left * 1000 : since + s.tenure * 1000;
+  return { state: 'over', overFor: Math.max(0, Math.floor((apiNow(snap, elapsed) - endedAt) / 1000)), endedAt };
 }
 
 /** A tenure, as a line: "41 m 12 s left of 1 h", "over 3 m ago", "no model active". */
@@ -124,8 +156,11 @@ export function weighed(score: number): string {
  * asked-for model; at the tenure's end `switch` to one asked for more, or
  * `keep` the one it runs for another tenure; `hold`, nothing asked for, the
  * model it runs left as it is (no decision: nothing wants the memory);
- * `none`, idle and nothing asked for. `late` says when the decision is
- * overdue: interest waiting, or a tenure over, past `LATE_S`.
+ * `none`, idle and nothing asked for. `late` says when a decision is
+ * overdue: due since both hold, interest it can act on waiting (the oldest
+ * listed interest naming the placement, first asked) and, for a model
+ * running, its tenure over; past `LATE_S` of that, on the api's clock
+ * (`now`). With no listed interest to time it by, it is never said late.
  */
 export type NextChoice = {
   kind: 'none' | 'start' | 'switch' | 'keep' | 'hold';
@@ -138,23 +173,28 @@ export type NextChoice = {
 export function nextChoice(
   s: Pick<InterestSchedule, 'active' | 'next' | 'queue' | 'interests' | 'placement'>,
   t: Tenure,
-  now = Date.now(),
+  now: number,
 ): NextChoice {
   const depth = queueDepth(s);
-  const lateNote = (lead: string) => `${lead}: the scheduler decides within half a minute, so the brain may not be scheduling (it needs --api, and the scheduler token in its vault)`;
+  const firsts = s.interests.filter((i) => i.placements.includes(s.placement)).map((i) => Date.parse(i.first_at)).filter((x) => !Number.isNaN(x));
+  const asked = firsts.length ? Math.min(...firsts) : null;
+  // due from when both hold: demand waiting, and no tenure running
+  const lateFrom = (from: number | null) => {
+    if (from === null) return null;
+    const due = Math.floor((now - from) / 1000);
+    return due > LATE_S ? `a decision has been due for ${countdown(due)}: the scheduler decides within half a minute, so the brain may not be scheduling (it needs --api, and the scheduler token in its vault)` : null;
+  };
   if (!s.active || t.state === 'idle') {
     if (!s.next || depth === 0) {
       return { kind: 'none', model: null, label: 'nothing to start', detail: 'no caller is waiting for any of its models', late: null };
     }
-    const firsts = s.interests.filter((i) => i.model === s.next && i.placements.includes(s.placement)).map((i) => Date.parse(i.first_at)).filter((x) => !Number.isNaN(x));
-    const waited = firsts.length ? Math.floor((now - Math.min(...firsts)) / 1000) : 0;
-    return { kind: 'start', model: s.next, label: `start ${s.next}`, detail: 'most asked for; an idle node is started within half a minute', late: waited > LATE_S ? lateNote(`asked for ${countdown(waited)} ago`) : null };
+    return { kind: 'start', model: s.next, label: `start ${s.next}`, detail: 'most asked for; an idle node is started within half a minute', late: lateFrom(asked) };
   }
-  const when = t.state === 'running' ? `at its tenure's end, in ${countdown(t.left)}` : "at the scheduler's next tick: its tenure is over";
-  const late = t.state === 'over' && t.overFor > LATE_S ? lateNote(`its tenure ended ${countdown(t.overFor)} ago`) : null;
   if (depth === 0 || !s.next) {
     return { kind: 'hold', model: s.active, label: `leave ${s.active} running`, detail: 'nothing asked for: no decision is made, and nothing wants its memory', late: null };
   }
+  const when = t.state === 'running' ? `at its tenure's end, in ${countdown(t.left)}` : "at the scheduler's next tick: its tenure is over";
+  const late = t.state === 'over' && asked !== null ? lateFrom(Math.max(t.endedAt, asked)) : null;
   if (s.next !== s.active) {
     return { kind: 'switch', model: s.next, label: `switch to ${s.next}`, detail: `${when}; asked for more than ${s.active}`, late };
   }
@@ -170,9 +210,11 @@ export type Decision = {
   /** The model it replaced, for a switch. */
   from: string | null;
   why: string;
+  /** When the model it made active took the node (its `active.since`). */
+  since: string | null;
 };
 
-type ActiveBody = { model?: unknown; why?: unknown } | null | undefined;
+type ActiveBody = { model?: unknown; why?: unknown; since?: unknown } | null | undefined;
 const activeOf = (body: unknown): ActiveBody => (body && typeof body === 'object' ? ((body as { active?: ActiveBody }).active ?? null) : null);
 
 /**
@@ -188,7 +230,7 @@ export function decisionOf(c: Pick<Schemas['Change'], 'id' | 'at' | 'principal' 
   const before = activeOf(c.before);
   const from = before && typeof before.model === 'string' ? before.model : null;
   const kind = from === null ? 'start' : from === after.model ? 'keep' : 'switch';
-  return { id: c.id, at: c.at, kind, model: after.model, from: kind === 'switch' ? from : null, why: typeof after.why === 'string' ? after.why : '' };
+  return { id: c.id, at: c.at, kind, model: after.model, from: kind === 'switch' ? from : null, why: typeof after.why === 'string' ? after.why : '', since: typeof after.since === 'string' ? after.since : null };
 }
 
 /** A decision, as a short line: "started glm", "switched qwen → glm", "kept glm". */
@@ -204,13 +246,25 @@ export function schedulerChanges(changes: Pick<Schemas['ChangeSummary'], 'id' | 
 }
 
 /**
- * A dynamic placement's line in the placements table: the model it runs or
- * `idle`, and how many callers wait for its models (null when the schedule
- * could not be read, so no count is invented).
+ * A dynamic placement's line in the placements table, from its schedule as
+ * read: the model it runs or `idle`, and how many callers wait for its
+ * models. Unread (`s` undefined), the placement's own `active` alone and
+ * no count, so none is invented and no two reads are mixed.
  */
-export function placementGlance(active: { model: string } | null | undefined, s: Pick<InterestSchedule, 'queue'> | undefined, read: boolean): { active: string | null; label: string; waiting: number | null } {
-  const model = active?.model ?? null;
-  return { active: model, label: model ? `active ${model}` : 'idle', waiting: read ? queueDepth(s) : null };
+export function placementGlance(active: { model: string } | null | undefined, s: Pick<InterestSchedule, 'queue' | 'active'> | undefined): { active: string | null; label: string; waiting: number | null } {
+  const model = s ? s.active : (active?.model ?? null);
+  return { active: model, label: model ? `active ${model}` : 'idle', waiting: s ? queueDepth(s) : null };
+}
+
+/**
+ * Why the model a schedule says runs was chosen: the scheduler's newest
+ * decision, when it made that model active at that time (`active_since`);
+ * else none (a decision not read yet, or one made since).
+ */
+export function whyActive(s: Pick<InterestSchedule, 'active' | 'active_since'>, decisions: Decision[]): string | null {
+  const d = decisions[0];
+  if (!d || !s.active || !s.active_since || d.model !== s.active || !d.since) return null;
+  return Date.parse(d.since) === Date.parse(s.active_since) ? d.why : null;
 }
 
 /** How long an interest has waited, from its first asking: "3 m". */

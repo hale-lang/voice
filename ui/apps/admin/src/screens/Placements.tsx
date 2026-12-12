@@ -71,7 +71,7 @@ export function Placements({ route, setInspector }: ScreenProps) {
       </Panel>
       {placement && isDynamic(placement) && (
         <Contained what={`The schedule of ${placement.id}`} resetKey={placement}>
-          <SchedulePanels p={placement} />
+          <SchedulePanels id={placement.id} />
         </Contained>
       )}
     </>
@@ -161,7 +161,7 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
           { k: 'placed', v: when(p.created_at) },
         ]}
       />
-      {dynamic && <ScheduleSummary p={p} />}
+      {dynamic && <ScheduleSummary id={p.id} />}
       {(p.fit ?? []).length > 0 && (
         <>
           <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Fit on {p.nodes.join(' and ')}</h3>

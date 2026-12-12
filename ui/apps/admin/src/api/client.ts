@@ -4,6 +4,7 @@ import { useRefetchInterval } from './live';
 import { useQuery, useQueries } from '@tanstack/react-query';
 import type { paths, components } from './schema';
 import { operatorToken, forgetOperatorToken } from './token';
+import { clockOffset } from '../screens/dynamic-schedule';
 
 /** The one way the UI reaches voice: spec/openapi.yaml, typed. */
 export const api = createClient<paths>({ baseUrl: '' });
@@ -156,22 +157,27 @@ export function useChangesWhole(ids: string[]) {
 
 /**
  * Every dynamic placement's schedule (`listInterestSchedules`): the model
- * it runs, its interest weighed by model, and what it would run next. The
- * admin events do not carry interest, and its weight grows as it waits, so
- * while it is shown it is read every `every` ms whatever the events do; a
- * placement's change (a scheduler's decision among them) reads it again
- * too (fleet-reads.ts `changeReads`). Its key is `useGet`'s for the path;
- * not `enabled`, it is not read at all.
+ * it runs and the seconds of its tenure left, its interest weighed by
+ * model, and what it would run next, one read, with when it was read
+ * (`clock`: the wall and monotonic clocks at the fetch, and the api's clock
+ * less the wall clock then), so a countdown runs from the read's own
+ * seconds left. The admin events do not carry interest, and its weight
+ * grows as it waits, so while it is shown it is read every `every` ms
+ * whatever the events do; a placement's change (a scheduler's decision
+ * among them) reads it again too (fleet-reads.ts `changeReads`). Not
+ * `enabled`, it is not read at all.
  */
 export function useInterestSchedules(every: number, enabled = true) {
   return useQuery({
-    queryKey: ['/admin/v1/open-interest', null],
+    queryKey: ['/admin/v1/open-interest', 'snapshot'],
     enabled,
     refetchInterval: every,
     queryFn: async () => {
       const r = await api.GET('/admin/v1/open-interest');
+      const mono = performance.now();
+      const wall = Date.now();
       if (r.error !== undefined || r.data === undefined) throw new Error(describe(r.error, r.response.status));
-      return r.data;
+      return { ...r.data, clock: { wall, mono, offset: clockOffset(r.data.data, wall) } };
     },
   });
 }

@@ -4,8 +4,9 @@ import { useGet, useChangesWhole, useInterestSchedules, type Placement } from '.
 import { readout } from '../readout';
 import { href } from '../route';
 import {
-  SCHEDULE_MS, decisionOf, decisionLine, metadataLine, nextChoice, placementGlance, queueDepth, queueRows, schedulerChanges,
-  tenureLine, tenureNow, tenureWords, waited, waitingInterests, weighed, type Decision, type InterestSchedule, type NextChoice, type QueueRow,
+  SCHEDULE_MS, apiNow, decisionOf, decisionLine, metadataLine, nextChoice, placementGlance, queueDepth, queueRows, schedulerChanges,
+  tenureLine, tenureNow, tenureWords, waited, waitingInterests, weighed, whyActive,
+  type Decision, type InterestSchedule, type NextChoice, type QueueRow, type Snapshot,
 } from './dynamic-schedule';
 
 /** Decisions shown, newest first. */
@@ -13,19 +14,37 @@ const DECISIONS = 8;
 /** Interests listed, longest waiting first. */
 const INTERESTS = 20;
 
-/** The clock a countdown reads, a tick each `ms`. */
-function useNow(ms: number): number {
-  const [now, setNow] = useState(Date.now());
+/** A render each `ms`, for what counts down. */
+function useTick(ms: number) {
+  const [, setTick] = useState(0);
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), ms);
+    const t = setInterval(() => setTick((n) => n + 1), ms);
     return () => clearInterval(t);
   }, [ms]);
-  return now;
 }
 
-/** Every dynamic placement's schedule, read while one is shown (`SCHEDULE_MS`). */
+/** The api's time now by a read of the schedule: its clock then, and the monotonic time since. */
+function nowBy(clock: Snapshot | undefined): { now: number; elapsed: number } {
+  if (!clock) return { now: Date.now(), elapsed: 0 };
+  const elapsed = performance.now() - clock.mono;
+  return { now: apiNow(clock, elapsed), elapsed };
+}
+
+/** Every dynamic placement's schedule, one read, read while one is shown (`SCHEDULE_MS`). */
 export function useSchedules(enabled = true) {
   return useInterestSchedules(SCHEDULE_MS, enabled);
+}
+
+/**
+ * The scheduler's recent decisions on a placement, newest first, from the
+ * changes it wrote there, each read whole once.
+ */
+function useDecisions(id: string) {
+  const changes = useGet('/admin/v1/changes', { params: { query: { target: `placements/${id}`, limit: 100 } } });
+  const ids = changes.data ? schedulerChanges(changes.data.data, id, DECISIONS) : [];
+  const whole = useChangesWhole(ids);
+  const decisions = whole.flatMap((r) => (r.data ? [decisionOf(r.data, id)] : [])).filter((d): d is Decision => d !== null);
+  return { changes, decisions, failed: whole.find((r) => r.isError)?.error ?? null };
 }
 
 // a start or a switch is a change yet to come: waiting; keeping, or nothing to do, is quiet
@@ -33,11 +52,12 @@ const CHOICE_TONE: Record<NextChoice['kind'], Tone> = { none: 'quiet', hold: 'qu
 
 /**
  * A dynamic placement in the placements table: the model it runs or idle,
- * and how many callers wait for its models, amber while any does.
+ * and how many callers wait for its models, amber while any does, from its
+ * schedule as read; unread, the placement's own active model and no count.
  */
-export function ScheduleGlance({ p, schedules }: { p: Placement; schedules: { data?: { data: InterestSchedule[] }; isSuccess: boolean } }) {
+export function ScheduleGlance({ p, schedules }: { p: Placement; schedules: { data?: { data: InterestSchedule[] } } }) {
   const s = schedules.data?.data.find((x) => x.placement === p.id);
-  const g = placementGlance(p.active, s, schedules.isSuccess);
+  const g = placementGlance(p.active, s);
   return (
     <>
       <span className="muted"> · </span>
@@ -53,17 +73,33 @@ export function ScheduleGlance({ p, schedules }: { p: Placement; schedules: { da
 }
 
 /**
- * A dynamic placement's schedule in its inspector: the model it runs, since
- * when and why, its tenure counting down, and what the scheduler would do
- * next, as `listInterestSchedules` says it would choose now.
+ * A dynamic placement's schedule in its inspector, all of it from one read
+ * (`listInterestSchedules`): the model it runs and since when, its tenure
+ * counting down from the seconds the read said were left, and what the
+ * scheduler would do next as the read says it would choose now; why it
+ * runs that model, from the scheduler's decision that made it active then.
  */
-export function ScheduleSummary({ p }: { p: Placement }) {
-  const now = useNow(1000);
+export function ScheduleSummary({ id }: { id: string }) {
+  useTick(1000);
   const q = useSchedules();
-  const tenure = p.tenure ?? 3600;
-  const t = tenureNow(p.active, tenure, now);
-  const s = q.data?.data.find((x) => x.placement === p.id);
-  const choice = s ? nextChoice(s, t, now) : null;
+  const { decisions } = useDecisions(id);
+  const s = q.data?.data.find((x) => x.placement === id);
+  const clock = q.data?.clock;
+  const unread = q.isPending ? <span className="faint">reading the schedule…</span>
+    : q.isError && !s ? <span className="c-fail">the schedule is unavailable: {q.error.message}</span>
+    : <span className="faint">not in the schedule yet: read again within {SCHEDULE_MS / 1000} s</span>;
+  if (!s || !clock) {
+    return (
+      <>
+        <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Schedule</h3>
+        <Kv rows={[{ k: 'schedule', v: unread }]} />
+      </>
+    );
+  }
+  const { now, elapsed } = nowBy(clock);
+  const t = tenureNow(s, clock, elapsed);
+  const choice = nextChoice(s, t, now);
+  const why = whyActive(s, decisions);
   return (
     <>
       <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Schedule</h3>
@@ -71,9 +107,10 @@ export function ScheduleSummary({ p }: { p: Placement }) {
         rows={[
           {
             k: 'active',
-            v: p.active ? (
+            v: s.active ? (
               <>
-                <Status tone="active" label={p.active.model} /> <span className="muted" title={when(p.active.since)}>· since {ago(p.active.since, now)} ago: {p.active.why}</span>
+                <Status tone="active" label={s.active} />
+                {s.active_since && <span className="muted" title={when(s.active_since)}> · since {ago(s.active_since, now)} ago{why ? `: ${why}` : ''}</span>}
               </>
             ) : (
               <Status tone="quiet" label="idle" title="every seat on standby" />
@@ -82,29 +119,23 @@ export function ScheduleSummary({ p }: { p: Placement }) {
           {
             k: 'tenure',
             v: t.state === 'running' ? (
-              <span title={`ends ${when(new Date(t.endsAt).toISOString())}`}>{tenureLine(t, tenure)}</span>
+              <span>{tenureLine(t, s.tenure)}</span>
             ) : t.state === 'over' ? (
-              <span className="muted" title={`ended ${when(new Date(t.endedAt).toISOString())}`}>{tenureLine(t, tenure)} · {tenureWords(tenure)} a model</span>
+              <span className="muted" title={`ended ${when(new Date(t.endedAt).toISOString())}`}>{tenureLine(t, s.tenure)} · {tenureWords(s.tenure)} a model</span>
             ) : (
-              <span className="faint">{tenureLine(t, tenure)} · {tenureWords(tenure)} a model once one starts</span>
+              <span className="faint">{tenureLine(t, s.tenure)} · {tenureWords(s.tenure)} a model once one starts</span>
             ),
           },
           {
             k: 'next',
-            v: q.isPending ? (
-              <span className="faint">reading the schedule…</span>
-            ) : q.isError && !s ? (
-              <span className="c-fail">the schedule is unavailable: {q.error.message}</span>
-            ) : !choice ? (
-              <span className="faint">not in the schedule yet: read again within {SCHEDULE_MS / 1000} s</span>
-            ) : (
+            v: (
               <>
                 <Status tone={CHOICE_TONE[choice.kind]} label={choice.label} /> <span className="muted">· {choice.detail}</span>
                 {choice.late && <div className="c-wait">◐ {choice.late}</div>}
               </>
             ),
           },
-          { k: 'waiting', v: s ? `${queueDepth(s)} ${queueDepth(s) === 1 ? 'interest' : 'interests'}` : <span className="faint">–</span> },
+          { k: 'waiting', v: `${queueDepth(s)} ${queueDepth(s) === 1 ? 'interest' : 'interests'}` },
         ]}
       />
     </>
@@ -112,29 +143,31 @@ export function ScheduleSummary({ p }: { p: Placement }) {
 }
 
 /**
- * A dynamic placement's schedule on the canvas, below the placements: each
- * model's queue, most weighed first; the interests waiting, longest first;
- * and the scheduler's recent decisions, from the changes it wrote.
+ * A dynamic placement's schedule on the canvas, below the placements, from
+ * the same read: each model's queue, most weighed first; the interests
+ * waiting, longest first; and the scheduler's recent decisions, from the
+ * changes it wrote.
  */
-export function SchedulePanels({ p }: { p: Placement }) {
-  const now = useNow(5000);
+export function SchedulePanels({ id }: { id: string }) {
+  useTick(5000);
   const q = useSchedules();
-  const s = q.data?.data.find((x) => x.placement === p.id);
+  const s = q.data?.data.find((x) => x.placement === id);
+  const { now } = nowBy(q.data?.clock);
   return (
     <>
       {q.isPending ? (
-        <Loading what={`the schedule of ${p.id}`} />
+        <Loading what={`the schedule of ${id}`} />
       ) : q.isError && !s ? (
-        <Unavailable what={`The schedule of ${p.id}`} detail={q.error.message} />
+        <Unavailable what={`The schedule of ${id}`} detail={q.error.message} />
       ) : !s ? (
-        <Empty>{p.id} is not in the schedule yet: it is read again every {SCHEDULE_MS / 1000} s.</Empty>
+        <Empty>{id} is not in the schedule yet: it is read again every {SCHEDULE_MS / 1000} s.</Empty>
       ) : (
         <>
           <QueuePanel s={s} fresh={readout(q)} />
           <WaitingPanel s={s} more={q.data?.more ?? false} now={now} fresh={readout(q)} />
         </>
       )}
-      <DecisionsPanel id={p.id} now={now} />
+      <DecisionsPanel id={id} now={now} />
     </>
   );
 }
@@ -191,11 +224,7 @@ function WaitingPanel({ s, more, now, fresh }: { s: InterestSchedule; more: bool
 }
 
 function DecisionsPanel({ id, now }: { id: string; now: number }) {
-  const changes = useGet('/admin/v1/changes', { params: { query: { target: `placements/${id}`, limit: 100 } } });
-  const ids = changes.data ? schedulerChanges(changes.data.data, id, DECISIONS) : [];
-  const whole = useChangesWhole(ids);
-  const decisions = whole.flatMap((r) => (r.data ? [decisionOf(r.data, id)] : [])).filter((d): d is Decision => d !== null);
-  const failed = whole.find((r) => r.isError);
+  const { changes, decisions, failed } = useDecisions(id);
   if (changes.isPending) return <Loading what={`the scheduler's decisions on ${id}`} />;
   if (changes.isError) return <Unavailable what={`The scheduler's decisions on ${id}`} detail={changes.error.message} />;
   return (
@@ -210,7 +239,7 @@ function DecisionsPanel({ id, now }: { id: string; now: number }) {
         ]}
         empty="The scheduler has made no decision here yet: it starts a model once a caller asks for one."
       />
-      {failed?.error && <p className="c-fail" style={{ marginBottom: 0 }}>A decision could not be read: {failed.error.message}</p>}
+      {failed && <p className="c-fail" style={{ marginBottom: 0 }}>A decision could not be read: {failed.message}</p>}
     </Panel>
   );
 }

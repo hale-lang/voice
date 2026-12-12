@@ -1868,8 +1868,12 @@ A seat's state records the assignment version of the report that wrote it
 status counts only while that is not below the seat's `config_version`
 (store.hl `status_for`): a seat changed in place is not ready, nor are its
 tools advertised, on its old config's word, until its node reports it
-under the assignment that carries the change. Rows from before take their
-node's applied version, so they count exactly when they did.
+under the assignment that carries the change. Rows from before name no
+report version (null), and a ready status with none counts for nothing:
+what a node reported before the upgrade may describe a config it has since
+replaced (it may have acknowledged the newer assignment with no seats), so
+a seat ready before is unready from the upgrade until its node's next
+versioned report, normally its next heartbeat; never falsely ready.
 
 ```sql
 alter table seat_state drop constraint seat_state_status_check;
@@ -1878,6 +1882,5 @@ alter table seat_state add constraint seat_state_status_check
 alter table node_state add column features jsonb;  -- what the node last registered it does beyond its endpoints, of what the api knows (protocol.yaml Registration.features); null for none, as a node from before migration 55
 alter table seat add column config_version integer;  -- the node's assignment version that carries the seat's config as it is: a report of an older one makes it no readier (store.hl put_seat_report)
 update seat s set config_version = n.assignment_version from node n where n.id = s.node;
-alter table seat_state add column report_version integer;  -- the assignment version of the report that wrote the row, null for none: a ready status counts only while it is not below its seat's config_version (store.hl status_for)
-update seat_state st set report_version = ns.applied_version from node_state ns where ns.node = st.node;
+alter table seat_state add column report_version integer;  -- the assignment version of the report that wrote the row; null for none, as every row from before migration 55: a ready status counts only while it is not null and not below its seat's config_version (store.hl status_for), so a seat ready before the upgrade is ready again on its node's next versioned report, never on its word from before
 ```

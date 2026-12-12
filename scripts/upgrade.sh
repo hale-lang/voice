@@ -351,3 +351,60 @@ test "$(q "SELECT count(*) FROM information_schema.columns WHERE table_schema = 
 test "$(q "SELECT string_agg(id, ',' ORDER BY id) FROM api_key WHERE project = 'work'")" = "k_work,work-system"
 test "$(q "SELECT record->'metadata'->>'annotates' FROM usage WHERE id = 'a_vs'")" = a_1
 echo "migration 46 drops the annotators' tables and the annotate columns, and the projects, their keys and the ledger stay: $(tail -1 "$work/migrate.log")"
+
+# a seat's state from before migration 55 names no report version, so it
+# is made ready only by its node's next versioned report: a node that
+# reported its seat up under assignment 1 and acknowledged assignment 2
+# with no seats (the up describes the config before) is not taken ready
+# for the config it has now
+store_at 54
+digest55=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$token")
+psql -q -v ON_ERROR_STOP=1 "$DATABASE_URL" >/dev/null <<SQL
+INSERT INTO account (id, name, billing) VALUES ('local', 'Local', 'none');
+INSERT INTO catalog_model (id, kind) VALUES ('echo-1', 'local');
+INSERT INTO node (id, name, token_digest, assignment_version) VALUES ('node-a', 'node-a', decode('$digest55', 'hex'), 2);
+INSERT INTO seat (node, id, engine, account, serves, concurrency, config) VALUES
+  ('node-a', 'relay', 'static', 'local', '[{"model": "echo-1", "as": null}]', 1, '{"text": "hi"}');
+INSERT INTO node_state (node, version, capabilities, local, registered_at, last_heartbeat_at, applied_version, protocol) VALUES
+  ('node-a', '0.1.0', '{"engines": [{"id": "static", "kind": "static", "config_schema": {}}]}',
+   '{"paused": false, "paused_seats": [], "reason": null}', now(), now(), 2, 3);
+INSERT INTO seat_state (node, seat, status, in_flight, reported_at) VALUES ('node-a', 'relay', 'up', 0, now());
+SQL
+migrate $((head - 54))
+test "$(q "SELECT config_version || ':' || coalesce(report_version::text, 'none') FROM seat JOIN seat_state ON seat_state.node = seat.node AND seat_state.seat = seat.id")" = "2:none"
+echo "migration 55 stamps each seat with its node's assignment and leaves each state from before with no report version: $(tail -1 "$work/migrate.log")"
+
+VOICE_PROBE_PORT="$PROBE_PORT" VOICE_HUB_PORT="$HUB_PORT" api/api --port "$PORT" --nats "" --database "$DATABASE_URL" >"$work/api.log" 2>&1 &
+pid=$!
+for i in $(seq 1 50); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
+api/api admin-token --database "$DATABASE_URL" >"$work/admin.token"
+
+python3 - "$PORT" "$work/admin.token" "$token" <<'PY' || { cat "$work/api.log"; exit 1; }
+import json, sys, urllib.request, urllib.error
+base, operator, token = f"http://127.0.0.1:{sys.argv[1]}", open(sys.argv[2]).read().strip(), sys.argv[3]
+
+def call(method, path, body=None, bearer=operator):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method, headers={"content-type": "application/json", "authorization": f"Bearer {bearer}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+# the node acknowledges assignment 2 with no seats: its up from before
+# counts for nothing
+status, _ = call("POST", "/node/v1/heartbeat", {"in_flight": 0, "assignment_version": 2, "seats": []}, bearer=token)
+assert status == 204, status
+status, seat = call("GET", "/admin/v1/nodes/node-a/seats/relay")
+assert status == 200 and seat["status"] == "pending", (status, seat)
+# its next versioned report makes it ready
+status, _ = call("POST", "/node/v1/heartbeat", {"in_flight": 0, "assignment_version": 2, "seats": [{"id": "relay", "status": "up", "in_flight": 0}]}, bearer=token)
+assert status == 204, status
+status, seat = call("GET", "/admin/v1/nodes/node-a/seats/relay")
+assert status == 200 and seat["status"] == "up", (status, seat)
+print("an up from before migration 55 makes no seat ready until its node reports it under a version; then it is")
+PY
+kill "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+pid=

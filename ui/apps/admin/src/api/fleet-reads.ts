@@ -24,6 +24,13 @@ export function capacityOf(node: { seats: { concurrency?: number }[] }): number 
   return node.seats.reduce((sum, s) => sum + (s.concurrency ?? 1), 0);
 }
 
+/**
+ * Every dynamic placement's schedule (`listInterestSchedules`): read again
+ * when a placement changes, a scheduler's decision among those changes,
+ * which claims the interest it answers.
+ */
+export const SCHEDULES = '/admin/v1/open-interest';
+
 /** The reads derived from the recipe set (`listNodeDownloads`, `suggestNodeModels`, `listRecipeFits`). */
 export const RECIPE_READS = ['/admin/v1/nodes/{node}/downloads', '/admin/v1/nodes/{node}/suggestions', FITS];
 
@@ -32,7 +39,7 @@ export const RECIPE_READS = ['/admin/v1/nodes/{node}/downloads', '/admin/v1/node
  * makes stale: its top-level list; a recipe's, what each node holds and is
  * suggested and how every recipe fits, read against every recipe; a node's
  * or a placement's, the saved arrangements' `fleet_changed` and the fits;
- * a runtime's, the fits.
+ * a placement's, the schedules too; a runtime's, the fits.
  */
 export function changeReads(target: string): string[] {
   const top = target.split('/')[0];
@@ -40,6 +47,7 @@ export function changeReads(target: string): string[] {
   const out = [`/admin/v1/${top}`];
   if (top === 'recipes') out.push(...RECIPE_READS);
   if (top === 'nodes' || top === 'placements') out.push(ARRANGEMENTS, FITS);
+  if (top === 'placements') out.push(SCHEDULES);
   if (top === 'runtimes') out.push(FITS);
   return out;
 }

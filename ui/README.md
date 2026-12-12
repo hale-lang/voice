@@ -136,6 +136,11 @@ the overview, its Tools under Conversations.
   tickets waiting and their oldest's age, and per seat its plan beside how
   its node says it pulls and the plan it follows.
 - **Requests** and **Conversations:** the ledger, each a live table filtered and paged in the URL; a row opens the request or the conversation.
+- **Placements:** what is placed where and its seats' state; a dynamic
+  placement's row says the model it runs (or idle) and how many callers
+  wait, and opened, its tenure counting down, the scheduler's next
+  choice, each model's queue, the interests waiting and the scheduler's
+  recent decisions.
 - **Accounts:** quota windows, limits.
 - **Nodes:** capabilities, cap, seats and their state, enrollment and token
   rotation.

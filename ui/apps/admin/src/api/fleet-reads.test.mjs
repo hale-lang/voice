@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { changeReads, fleetMoved, fitsMoved, ARRANGEMENTS, FITS } from './fleet-reads.ts';
+import { changeReads, fleetMoved, fitsMoved, ARRANGEMENTS, FITS, SCHEDULES } from './fleet-reads.ts';
 
 const node = (over = {}) => ({ id: 'node-f', status: 'up', seats: [{ id: 'a' }], in_flight: 0, last_heartbeat_at: '2026-11-08T00:00:00Z', ...over });
 
 test('a placement or a node changed reads the saved arrangements again; others do not', () => {
-  assert.deepEqual(changeReads('placements/qwen-node-f'), ['/admin/v1/placements', ARRANGEMENTS, FITS]);
+  assert.deepEqual(changeReads('placements/qwen-node-f'), ['/admin/v1/placements', ARRANGEMENTS, FITS, SCHEDULES]);
+  assert.ok(!changeReads('nodes/node-f').includes(SCHEDULES));
   assert.ok(changeReads('nodes/node-f').includes(ARRANGEMENTS));
   assert.ok(!changeReads('projects/work/budget').includes(ARRANGEMENTS));
   assert.ok(changeReads('recipes/x').includes('/admin/v1/nodes/{node}/downloads'));

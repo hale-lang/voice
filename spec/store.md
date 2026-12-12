@@ -2158,3 +2158,21 @@ end';
 create trigger interest_seq_given before insert or update on interest
   for each row execute function interest_seq_given();
 ```
+
+### Migration 59: the files a node's inboxes hold
+
+A node's inbox source (a directory its operator copies datasets into,
+`node.yaml`, "The capabilities file") hashes each file that held still and
+reports it with its store (`Inventory.inbox`): its sha256 and size. It
+leaves the file where it is: a plain scp that paused holds still too, so
+holding still never makes a file a dataset. The node moves a file into its
+store only once the coordinator names its digest (`Assignment.adopt`),
+hashing it again there and keeping it only when it still matches; from then
+on it is one of the node's `blobs`. The report is kept as the node last sent
+it, beside its store, in the same form: one file a line, `<sha256> <bytes>`,
+in the order of their sha256, each digest once, at most 512 lines. A node
+from before, or one whose inboxes hold nothing, reports none (`''`).
+
+```sql
+alter table node_inventory add column inbox text not null default '';  -- "<sha256> <bytes>" a file, a line, by sha256: the files the node's inboxes hold, hashed and not taken into its store yet (protocol.yaml Inventory.inbox)
+```

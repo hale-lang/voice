@@ -187,6 +187,43 @@ weights are another id. CI holds every file here to the contract
 (`spec/validate/curated.mjs`), and the api holds it to the same rules when
 it reads it.
 
+## Training figures
+
+A safetensors variant a training placement may name as a base carries a
+training figure (`training`: `memory_bytes` at `max_seq_len`;
+`RecipeVariant.training` in the contract): what one run of voice's one
+method holds of its node's memory for models, the method fixed by the
+trainer ([`runtimes/README.md`](../runtimes/README.md#unsloth): the base in
+4 bits, a rank-16 adapter, one sequence of at most `max_seq_len` tokens a
+micro-batch whatever the batch, 8-bit AdamW). Its seat adds its process's
+own 2 GiB, as every seat does (`api/placements.hl`, `SEAT_OVERHEAD_BYTES`):
+the CUDA context, PyTorch's kernels and the trainer's process are counted
+there, not in the figure.
+
+`qwen3-0.6b`'s `safetensors-bf16` carries the first: 7.0 GB at 2048
+tokens. It is counted from Qwen3-0.6B's config (28 layers, hidden size
+1024, MLP 3072, 16 query and 8 KV heads of 128, a vocabulary of 151,936,
+the output head tied to the embedding), in decimal GB:
+
+| What | Arithmetic | GB |
+|---|---|---|
+| The decoder's linear layers, 440.4 M parameters, in 4 bits (NF4), and one fp32 quantization constant a block of 64 | 0.220 + 0.028 | 0.25 |
+| The embedding and the output head in bf16, each counted (the config ties them; the file stores both) | 2 × 155.6 M × 2 B | 0.62 |
+| The adapter, rank 16 on q, k, v, o, gate, up and down, 10.09 M parameters: fp32 weights and gradients, and AdamW's two moments counted at fp32 (the 8-bit optimizer keeps a quarter of that) | 0.040 + 0.040 + 0.081 | 0.16 |
+| The checkpointed hidden states, one bf16 a layer | 28 × 2048 × 1024 × 2 B | 0.12 |
+| One layer recomputed in the backward pass: its activations (26,624 values a token) and their gradients | 26,624 × 2048 × 2 B × 2 | 0.22 |
+| That layer's attention scores, should SDPA take its math kernel: bf16 and fp32, and their gradient | 16 × 2048² × (2 + 4) B × 2 | 0.81 |
+| The logits at every position: bf16, fp32 for the loss, and the loss's gradient in fp32 | 2048 × 151,936 × (2 + 4 + 4) B | 3.11 |
+| Sum | | 5.29 |
+| PyTorch's caching allocator, a quarter over the sum | 5.29 × 1.25 | 6.61 |
+| The figure, rounded up | | 7.0 |
+
+So a run's seat holds about 9.1 GB. The count is meant to be high: Unsloth
+computes the loss in chunks rather than over every logit at once, and SDPA's
+flash kernel keeps no scores. That is an estimate until it is measured on a
+Spark (a node reports what its seat holds): measure it on the first run,
+and replace it with what the run held.
+
 ## Trained recipes
 
 A trained recipe (`origin: trained`) is a LoRA adapter trained over a

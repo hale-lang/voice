@@ -9,8 +9,11 @@
 // declares at their size and its store does not hold, at most 64; a
 // dataset made sends the nodes whose inbox holds its file their assignment
 // again, and so does a report that changes what a node is to adopt. Once
-// the node reports the file in its store, the dataset is held there. The
-// admin plane lists every project's.
+// the node reports the file in its store, the dataset is held there. A
+// request that stopped between its write and the assignment it changes is
+// healed by its retry, the node's next report or its registration. A page
+// lists each holder once. The admin plane lists every project's. Over the
+// memory store, and Postgres too when VOICE_TEST_DATABASE_URL names one.
 import ".." as api;
 import "../../store" as st;
 
@@ -141,6 +144,20 @@ fn ids_of(body: String, name: String) -> String {
     return out;
 }
 
+/// Work's chat dataset `id` of the 20-byte file `sha`, as a request that
+/// stopped after writing it left it.
+fn crashed(id: String, sha: String) -> st::DatasetRow {
+    return st::DatasetRow {
+        id: id,
+        project: "work",
+        format: "chat",
+        sha256: sha,
+        bytes: 20,
+        source: "{\"kind\": \"inbox\"}",
+        created_at: api::now_seconds(),
+    };
+}
+
 /// The sha256 numbered `n`: its number in hex, padded to 64.
 fn numbered(n: Int) -> String {
     let digits = "0123456789abcdef";
@@ -156,9 +173,22 @@ fn numbered(n: Int) -> String {
 }
 
 fn main() {
+    scenario(st::MemoryStore { });
+    if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+    // over Postgres too, when a database at the current schema is named,
+    // which this test empties first
+    let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
+    std::test::assert(pg.ready(), "the test database answers");
+    pg.conn.exec(
+        "TRUNCATE dataset, node_inventory, usage, change, quota_window, seat_state, node_state, seat, node, \"limit\", budget, api_key, project, account, catalog_model, recipe, placement, runtime, operator_token RESTART IDENTITY CASCADE",
+    );
+    scenario(pg);
+}
+
+/// The whole of it, over `store`.
+fn scenario(store: st::Store) {
     let link = Recorder { };
-    let e = api::DataPlane { link: link };
-    let store = e.store;
+    let e = api::DataPlane { link: link, store: store };
     let projects = api::Projects { store: store };
     let keys = api::Keys { store: store };
     let nodes = api::Nodes { store: store, link: link };
@@ -442,6 +472,23 @@ fn main() {
     let both = call(e, "GET", "/v1/datasets/" + id, work, "");
     std::test::assert_eq_str(ids_of(both.body, "held_by"), "node-a,node-b", "held by both, by id");
     std::test::assert_eq_str(ids_of(both.body, "inbox"), "", "and in no inbox");
+    // a page lists each holder once, however many of its datasets declare
+    // the file: x is work's as chat and as preference
+    let page = call(e, "GET", "/v1/datasets?limit=100", work, "");
+    let mut listed = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(page.body, "data"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "sha256") == x {
+            listed = listed + 1;
+            std::test::assert_eq_str(
+                ids_of(it.element, "held_by"),
+                "node-a,node-b",
+                "each holder once on a page, as by id",
+            );
+        }
+        it = std::json::array_next(it);
+    }
+    std::test::assert_eq_int(listed, 2, "both of x's datasets listed");
 
     // removed: node-b, whose inbox holds y, is sent an assignment that no
     // longer names it
@@ -456,6 +503,74 @@ fn main() {
     );
     expect(call(e, "GET", "/v1/datasets/" + y_id, play, ""), 404, "and it is gone");
     expect(call(e, "DELETE", "/v1/datasets/" + y_id, play, ""), 404, "once");
+
+    // a crash between a write and its reconcile, healed by whatever
+    // reconciles next: w is in node-b's inbox, and no dataset declares it
+    let w = std::str::repeat("4", 64);
+    let held_inbox = inventory(x + " 100\n", x + " 100\n" + y + " 50\n" + w + " 20\n");
+    expect(call(e, "PUT", "/node/v1/inventory", b, held_inbox), 204, "node-b reports w");
+    std::test::assert_eq_str(
+        adopt_of(call(e, "GET", "/node/v1/assignment", b, "").body),
+        "",
+        "w is named to no one",
+    );
+    // the dataset written and its request stopped: the retry heals it
+    store.insert_dataset(crashed("ds_crash1", w)) or discard;
+    std::test::assert_eq_str(
+        adopt_of(call(e, "GET", "/node/v1/assignment", b, "").body),
+        "",
+        "a dataset written alone changes no assignment",
+    );
+    let retried = call(
+        e,
+        "POST",
+        "/v1/datasets",
+        work,
+        "{\"format\": \"chat\", \"sha256\": \"" + w
+            + "\", \"bytes\": 20, \"source\": {\"kind\": \"inbox\"}}",
+    );
+    expect(retried, 200, "the retry finds the dataset there");
+    std::test::assert_eq_str(std::json::find_string_field(retried.body, "id"), "ds_crash1", "it");
+    std::test::assert(
+        std::str::starts_with(link.last, "node-b ")
+            && std::str::contains(link.last, "\"adopt\": [\"" + w + "\"]"),
+        "and node-b is sent its assignment, naming w: " + link.last,
+    );
+    // removed and stopped: the retry, though it finds nothing, heals it
+    store.delete_dataset("ds_crash1", "work") or discard;
+    let sent_before = link.assigned;
+    expect(call(e, "DELETE", "/v1/datasets/ds_crash1", work, ""), 404, "the retry finds none");
+    std::test::assert_eq_int(link.assigned, sent_before + 1, "and node-b is sent its assignment");
+    std::test::assert_eq_str(
+        adopt_of(call(e, "GET", "/node/v1/assignment", b, "").body),
+        "",
+        "no longer naming w",
+    );
+    // written and stopped: the node's next report, the same as before, heals it
+    store.insert_dataset(crashed("ds_crash2", w)) or discard;
+    expect(call(e, "PUT", "/node/v1/inventory", b, held_inbox), 204, "the same report again");
+    std::test::assert_eq_str(
+        adopt_of(call(e, "GET", "/node/v1/assignment", b, "").body),
+        w + "\n",
+        "names w",
+    );
+    store.delete_dataset("ds_crash2", "work") or discard;
+    expect(call(e, "PUT", "/node/v1/inventory", b, held_inbox), 204, "and again");
+    std::test::assert_eq_str(
+        adopt_of(call(e, "GET", "/node/v1/assignment", b, "").body),
+        "",
+        "a removal is healed the same way",
+    );
+    // written and stopped: the node registering again is answered with it
+    store.insert_dataset(crashed("ds_crash3", w)) or discard;
+    let again_registered = call(e, "POST", "/node/v1/register", b, registration(true));
+    expect(again_registered, 200, "node-b registers again");
+    std::test::assert_eq_str(
+        adopt_of(std::json::find_field_raw(again_registered.body, "assignment")),
+        w + "\n",
+        "its registration's assignment names w",
+    );
+    expect(call(e, "DELETE", "/v1/datasets/ds_crash3", work, ""), 204, "w's dataset removed");
 
     // at most 64 named: 70 declared candidates in node-b's inbox
     let mut many = "";

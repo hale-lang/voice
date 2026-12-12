@@ -1857,10 +1857,16 @@ read (`node_inventory`, its `blobs` at its size; its `inbox` for a file
 hashed and not yet taken). What each node is to take from its inbox into
 its store (`Assignment.adopt`) is the same join, read with its assignment:
 the files its inboxes last reported that a dataset declares at their size
-(`dataset_by_sha`) and its store does not hold, at most 64, by sha256. A
-dataset made, or a report that changes that list, moves the node's
-`assignment_version` on, as a seat written does, and the node is sent its
-assignment again. Datasets are the callers', never in the change log; one
+(`dataset_by_sha`) and its store does not hold, at most 64, by sha256. What
+its assignment names is kept apart, as last sent (`node_state.adopt_sent`):
+after every write that may change the list (a dataset made or made again,
+one removed, a node's report, its registration) the api reconciles it, and
+where the list it should name differs from the one sent, records the new one
+and moves the node's `assignment_version` on in one transaction, the node's
+state row locked first, and the node is sent its assignment again. So the
+assignment changes only with its version, two api instances move a node on
+once, and a crash between a write and its reconcile is healed by the next
+reconcile, a retry of the same request included. Datasets are the callers', never in the change log; one
 is removed by its project's key, and a node keeps what it adopted, as it
 keeps weights a placement no longer uses. Listed a page at a time, a keyset
 over (`created_at`, `id`) (`dataset_listed`), ids compared byte for byte.
@@ -1880,4 +1886,5 @@ create table dataset (
 create unique index dataset_once on dataset (project, format, sha256);
 create index dataset_by_sha on dataset (sha256);
 create index dataset_listed on dataset (project, created_at, id);
+alter table node_state add column adopt_sent text not null default '';  -- the digests its assignment last named to adopt (Assignment.adopt), one a line: moved on with its assignment_version, in one transaction, whenever the list it should name differs
 ```

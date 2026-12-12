@@ -583,26 +583,34 @@ plane is the data plane's, and the admin list shares its shape.
 
 Where a dataset is, is never stored: each read asks the store for the
 nodes whose last inventory lists `<sha256> <bytes>` (`Store.dataset_places`,
-one statement for a whole page in Postgres, the line looked for with its
-newline in each report's text, so only at that size), in the store
-(`held_by`) or else among the inbox files (`inbox`), never on a revoked
-node. Its `status` is `held` when a store holds it, `adopting` when only
-inboxes do, `waiting` when no node reports it. A node is named what to take
-in with its assignment (`Assignment.adopt`, fleet.hl `assignment_of`):
-`Store.adopt_wanted`, the files its inboxes last reported that a dataset
-declares at their size and its store does not list, by sha256, at most 64,
-joined in Postgres over `dataset_by_sha`. The list changes in two ways, and
-each moves the node's `assignment_version` on (`Store.move_assignments`, no
-change log: no configuration was written) and sends it its assignment
-again: a dataset made (or removed) names its file to every node whose inbox
-holds it, the places read after the row is written, so a report that lands
-meanwhile is either read there or reads the row; and a node's inventory
-report whose list differs from the one before it (`NodePlane.inventory`
-reads it either side of the write): a candidate a dataset declares come
-into its inbox, or the file taken into its store, which empties it.
-Datasets are the callers', never in the change log; removing one leaves
-what a node adopted in its store. Jobs, which will name datasets by id,
-come later, and a dataset a job names will not be removed.
+one statement for a whole page in Postgres, each file once however many of
+the page's datasets declare it, the line looked for with its newline in
+each report's text, so only at that size), in the store (`held_by`) or else
+among the inbox files (`inbox`), each node once, never a revoked one. Its
+`status` is `held` when a store holds it, `adopting` when only inboxes do,
+`waiting` when no node reports it.
+
+A node is named what to take in with its assignment (`Assignment.adopt`,
+fleet.hl `assignment_of`): the list last recorded as sent
+(`node_state.adopt_sent`, `Store.adopt_sent`), so an assignment changes only
+with its version. What it should be is `Store.adopt_wanted`: the files its
+inboxes last reported that a dataset declares at their size and its store
+does not list, by sha256, at most 64, joined in Postgres over
+`dataset_by_sha`. The two are reconciled (`Store.reconcile_adopt`, fleet.hl
+`reconciled`) after every write that may change the wanted list: a dataset
+made, made again or removed (every node's; a removal reconciles even when it
+finds nothing to remove), a node's inventory report and its registration
+(its own, before its answer's assignment is read). Where they differ, the
+wanted list is recorded as sent and the node's `assignment_version` moved on
+in one transaction, the nodes' state rows locked first so two api instances
+move a node on once and never record an older list over a newer one, and the
+node is sent its assignment again; no change is logged, since no
+configuration was written. Nothing depends on a write and its follow-up both
+happening: a request that stopped between them is healed by the next
+reconcile, its own retry included, and a report that repeats the last one
+still reconciles. Datasets are the callers', never in the change log;
+removing one leaves what a node adopted in its store. Jobs, which will name
+datasets by id, come later, and a dataset a job names will not be removed.
 
 ## The node
 

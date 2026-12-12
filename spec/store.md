@@ -389,7 +389,9 @@ is not older than `applied_version`, raising that, and writes the seats'
 `seat_state` rows only from the row it updated; so reports of one node
 taken by two api instances at once are taken in order, and one a newer
 report overtook (delayed, or retried) writes no state. A report that
-names no version (a node from before) is taken, the version left. The
+names no version (a heartbeat may leave it out) is taken, the version
+left, but writes no seat to a ready status (`up`, `standby`) it does not
+already hold: only a report of the assignment applied makes a seat ready. The
 seats' loads (`seat_load`) are recorded whatever the report's version,
 each once by its id.
 

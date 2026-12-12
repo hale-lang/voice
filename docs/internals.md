@@ -745,7 +745,9 @@ report's seat states with that version in one write (store
 `put_seat_report`), only when it is not older than the version it holds:
 a report a newer one overtook, delayed or retried, changes no seat's state
 (a seat its newer report has `fetching` is never taken back to `up`), its
-loads still recorded once each. On NATS it takes
+loads still recorded once each; one naming no version (a heartbeat may
+leave it out) is taken for liveness and for states that take a seat no
+nearer serving, never to make one `up` or `standby`. On NATS it takes
 `assign`, pulls its seats' work (below), and serves each request it is
 granted on its seat, streaming the standard's events and the result to the
 reply subject the ticket named (`protocol.yaml`); a `cancel` stops it. It

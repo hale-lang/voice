@@ -3252,7 +3252,7 @@ Schema: [Heartbeat](#schema-heartbeat)
 |---|---|---|---|---|
 | `in_flight` | integer | yes | Requests in flight across the node. | ≥ 0 |
 | `seats` | array of [SeatState](#schema-seatstate) | yes |  | items ≤ 16 |
-| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. | ≥ 0 |
+| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. The coordinator takes a heartbeat's seat states with it, and only when it is not older than the version it holds; a heartbeat that leaves it out (a node that has applied none yet) is taken for its liveness and load, and for states that take a seat no nearer serving, but never makes a seat `up` or `standby`: a seat is made ready only by a report of the assignment applied. The node sends it once it has applied one. | ≥ 0 |
 
 Responses:
 
@@ -7604,7 +7604,7 @@ Type: object
 |---|---|---|---|---|
 | `in_flight` | integer | yes | Requests in flight across the node. | ≥ 0 |
 | `seats` | array of [SeatState](#schema-seatstate) | yes |  | items ≤ 16 |
-| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. | ≥ 0 |
+| `assignment_version` | integer |  | The assignment version the node has applied. Core NATS delivers an `assign` at most once; a coordinator that sees this behind the node's current version publishes the assignment again. The coordinator takes a heartbeat's seat states with it, and only when it is not older than the version it holds; a heartbeat that leaves it out (a node that has applied none yet) is taken for its liveness and load, and for states that take a seat no nearer serving, but never makes a seat `up` or `standby`: a seat is made ready only by a report of the assignment applied. The node sends it once it has applied one. | ≥ 0 |
 
 <a id="schema-seatstates"></a>
 

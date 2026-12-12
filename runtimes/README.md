@@ -18,6 +18,7 @@ URL and sha256. A runtime names no command.
 | `llama-server-b12977-metal` | gguf | Metal, macOS arm64 | llama.cpp's b12977 build (release v1.1.1) for macOS arm64 |
 | `sd-server-1218-cuda-arm64` | safetensors and gguf, image models | CUDA, linux arm64; compute capability 9.0 or 12.1 | `ghcr.io/hale-lang/voice-sd-server:cuda-1218`, voice's own image, built by [`sd-server/build.sh`](sd-server/build.sh) |
 | `sd-server-1218-cuda-x86-64` | safetensors and gguf, image models | CUDA, linux x86_64; compute capability 8.0, 8.6, 8.9, 9.0 or 12.0 | the same image |
+| `unsloth-0.1.0-cuda` | safetensors, a training placement's bases (it serves no requests) | CUDA, linux arm64 and x86_64; compute capability 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 or 12.1; host driver R580 or later | `ghcr.io/hale-lang/voice-trainer:cuda-0.1.0`, voice's own trainer image, built from [`unsloth/`](unsloth) |
 | `decision-0.3.0-mlx` | mlx, decision models only | Metal, macOS arm64 | voice's own archive, built by [`decision-mlx/build.sh`](decision-mlx/build.sh) |
 | `decision-0.1.2-metal` | gguf, decision models only | Metal, macOS 14+ arm64 | voice's own archive: `voice-decide` and `jev-score-v2`, built by [`decision/build.sh`](decision/build.sh) |
 | `decision-0.1.2-cpu` | gguf, decision models only | CPU, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:cpu-0.1.2` |
@@ -196,6 +197,25 @@ The weights load on the first job, not at start: the server listens as soon
 as it starts, and loads each component when a request first needs it. So
 the node's smoke test, a first job through to an image, is the readiness
 check, and its time is the model's load.
+
+## `unsloth`
+
+Fine-tuning: voice's trainer image, `ghcr.io/hale-lang/voice-trainer`
+([`unsloth/`](unsloth)), Unsloth 2026.12.7 on PyTorch's CUDA 13.0 build
+and voice's own entrypoint. It serves no requests: only a training
+placement's seats run it (`ManagedConfig.contract: training`), and the
+api picks it for them as the one runtime whose server serves that contract
+(`unsloth`). `unsloth-0.1.0-cuda` pins `cuda-0.1.0` by its manifest list's
+digest, one tag over linux arm64 and x86_64. Its license is Unsloth's,
+Apache 2.0, at the commit that made 2026.12.7 (`339a5c8`, upstream's
+`v0.1.933-beta`); every other package in the image runs under its own.
+It runs on a host driver of R580 or later (CUDA 13.0). PyTorch's build
+carries machine code for sm_80 to sm_120 and compute_120 PTX, and
+bitsandbytes' CUDA 13.0 library its own sm_121 code, so the runtime names
+compute capabilities 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 and 12.1 (the DGX
+Spark's GB10 among them) and a placement chooses it on no other GPU. The
+node runs it by digest, with no network, the base and the dataset
+read-only and one writable run directory.
 
 ## `decision-0.3.0-mlx`
 

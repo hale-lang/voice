@@ -30,3 +30,4 @@ end';
 insert into placement_claim (node, model, placement)
   select node, model, id from placement_live_claim;
 drop view placement_live_claim;
+alter table seat_state add column verified text;  -- the inputs its node last said it has verified for the seat (protocol.yaml SeatState.verified, lib/work inputs_key of their config), whatever its status; null for none

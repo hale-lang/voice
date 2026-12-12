@@ -1923,11 +1923,20 @@ migrates again. Claiming one and skipping the other would leave a live
 placement that claims nothing, whose model a removal of the other frees
 while it still runs.
 
-What a seat on a node is known to have fetched and readied, which a
-placement's disk is judged by, is read only from a status a report of the
-node's assignment now wrote (the seat state's `report_version`, migration
-55), which carries every seat's config, so a report of an older one, a
-heartbeat that was on its way, vouches for none of a config changed since.
+A seat's state keeps the inputs its node last said it has verified for the
+seat (`SeatState.verified`: lib/work `inputs_key` of the config they are
+of), apart from its status. What a seat on a node is known to have fetched
+and readied, which a placement's disk is judged by, is read from it alone,
+and only when it is the key of the seat's config now: a seat `up` on the
+server of a config it was re-placed from has verified the old inputs, not
+the new; a node that says none verified, as one from before, vouches for
+nothing. The inputs a report names are written by the rule a ready status
+is: only by a report of the version that carries the seat as it is
+(`seat.config_version`, migration 55), or a later one; any other report,
+one naming no version or one of a seat removed and made again under its
+id, keeps those the seat holds or clears them, and never names new ones.
+And they count as a ready status does (`verified_for`, `status_for`'s rule):
+only from a row a report of that version, or a later one, wrote.
 
 ```sql
 create table placement_claim (
@@ -1962,4 +1971,5 @@ end';
 insert into placement_claim (node, model, placement)
   select node, model, id from placement_live_claim;
 drop view placement_live_claim;
+alter table seat_state add column verified text;  -- the inputs its node last said it has verified for the seat (protocol.yaml SeatState.verified, lib/work inputs_key of their config), whatever its status; null for none
 ```

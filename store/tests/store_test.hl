@@ -19,6 +19,31 @@ fn report_of(status: String) -> st::SeatStateRows {
     return out;
 }
 
+/// A report of laptop/static on standby, its inputs `key` verified.
+fn verified_report(key: String) -> st::SeatStateRows {
+    let mut out = st::SeatStateRows { };
+    out.rows.push(
+        st::SeatStateRow {
+            ref: "laptop/static",
+            node: "laptop",
+            seat: "static",
+            status: "standby",
+            reason: "fetched and ready",
+            verified: key,
+        },
+    ) or discard;
+    return out;
+}
+
+/// The inputs laptop/static's node says it verified, as the store holds them.
+fn verified_of(s: st::Store) -> String {
+    let rows = s.seat_states("laptop") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == "static" { return r.verified; }
+    }
+    return "";
+}
+
 /// laptop/static's status, as the store holds it.
 fn status_of(s: st::Store) -> String {
     let rows = s.seat_states("laptop") or st::SeatStateRows { };
@@ -588,6 +613,46 @@ fn exercise(s: st::Store, label: String) {
     std::test::assert(
         !(s.put_seat_report("nowhere", 9, report_of("up")) or true),
         label + ": a node not registered takes none",
+    );
+    // the inputs its node says it verified, kept with it, the last report's
+    // whatever its status repeats, none when it says none (migration 56)
+    for key in [std::str::repeat("a", 64), std::str::repeat("b", 64), ""] {
+        s.put_seat_state(
+            st::SeatStateRow {
+                ref: "laptop/static",
+                node: "laptop",
+                seat: "static",
+                status: "standby",
+                reason: "fetched and ready",
+                verified: key,
+            },
+        ) or discard;
+        std::test::assert_eq_str(
+            (
+                (
+                    s.seat_states("laptop") or st::SeatStateRows { }
+                ).rows.at(0) or st::SeatStateRow { }
+            ).verified,
+            key,
+            label + ": a report saying verified " + (if len(key) > 0 { key[0..1] } else { "none" })
+                + ", the status the same",
+        );
+    }
+    // a report naming no assignment version keeps or clears the inputs a
+    // seat has verified, and never says new ones
+    let now_applied = (s.fleet("laptop") or st::FleetRow { }).applied_version;
+    let c = std::str::repeat("c", 64);
+    s.put_seat_report("laptop", -1, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), "", label + ": no version, no new inputs verified");
+    s.put_seat_report("laptop", now_applied, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), c, label + ": a report of its version says them");
+    s.put_seat_report("laptop", -1, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), c, label + ": no version, the same kept");
+    s.put_seat_report("laptop", -1, verified_report(std::str::repeat("d", 64))) or discard;
+    std::test::assert_eq_str(
+        verified_of(s),
+        "",
+        label + ": no version, others cleared, not taken",
     );
     // `since`: the time of the report that changed the seat's status or
     // its reason, kept while reports repeat them
@@ -2190,6 +2255,7 @@ fn main() {
     delayed(st::MemoryStore { }, "memory");
     churned(st::MemoryStore { }, "memory");
     recreated(st::MemoryStore { }, "memory");
+    reverified(st::MemoryStore { }, "memory");
     bounded_replay();
     revisions(st::MemoryStore { }, "memory");
     let shared = st::MemoryStore { };
@@ -2245,6 +2311,7 @@ fn main() {
     delayed(pg, "postgres");
     churned(pg, "postgres");
     recreated(pg, "postgres");
+    reverified(pg, "postgres");
 
     // two reports of one node at once, on two connections (`Race`)
     let at = t("2026-12-12T00:00:00Z");
@@ -2303,6 +2370,7 @@ fn shared_before(pg: st::PgStore) {
     std::test::assert(len(sql) > 0, "postgres: migration 56 is read from " + at);
     pg.conn.exec("TRUNCATE placement_claim, placement");
     pg.conn.exec("DROP TABLE placement_claim");
+    pg.conn.exec("ALTER TABLE seat_state DROP COLUMN verified");
     pg.conn.exec(
         "INSERT INTO placement (id, model, body) VALUES ('one', 'big', '{\"nodes\": [\"node-a\"]}'), ('two', 'big', '{\"kind\": \"pinned\", \"nodes\": [\"node-a\", \"node-b\"]}'), ('flex', '', '{\"kind\": \"dynamic\", \"nodes\": [\"node-b\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"big\"}]}'), ('gone', 'big', '{\"nodes\": [\"node-a\"]}')",
     );
@@ -2320,7 +2388,8 @@ fn shared_before(pg: st::PgStore) {
             + refused.err.detail,
     );
     std::test::assert(
-        !pg.conn.exec("SELECT 1 FROM placement_claim").ok,
+        !pg.conn.exec("SELECT 1 FROM placement_claim").ok
+            && !pg.conn.exec("SELECT verified FROM seat_state").ok,
         "postgres: and changes nothing",
     );
     pg.conn.exec("UPDATE placement SET removed_at = now() WHERE id = 'two'");
@@ -3432,4 +3501,145 @@ fn ledger_unlike_rollup(pg: st::PgStore) -> Int {
 /// `h` hours after `base` (Unix seconds).
 fn hours_after(base: Int, h: Int) -> Time {
     return std::time::time_from_unix(base + h * 3600);
+}
+
+/// The inputs node verifier's seat `seat` is said to have verified, as the
+/// store holds them; "-" for no state.
+fn verifier_verified(s: st::Store, seat: String) -> String {
+    let rows = s.seat_states("verifier") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == seat { return r.verified; }
+    }
+    return "-";
+}
+
+/// A report of verifier/kit `status`, its inputs `key` verified.
+fn kit_report(status: String, key: String) -> st::SeatStateRows {
+    let mut out = st::SeatStateRows { };
+    out.rows.push(
+        st::SeatStateRow {
+            ref: "verifier/kit",
+            node: "verifier",
+            seat: "kit",
+            status: status,
+            verified: key,
+        },
+    ) or discard;
+    return out;
+}
+
+fn verifier_seat(s: st::Store) {
+    let mut row = st::SeatRow {
+        node: "verifier",
+        id: "kit",
+        engine: "managed",
+        account: "a0",
+        config: "{\"placement\": \"qwen\"}",
+    };
+    row.serves.items.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    s.insert_seat(row, ch("create", "nodes/verifier/seats/kit")) or discard;
+}
+
+/// The inputs a report says a seat has verified are written by the rule
+/// its ready statuses follow: only by a report of the version that carries
+/// the seat as it is, or a later one. The word of a seat removed and made
+/// again under its id, delayed, names none for the one made again, whatever
+/// status it says, nor does an unversioned report name any; either keeps
+/// those the seat holds, or clears them.
+fn reverified(s: st::Store, label: String) {
+    // what a row says verified counts as its ready status does
+    // (`verified_for`, `status_for`'s rule): only from a report of the
+    // version that carries the seat's config as it is, or a later one
+    let said = st::SeatStateRow {
+        status: "starting",
+        verified: std::str::repeat("e", 64),
+        report_version: 3,
+    };
+    std::test::assert(
+        st::verified_for(said, st::SeatRow { config_version: 3 }) == said.verified
+            && st::verified_for(said, st::SeatRow { config_version: 2 }) == said.verified,
+        label + ": a row of the seat's config's version, or later, vouches for its inputs",
+    );
+    std::test::assert_eq_str(
+        st::verified_for(said, st::SeatRow { config_version: 4 }),
+        "",
+        label + ": one of a version before the seat's config, none",
+    );
+    let unversioned = st::SeatStateRow { status: "up", verified: said.verified };
+    std::test::assert_eq_str(
+        st::verified_for(unversioned, st::SeatRow { config_version: 0 }),
+        "",
+        label + ": nor one no versioned report wrote",
+    );
+    s.insert_node(
+        st::NodeRow {
+            id: "verifier",
+            name: "verifier",
+            token_digest: "ab02",
+            created_at: `2026-12-01T00:00:00Z`,
+        },
+        ch("create", "nodes/verifier"),
+    )
+    or discard;
+    s.put_fleet(
+        st::FleetRow {
+            node: "verifier",
+            version: "0.1.0",
+            capabilities: "{\"engines\": []}",
+            local: "{\"paused\": false, \"paused_seats\": []}",
+            registered_at: t("2026-12-12T00:00:00Z"),
+        },
+    ) or discard;
+    verifier_seat(s);
+    let k = std::str::repeat("e", 64);
+    let v = (s.node("verifier") or st::NodeRow { }).assignment_version;
+    s.put_seat_report("verifier", v, kit_report("starting", k)) or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        k,
+        label + ": a report of the assignment that carries a seat names its inputs",
+    );
+    s.put_seat_report("verifier", -1, kit_report("starting", k)) or discard;
+    std::test::assert_eq_str(verifier_verified(s, "kit"), k, label + ": no version, the same kept");
+    s.put_seat_report("verifier", -1, kit_report("starting", std::str::repeat("f", 64)))
+    or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        "",
+        label + ": no version, others cleared, never named",
+    );
+    s.put_seat_report("verifier", v, kit_report("starting", k)) or discard;
+    // removed, and made again under its id in a later assignment
+    s.delete_seat(
+        st::SeatRow { node: "verifier", id: "kit", engine: "managed", account: "a0" },
+        ch("delete", "nodes/verifier/seats/kit"),
+    ) or discard;
+    verifier_seat(s);
+    let again = (s.seat("verifier", "kit") or st::SeatRow { }).config_version;
+    std::test::assert(again > v, label + ": the seat made again carries a later version");
+    // the delayed word of the seat before, of the old assignment, naming
+    // its inputs: none named for the one made again
+    s.put_seat_report("verifier", v, kit_report("starting", k)) or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        "",
+        label + ": the delayed word of a seat before names no inputs of the one made again",
+    );
+    s.put_seat_report("verifier", v, kit_report("standby", k)) or discard;
+    std::test::assert(
+        verifier_verified(s, "kit") == "" || verifier_verified(s, "kit") == "-",
+        label + ": nor with a ready status: " + verifier_verified(s, "kit"),
+    );
+    // the node's acknowledgment of the new assignment, with no seats
+    s.put_seat_report("verifier", again, st::SeatStateRows { }) or discard;
+    std::test::assert(
+        verifier_verified(s, "kit") == "" || verifier_verified(s, "kit") == "-",
+        label + ": nor after the acknowledgment of the new assignment",
+    );
+    s.put_seat_report("verifier", again, kit_report("standby", k)) or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        k,
+        label + ": a report of the new assignment names them",
+    );
 }

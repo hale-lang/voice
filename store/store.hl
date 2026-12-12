@@ -422,6 +422,11 @@ type SeatStateRow {
     // status counts only while this is not below the seat's
     // `config_version` (`status_for`)
     report_version: Int = -1;
+    // the inputs its node last said it has verified for it (protocol.yaml
+    // `SeatState.verified`, lib/work `inputs_key` of the config they are
+    // of), whatever its status says: "" for none, a node from before that
+    // says none, or a row from before migration 56
+    verified: String = "";
 }
 
 /// How many of the latest loads a load time is the median of.
@@ -551,6 +556,17 @@ fn status_for(st: SeatStateRow, s: SeatRow) -> String {
         return "";
     }
     return st.status;
+}
+
+/// The inputs state `st` says seat `s` has verified, as a placement's disk
+/// counts them (api/placements.hl `readied_on`): its `verified`, but ""
+/// for a row a report of an assignment older than the one that carries the
+/// seat's config wrote, or one no versioned report wrote (`status_for`'s
+/// rule): the word of a seat's previous incarnation or config vouches for
+/// none of its inputs now.
+fn verified_for(st: SeatStateRow, s: SeatRow) -> String {
+    if st.report_version < 0 || st.report_version < s.config_version { return ""; }
+    return st.verified;
 }
 
 /// A page of changes; `more` when older ones match too.
@@ -1343,8 +1359,12 @@ interface Store {
     /// applied. And a ready status is written only for a seat the store
     /// holds whose `config_version` the report's version is not below: the
     /// word of a seat's previous incarnation (removed and made again under
-    /// the same id) or previous config, delayed, never makes it ready. True
-    /// when taken; false when superseded, or the node has not registered.
+    /// the same id) or previous config, delayed, never makes it ready. The
+    /// inputs a report says a seat has verified (`verified`) are written
+    /// by the same rule: only by a report of the version that carries the
+    /// seat as it is, or a later one; any other keeps those the seat holds
+    /// or clears them, never names new ones. True when taken; false when
+    /// superseded, or the node has not registered.
     fn put_seat_report(
         node: String,
         version: Int,
@@ -2784,8 +2804,8 @@ locus MemoryStore {
             self.fleet_rows.set(f);
         }
         for r in rows.rows {
+            let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
             if version < 0 && ready_status(r.status) {
-                let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
                 if !cur.present || cur.status != r.status { continue; }
             } else if ready_status(r.status) {
                 // ready only on a report of the assignment that carries the
@@ -2796,6 +2816,16 @@ locus MemoryStore {
             }
             let mut w = r;
             w.report_version = version;
+            // the inputs it says verified, written only by a report of the
+            // assignment that carries the seat as it is, or a later one, as
+            // a ready status is; any other keeps or clears those it holds,
+            // never names new ones
+            if len(w.verified) > 0 && w.verified != cur.verified {
+                let seat = self.seat_rows.get(r.ref) or SeatRow { };
+                if version < 0 || !seat.present || version < seat.config_version {
+                    w.verified = "";
+                }
+            }
             self.put_seat_state(w) or raise;
         }
         return true;
@@ -2815,6 +2845,7 @@ locus MemoryStore {
             && (len(row.pull) == 0 || cur.pull == row.pull)
             && (row.prefill_rate <= 0 || cur.prefill_rate == row.prefill_rate)
             && (row.report_version < 0 || cur.report_version == row.report_version)
+            && cur.verified == row.verified
         {
             return;
         }

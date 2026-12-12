@@ -983,12 +983,16 @@ lib/work `prepared_key`, the one the node keeps them under: the step, the
 runtime's image and engine, every file by its name and digest, every
 output pinned, and the rank), since the node checks its readied inputs
 apart from its store and makes again what is missing. A seat counts as
-having fetched and readied what its config names when its node reports it
-`up` or `standby` in a report of the node's assignment now: each seat's
-state keeps the assignment the report it came in answered (its
-`report_version`, migration 55), so a heartbeat of an older one on its
-way says nothing of a config changed since, whatever the node has answered
-meanwhile. A judgment of
+having fetched and readied what its config names only when its node says
+it has verified the inputs of that very config (`SeatState.verified`, kept
+with the seat's state, migration 56, equal to lib/work `inputs_key` of the
+config now), whatever its status: a seat `up` on the server of the config
+it was re-placed from, while the new one's are fetched, says the old
+inputs verified, which vouch for none of the new; a node that says nothing
+verified, as one from before, vouches for nothing; and what a row says
+verified counts only as its ready status would (store.hl `verified_for`,
+`status_for`'s rule: a row a report of the seat's config's version, or a
+later one, wrote). A judgment of
 the hardware alone (the fit view, the arranger) counts every file, as
 before. A node serves a model once: no model of it may be one another
 placement there places, pinned or dynamic (`beside_row`, for each model a

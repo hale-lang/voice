@@ -1,12 +1,14 @@
 // What a node is known to hold, for a placement's disk (placements.hl
-// `readied_on`), as its node reports its seats on the node plane: a seat's
-// status vouches for what its config names only when the report it came in
-// answered the node's assignment now, which carries that config. A seat
-// changed to another set, reported `starting` for the new assignment, and
-// then a heartbeat of the old one saying it `up`: the new set is not
-// fetched until the node says so of the assignment that carries it.
+// `readied_on`), as its node reports its seats on the node plane: the inputs
+// it says it has verified for a seat (`SeatState.verified`), and only when
+// they are those of the seat's config now (lib/work `inputs_key`), whatever
+// its status. A seat re-placed from A to B, `up` on A's server while B's
+// 60 GB is fetched, A's inputs verified: B's payload stays reserved until
+// the node says B's verified; a node that says nothing verified releases
+// nothing.
 import ".." as api;
 import "../../store" as st;
+import "../../lib/work" as work;
 
 /// A link that publishes nothing.
 locus Recorder {
@@ -78,8 +80,34 @@ fn version(e: api::DataPlane, token: String) -> Int {
     );
 }
 
-/// Seat kit `status`, in a report of `path` answering assignment `v`.
-fn report(e: api::DataPlane, token: String, path: String, v: Int, status: String) {
+/// The config of seat kit as its node holds it: the assignment's, as the
+/// node reads it from what it is sent.
+fn assigned_config(e: api::DataPlane, token: String) -> String {
+    let body = plane(e, "GET", "/node/v1/assignment", token, "").body;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "seats"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "id") == "kit" {
+            return std::str::trim(std::json::find_field_raw(it.element, "config"));
+        }
+        it = std::json::array_next(it);
+    }
+    return "";
+}
+
+/// Seat kit `status`, in a report of `path` answering assignment `v`, its
+/// fetch `done` of `total` bytes (none when `total` is 0) and the inputs
+/// its node has verified `verified` (a key; "" to say none, as a node from
+/// before).
+fn report(
+    e: api::DataPlane,
+    token: String,
+    path: String,
+    v: Int,
+    status: String,
+    done: Int,
+    total: Int,
+    verified: String
+) {
     expect(
         plane(
             e,
@@ -87,12 +115,31 @@ fn report(e: api::DataPlane, token: String, path: String, v: Int, status: String
             path,
             token,
             "{\"assignment_version\": " + to_string(v)
-                + ", \"in_flight\": 0, \"seats\": [{\"id\": \"kit\", \"status\": \""
-                + status + "\", \"in_flight\": 0}]}",
+                + ", \"in_flight\": 0, \"seats\": [{\"id\": \"kit\", \"status\": \"" + status
+                + "\", \"in_flight\": 0"
+                + (
+                    if total > 0 {
+                        ", \"progress\": {\"done_bytes\": " + to_string(done)
+                            + ", \"total_bytes\": " + to_string(total) + "}"
+                    } else {
+                        ""
+                    }
+                )
+                + (if len(verified) > 0 { ", \"verified\": \"" + verified + "\"" } else { "" })
+                + "}]}",
         ),
         204,
         "seat kit " + status + " for assignment " + to_string(v) + " on " + path,
     );
+}
+
+/// What set `m`'s variant adds to the disk of a node whose store holds its
+/// config and its manifest, and that is known to hold `readied`: its
+/// payload, until a seat there has verified it.
+fn payload_due(m: String, readied: String) -> Int {
+    let variant = std::json::find_field_raw(kit(m).text, "variant");
+    let stored = std::str::repeat("1", 64) + " 10\n" + std::str::repeat(m, 64) + " 300\n";
+    return api::disk_now(variant, "{}", 0, stored, readied);
 }
 
 fn main() {
@@ -136,13 +183,23 @@ fn main() {
     let sevens = "\n" + std::str::repeat("7", 64) + "\n";
     let eights = "\n" + std::str::repeat("8", 64) + "\n";
 
+    // its node, A fetched and verified, A's server up: A's set is on it,
+    // the key of the config as the node holds it the api's own
     let first = version(e, token);
-    report(e, token, "/node/v1/seats", first, "up");
+    let a = work::inputs_key(assigned_config(e, token));
+    std::test::assert_eq_str(
+        a,
+        work::inputs_key((e.store.seat("box", "kit") or st::SeatRow { }).config),
+        "the node keys the config it is sent as the api keys the one it keeps",
+    );
+    report(e, token, "/node/v1/seats", first, "up", 0, 0, a);
     std::test::assert(
         std::str::contains(placements.readied_on("box") or "", sevens),
-        "up for the assignment that carries it: its set is fetched",
+        "A verified: its set is on the node",
     );
 
+    // re-placed by B: A's server serving, `up`, while B is fetched, 10 of
+    // 60,000,000,310 bytes, and the node still says A's inputs verified
     seats.update_read(
         api::SeatUpdate { node: "box", seat: "kit", has_config: true, config: kit("8") },
     ) or {
@@ -151,30 +208,54 @@ fn main() {
     std::test::assert_eq_str(why, "", "its config changed to another set");
     let second = version(e, token);
     std::test::assert(second > first, "in a new assignment");
+    report(e, token, "/node/v1/seats", second, "up", 10, 60000000310, a);
+    let during = placements.readied_on("box") or "";
     std::test::assert(
-        !std::str::contains(placements.readied_on("box") or "", eights),
-        "the node has said nothing of it yet",
+        !std::str::contains(during, eights) && !std::str::contains(during, sevens),
+        "up on A's server, B's set is not on the node, nor is A vouched for now: " + during,
     );
-    report(e, token, "/node/v1/seats", second, "starting");
-    std::test::assert(
-        !std::str::contains(placements.readied_on("box") or "", eights),
-        "starting for the new assignment: its set not yet fetched",
-    );
-    // a heartbeat on its way since before: the old assignment, the seat up
-    report(e, token, "/node/v1/heartbeat", first, "up");
     std::test::assert_eq_int(
-        (e.store.fleet("box") or st::FleetRow { }).applied_version,
-        second,
-        "the node has answered the new assignment",
+        payload_due("8", during),
+        60000000000,
+        "B's 60 GB payload stays reserved, its manifest held",
     );
-    let stale = placements.readied_on("box") or "";
+    // and a heartbeat of the old assignment changes nothing of it
+    report(e, token, "/node/v1/heartbeat", first, "up", 0, 0, a);
     std::test::assert(
-        !std::str::contains(stale, eights) && !std::str::contains(stale, sevens),
-        "but an up of the old one vouches for neither set: " + stale,
+        !std::str::contains(placements.readied_on("box") or "", eights),
+        "nor does a heartbeat of the old assignment, A verified",
     );
-    report(e, token, "/node/v1/heartbeat", second, "up");
+
+    // B fetched and verified: its set is on the node, its payload released
+    let b = work::inputs_key(assigned_config(e, token));
+    std::test::assert(b != a, "B's inputs are other inputs");
+    report(e, token, "/node/v1/seats", second, "starting", 0, 0, b);
+    let after = placements.readied_on("box") or "";
     std::test::assert(
-        std::str::contains(placements.readied_on("box") or "", eights),
-        "up for the assignment that carries it: the new set is fetched",
+        std::str::contains(after, eights),
+        "B verified, whatever its server's status: its set is on the node",
+    );
+    std::test::assert_eq_int(payload_due("8", after), 0, "and its payload released");
+
+    // a node from before says nothing verified: nothing is released
+    report(e, token, "/node/v1/heartbeat", second, "up", 0, 0, "");
+    let old = placements.readied_on("box") or "";
+    std::test::assert(
+        !std::str::contains(old, eights) && !std::str::contains(old, sevens),
+        "a node that says none verified vouches for nothing: " + old,
+    );
+    std::test::assert_eq_int(payload_due("8", old), 60000000000, "B's payload reserved again");
+    // a key that is no key is refused, the report with it
+    expect(
+        plane(
+            e,
+            "POST",
+            "/node/v1/seats",
+            token,
+            "{\"assignment_version\": " + to_string(second)
+                + ", \"seats\": [{\"id\": \"kit\", \"status\": \"up\", \"in_flight\": 0, \"verified\": \"B\"}]}",
+        ),
+        400,
+        "a verified that is not a hex sha256",
     );
 }

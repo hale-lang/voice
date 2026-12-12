@@ -127,3 +127,11 @@ test('a node whose GPU has memory of its own draws that GPU, and a placement pas
   assert.ok(Math.abs(t.free + 4.1e9) < 1e6, 'over by 4.1 GB: ' + t.free);
   assert.ok(layoutMemory(memoryOf(gpuBox, placed)).some((c) => c.over), 'its cells say it is overfilled');
 });
+
+test("a training placement is one block, its bases said as training, holding its largest's figure", () => {
+  const [block] = placedBlocks([
+    { id: 'tune', kind: 'training', models: [{ model: 'small' }, { model: 'medium' }], nodes: ['node-a'], leader: 'node-a', held_bytes: 42.1e9, reserved_bytes: 40e9 },
+  ]);
+  assert.equal(block.model, 'small, medium (training)');
+  assert.equal(block.heldBytes, 42.1e9);
+});

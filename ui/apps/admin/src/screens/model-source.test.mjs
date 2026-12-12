@@ -38,6 +38,12 @@ test('placed but with no seat yet, or with a recipe and not placed: local', () =
   assert.equal(unplaced.target, null, 'nothing to open');
 });
 
+test("a training placement's base is no model it serves: it opens nothing, on no node", () => {
+  const placements = [{ id: 'tune', kind: 'training', models: [{ model: 'qwen' }], nodes: ['node-a'], account: 'local' }];
+  const s = modelSource({ id: 'qwen', seats: [] }, at(), kindOf, placements);
+  assert.deepEqual(s, { sources: [], accounts: [], nodes: [], inFlight: 0, target: null });
+});
+
 test('a model nothing serves has no source', () => {
   const s = modelSource({ id: 'orphan', seats: [] }, at(), kindOf, []);
   assert.deepEqual(s, { sources: [], accounts: [], nodes: [], inFlight: 0, target: null });

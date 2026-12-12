@@ -20,14 +20,15 @@ export type NodeModel = {
 };
 
 /**
- * The placement seat `s` is, and its form of the model: a pinned one's by
- * id; a dynamic one's, its models' seats each its own.
+ * The placement seat `s` is, its model and its form of it: a pinned one's by
+ * id; a dynamic or training one's, its models' seats each its own (a
+ * training seat's, its base, which it serves none of).
  */
-function placedAs(s: SeatSummary, here: Placement[]): { p?: Placement; recipe?: string; form?: { variant: string; runtime: string } } {
+function placedAs(s: SeatSummary, here: Placement[]): { p?: Placement; model?: string; recipe?: string; form?: { variant: string; runtime: string } } {
   for (const x of here) {
     const models = (x.models ?? []) as Schemas['PlacementModel'][];
     const m = models.find((y) => y.seat === s.ref);
-    if (m) return { p: x, recipe: m.recipe, form: { variant: m.variant, runtime: m.runtime } };
+    if (m) return { p: x, model: x.kind === 'training' ? `${m.model} (training base)` : m.model, recipe: m.recipe, form: { variant: m.variant, runtime: m.runtime } };
   }
   const p = here.find((x) => !x.models && x.id === s.id);
   return p ? { p, recipe: p.recipe, form: { variant: p.variant ?? '', runtime: p.runtime ?? '' } } : {};
@@ -42,11 +43,11 @@ export function nodeModels(node: string, seats: SeatSummary[], placements: Place
   const here = placements.filter((p) => p.nodes.includes(node));
   const out: NodeModel[] = [];
   for (const s of seats) {
-    const { p, recipe, form } = placedAs(s, here);
+    const { p, model, recipe, form } = placedAs(s, here);
     const named = s.serves.map((m) => (m.as ? `${m.model} as ${m.as}` : m.model));
     out.push({
       key: `seat ${s.id}`,
-      model: named.length ? named.join(', ') : p?.model ?? s.id,
+      model: named.length ? named.join(', ') : model ?? p?.model ?? s.id,
       seat: s,
       placement: p,
       part: p && p.nodes.length > 1 ? (p.leader === node ? 'leader' : 'follower') : undefined,

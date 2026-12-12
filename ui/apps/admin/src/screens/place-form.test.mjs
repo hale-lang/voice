@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EMPTY_FORM, notReady, pick, placementBody, placementRow } from './place-form.ts';
+import { EMPTY_FORM, kindOf, notReady, pick, placementBody, placementRow, trainableModels } from './place-form.ts';
 
 const pinned = { ...EMPTY_FORM, id: 'qwen-on-node-a', account: 'local', model: 'qwen', nodes: ['node-a'] };
 const dynamic = { ...EMPTY_FORM, kind: 'dynamic', id: 'flex', account: 'local', models: ['small', 'medium'], node: 'node-a' };
+const training = { ...EMPTY_FORM, kind: 'training', id: 'tune', account: 'local', models: ['small', 'medium'], node: 'node-a' };
 
 test('a pinned placement is asked for as it always was: no kind, its variant and runtime only when chosen', () => {
   assert.deepEqual(placementBody(pinned), { id: 'qwen-on-node-a', model: 'qwen', nodes: ['node-a'], account: 'local', variant: undefined, runtime: undefined });
@@ -40,8 +41,33 @@ test('models are picked in order, each once', () => {
 });
 
 test('the table lists a dynamic placement by its models and active model, none yet', () => {
-  assert.deepEqual(placementRow({ model: 'qwen', variant: 'q4', runtime: 'llama' }), { dynamic: false, models: ['qwen'], active: null, form: 'q4 · llama' });
+  assert.deepEqual(placementRow({ model: 'qwen', variant: 'q4', runtime: 'llama' }), { kind: 'pinned', dynamic: false, training: false, models: ['qwen'], active: null, form: 'q4 · llama' });
   const flex = { kind: 'dynamic', models: [{ model: 'small' }, { model: 'medium' }], active: null };
-  assert.deepEqual(placementRow(flex), { dynamic: true, models: ['small', 'medium'], active: null, form: 'each its own' });
+  assert.deepEqual(placementRow(flex), { kind: 'dynamic', dynamic: true, training: false, models: ['small', 'medium'], active: null, form: 'each its own' });
   assert.equal(placementRow({ ...flex, active: { model: 'medium' } }).active, 'medium');
+});
+
+test('a training placement: its kind, its bases in the order picked, its one node, and no tenure', () => {
+  assert.deepEqual(placementBody(training), { id: 'tune', kind: 'training', account: 'local', nodes: ['node-a'], models: [{ model: 'small' }, { model: 'medium' }] });
+  assert.equal(placementBody({ ...training, tenureMinutes: 90 }).tenure, undefined, "a tenure is a dynamic placement's");
+  assert.equal(notReady(training), '');
+  assert.equal(notReady({ ...training, models: [] }), 'pick its bases');
+  assert.equal(notReady({ ...training, node: '' }), 'pick its node');
+  assert.equal(notReady({ ...training, tenureMinutes: 1 }), '', 'whatever the tenure field holds');
+  assert.equal(kindOf('training'), 'training');
+  assert.equal(kindOf('anything'), 'pinned');
+});
+
+test('the table lists a training placement by its bases, with no active model', () => {
+  const tune = { kind: 'training', models: [{ model: 'small' }, { model: 'medium' }] };
+  assert.deepEqual(placementRow(tune), { kind: 'training', dynamic: false, training: true, models: ['small', 'medium'], active: null, form: 'each its own' });
+});
+
+test('a training placement offers only the models whose recipe carries a training figure', () => {
+  const models = [{ id: 'small', recipe: 'small' }, { id: 'served', recipe: 'gguf-only' }, { id: 'hosted', recipe: null }, { id: 'unknown', recipe: 'not-listed' }];
+  const recipes = [
+    { id: 'small', variants: [{ id: 'q4' }, { id: 'bf16', training: { memory_bytes: 6e9, max_seq_len: 2048 } }] },
+    { id: 'gguf-only', variants: [{ id: 'q4' }] },
+  ];
+  assert.deepEqual(trainableModels(models, recipes).map((m) => m.id), ['small']);
 });

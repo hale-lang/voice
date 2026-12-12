@@ -17,7 +17,7 @@ export type JobLike = {
     placement: string | null;
     node: string | null;
     seat: string | null;
-    waiting: { reason: string; message: string } | null;
+    waiting: { reason: string; message: string; progress?: { done_bytes: number; total_bytes: number } } | null;
     epochs: number | null;
     tokens: number | null;
   };
@@ -40,12 +40,12 @@ export function jobTone(status: string): 'quiet' | 'wait' | 'fail' {
   }
 }
 
-/** What a job says it is doing, in a line: why it waits, what failed, what it made. */
+/** What a job says it is doing, in a line: why it waits (a placement, or its base fetched for it), what failed, what it made. */
 export function jobLine(j: JobLike): string {
   if (j.status === 'queued') return j.voice.waiting?.message ?? 'queued';
   if (j.status === 'failed') return j.error ? `${j.error.code}: ${j.error.message}` : 'failed';
   if (j.status === 'succeeded') return j.fine_tuned_model ? `trained ${j.fine_tuned_model}` : 'succeeded';
-  if (j.status === 'validating_files') return `validating its files on ${j.voice.node ?? 'its node'}`;
+  if (j.status === 'validating_files') return j.voice.waiting?.message ?? `validating its files on ${j.voice.node ?? 'its node'}`;
   if (j.status === 'running') {
     const of = j.voice.tokens && j.voice.epochs ? ` of ${(j.voice.tokens * j.voice.epochs).toLocaleString('en-US')}` : '';
     return `training on ${j.voice.node ?? 'its node'}: ${(j.trained_tokens ?? 0).toLocaleString('en-US')}${of} tokens`;
@@ -84,13 +84,14 @@ export function lossCurves(events: EventLike[]): { train: { step: number; value:
 /**
  * A training placement's jobs: the one it runs, and those waiting for it in
  * the order they will be taken (the oldest first), those whose base is one
- * of its `models`. A queued job may wait for another placement of its base
- * as well; it is listed under each.
+ * of its `models`, or any when it lists none (it takes any base voice
+ * trains whose figure it holds). A queued job may wait for another
+ * placement of its base as well; it is listed under each.
  */
 export function placementQueue<J extends JobLike>(jobs: J[], placement: string, models: string[]): { running: J | undefined; waiting: J[] } {
   const running = jobs.find((j) => (j.status === 'validating_files' || j.status === 'running') && j.voice.placement === placement);
   const waiting = jobs
-    .filter((j) => j.status === 'queued' && models.includes(j.model))
+    .filter((j) => j.status === 'queued' && (models.length === 0 || models.includes(j.model)))
     .sort((a, b) => a.created_at - b.created_at);
   return { running, waiting };
 }

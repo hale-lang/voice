@@ -26,6 +26,10 @@ test('a job says what it is doing in a line', () => {
     jobLine(job({ status: 'running', trained_tokens: 5000, voice: { ...job({}).voice, node: 'node-a', tokens: 1000, epochs: 10 } })),
     'training on node-a: 5,000 of 10,000 tokens',
   );
+  // taken, its base fetched for it, and then its files validated
+  const fetching = { reason: 'fetching', message: 'node node-a fetches its base small: 0.8 of 1.5 GB', progress: { done_bytes: 8e8, total_bytes: 1.5e9 } };
+  assert.equal(jobLine(job({ status: 'validating_files', voice: { ...job({}).voice, node: 'node-a', waiting: fetching } })), fetching.message);
+  assert.equal(jobLine(job({ status: 'validating_files', voice: { ...job({}).voice, node: 'node-a' } })), 'validating its files on node-a');
   assert.equal(jobTone('running'), 'wait');
   assert.equal(jobTone('failed'), 'fail');
   assert.equal(jobTone('succeeded'), 'quiet');
@@ -56,4 +60,6 @@ test("a training placement's run and the jobs waiting for it, the oldest first",
   const q = placementQueue(jobs, 'tune', ['small']);
   assert.equal(q.running?.id, 'run');
   assert.deepEqual(q.waiting.map((j) => j.id), ['a', 'b']);
+  // one that lists no base takes any: every queued job may be its
+  assert.deepEqual(placementQueue(jobs, 'tune', []).waiting.map((j) => j.id), ['other', 'a', 'b']);
 });

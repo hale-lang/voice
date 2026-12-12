@@ -7,8 +7,10 @@ import type { Schemas } from '../api/client';
  * and runtime. A dynamic one hands one node to voice's scheduler: the
  * catalog models it may run there, one at a time, and how long one it
  * starts holds the node, in minutes here and seconds on the wire. A
- * training one hands one node to the jobs voice trains: the base models
- * they may train there, one run at a time, and no tenure.
+ * training one hands one node to the jobs voice trains, one run at a time,
+ * and no tenure: the base models they may train there, or none for any
+ * base voice trains whose figure fits the node, and, if the operator
+ * chooses, its trainer.
  */
 export type PlaceForm = {
   kind: 'pinned' | 'dynamic' | 'training';
@@ -24,6 +26,8 @@ export type PlaceForm = {
   node: string;
   // a dynamic placement's
   tenureMinutes: number | null;
+  // a training placement's trainer, '' for voice's pick
+  trainer: string;
 };
 
 /** A dynamic placement's tenure in minutes: an hour unless the operator says, 15 minutes to 24 hours. */
@@ -43,6 +47,7 @@ export const EMPTY_FORM: PlaceForm = {
   models: [],
   node: '',
   tenureMinutes: TENURE_MINUTES.default,
+  trainer: '',
 };
 
 /** The kind a form's select says, `pinned` for anything it does not name. */
@@ -54,7 +59,8 @@ export function kindOf(v: string): PlaceForm['kind'] {
  * What the form asks for: a pinned placement as it always was (no `kind`,
  * its variant and runtime only when chosen); a dynamic one its kind, its
  * models in the order picked, its one node and its tenure in seconds; a
- * training one its kind, its bases in the order picked and its one node.
+ * training one its kind, its bases in the order picked (none for any), its
+ * one node and its trainer when one is picked.
  */
 export function placementBody(f: PlaceForm): Schemas['PlacementCreate'] {
   if (f.kind === 'dynamic' || f.kind === 'training') {
@@ -65,7 +71,7 @@ export function placementBody(f: PlaceForm): Schemas['PlacementCreate'] {
       nodes: f.node ? [f.node] : [],
       models: f.models.map((model) => ({ model })),
     };
-    if (f.kind === 'training') return several;
+    if (f.kind === 'training') return f.trainer ? { ...several, runtime: f.trainer } : several;
     return { ...several, tenure: Math.round((f.tenureMinutes ?? TENURE_MINUTES.default) * 60) };
   }
   return { id: f.id, model: f.model, nodes: f.nodes, account: f.account, variant: f.variant || undefined, runtime: f.runtime || undefined };
@@ -79,7 +85,8 @@ export function notReady(f: PlaceForm): string {
     if (f.nodes.length === 0) return 'pick its node';
     return '';
   }
-  if (f.models.length === 0) return f.kind === 'training' ? 'pick its bases' : 'pick its models';
+  // a training placement that picks no base takes any voice trains
+  if (f.models.length === 0 && f.kind === 'dynamic') return 'pick its models';
   if (f.models.length > MODELS_MAX) return `at most ${MODELS_MAX} models`;
   if (!f.node) return 'pick its node';
   if (f.kind === 'training') return '';
@@ -109,16 +116,27 @@ export function trainableModels<M extends { id: string; recipe?: string | null }
 }
 
 /**
+ * The runtimes a training placement may name as its trainer: voice's
+ * trainer, a runtime whose server is `unsloth`.
+ */
+export function trainerRuntimes<R extends { id: string; server: string }>(runtimes: R[]): R[] {
+  return runtimes.filter((r) => r.server === 'unsloth');
+}
+
+/**
  * A placement as the table lists it: its kind, its models (a pinned one's
- * one, a training one's bases), the model its scheduler runs (a dynamic
- * one's; null until it starts one), and its variant and runtime (a dynamic
- * or training one's are each model's).
+ * one, a training one's bases, none when it takes any voice trains:
+ * `anyBase`), the model its scheduler runs (a dynamic one's; null until it
+ * starts one), and its variant and runtime (a dynamic one's are each
+ * model's; a training one's runtime is its trainer, each base's variant its
+ * own).
  */
 export function placementRow(p: Pick<Schemas['Placement'], 'kind' | 'model' | 'variant' | 'runtime'> & { models?: { model: string }[]; active?: { model: string } | null }): {
   kind: 'pinned' | 'dynamic' | 'training';
   dynamic: boolean;
   training: boolean;
   models: string[];
+  anyBase: boolean;
   active: string | null;
   form: string;
 } {
@@ -126,12 +144,14 @@ export function placementRow(p: Pick<Schemas['Placement'], 'kind' | 'model' | 'v
   const dynamic = kind === 'dynamic';
   const training = kind === 'training';
   const several = dynamic || training;
+  const models = several ? (p.models ?? []).map((m) => m.model) : p.model ? [p.model] : [];
   return {
     kind,
     dynamic,
     training,
-    models: several ? (p.models ?? []).map((m) => m.model) : p.model ? [p.model] : [],
+    models,
+    anyBase: training && models.length === 0,
     active: dynamic ? (p.active?.model ?? null) : null,
-    form: several ? 'each its own' : `${p.variant ?? ''} · ${p.runtime ?? ''}`,
+    form: training ? `each its own · ${p.runtime ?? ''}` : several ? 'each its own' : `${p.variant ?? ''} · ${p.runtime ?? ''}`,
   };
 }

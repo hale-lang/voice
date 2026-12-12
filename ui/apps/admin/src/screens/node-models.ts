@@ -21,14 +21,21 @@ export type NodeModel = {
 
 /**
  * The placement seat `s` is, its model and its form of it: a pinned one's by
- * id; a dynamic or training one's, its models' seats each its own (a
- * training seat's, its base, which it serves none of).
+ * id; a dynamic one's, its models' seats each its own; a training one's,
+ * its one seat, the base it holds now (`SeatSummary.base`), which it serves
+ * none of, in the form its config names (none while it is idle).
  */
 function placedAs(s: SeatSummary, here: Placement[]): { p?: Placement; model?: string; recipe?: string; form?: { variant: string; runtime: string } } {
   for (const x of here) {
     const models = (x.models ?? []) as Schemas['PlacementModel'][];
+    if (x.kind === 'training') {
+      if (x.seat !== s.ref) continue;
+      if (!s.base) return { p: x, model: 'no base: an idle training seat' };
+      const listed = models.find((y) => y.model === s.base);
+      return { p: x, model: `${s.base} (training base)`, recipe: listed?.recipe, form: { variant: s.variant ?? listed?.variant ?? '', runtime: s.runtime ?? x.runtime ?? '' } };
+    }
     const m = models.find((y) => y.seat === s.ref);
-    if (m) return { p: x, model: x.kind === 'training' ? `${m.model} (training base)` : m.model, recipe: m.recipe, form: { variant: m.variant, runtime: m.runtime } };
+    if (m) return { p: x, model: m.model, recipe: m.recipe, form: { variant: m.variant, runtime: m.runtime } };
   }
   const p = here.find((x) => !x.models && x.id === s.id);
   return p ? { p, recipe: p.recipe, form: { variant: p.variant ?? '', runtime: p.runtime ?? '' } } : {};

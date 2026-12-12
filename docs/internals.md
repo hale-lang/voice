@@ -1236,11 +1236,13 @@ training seat on standby whatever its config's `standby` says (lib/work
 and pulls the trainer's image as any seat's, starts no server, and says
 `standby`, "a training placement's base", once verified, its `verified`
 the inputs' key (node/run.hl `standby_reason`). A seat's read says whether
-that key is the one of its config now (`SeatView.verified`, lib/work
+that key, as a report of its config as it is carried it (`verified_for`), is the one of its config now (`SeatView.verified`, lib/work
 `inputs_verified`, the one judgment `readied_on` makes too), whatever its
 status: a report on standby may name no inputs, or those of a config it
 had before. A training seat is ready for a run only on `standby` and
-verified, its node up and on its assignment, and assigned enabled as its
+verified as its node reported them for its config as it is (store.hl
+`status_for`, `verified_for`: a report of an assignment older than the
+one that carries its config is no word of it), its node up, and assigned enabled as its
 node is told now (api/fleet.hl `assigned_disabled`, the one rule
 `assignment_of`, `seat_unready` and it share: a node that registered again
 without `training` makes its seats disabled, and none ready on a report

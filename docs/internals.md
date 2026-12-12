@@ -706,20 +706,28 @@ training figure, so no trained recipe is a base) and a catalog model of it
 (`ft:<base>[:<suffix>]:<8 hex>`, priced to serve as its base), each with
 its change: all of them or none, so a success that fails to commit
 publishes nothing and a cancel after it has nothing to clean up. A recipe
-or model refused (its base withdrawn, an id taken) fails the job
-(`trained_recipe_refused`). `failed`: the trainer's exit code
+or model refused (its base withdrawn, an id taken, or voice holding as
+many recipes, or catalog models, as it may: 256 each, removed ones among
+them) fails the job (`trained_recipe_refused`), saying why and which
+node's store keeps its adapter, its seat freed; only a database's own
+failure is answered `5xx` for the report to be sent again. `failed`: the
+trainer's exit code
 classed (`invalid_training_file`, `invalid_base_model`,
 `invalid_trainer_config`, `training_failed`, `run_failed`). A run the api
 no longer holds as that seat's is answered `held: false`. Each end
 (`end_job`) is one write at the status its writer read: the job, the run
 taken out of its seat (on standby again, its node told), the events, and
 its usage, recorded once (`usage.trained_tokens`, its id the job's): the
-tokens trained, charged at the training price when it succeeded or was
-cancelled, nothing when it failed. A usage row the ledger refuses ends
+tokens the job holds as that write ends it, read with its row held (the
+store bills them, `JobBill`, so a progress report that committed after the
+ender read the job is billed too), charged at the training price when it
+succeeded, was cancelled, or trained its adapter and only what the adapter
+publishes was refused (`trained_recipe_refused`: the compute was spent and
+the adapter is kept), nothing when its run failed. A usage row the ledger
+refuses ends
 nothing, so the report sent again ends the job and bills it. Then the
 placement it leaves free is handed the next job. A cancel ends a job the
-same way; removing a training
-placement fails its job (`run_lost`); a dataset a job that has not ended
+same way; removing a training placement fails its job (`run_lost`); a dataset a job that has not ended
 names is not removed (`409`).
 
 ## The node

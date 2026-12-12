@@ -2262,11 +2262,15 @@ only while the seat still carries its run, in one transaction; its end
 ends without it, and a success its trained recipe (its base's `recipe` row
 held `FOR UPDATE`, as `insert_recipe_over` holds it) and its catalog model,
 each with its change, so none of them is there without the others. Its
+end's usage bills the trained tokens the row holds as its `UPDATE ...
+RETURNING` reads them, after any progress that committed first, never a
+count its writer read before; a full recipe store or catalog (the `room`
+bound) refuses the outputs as a taken id does, and writes nothing. Its
 trained tokens are written only with the progress lines that say them
 (`add_job_progress`: the latest step's among the job's events, in the
-transaction that adds them), never by a writer's copy. Its reservation (`reserve_job`) holds the project's budget, the
-advisory lock `pg_advisory_xact_lock(7205, hashtext('budget/<project>'))`,
-while it reads what the budget leaves (the ledger's `usage_hourly` in the
+transaction that adds them), never by a writer's copy. Its reservation
+(`reserve_job`) holds the project's budget, the advisory lock
+`pg_advisory_xact_lock(7205, hashtext('budget/<project>'))`, while it reads what the budget leaves (the ledger's `usage_hourly` in the
 window, in its currency, and the `reserved_micros` of every other job of
 the project with a run) and writes the reservation.
 

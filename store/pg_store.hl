@@ -4010,7 +4010,7 @@ locus PgStore {
         events: JobEvents,
         usage: UsageRow
     ) -> Bool fallible(StoreError) {
-        if !(self.write_job_in(row, expect, seat, events, usage) or raise) { return false; }
+        if (self.write_job_in(row, expect, seat, events, usage) or raise) < 0 { return false; }
         self.commit_plain() or raise;
         return true;
     }
@@ -4021,10 +4021,11 @@ locus PgStore {
         seat: SeatRow,
         events: JobEvents,
         usage: UsageRow,
+        bill: JobBill,
         outputs: JobOutputs
     ) -> String fallible(StoreError) {
         self.lock.enter();
-        let taken = self.finish_job_locked(row, expect, seat, events, usage, outputs) or {
+        let taken = self.finish_job_locked(row, expect, seat, events, usage, bill, outputs) or {
             self.lock.leave();
             fail err;
         };
@@ -4042,10 +4043,15 @@ locus PgStore {
         seat: SeatRow,
         events: JobEvents,
         usage: UsageRow,
+        bill: JobBill,
         outputs: JobOutputs
     ) -> String fallible(StoreError) {
         self.begin() or raise;
-        if !(self.write_job_in(row, expect, seat, events, usage) or raise) { return "status"; }
+        // the job's row updated, so held: its trained tokens as they are
+        // now, after any progress that committed first, are what it bills
+        let tokens = self.write_job_in(row, expect, seat, events, UsageRow { }) or raise;
+        if tokens < 0 { return "status"; }
+        if len(usage.id) > 0 { self.usage_step(billed(usage, tokens, bill)) or raise; }
         if outputs.present {
             let a = db::Args { };
             a.add(outputs.base);
@@ -4057,7 +4063,13 @@ locus PgStore {
                 self.rollback();
                 return "base";
             }
-            if !(self.insert_recipe_in(outputs.recipe) or raise) {
+            // a full recipe store or catalog is the output's refusal, as a
+            // taken id is: `room` has rolled the transaction back
+            let added = self.insert_recipe_in(outputs.recipe) or {
+                if err.kind == "full" { return "recipes_full"; }
+                fail err;
+            };
+            if !added {
                 self.rollback();
                 return "recipe";
             }
@@ -4067,7 +4079,10 @@ locus PgStore {
                 db::Args { },
                 256,
                 "the catalog holds at most 256 models",
-            ) or raise;
+            ) or {
+                if err.kind == "full" { return "catalog_full"; }
+                fail err;
+            };
             let n = self.step(
                 "INSERT INTO catalog_model (id, owned_by, kind, context_length, max_output_tokens, price, created_at, removed_at, recipe, contract) VALUES ($1, $2, $3, $4::int, $5::int, $6::jsonb, $7::timestamptz, $8::timestamptz, $9, $10) ON CONFLICT (id) DO NOTHING",
                 model_args(outputs.model),
@@ -4083,14 +4098,15 @@ locus PgStore {
     }
 
     /// Job `row`'s writes inside the open transaction (`write_job`), left
-    /// open; false, rolled back, when the job is not at `expect`.
+    /// open: the job's trained tokens as its row holds them once updated
+    /// (0 for none); -1, rolled back, when the job is not at `expect`.
     fn write_job_in(
         row: JobRow,
         expect: String,
         seat: SeatRow,
         events: JobEvents,
         usage: UsageRow
-    ) -> Bool fallible(StoreError) {
+    ) -> Int fallible(StoreError) {
         let a = db::Args { };
         a.add(row.id);
         a.add(expect);
@@ -4110,13 +4126,19 @@ locus PgStore {
         if row.has_finished { a.add(std::time::iso8601(row.finished_at)); } else { a.add_null(); }
         // its trained tokens are the progress's (`add_job_progress`), never
         // a writer's copy of them
-        let n = self.step(
-            "UPDATE fine_tuning_job SET status = $3, placement = $4, node = $5, seat = $6, waiting = $7::jsonb, examples = $8::bigint, tokens = $9::bigint, epochs = $10::int, reserved_micros = $11::bigint, fine_tuned_model = $12, result = $13::jsonb, error = $14::jsonb, started_at = $15::timestamptz, finished_at = $16::timestamptz WHERE id = $1 AND ($2 = '' OR status = $2)",
+        let updated = self.conn.query_params(
+            "UPDATE fine_tuning_job SET status = $3, placement = $4, node = $5, seat = $6, waiting = $7::jsonb, examples = $8::bigint, tokens = $9::bigint, epochs = $10::int, reserved_micros = $11::bigint, fine_tuned_model = $12, result = $13::jsonb, error = $14::jsonb, started_at = $15::timestamptz, finished_at = $16::timestamptz WHERE id = $1 AND ($2 = '' OR status = $2) RETURNING coalesce(trained_tokens, 0)",
             a,
-        ) or raise;
-        if n == 0 {
+        );
+        if !updated.ok {
             self.rollback();
-            return false;
+            if updated.err.kind == "io" { self.redial(); }
+            fail StoreError { message: updated.err.kind + ": " + updated.err.detail };
+        }
+        let tokens = std::str::parse_int(std::str::trim(updated.csv)) or - 1;
+        if tokens < 0 {
+            self.rollback();
+            return -1;
         }
         if seat.present {
             let d = db::Args { };
@@ -4138,7 +4160,7 @@ locus PgStore {
             self.insert_job_events(row.id, "[" + out.text() + "]") or raise;
         }
         if len(usage.id) > 0 { self.usage_step(usage) or raise; }
-        return true;
+        return tokens;
     }
 
     fn put_job_waiting(

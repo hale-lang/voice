@@ -5202,7 +5202,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `code` | string | yes | Why it failed: `invalid_training_file` (its node refused the dataset: a line it named), `invalid_base_model`, `invalid_trainer_config`, `training_failed`, `run_failed` (the trainer ended otherwise), `budget_exhausted` (its project's budget does not cover its tokens times its epochs), `run_lost` (its training placement was removed, or its node revoked, while it ran), `trained_recipe_refused`. |  |
+| `code` | string | yes | Why it failed: `invalid_training_file` (its node refused the dataset: a line it named), `invalid_base_model`, `invalid_trainer_config`, `training_failed`, `run_failed` (the trainer ended otherwise), `budget_exhausted` (its project's budget does not cover its tokens times its epochs), `run_lost` (its training placement was removed, or its node revoked, while it ran), `trained_recipe_refused` (it trained its adapter, but its trained recipe or catalog model could not be made: its base withdrawn, an id taken, or voice holding as many recipes or models as it may; the message names the node whose store keeps the adapter, and the tokens it trained are charged, as the compute was spent). |  |
 | `message` | string | yes |  |  |
 | `param` | string \| null | yes |  |  |
 

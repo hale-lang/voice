@@ -493,11 +493,42 @@ fn end_with(
     // its usage, and what its success publishes, in the write that ends
     // it: a job never ends without them, nor are they there without its end
     let usage = job_usage(store, row) or raise;
-    let outcome = store.finish_job(row, j.status, seat, events, usage, outputs) or raise;
+    // billed for the tokens the job holds as the write ends it (the store
+    // reads them with its row held), not for those `j` was read with
+    let outcome = store.finish_job(
+        row,
+        j.status,
+        seat,
+        events,
+        usage,
+        job_bill(store, row) or raise,
+        outputs,
+    ) or raise;
     if len(outcome) > 0 { return outcome; }
     if seat.present { tell_assignment(store, link, j.node) or raise; }
     assign_runs(store, link) or raise;
     return "";
+}
+
+/// True when job `j`'s end charges the tokens it trained: it trained its
+/// adapter (`succeeded`), its caller cancelled it, or it trained its
+/// adapter and only what that adapter publishes was refused
+/// (`trained_recipe_refused`: a full catalog, a withdrawn base), the compute
+/// spent and the adapter kept in its node's store. A run that failed is
+/// charged nothing, as a failed request is not.
+fn job_charged(j: st::JobRow) -> Bool {
+    return j.status == "succeeded" || j.status == "cancelled"
+        || text_of(j.error, "code") == "trained_recipe_refused";
+}
+
+/// How job `j`'s end is billed (store `finish_job`): charged as
+/// `job_charged` says, at its base's training price.
+fn job_bill(store: st::Store, j: st::JobRow) -> st::JobBill fallible(st::StoreError) {
+    let m = store.model(j.model) or raise;
+    return st::JobBill {
+        charged: job_charged(j) && m.priced,
+        per_mtok_micros: if m.priced { m.price.training_per_mtok_micros } else { 0 },
+    };
 }
 
 /// A job's price for `tokens` trained, in micros of its base's currency:
@@ -527,11 +558,7 @@ fn job_usage(store: st::Store, j: st::JobRow) -> st::UsageRow fallible(st::Store
         j.status
     };
     let trained = if j.has_trained_tokens { j.trained_tokens } else { 0 };
-    let price = if status == "served" || status == "cancelled" {
-        training_price(m, trained)
-    } else {
-        0
-    };
+    let price = if job_charged(j) { training_price(m, trained) } else { 0 };
     let currency = if m.priced { m.price.currency } else { "USD" };
     let ran = len(j.node) > 0;
     // what served it, as a request's record says it: empty for a job no

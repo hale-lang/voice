@@ -5966,6 +5966,7 @@ fn job_finishes(s: st::Store, label: String) {
             st::SeatRow { },
             st::JobEvents { },
             fin_usage("ftjob-fin-1"),
+            st::JobBill { },
             outputs_of("ftjob-fin-1", "fin-base", "ft:fin:1"),
         ) or "failed",
         "",
@@ -6002,6 +6003,7 @@ fn job_finishes(s: st::Store, label: String) {
             st::SeatRow { },
             st::JobEvents { },
             fin_usage(id),
+            st::JobBill { },
             outputs_of(
                 if why == "recipe" { "ftjob-fin-1" } else { id },
                 "fin-base",
@@ -6019,4 +6021,101 @@ fn job_finishes(s: st::Store, label: String) {
             label + ": and nothing of it written (" + why + ")",
         );
     }
+
+    // billed for the tokens the job holds as it ends, whatever its usage
+    // row said: 6,015 at 2,000,000 micros a million, rounded up
+    let billing = finishing(s, "ftjob-fin-bill");
+    let mut step = st::JobEvents { };
+    step.rows.push(st::JobEventRow {
+        line: 0,
+        created_at: t("2026-12-12T09:10:00Z"),
+        kind: "metrics",
+        message: "step 1",
+        data: "{\"step\": 1, \"trained_tokens\": 6015}",
+    }) or discard;
+    s.add_job_progress("ftjob-fin-bill", step, st::JobCheckpoints { }) or discard;
+    let mut stale = billing;
+    stale.status = "cancelled";
+    let mut asked = fin_usage("ftjob-fin-bill");
+    asked.trained_tokens = 5000;
+    asked.record = "{\"id\": \"ftjob-fin-bill\", \"trained_tokens\": 5000, \"price_micros\": 10000, \"currency\": \"USD\"}";
+    s.finish_job(
+        stale,
+        "running",
+        st::SeatRow { },
+        st::JobEvents { },
+        asked,
+        st::JobBill { charged: true, per_mtok_micros: 2000000 },
+        st::JobOutputs { },
+    ) or discard;
+    let bill = s.usage("ftjob-fin-bill") or st::UsageRow { };
+    std::test::assert(
+        std::str::contains(bill.record, "\"trained_tokens\": 6015")
+            && std::str::contains(bill.record, "\"price_micros\": 12030"),
+        label + ": its end bills the tokens it holds, not its writer's count: " + bill.record,
+    );
+    // a full catalog, then a full recipe store, refuses the outputs: the
+    // job is not ended, and nothing is written
+    let mut n = 0;
+    while s.insert_model(
+        st::ModelRow { id: "fill-" + to_string(n), created_at: t("2026-12-12T08:00:00Z") },
+        ch("create", "models/fill-" + to_string(n)),
+    ) or false {
+        n = n + 1;
+    }
+    let full = finishing(s, "ftjob-fin-full");
+    s.insert_recipe(
+        st::RecipeRow {
+            id: "fin-base-2",
+            body: "{\"id\": \"fin-base-2\"}",
+            created_at: t("2026-12-12T08:00:00Z"),
+        },
+        ch("create", "recipes/fin-base-2"),
+    ) or discard;
+    let mut fend = full;
+    fend.status = "succeeded";
+    std::test::assert_eq_str(
+        s.finish_job(
+            fend,
+            "running",
+            st::SeatRow { },
+            st::JobEvents { },
+            fin_usage("ftjob-fin-full"),
+            st::JobBill { },
+            outputs_of("ftjob-fin-full", "fin-base-2", "ft:fin:full"),
+        ) or "failed",
+        "catalog_full",
+        label + ": a full catalog refuses its model",
+    );
+    let mut r = 0;
+    while s.insert_recipe(
+        st::RecipeRow {
+            id: "fill-" + to_string(r),
+            body: "{}",
+            created_at: t("2026-12-12T08:00:00Z"),
+        },
+        ch("create", "recipes/fill-" + to_string(r)),
+    ) or false {
+        r = r + 1;
+    }
+    std::test::assert_eq_str(
+        s.finish_job(
+            fend,
+            "running",
+            st::SeatRow { },
+            st::JobEvents { },
+            fin_usage("ftjob-fin-full"),
+            st::JobBill { },
+            outputs_of("ftjob-fin-full", "fin-base-2", "ft:fin:full"),
+        ) or "failed",
+        "recipes_full",
+        label + ": and a full recipe store its recipe",
+    );
+    std::test::assert(
+        (s.job("ftjob-fin-full") or st::JobRow { }).status == "running"
+            && !(s.usage("ftjob-fin-full") or st::UsageRow { present: true }).present
+            && !(s.recipe("ftjob-fin-full") or st::RecipeRow { present: true }).present
+            && !(s.model("ft:fin:full") or st::ModelRow { present: true }).present,
+        label + ": and nothing of it written",
+    );
 }

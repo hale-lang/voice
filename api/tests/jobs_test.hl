@@ -894,9 +894,30 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
                 + to_string(unfinished.status),
         );
     }
+    // the reviewer's interleaving: the cancel reads the job (1,000 tokens),
+    // a progress report commits (2,500), then the cancel ends the job with
+    // the row it read: it bills the tokens the job holds as it ends
+    let stale = job_of(store, cancelled);
+    report(
+        e,
+        token,
+        cancelled,
+        "tune-1",
+        "train",
+        "running",
+        ", \"lines\": [{\"line\": 3, \"event\": {\"type\": \"step\", \"step\": 2, \"total_steps\": 9, \"loss\": 2, \"trained_tokens\": 2500, \"epoch\": 0.2}}]",
+    );
     let told = link.assigned;
-    let c = call(e, "POST", "/v1/fine_tuning/jobs/" + cancelled + "/cancel", work, "");
-    expect(c, 200, "cancelled");
+    std::test::assert(
+        api::end_job(
+            store,
+            link,
+            stale,
+            api::JobEnd { status: "cancelled", message: "Fine-tuning job cancelled" },
+        ) or false,
+        "the cancel ends it with the row it read",
+    );
+    let c = call(e, "GET", "/v1/fine_tuning/jobs/" + cancelled, work, "");
     std::test::assert(
         !(store.recipe(cancelled) or st::RecipeRow { present: true }).present
             && !(store.model(cancelled_name) or st::ModelRow { present: true }).present
@@ -916,9 +937,10 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
     std::test::assert(
         std::str::contains(
             (store.usage(cancelled) or st::UsageRow { }).record,
-            "\"trained_tokens\": 1000",
+            "\"trained_tokens\": 2500",
         ),
-        "charged the tokens it trained",
+        "charged the tokens it trained as it ended, not those the cancel read: "
+            + (store.usage(cancelled) or st::UsageRow { }).record,
     );
     expect(
         call(e, "POST", "/v1/fine_tuning/jobs/" + cancelled + "/cancel", work, ""),
@@ -1030,6 +1052,66 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         job_of(store, returned).status,
         "validating_files",
         "its node back up, the queued job starts: " + job_of(store, returned).waiting,
+    );
+
+    // ---- a full catalog: a done run's model refused, the job failed saying
+    // why, its seat freed, the tokens it trained charged
+    report(
+        e,
+        token,
+        returned,
+        "again-1",
+        "validate",
+        "validated",
+        ", \"validation\": {\"examples\": 10, \"tokens\": 5000}",
+    );
+    let mut n = 0;
+    while store.insert_model(
+        st::ModelRow { id: "fill-" + to_string(n), created_at: api::now_seconds() },
+        st::ChangeRow {
+            at: api::now_seconds(),
+            action: "create",
+            target: "models/fill-" + to_string(n),
+        },
+    ) or false {
+        n = n + 1;
+    }
+    let full = report(
+        e,
+        token,
+        returned,
+        "again-1",
+        "train",
+        "done",
+        ", \"lines\": [{\"line\": 1, \"event\": {\"type\": \"step\", \"step\": 1, \"total_steps\": 1, \"loss\": 1, \"trained_tokens\": 700, \"epoch\": 1}}], \"line_count\": 2"
+            + files,
+    );
+    expect(full, 200, "a done report the catalog has no room for");
+    let refused_job = job_of(store, returned);
+    std::test::assert(
+        refused_job.status == "failed"
+            && std::json::find_string_field(refused_job.error, "code") == "trained_recipe_refused"
+            && std::str::contains(
+                std::json::find_string_field(refused_job.error, "message"),
+                "the catalog holds as many models as it may",
+            )
+            && std::str::contains(
+                std::json::find_string_field(refused_job.error, "message"),
+                "its adapter stays in node node-a's store",
+            ),
+        "failed, saying why and where its adapter is: " + refused_job.error,
+    );
+    std::test::assert(
+        !st::carries_run((store.seat("node-a", "again-1") or st::SeatRow { }).config)
+            && !(store.recipe(returned) or st::RecipeRow { present: true }).present,
+        "its seat freed, no recipe made",
+    );
+    std::test::assert(
+        std::str::contains(
+            (store.usage(returned) or st::UsageRow { }).record,
+            "\"price_micros\": 1400",
+        ),
+        "the tokens it trained charged: " + (store.usage(returned) or st::UsageRow { }).record,
     );
 
     // ---- the operator's view

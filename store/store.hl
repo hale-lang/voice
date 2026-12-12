@@ -1877,19 +1877,23 @@ interface Store {
         events: JobEvents,
         usage: UsageRow
     ) -> Bool fallible(StoreError);
-    /// End job `row.id` as `write_job` does, with its usage, and, when
-    /// `outputs.present`, what its success publishes: its trained recipe,
-    /// only while its base is there and not withdrawn (its row held), and
-    /// the catalog model of it, each with its change. One write: all of
-    /// them, or none. "" when written; else, nothing written, `status` when
-    /// the job is not at `expect`, `base` when its base was withdrawn,
-    /// `recipe` or `model` when that id is taken.
+    /// End job `row.id` as `write_job` does, with its usage (`usage`,
+    /// billed as `bill` says for the trained tokens the job holds as the
+    /// write ends it, its row held: `billed`), and, when `outputs.present`,
+    /// what its success publishes: its trained recipe, only while its base
+    /// is there and not withdrawn (its row held), and the catalog model of
+    /// it, each with its change. One write: all of them, or none. "" when
+    /// written; else, nothing written, `status` when the job is not at
+    /// `expect`, `base` when its base was withdrawn, `recipe` or `model`
+    /// when that id is taken, `recipes_full` or `catalog_full` when voice
+    /// holds as many recipes, or catalog models, as it may.
     fn finish_job(
         row: JobRow,
         expect: String,
         seat: SeatRow,
         events: JobEvents,
         usage: UsageRow,
+        bill: JobBill,
         outputs: JobOutputs
     ) -> String fallible(StoreError);
     /// Write job `row.id` as `write_job` does (from `validating_files`, no
@@ -4366,6 +4370,7 @@ locus MemoryStore {
         seat: SeatRow,
         events: JobEvents,
         usage: UsageRow,
+        bill: JobBill,
         outputs: JobOutputs
     ) -> String fallible(StoreError) {
         let cur = self.job_rows.get(row.id) or JobRow { };
@@ -4378,14 +4383,18 @@ locus MemoryStore {
                 return "recipe";
             }
             if (self.model_rows.get(outputs.model.id) or ModelRow { }).present { return "model"; }
-            if self.recipe_order.len() >= 256 {
-                fail StoreError { kind: "full", message: "voice holds at most 256 recipes" };
-            }
-            if self.model_order.len() >= 256 {
-                fail StoreError { kind: "full", message: "the catalog holds at most 256 models" };
-            }
+            if self.recipe_order.len() >= 256 { return "recipes_full"; }
+            if self.model_order.len() >= 256 { return "catalog_full"; }
         }
-        self.write_job(row, expect, seat, events, usage) or raise;
+        // billed for the tokens the job holds now
+        let tokens = if cur.has_trained_tokens { cur.trained_tokens } else { 0 };
+        self.write_job(
+            row,
+            expect,
+            seat,
+            events,
+            if len(usage.id) > 0 { billed(usage, tokens, bill) } else { usage },
+        ) or raise;
         if outputs.present {
             self.insert_recipe_over(outputs.recipe, outputs.base, outputs.recipe_change) or raise;
             self.insert_model(outputs.model, outputs.model_change) or raise;

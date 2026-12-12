@@ -716,10 +716,24 @@ and `adapter_config.json`), which have no source yet: the fetcher takes
 them from the node's own store alone, each checked there against its size
 and sha256 as a fetched file is (`fetch.hl` `adapter_problem`), before it
 fetches the base's files, and a seat whose node does not hold one is down
-saying so. So the api places a trained recipe only on nodes whose last
-inventory holds every adapter file, and refuses another naming the nodes
-that do, or that none does (`placements.hl` `adapter_refused`; the fit
-page says the same); the base's files are fetched as any. The runner lays
+saying so. So the api places a trained recipe only on nodes that
+registered they serve adapters (`Registration.features`: `adapters`;
+"node X predates adapters: upgrade its node" otherwise) and whose last
+inventory holds every adapter file at its pinned size, and refuses
+another naming the nodes that do, or that none does (`placements.hl`
+`adapter_refused`; the fit page says the same); the base's files are
+fetched as any. A node from before reads past the adapter and would serve
+the base weights alone under the trained model's name, so a trained seat
+is never put on one by hand either (nodes.hl `check_adapters`), and one
+already held is assigned disabled, with a problem said and never ready,
+to a node that last registered without `adapters` (fleet.hl
+`assigned_disabled`, the one rule the assignment and readiness share,
+beside a standby seat's), until it registers it again; it is ready only
+as any seat is, on a report for its config as it is (store.hl
+`status_for`). A trained recipe and the
+removal of its base are serialized across api instances on the base's
+row (`FOR UPDATE`), each checking again inside its transaction, so a
+trained recipe never names a withdrawn base. The runner lays
 the adapter out in `adapter/` beside the base's weights and starts vLLM
 (only a runtime that says `adapters: true` serves the variant, and only
 vLLM's may) with `--enable-lora --max-lora-rank 16 --lora-modules

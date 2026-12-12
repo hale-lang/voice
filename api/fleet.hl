@@ -610,9 +610,11 @@ fn is_seat_status(s: String) -> Bool {
 
 /// The node's whole desired state: every seat configured on it, each with
 /// the requests it serves at once (`seat_concurrency`), and, for a node
-/// from before that reads one, their sum as its cap (at least 1). A seat on
-/// standby (`seat_stands_by`) is assigned disabled to a node that has not
-/// registered `standby` (`standby_unknown`), which would start it.
+/// from before that reads one, their sum as its cap (at least 1). A seat is
+/// assigned enabled only as `assigned_disabled` says: never one the
+/// operator disabled, one on standby to a node that has not registered
+/// `standby`, nor one that serves a trained recipe's adapter to a node that
+/// has not registered `adapters`.
 fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st::StoreError) {
     let f = store.fleet(n.id) or raise;
     let mut out = AssignmentRead { version: n.assignment_version };
@@ -631,7 +633,7 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
                 engine: s.engine,
                 account: s.account,
                 concurrency: seat_concurrency(s),
-                enabled: s.enabled && !standby_unknown(f, s),
+                enabled: len(assigned_disabled(f, s)) == 0,
                 config: s.config,
             };
             a.serves = s.serves.items;
@@ -643,6 +645,29 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
     // `adopt` names no digest yet: the datasets callers pin to one, which
     // it will name, come next (docs/design/fine-tuning.md, slice 3)
     return out;
+}
+
+/// Why seat `s` is assigned disabled to its node, as it last registered
+/// (`f`, its declared engines and features), "" when it is assigned
+/// enabled: the operator disabled it; it stands by on a node that has not
+/// registered `standby` (`standby_unknown`), which would start it; it
+/// serves a trained recipe's adapter on a node that has not registered
+/// `adapters` (`adapter_unknown`), which would serve the base weights under
+/// the trained model's name. The one rule the assignment and readiness
+/// share (inference.hl `seat_unready`), so a seat its node is told is
+/// disabled is never ready on a report from before, as a node that went
+/// back to a release from before and registered again says it.
+fn assigned_disabled(f: st::FleetRow, s: st::SeatRow) -> String {
+    if !s.enabled { return "seat " + s.id + " is disabled"; }
+    if standby_unknown(f, s) {
+        return "seat " + s.id + " is on standby, and node " + s.node
+            + " registered without standby seats, so it is assigned disabled";
+    }
+    if adapter_unknown(f, s) {
+        return "seat " + s.id + " serves a trained recipe's adapter, and node " + s.node
+            + " predates adapters, so it is assigned disabled";
+    }
+    return "";
 }
 
 /// True when seat `s` stands by (`seat_stands_by`) and its node, as it
@@ -661,6 +686,16 @@ fn standby_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
 /// has declared no engine by its id.
 fn seat_stands_by(f: st::FleetRow, s: st::SeatRow) -> Bool {
     return work::seat_standby(s.config) && engine_kind_of(f.capabilities, s.engine) == "managed";
+}
+
+/// True when seat `s` serves a trained recipe's variant (lib/work
+/// `seat_adapted`) and its node, as it last registered (`f`), did not say
+/// it serves adapters (`Registration.features`): a node from before reads
+/// past the variant's adapter and would serve the base weights alone under
+/// the trained model's name. Such a seat is assigned disabled until the
+/// node registers `adapters`, whatever release it last registered from.
+fn adapter_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
+    return work::seat_adapted(s.config) && !work::has_feature(f.features, "adapters");
 }
 
 /// `pending` until it first registers, `up` while its last sign of life

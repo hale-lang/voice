@@ -1221,6 +1221,20 @@ interface Store {
     fn seat_states(node: String) -> SeatStateRows fallible(StoreError);
     /// Replace one seat's state; a store writes it only when it changed.
     fn put_seat_state(row: SeatStateRow) fallible(StoreError);
+    /// A report of node `node`'s seats (`rows`, each as `put_seat_state`
+    /// writes it) as it applied assignment `version`, taken in one write:
+    /// only when `version` is not older than the node's applied version,
+    /// which it raises to `version` in the same write, so a report that
+    /// comes after a newer one (a delayed heartbeat, a seats' report
+    /// retried) changes nothing. `version` -1 is a report that names none
+    /// (a node from before): its states are taken, the applied version
+    /// left. True when taken; false when superseded, or the node has not
+    /// registered.
+    fn put_seat_report(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError);
     /// Record a load its node reported. One the store holds already (the
     /// same node, seat and `id`: a node reports its seat's last load on
     /// every report until another replaces it) is kept as it was.
@@ -2588,6 +2602,25 @@ locus MemoryStore {
             i = i + 1;
         }
         return out;
+    }
+
+    @unbounded
+    fn put_seat_report(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError) {
+        let mut f = self.fleet_rows.get(node) or FleetRow { };
+        if !f.present { return false; }
+        if version >= 0 && version < f.applied_version { return false; }
+        if version > f.applied_version {
+            f.applied_version = version;
+            self.fleet_rows.set(f);
+        }
+        for r in rows.rows {
+            self.put_seat_state(r) or raise;
+        }
+        return true;
     }
 
     @unbounded

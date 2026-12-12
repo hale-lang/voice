@@ -2495,6 +2495,57 @@ locus PgStore {
         ) or raise;
     }
 
+    fn put_seat_report(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.put_seat_report_locked(node, version, rows) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// One statement: the node's row updated (and so locked) only when the
+    /// report is not older than its applied version, raising that, and the
+    /// seats' states written only from the row it updated, so two api
+    /// instances taking reports of one node at once take them in order,
+    /// and one that a newer report overtook writes nothing. Each state as
+    /// `put_seat_state_locked` writes it.
+    @unbounded
+    fn put_seat_report_locked(
+        node: String,
+        version: Int,
+        rows: SeatStateRows
+    ) -> Bool fallible(StoreError) {
+        let list = JsonList { };
+        for row in rows.rows {
+            list.add(
+                "{\"seat\": " + jq(row.seat) + ", \"status\": " + jq(row.status) + ", \"reason\": "
+                    + (if len(row.reason) > 0 { jq(row.reason) } else { "null" })
+                    + ", \"in_flight\": " + to_string(row.in_flight) + ", \"done_bytes\": "
+                    + (if row.has_progress { to_string(row.done_bytes) } else { "null" })
+                    + ", \"total_bytes\": "
+                    + (if row.has_progress { to_string(row.total_bytes) } else { "null" })
+                    + ", \"context\": "
+                    + (if row.context > 0 { to_string(row.context) } else { "null" })
+                    + ", \"since\": " + jq(std::time::iso8601(row.since)) + ", \"pull\": "
+                    + (if len(row.pull) > 0 { row.pull } else { "null" }) + ", \"prefill_rate\": "
+                    + (if row.prefill_rate > 0 { to_string(row.prefill_rate) } else { "null" })
+                    + "}",
+            );
+        }
+        let a = db::Args { };
+        a.add(node);
+        a.add(to_string(version));
+        a.add("[" + list.text() + "]");
+        let j = self.row(PUT_SEAT_REPORT, a) or raise;
+        return std::json::find_bool_field(j, "taken");
+    }
+
     fn put_seat_load(row: SeatLoadRow) fallible(StoreError) {
         self.lock.enter();
         self.put_seat_load_locked(row) or {
@@ -2840,6 +2891,13 @@ locus PgStore {
 }
 
 // ---- rows and their columns ----------------------------------------------
+
+/// A node's seats' report, taken in one statement (`put_seat_report`):
+/// $1 the node, $2 the assignment version it applied (-1 for none named),
+/// $3 its seats' states as a JSON list. `since` is kept while a seat's
+/// status and reason are the ones it holds, a report without its pulls or
+/// prefill rate keeps the row's, as `put_seat_state` writes.
+const PUT_SEAT_REPORT: String = "WITH ok AS (UPDATE node_state SET applied_version = CASE WHEN $2::int < 0 THEN applied_version ELSE greatest(coalesce(applied_version, -1), $2::int) END WHERE node = $1 AND ($2::int < 0 OR coalesce(applied_version, -1) <= $2::int) RETURNING node), w AS (INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate) SELECT ok.node, r.seat, r.status, r.reason, r.in_flight, now(), r.done_bytes, r.total_bytes, r.context, r.since, r.pull, r.prefill_rate FROM ok CROSS JOIN jsonb_to_recordset($3::jsonb) AS r(seat text, status text, reason text, in_flight int, done_bytes bigint, total_bytes bigint, context int, since timestamptz, pull jsonb, prefill_rate int) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate) RETURNING 1) SELECT row_to_json(t) FROM (SELECT EXISTS (SELECT 1 FROM ok) AS taken, (SELECT count(*) FROM w) AS written) t";
 
 /// A DSN's parts; `problem` says what is wrong with it, "" when nothing is.
 /// `vault` names the `std::secret` vault entry that holds the password,

@@ -740,7 +740,12 @@ local API from `node.yaml` (status, capabilities, local controls). It
 registers on the api's node plane with its enrollment token, applies the
 assignment that comes back (refusing a seat outside what it offers, and
 holding one its local controls pause), reports every seat's state and
-heartbeats with the assignment version it applied. On NATS it takes
+heartbeats with the assignment version it applied. The api takes a
+report's seat states with that version in one write (store
+`put_seat_report`), only when it is not older than the version it holds:
+a report a newer one overtook, delayed or retried, changes no seat's state
+(a seat its newer report has `fetching` is never taken back to `up`), its
+loads still recorded once each. On NATS it takes
 `assign`, pulls its seats' work (below), and serves each request it is
 granted on its seat, streaming the standard's events and the result to the
 reply subject the ticket named (`protocol.yaml`); a `cancel` stops it. It

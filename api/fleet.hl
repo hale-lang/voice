@@ -365,11 +365,13 @@ locus NodePlane {
     fn heartbeat(h: Heartbeat, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
         self.store.put_beat(n.id, now_seconds(), h.in_flight) or fail store_failed(err);
-        self.put_states(n.id, h.seats) or raise;
+        let taken = self.put_states(n.id, h.seats, h.assignment_version) or raise;
         if h.assignment_version >= 0 && h.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
-        self.correct_conversations(n.id, h.seats);
+        // what the seats' engines hold, from a heartbeat a newer report
+        // has not overtaken
+        if taken { self.correct_conversations(n.id, h.seats); }
     }
 
     /// Where each conversation is, corrected by what node `node`'s seats
@@ -403,17 +405,13 @@ locus NodePlane {
     /// `reportSeatStates`: the seats as the node applied an assignment.
     fn seat_states(s: SeatStates, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
-        let mut f = self.store.fleet(n.id) or fail store_failed(err);
-        if s.assignment_version > f.applied_version {
-            f.applied_version = s.assignment_version;
-            self.store.put_fleet(f) or fail store_failed(err);
-        }
         self.store.put_beat(
             n.id,
             now_seconds(),
             (self.store.beat(n.id) or st::Beat { }).in_flight,
         ) or fail store_failed(err);
-        self.put_states(n.id, s.seats) or raise;
+        // its states and the version it applied, in one write
+        self.put_states(n.id, s.seats, s.assignment_version) or raise;
         if s.assignment_version < n.assignment_version {
             tell_assignment(self.store, self.link, n.id) or fail store_failed(err);
         }
@@ -500,12 +498,25 @@ locus NodePlane {
     /// status and reason are the ones it holds. The last load a seat's
     /// node says it measured is recorded as the node said it, once: a node
     /// says it again on every report until another replaces it.
-    fn put_states(node: String, seats: bounded[SeatState; 16]) -> Bool fallible(ApiError) {
+    ///
+    /// The states are those of the assignment the report says the node
+    /// applied (`version`, -1 for a report that names none), and are taken
+    /// with it in one write (store `put_seat_report`): a report that comes
+    /// after a newer one (a delayed heartbeat, a seats' report retried)
+    /// changes no state, so a seat its newer report has fetching is never
+    /// taken back to up by an older one. Its loads are taken all the same,
+    /// each recorded once by its id. True when its states were taken.
+    fn put_states(
+        node: String,
+        seats: bounded[SeatState; 16],
+        version: Int
+    ) -> Bool fallible(ApiError) {
         let at = now_seconds();
+        let mut rows = st::SeatStateRows { };
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
             if !configured.present { continue; }
-            let row = st::SeatStateRow {
+            rows.rows.push(st::SeatStateRow {
                 ref: node + "/" + st.id,
                 node: node,
                 seat: st.id,
@@ -519,8 +530,13 @@ locus NodePlane {
                 pull: st.pull,
                 prefill_rate: st.prefill_rate,
                 since: at,
-            };
-            self.store.put_seat_state(row) or fail store_failed(err);
+            })
+            or discard;
+        }
+        let taken = self.store.put_seat_report(node, version, rows) or fail store_failed(err);
+        for st in seats {
+            let configured = self.store.seat(node, st.id) or fail store_failed(err);
+            if !configured.present { continue; }
             if len(st.load_problem) > 0 { self.read_load_past(node, st); }
             if st.has_load {
                 self.store.put_seat_load(
@@ -536,7 +552,7 @@ locus NodePlane {
                 ) or fail store_failed(err);
             }
         }
-        return true;
+        return taken;
     }
 
     /// A seat's load that is not whole, read past: logged the first time

@@ -382,7 +382,16 @@ update api_instance set last_heartbeat_at = now() where id = $instance;
 The node plane's heartbeat and reports write `node_state`, `seat_state`
 and `quota_window` with plain upserts, each its own small transaction. A
 node's heartbeat is written with Postgres's `now()`, the clock the brain
-judges it by, never the api host's.
+judges it by, never the api host's. A report of a node's seats (its
+heartbeat, or its seats' report) is one statement: it updates the node's
+`node_state` row, locking it, only when the assignment version it names
+is not older than `applied_version`, raising that, and writes the seats'
+`seat_state` rows only from the row it updated; so reports of one node
+taken by two api instances at once are taken in order, and one a newer
+report overtook (delayed, or retried) writes no state. A report that
+names no version (a node from before) is taken, the version left. The
+seats' loads (`seat_load`) are recorded whatever the report's version,
+each once by its id.
 
 ### Reclaim
 

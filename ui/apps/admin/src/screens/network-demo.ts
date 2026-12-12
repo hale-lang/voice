@@ -1,6 +1,9 @@
 import type { NodeSummary, Placement, SeatSummary } from '../api/client';
 import type { Fleet, FleetRequest } from './network-model';
 
+/** A demo placement: pinned, with its model and its seat. */
+type Pinned = Placement & { model: string; seat: string };
+
 // Repository is caller metadata on demo requests, not a field on Voice's Project.
 const PROJECTS = [
   ['research', 'hale-lang/hale'], ['product', 'hale-lang/voice'], ['automation', 'example/infra'],
@@ -28,8 +31,8 @@ export function demoFleet(tick: number, now: number): Fleet {
   const at = new Date(now - 3600000).toISOString();
   const nodeOf = (id: string, name: string, seats: SeatSummary[]): NodeSummary => ({ id, name, status: 'up', seats, in_flight: 0, assignment_version: 7, applied_version: 7, last_heartbeat_at: new Date(now - 2000).toISOString(), created_at: new Date(now - 86400000).toISOString() });
   const hosted = (node: string, account: string, models: readonly string[]): SeatSummary => ({ id: account, ref: `${node}/${account}`, node, engine: 'openai-compatible', account, data_classes: ['internal'], serves: models.map(model => ({ model })), status: 'up', in_flight: 0, concurrency: 3, enabled: true, problems: [], reason: null });
-  const placed = (model: string, nodes: string[], variant: string, runtime: string, follower = false): Placement => ({ id: model, model, nodes, account: 'local', recipe: model, variant, runtime, chosen_by: 'coordinator', leader: nodes[0]!, seat: `${nodes[0]}/${model}`, ...(follower ? { follower_seat: `${nodes[1]}/${model}` } : {}), fit: [], created_at: at });
-  const seatOf = (p: Placement, ref: string, paused = false): SeatSummary => ({ id: p.id, ref, node: ref.split('/')[0]!, engine: 'managed', account: p.account, data_classes: ['internal'], serves: [{ model: p.model }], status: paused ? 'paused' : 'up', in_flight: 0, concurrency: 4, enabled: true, problems: [], reason: paused ? 'Paused by the machine operator.' : null, placement: p.id, runtime: p.runtime, variant: p.variant });
+  const placed = (model: string, nodes: string[], variant: string, runtime: string, follower = false): Pinned => ({ id: model, model, nodes, account: 'local', recipe: model, variant, runtime, chosen_by: 'coordinator', leader: nodes[0]!, seat: `${nodes[0]}/${model}`, ...(follower ? { follower_seat: `${nodes[1]}/${model}` } : {}), fit: [], created_at: at });
+  const seatOf = (p: Pinned, ref: string, paused = false): SeatSummary => ({ id: p.id, ref, node: ref.split('/')[0]!, engine: 'managed', account: p.account, data_classes: ['internal'], serves: [{ model: p.model }], status: paused ? 'paused' : 'up', in_flight: 0, concurrency: 4, enabled: true, problems: [], reason: paused ? 'Paused by the machine operator.' : null, placement: p.id, runtime: p.runtime, variant: p.variant });
   const metal = 'llama-server-b12977-metal';
   // each host's hosted accounts, then the models placed on it alone
   const definitions: [string, string, [string, readonly string[]][], [string, string, string][]][] = [

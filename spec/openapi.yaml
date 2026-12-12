@@ -2218,7 +2218,16 @@ paths:
         `memory_bytes` less what they hold. It says why for each variant.
         A variant or runtime the operator names
         is taken only if it fits. Refused when none fits, with each
-        variant's reason.
+        variant's reason. A variant's files a node's store holds already
+        (its last `Inventory`) take none of its free disk; its runtime's
+        archive counts beside them unless held. A file set pinned by a
+        manifest counts whole, and what a variant's prepare step makes
+        counts, until a seat on the node has fetched and readied the same
+        (it is `up` or `standby` as the node answers the assignment that
+        carries its config), since what a manifest lists is not named in
+        the recipe and a node makes again readied inputs it lacks. A node
+        serves a model once, whichever placement and whichever api instance
+        places it: refused `409`, naming the placement that has it.
 
         It creates the seat that serves it: `<leader>/<id>`, on the leader's
         managed engine, spending `account`, serving `model`, its config the
@@ -2226,6 +2235,27 @@ paths:
         Refused when the leader offers no managed engine. The node fetches
         and verifies what the seat names; withdrawing the placement removes
         the seat.
+
+        A dynamic placement (`kind: dynamic`) hands one node to voice's
+        scheduler: it names the catalog models the scheduler may run there
+        (`models`), one at a time, and how long one it starts holds the node
+        (`tenure`), in place of `model`. Each model is fitted to the node
+        as a pinned placement's model is, its `variant` and `runtime` as
+        `models` names them, beside what the node's other placements hold;
+        the placement is refused, naming the model, when one does not fit.
+        What it holds of the node's memory for models is its largest
+        model's, since one runs at a time: a later placement there fits in
+        what that leaves. Every model is fetched, so the files the node
+        does not hold yet, across all of them and their runtimes' archives,
+        each counted once, and what readying them makes, must fit the disk
+        it declared free less what its other placements will still fetch
+        and make there: refused
+        otherwise, though each would fit alone. Each model gets a seat,
+        `<leader>/<id>-<n>` in the order of `models`, on standby
+        (protocol.yaml `ManagedConfig.standby`): fetched and readied, not
+        started until the scheduler runs it. Refused `409` on a node that
+        has not registered that it keeps standby seats
+        (`Registration.features`), with nothing made.
       security:
         - operatorToken: []
       requestBody:
@@ -2282,7 +2312,7 @@ paths:
       tags: [placements]
       operationId: removePlacement
       summary: Withdraw a placement
-      description: Its seat is removed with it. Its id is never reused. A different form or set of nodes is a new placement.
+      description: Its seats are removed with it, a dynamic placement's every one, each only while it is still the placement's (its config names it); a seat of the same id made since for something else stays. Its id is never reused. A different form or set of nodes is a new placement.
       security:
         - operatorToken: []
       responses:
@@ -6706,19 +6736,44 @@ components:
 
     PlacementCreate:
       type: object
-      required: [id, model, nodes, account]
+      required: [id, nodes, account]
       properties:
         id:
           type: string
           pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
-          description: Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader.
+          description: |
+            Chosen at creation, stable forever, never reused; the id of the
+            seat it creates on its leader. A dynamic placement's is at most
+            61 long: its seats are `<id>-<n>`.
           examples: [qwen3-8b-on-node-a]
+        kind:
+          $ref: '#/components/schemas/PlacementKind'
         account:
           type: string
-          description: The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines.
+          description: The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it.
         model:
           type: string
-          description: A local catalog model that names a recipe.
+          description: A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic one names `models` instead.
+        models:
+          type: array
+          minItems: 1
+          maxItems: 8
+          description: |
+            A dynamic placement's, which names it always, in place of
+            `model`: the catalog models the scheduler may run on its node,
+            one at a time, each once, each a local model that names a
+            recipe. Each is fitted to the node and gets a seat on standby,
+            in this order.
+          items: { $ref: '#/components/schemas/PlacementModelCreate' }
+        tenure:
+          type: integer
+          minimum: 900
+          maximum: 86400
+          description: |
+            A dynamic placement's: how long, in seconds, a model its
+            scheduler starts holds the node before it chooses again, 15
+            minutes to 24 hours; an hour when left out. A pinned placement
+            names none.
         nodes:
           type: array
           minItems: 1
@@ -6736,14 +6791,104 @@ components:
             each holds half its weights, its whole cache for the context
             it is fitted to (vLLM keeps a latent-attention model's cache
             whole on every rank, so voice counts it whole on each), and
-            its server's own.
+            its server's own. A dynamic placement names one node.
           items: { $ref: '#/components/schemas/NodeIdValue' }
         variant:
           type: string
-          description: The operator's choice of form, taken only if it fits; left out, the coordinator picks.
+          description: The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`.
         runtime:
           type: string
-          description: The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks.
+          description: The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`.
+
+    PlacementKind:
+      type: string
+      enum: [pinned, dynamic]
+      default: pinned
+      description: |
+        Who decides what a placement runs. `pinned`: the one model it names,
+        always, its seat started as it is placed. `dynamic`: voice's
+        scheduler, one of the models it names at a time, from what callers
+        ask for (docs/design/dynamic-placement.md); its seats wait on
+        standby until the scheduler runs one. Left out, `pinned`.
+
+    PlacementModelCreate:
+      type: object
+      description: |
+        One model of a dynamic placement: a catalog model and, as a pinned
+        placement names them for its own, the operator's choice of its
+        form and runtime. One list of these rather than parallel lists, so
+        each model's choice is said with it.
+      required: [model]
+      properties:
+        model:
+          type: string
+          description: A local catalog model that names a recipe.
+        variant:
+          type: string
+          description: The operator's choice of its form, taken only if it fits; left out, the coordinator picks.
+        runtime:
+          type: string
+          description: The operator's choice of its runtime, taken only if it runs the variant on the node; left out, the coordinator picks.
+
+    PlacementModel:
+      type: object
+      description: |
+        One model of a dynamic placement, as it was placed: its fit, its
+        seat, and what that seat holds of the node's memory for models once
+        it runs.
+      required: [model, recipe, variant, runtime, chosen_by, seat, fit, cache_tokens, reserved_bytes, held_bytes]
+      properties:
+        model: { type: string }
+        recipe:
+          type: string
+          description: The model's recipe.
+        variant:
+          type: string
+          description: The form chosen.
+        runtime:
+          type: string
+          description: The runtime chosen to serve it.
+        chosen_by:
+          type: string
+          enum: [coordinator, operator]
+        seat:
+          type: string
+          description: |
+            The seat that serves it, `<leader>/<id>-<n>`, `n` its place in
+            `models` from 1: on standby (protocol.yaml
+            `ManagedConfig.standby`) until the scheduler runs it.
+        fit:
+          type: array
+          description: Each variant of its recipe, judged against the node as it declared its hardware when the placement was made.
+          items: { $ref: '#/components/schemas/VariantFit' }
+        cache_tokens:
+          type: integer
+          minimum: 1
+          description: The prompt cache its seat keeps, in tokens, as a pinned placement's `cache_tokens`.
+        reserved_bytes:
+          type: integer
+          minimum: 1
+          description: What is reserved for its seat of the node's memory for models, as a pinned placement's `reserved_bytes`.
+        held_bytes:
+          type: integer
+          minimum: 1
+          description: What its seat holds of the node's memory for models once it runs, as a pinned placement's `held_bytes`.
+
+    PlacementActive:
+      type: object
+      description: The model a dynamic placement's scheduler runs now, since when, and why it chose it.
+      required: [model, since, why]
+      properties:
+        model:
+          type: string
+          description: One of its `models`.
+        since:
+          type: string
+          format: date-time
+          description: When the scheduler started it; its tenure ends `tenure` seconds after.
+        why:
+          type: string
+          description: The scheduler's reason, in a line.
 
     ArrangementRole:
       type: object
@@ -6863,12 +7008,21 @@ components:
 
     PlanKeep:
       type: object
-      description: A placement left as it is.
+      description: |
+        A placement left as it is. A dynamic placement is always: it is the
+        operator's, run by its scheduler, so a plan never keeps it for a
+        want, removes it or reuses its seats, and counts the memory it
+        holds as taken; it serves no want, and its `model` and `recipe`
+        name each of its models' and recipes, a comma between.
       required: [placement, model, recipe, nodes, held_bytes, serves, reason]
       properties:
         placement: { type: string }
-        model: { type: string }
-        recipe: { type: string }
+        model:
+          type: string
+          description: The model it places; a dynamic placement's models, a comma between.
+        recipe:
+          type: string
+          description: The model's recipe; a dynamic placement's models', a comma between.
         nodes:
           type: array
           items: { type: string }
@@ -7463,33 +7617,58 @@ components:
       allOf:
         - $ref: '#/components/schemas/PlacementCreate'
         - type: object
-          required: [recipe, variant, runtime, chosen_by, leader, seat, fit, created_at]
+          description: |
+            A pinned placement always has its `model`, `recipe`, `variant`,
+            `runtime`, `chosen_by`, `seat` and `fit`; a dynamic one has none
+            of them, each of its `models` its own, and its `tenure`.
+          required: [leader, created_at]
           properties:
+            kind:
+              $ref: '#/components/schemas/PlacementKind'
             recipe:
               type: string
-              description: The model's recipe.
+              description: The model's recipe. A pinned placement's.
             variant:
               type: string
-              description: The form chosen.
+              description: The form chosen. A pinned placement's.
             runtime:
               type: string
-              description: The runtime chosen to serve it.
+              description: The runtime chosen to serve it. A pinned placement's.
             chosen_by:
               type: string
               enum: [coordinator, operator]
+              description: Who chose its variant and runtime. A pinned placement's.
             leader:
               type: string
               description: The node that holds the seat, the first of `nodes`.
             seat:
               type: string
-              description: The seat it created, `<leader>/<id>`.
+              description: The seat it created, `<leader>/<id>`. A pinned placement's.
             follower_seat:
               type: string
               description: Across two nodes, the seat it created on its follower, `<follower>/<id>`, which serves nothing itself; left out on one node.
             fit:
               type: array
-              description: Each variant of the recipe, judged against the nodes as they declared their hardware when the placement was made.
+              description: Each variant of the recipe, judged against the nodes as they declared their hardware when the placement was made. A pinned placement's.
               items: { $ref: '#/components/schemas/VariantFit' }
+            models:
+              type: array
+              description: A dynamic placement's models, each as it was placed, in the order it named them.
+              items: { $ref: '#/components/schemas/PlacementModel' }
+            active:
+              description: |
+                A dynamic placement's: the model its scheduler runs now, the
+                one of its seats off standby; left out until it starts one.
+              oneOf:
+                - $ref: '#/components/schemas/PlacementActive'
+                - type: 'null'
+            revision:
+              type: integer
+              minimum: 1
+              description: |
+                1 as it is made, raised on every change to the placement (a
+                dynamic placement's scheduler's), so a change decided from
+                an older one is refused.
             cache_tokens:
               type: integer
               minimum: 1
@@ -7502,7 +7681,8 @@ components:
                 of a placement made before voice sized it. A llama-server seat
                 is started with as many slots as it holds requests of that
                 context (32k, or the model's own when it is made for less), one
-                to four, and divides it among them: its concurrency.
+                to four, and divides it among them: its concurrency. A pinned
+                placement's; a dynamic one's models each have theirs.
             reserved_bytes:
               type: integer
               minimum: 1
@@ -7513,7 +7693,8 @@ components:
                 Its seat holds that and its server's own, 2 GiB (the process,
                 its GPU context and compute buffers; vLLM is given that sum as
                 its share of the GPU). A later placement on the node fits in
-                what the others leave.
+                what the others leave. A dynamic placement's is its largest
+                model's, one running at a time.
             held_bytes:
               type: integer
               minimum: 1

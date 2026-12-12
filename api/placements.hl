@@ -16,17 +16,58 @@
 
 type PlacementRef { placement: String; }
 
-/// `PlacementCreate`. With no `variant` the coordinator picks.
+/// Who decides what a placement runs (`PlacementKind`): `pinned`, the one
+/// model it names, always; `dynamic`, voice's scheduler, one of its models
+/// at a time, from what callers ask for (docs/design/dynamic-placement.md).
+type PlacementKind = enum { pinned, dynamic };
+
+fn placement_kind_name(v: PlacementKind) -> String {
+    return match v {
+        PlacementKind::pinned -> "pinned",
+        PlacementKind::dynamic -> "dynamic"
+    };
+}
+
+/// `PlacementModelCreate`: one model of a dynamic placement, as asked: a
+/// catalog model and, as a pinned placement names them for its own, the
+/// operator's choice of its variant and runtime; with no `variant` the
+/// coordinator picks.
+type PlacementModelCreate {
+    model: String;
+    has_variant: Bool = false;
+    variant: String = "";
+    has_runtime: Bool = false;
+    runtime: String = "";
+}
+
+/// `PlacementCreate`. With no `variant` the coordinator picks. A pinned
+/// placement names its `model`; a dynamic one its `models`, one node, and
+/// a `tenure` (`TENURE_DEFAULT` when it names none). A field that joins goes
+/// last, so the others keep their numbers in the export (Voice.proto).
 type PlacementCreate {
     id: String;
-    model: String;
+    model: String = "";
     account: String = "";
     nodes: bounded[String; 2];
     has_variant: Bool = false;
     variant: String = "";
     has_runtime: Bool = false;
     runtime: String = "";
+    kind: PlacementKind = PlacementKind::pinned;
+    models: bounded[PlacementModelCreate; 8];
+    has_tenure: Bool = false;
+    tenure: Int = 0;
 }
+
+/// A dynamic placement's tenure, in seconds, when it names none (an hour),
+/// and the least and the most it may name (15 minutes, 24 hours).
+const TENURE_DEFAULT: Int = 3600;
+const TENURE_MIN: Int = 900;
+const TENURE_MAX: Int = 86400;
+
+/// The longest id of a dynamic placement: its seats are `<id>-<n>`, `n` 1
+/// to 8, each a slug of at most 63.
+const DYNAMIC_ID_MAX: Int = 61;
 
 /// Who chose a placement's variant (`Placement.chosen_by`).
 type PlacementChooser = enum { coordinator, operator };
@@ -48,7 +89,37 @@ type VariantFit {
     reason: String = "";
 }
 
-/// `Placement`.
+/// `PlacementModel`: one model of a dynamic placement, as it was placed:
+/// its recipe, the variant and runtime chosen and by whom, every variant's
+/// fit, the seat that serves it (on standby until the scheduler runs it),
+/// and what that seat reserves and holds of the node's memory once it runs.
+type PlacementModel {
+    model: String = "";
+    recipe: String = "";
+    variant: String = "";
+    runtime: String = "";
+    chosen_by: PlacementChooser = PlacementChooser::coordinator;
+    seat: String = "";
+    fit: bounded[VariantFit; 8];
+    cache_tokens: Int = 0;
+    reserved_bytes: Int = 0;
+    held_bytes: Int = 0;
+}
+
+/// `PlacementActive`: the model a dynamic placement runs now, since when,
+/// and why the scheduler chose it.
+type PlacementActive {
+    model: String = "";
+    since: Time = `1970-01-01T00:00:00Z`;
+    why: String = "";
+}
+
+/// `Placement`. A pinned placement's model, recipe, variant, runtime, who
+/// chose them, its seat and its fit are its own; a dynamic one has none of
+/// them but each of its `models`', and its `tenure` and `active` model. A
+/// field that joins goes last, so the others keep their numbers in the
+/// export (Voice.proto): the presence of those a dynamic placement leaves
+/// out (`has_model` ...) is said after them all.
 type Placement {
     id: String = "";
     model: String = "";
@@ -65,8 +136,10 @@ type Placement {
     follower_seat: String = "";
     fit: bounded[VariantFit; 8];
     // the prompt cache its seat keeps, in tokens, and what the placement
-    // holds of its node's memory for models: its variant and that cache.
-    // Left out of a placement made before voice sized them.
+    // holds of its node's memory for models: its variant and that cache; a
+    // dynamic placement's, what its largest model's seat reserves, one
+    // running at a time. Left out of a placement made before voice sized
+    // them.
     has_cache_tokens: Bool = false;
     cache_tokens: Int = 0;
     has_reserved_bytes: Bool = false;
@@ -76,6 +149,26 @@ type Placement {
     has_held_bytes: Bool = false;
     held_bytes: Int = 0;
     created_at: Time = `1970-01-01T00:00:00Z`;
+    kind: PlacementKind = PlacementKind::pinned;
+    // a pinned placement's own, which a dynamic one leaves out
+    has_model: Bool = false;
+    has_recipe: Bool = false;
+    has_variant: Bool = false;
+    has_runtime: Bool = false;
+    has_chosen_by: Bool = false;
+    has_seat: Bool = false;
+    has_fit: Bool = false;
+    // a dynamic placement's: its models, how long one the scheduler starts
+    // holds the node, and the one it runs (none until it starts one)
+    has_models: Bool = false;
+    models: bounded[PlacementModel; 8];
+    has_tenure: Bool = false;
+    tenure: Int = 0;
+    has_active: Bool = false;
+    active: PlacementActive = PlacementActive { };
+    // raised on every change to the placement (st::Store
+    // `revise_placement`), 1 as it is made
+    revision: Int = 1;
 }
 
 type PlacementList { data: bounded[Placement; 256]; }
@@ -299,8 +392,7 @@ locus Placements {
         for p in existing.rows {
             if !p.removed && places_on(p.body, node) {
                 held = held + (self.held_by(p) or raise);
-                serving = serving + std::json::find_string_field(p.body, "recipe") + "\t" + p.id
-                    + "\n";
+                serving = serving + serving_lines(p);
             }
         }
         let usable = self.runtimes.usable_in_gate() or raise;
@@ -404,8 +496,7 @@ locus Placements {
                 if p.removed { continue; }
                 if places_on(p.body, peer) { held_p = held_p + (self.held_by(p) or raise); }
                 if places_on(p.body, node) && places_on(p.body, peer) {
-                    serving = serving + std::json::find_string_field(p.body, "recipe") + "\t"
-                        + p.id + "\n";
+                    serving = serving + serving_lines(p);
                 }
             }
             let own = node_tier(std::json::find_int_field(hw, "memory_bytes"));
@@ -569,12 +660,23 @@ locus Placements {
 
     @bounded_by(all)
     fn create_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
+        if c.kind == PlacementKind::dynamic { return self.create_dynamic_in_gate(c) or raise; }
         if !is_slug(c.id) {
             fail bad(
                 "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 63",
                 "id"
             );
         }
+        if len(c.model) == 0 {
+            fail bad("`model` names the catalog model a pinned placement places", "model");
+        }
+        if c.models.count() > 0 {
+            fail bad(
+                "`models` are a dynamic placement's; a pinned one names its `model`",
+                "models"
+            );
+        }
+        if c.has_tenure { fail bad("`tenure` is a dynamic placement's", "tenure"); }
         let parts = c.nodes.count();
         if parts < 1 {
             fail bad("`nodes` names its leader, and a follower to split the model across", "nodes");
@@ -614,14 +716,7 @@ locus Placements {
             let on_l = places_on(r.body, leader);
             let on_f = parts == 2 && places_on(r.body, follower);
             if !on_l && !on_f { continue; }
-            let beside = beside_problem(
-                c.model,
-                parts,
-                r.id,
-                r.model,
-                spans(r.body),
-                if on_l { leader } else { follower },
-            );
+            let beside = beside_row(r, c.model, parts, if on_l { leader } else { follower });
             if len(beside) > 0 { fail clash(beside); }
             if on_l { held = held + (self.held_by(r) or raise); }
             if on_f { held_f = held_f + (self.held_by(r) or raise); }
@@ -640,93 +735,65 @@ locus Placements {
             );
             if len(problem) > 0 { fail bad(problem, "nodes"); }
         }
-        let mut judging = judging_add(Judging { }, leader, hw, held);
-        if parts == 2 { judging = judging_add(judging, follower, hw_f, held_f); }
+        // judged with what each node holds: a variant it holds is not
+        // fetched again, nor counted against its free disk
+        let mut judging = judging_store(
+            judging_add(Judging { }, leader, hw, held),
+            (self.store.inventory(leader) or fail store_down(err)).blobs,
+            self.readied_on(leader) or raise,
+        );
+        if parts == 2 {
+            judging = judging_store(
+                judging_add(judging, follower, hw_f, held_f),
+                (self.store.inventory(follower) or fail store_down(err)).blobs,
+                self.readied_on(follower) or raise,
+            );
+        }
 
-        let mut out = Placement {
-            id: c.id,
-            model: c.model,
-            account: c.account,
-            recipe: m.recipe,
-            leader: leader,
-            created_at: now_seconds()
-        };
-        out.nodes.push(leader) or discard;
-        if parts == 2 { out.nodes.push(follower) or discard; }
         let all = self.runtimes.usable_in_gate() or raise;
-        let mut usable = RuntimeList { };
-        let mut named_any = false;
-        for r in all.data {
-            if !c.has_runtime || r.id == c.runtime {
-                named_any = true;
-                // across two nodes, only a runtime whose server spans them;
-                // on one, none that runs only across two
-                if serves_on(r, parts) { usable.data.push(r) or discard; }
-            }
-        }
-        if c.has_runtime && !named_any {
-            fail bad(
-                "no runtime " + c.runtime + ": voice ships none, nor has the operator allowed one",
-                "runtime"
-            );
-        }
-        if c.has_runtime && usable.data.count() == 0 {
-            fail bad(
-                if parts == 2 {
-                    "runtime " + c.runtime + " does not span nodes"
-                } else {
-                    "runtime " + c.runtime + " runs only across two nodes"
-                },
-                "runtime"
-            );
-        }
         // the model's own contract, which may differ from its recipe's
         // default: it is what its requests are served as, and what its
         // runtime is picked by
         let contract = contract_of(m.contract);
-        let mut fitted = fit_recipe(recipe, judging, usable, contract);
-        out.fit = fitted.judged.fit;
-        let best = fitted.judged.best;
-        let mut named = -1;
-        let mut i = 0;
-        for f in out.fit {
-            if c.has_variant && f.variant == c.variant { named = i; }
-            i = i + 1;
-        }
-        if c.has_variant {
-            if named < 0 {
-                fail bad("recipe " + m.recipe + " has no variant " + c.variant, "variant");
-            }
-            let chosen = out.fit.at(named) or VariantFit { };
-            if !chosen.fits {
-                fail bad(
-                    "variant " + c.variant + " does not fit " + where + ": " + chosen.reason,
-                    "variant"
-                );
-            }
-            out.variant = c.variant;
-            out.runtime = chosen.runtime;
-            out.chosen_by = PlacementChooser::operator;
-            fitted = reserve(fitted, recipe, c.variant, chosen.runtime, judging, usable, contract);
-        } else {
-            if best < 0 {
-                fail bad(
-                    "no variant of recipe " + m.recipe + " fits " + where + ": " + reasons(out.fit),
-                    "nodes",
-                );
-            }
-            let chosen = out.fit.at(best) or VariantFit { };
-            out.variant = chosen.variant;
-            out.runtime = chosen.runtime;
-            if c.has_runtime { out.chosen_by = PlacementChooser::operator; }
-        }
-
-        out.has_cache_tokens = true;
-        out.cache_tokens = fitted.cache_tokens;
-        out.has_reserved_bytes = true;
-        out.reserved_bytes = fitted.reserved_bytes;
-        out.has_held_bytes = true;
-        out.held_bytes = footprint(fitted.reserved_bytes);
+        let chosen = choose_fit(
+            recipe,
+            judging,
+            all,
+            contract,
+            FitAsk {
+                has_variant: c.has_variant,
+                variant: c.variant,
+                has_runtime: c.has_runtime,
+                runtime: c.runtime,
+                nodes_said: where,
+            },
+        ) or raise;
+        let mut out = Placement {
+            id: c.id,
+            has_model: true,
+            model: c.model,
+            account: c.account,
+            has_recipe: true,
+            recipe: m.recipe,
+            has_variant: true,
+            variant: chosen.variant,
+            has_runtime: true,
+            runtime: chosen.runtime,
+            has_chosen_by: true,
+            chosen_by: chosen.chosen_by,
+            leader: leader,
+            has_fit: true,
+            has_cache_tokens: true,
+            cache_tokens: chosen.fitted.cache_tokens,
+            has_reserved_bytes: true,
+            reserved_bytes: chosen.fitted.reserved_bytes,
+            has_held_bytes: true,
+            held_bytes: footprint(chosen.fitted.reserved_bytes),
+            created_at: now_seconds()
+        };
+        out.fit = chosen.fitted.judged.fit;
+        out.nodes.push(leader) or discard;
+        if parts == 2 { out.nodes.push(follower) or discard; }
 
         // the seats first: their own checks (the account, the node's room)
         // refuse before anything is kept; across two nodes, the leader's
@@ -738,31 +805,32 @@ locus Placements {
         };
         let lead_link = if parts == 2 { link_to(lead.capabilities, follower) } else { "" };
         let follow_link = if parts == 2 { link_to(follow.capabilities, leader) } else { "" };
+        let seat = SeatMade {
+            placement: c.id,
+            node: leader,
+            id: c.id,
+            engine: lead.managed,
+            account: c.account,
+            model: c.model,
+            contract: contract,
+            variant: out.variant,
+            runtime: out.runtime,
+            cache_tokens: out.cache_tokens,
+            reserved_bytes: out.reserved_bytes,
+            cluster: if parts == 2 { cluster_json(0, follower, master, lead_link) } else { "" },
+        };
+        out.has_seat = true;
         out.seat = leader + "/" + c.id;
-        self.make_seat(
-            c,
-            leader,
-            lead.managed,
-            out,
-            recipe,
-            contract,
-            all,
-            if parts == 2 { cluster_json(0, follower, master, lead_link) } else { "" },
-        ) or raise;
+        self.make_seat(seat, recipe, all) or raise;
         if parts == 2 {
             out.has_follower_seat = true;
             out.follower_seat = follower + "/" + c.id;
-            self.make_seat(
-                c,
-                follower,
-                follow.managed,
-                out,
-                recipe,
-                contract,
-                all,
-                cluster_json(1, leader, master, follow_link),
-            ) or {
-                self.seats.remove_read(SeatRef { node: leader, seat: c.id }) or discard;
+            let mut part = seat;
+            part.node = follower;
+            part.engine = follow.managed;
+            part.cluster = cluster_json(1, leader, master, follow_link);
+            self.make_seat(part, recipe, all) or {
+                self.seats.remove_placed(SeatRef { node: leader, seat: c.id }, c.id) or discard;
                 fail err;
             };
         }
@@ -791,22 +859,342 @@ locus Placements {
             fail clash(rival);
         }
         for n in out.nodes {
-            let mut total = 0;
-            for r in now.rows {
-                if !r.removed && places_on(r.body, n) {
-                    total = total + (self.held_by(r) or raise);
-                }
-            }
-            let memory = models_memory(
-                if n == leader { hw } else { hw_f },
-                runtime_on(all, out.runtime),
+            self.still_room(
+                c.id,
+                now,
+                n,
+                models_memory(if n == leader { hw } else { hw_f }, runtime_on(all, out.runtime)),
+            ) or raise;
+        }
+        return out;
+    }
+
+    /// `createPlacement` of a dynamic placement (`c.kind`): the scheduler's
+    /// to run one of its models at a time on its one node. Each model is
+    /// fitted to the node as a pinned placement's model is (`choose_fit`,
+    /// its variant and runtime as `models` names them), beside what the
+    /// node's other placements hold, and the placement refused, naming the
+    /// model, when one does not fit. What it holds of the node's memory is
+    /// its largest model's footprint (its `reserved_bytes`, which
+    /// `held_by` counts), one running at a time. Every model is fetched, so
+    /// their files must fit the node's disk together (`disk_together`).
+    /// Each model has a seat, `<id>-<n>`, on standby (`ManagedConfig.standby`),
+    /// which a node that has not registered `standby` is refused (nodes.hl
+    /// `check_standby`), the first before any is made.
+    @bounded_by(c.models)
+    fn create_dynamic_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
+        if !is_slug(c.id) || len(c.id) > DYNAMIC_ID_MAX {
+            fail bad(
+                "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 61 for a dynamic placement, whose seats are `<id>-<n>`",
+                "id"
             );
-            if total > memory {
-                self.remove_in_gate(c.id) or discard;
-                fail clash(
-                    "node " + n + " filled while this was placed: its placements would hold "
-                        + gb(total) + " of " + gb(memory) + " for models; place it again",
+        }
+        if len(c.model) > 0 {
+            fail bad("a dynamic placement names its `models`, not `model`", "model");
+        }
+        if c.has_variant || c.has_runtime {
+            fail bad(
+                "a dynamic placement names a variant or a runtime for each of its `models`",
+                if c.has_variant { "variant" } else { "runtime" }
+            );
+        }
+        if c.models.count() == 0 {
+            fail bad(
+                "`models` names the catalog models the scheduler may run there, 1 to 8",
+                "models"
+            );
+        }
+        if c.nodes.count() != 1 { fail bad("a dynamic placement is on one node", "nodes"); }
+        if len(c.account) == 0 {
+            fail bad("`account` names the account its seats spend", "account");
+        }
+        let tenure = if c.has_tenure { c.tenure } else { TENURE_DEFAULT };
+        if tenure < TENURE_MIN || tenure > TENURE_MAX {
+            fail bad("`tenure` is 900 to 86400 seconds, 15 minutes to 24 hours", "tenure");
+        }
+        let mut seen = "\n";
+        for x in c.models {
+            if std::str::contains(seen, "\n" + x.model + "\n") {
+                fail bad("`models` names model " + x.model + " twice", "models");
+            }
+            seen = seen + x.model + "\n";
+        }
+        let node = c.nodes.at(0) or "";
+        let lead = self.placeable(node) or raise;
+        let hw = self.hardware_of(node, lead) or raise;
+        let existing = self.store.placements() or fail store_down(err);
+        // what the node's other placements hold of its memory for models
+        let mut held = 0;
+        for r in existing.rows {
+            if r.removed || !places_on(r.body, node) { continue; }
+            for x in c.models {
+                let beside = beside_row(r, x.model, 1, node);
+                if len(beside) > 0 { fail clash(beside); }
+            }
+            held = held + (self.held_by(r) or raise);
+        }
+        // judged with what the node holds, as a pinned placement is
+        let stored = (self.store.inventory(node) or fail store_down(err)).blobs;
+        let readied = self.readied_on(node) or raise;
+        let judging = judging_store(judging_add(Judging { }, node, hw, held), stored, readied);
+        let all = self.runtimes.usable_in_gate() or raise;
+        let mut out = Placement {
+            id: c.id,
+            kind: PlacementKind::dynamic,
+            account: c.account,
+            leader: node,
+            has_models: true,
+            has_tenure: true,
+            tenure: tenure,
+            created_at: now_seconds()
+        };
+        out.nodes.push(node) or discard;
+        // each model's recipe and contract, beside it, for its seat
+        let mut made = ModelsMade { };
+        for x in c.models {
+            let m = self.store.model(x.model) or fail store_down(err);
+            if !m.present || m.removed {
+                fail bad("no model " + x.model + " in the catalog", "models");
+            }
+            if len(m.recipe) == 0 {
+                fail bad(
+                    "model " + x.model + " names no recipe, so there are no weights to place",
+                    "models"
                 );
+            }
+            let recipe = self.recipes.get_in_gate(m.recipe) or raise;
+            let contract = contract_of(m.contract);
+            let chosen = choose_fit(
+                recipe,
+                judging,
+                all,
+                contract,
+                FitAsk {
+                    has_variant: x.has_variant,
+                    variant: x.variant,
+                    has_runtime: x.has_runtime,
+                    runtime: x.runtime,
+                    nodes_said: "node " + node,
+                    model: x.model,
+                },
+            ) or raise;
+            let n = out.models.count() + 1;
+            let mut pm = PlacementModel {
+                model: x.model,
+                recipe: m.recipe,
+                variant: chosen.variant,
+                runtime: chosen.runtime,
+                chosen_by: chosen.chosen_by,
+                seat: node + "/" + c.id + "-" + to_string(n),
+                cache_tokens: chosen.fitted.cache_tokens,
+                reserved_bytes: chosen.fitted.reserved_bytes,
+                held_bytes: footprint(chosen.fitted.reserved_bytes),
+            };
+            pm.fit = chosen.fitted.judged.fit;
+            out.models.push(pm) or discard;
+            made.recipes.push(recipe) or discard;
+            made.contracts.push(contract) or discard;
+            if pm.reserved_bytes > out.reserved_bytes { out.reserved_bytes = pm.reserved_bytes; }
+        }
+        out.has_reserved_bytes = true;
+        out.has_held_bytes = true;
+        out.held_bytes = footprint(out.reserved_bytes);
+        let full = self.disk_together(node, hw, out, made, existing, stored, readied, all) or raise;
+        if len(full) > 0 { fail bad(full, "models"); }
+
+        // the seats, each on standby, in the order of its models; those
+        // made withdrawn when one is refused
+        let mut i = 0;
+        for pm in out.models {
+            let seat = SeatMade {
+                placement: c.id,
+                node: node,
+                id: c.id + "-" + to_string(i + 1),
+                engine: lead.managed,
+                account: c.account,
+                model: pm.model,
+                contract: made.contracts.at(i) or "generative",
+                variant: pm.variant,
+                runtime: pm.runtime,
+                cache_tokens: pm.cache_tokens,
+                reserved_bytes: pm.reserved_bytes,
+                standby: true,
+                field: "models",
+            };
+            self.make_seat(seat, made.recipes.at(i) or Recipe { }, all) or {
+                self.unmake_models(out, i);
+                fail err;
+            };
+            i = i + 1;
+        }
+        let body = placement_json(out);
+        let added = self.store.insert_placement(
+            st::PlacementRow { id: c.id, model: "", body: body, created_at: out.created_at },
+            checked_change("create", "placements/" + c.id, "", body) or raise,
+        ) or {
+            self.unmake_models(out, out.models.count());
+            fail store_down(err);
+        };
+        if !added {
+            self.unmake_models(out, out.models.count());
+            fail clash("placement " + c.id + " exists; a placement id is never reused");
+        }
+        // another api may have placed on the node since its placements were
+        // read, as for a pinned placement: this one withdrawn if, its
+        // largest model counted, they overfill it, judged by the least
+        // room any of its models' runtimes has there
+        let now = self.store.placements() or fail store_down(err);
+        let mut memory = -1;
+        for pm in out.models {
+            let room = models_memory(hw, runtime_on(all, pm.runtime));
+            if memory < 0 || room < memory { memory = room; }
+        }
+        self.still_room(c.id, now, node, memory) or raise;
+        return out;
+    }
+
+    /// Placement `id`, kept, withdrawn when the placements on node `n` read
+    /// in `now` (it among them) hold more than `memory` of the node's memory
+    /// for models together: another api placed there meanwhile.
+    @bounded_by(now)
+    fn still_room(
+        id: String,
+        now: st::PlacementRows,
+        n: String,
+        memory: Int
+    ) -> Bool fallible(CtlError) {
+        let mut total = 0;
+        for r in now.rows {
+            if !r.removed && places_on(r.body, n) { total = total + (self.held_by(r) or raise); }
+        }
+        if total > memory {
+            self.remove_in_gate(id) or discard;
+            fail clash(
+                "node " + n + " filled while this was placed: its placements would hold "
+                    + gb(total) + " of " + gb(memory) + " for models; place it again",
+            );
+        }
+        return true;
+    }
+
+    /// Why the models of dynamic placement `p` (their recipes in `made`, in
+    /// order, served by runtimes of `all`) do not fit node `node`'s disk
+    /// together, "" when they do. Every model is fetched and readied, so
+    /// what the node does not hold yet of any of them, each counted once by
+    /// its sha256 (or its key) however many need it, must fit the disk it
+    /// declared free (`hw`'s `disk_free_bytes`) less what its other
+    /// placements (`rows`) will still take there, the downloads under way:
+    /// their files and runtime archives (`unheld_bytes`, `unheld_runtime`,
+    /// against its store's files `stored` and what it is known to hold,
+    /// `readied`) and what readying their inputs makes (`readying_bytes`).
+    /// Two uncached 60 GB models on a node with 100 GB free are refused,
+    /// though each would fit alone.
+    @unbounded
+    fn disk_together(
+        node: String,
+        hw: String,
+        p: Placement,
+        made: ModelsMade,
+        rows: st::PlacementRows,
+        stored: String,
+        readied: String,
+        all: RuntimeList
+    ) -> String fallible(CtlError) {
+        let held = HeldBlobs { };
+        hold_blobs(held, stored);
+        let counted = HeldBlobs { };
+        let mut under_way = 0;
+        for r in rows.rows {
+            if r.removed || !places_on(r.body, node) { continue; }
+            let rank = rank_on(r.body, node);
+            let theirs = placed_models(r);
+            for t in theirs.items {
+                let recipe = self.recipes.get_in_gate(t.recipe) or Recipe { };
+                if len(recipe.id) == 0 { continue; }
+                under_way = under_way
+                    + disk_once(
+                        variant_body_of(recipe.variants.text, t.variant),
+                        runtime_body_of(all, t.runtime),
+                        rank,
+                        held,
+                        counted,
+                        readied,
+                    );
+            }
+        }
+        let mut need = 0;
+        let mut i = 0;
+        for pm in p.models {
+            let recipe = made.recipes.at(i) or Recipe { };
+            i = i + 1;
+            need = need
+                + disk_once(
+                    variant_body_of(recipe.variants.text, pm.variant),
+                    runtime_body_of(all, pm.runtime),
+                    0,
+                    held,
+                    counted,
+                    readied,
+                );
+        }
+        let free = std::json::find_int_field(hw, "disk_free_bytes");
+        if need <= free - under_way { return ""; }
+        return "its models need " + gb(need) + " of node " + node
+            + "'s disk together, for the files it does not hold yet and what readying them makes, and it has "
+            + gb(free) + " free"
+            + (
+                if under_way > 0 {
+                    ", less " + gb(under_way)
+                        + " its other placements' downloads under way will take"
+                } else {
+                    ""
+                }
+            );
+    }
+
+    /// What node `node` is known to hold whole beyond its store's report, a
+    /// line each between newlines: the sha256 of each manifest whose file
+    /// set a seat there fetched whole, and `prepared <key>` for the inputs
+    /// a seat there readied (`prepared_key`). Known from what its node last
+    /// said it has verified for a seat (`SeatState.verified`, every file its
+    /// config names fetched and verified, its manifests' among them, and
+    /// what its variant's prepare step makes readied), and only when that
+    /// is the inputs of the seat's config now (lib/work `inputs_key`, as the
+    /// node keys them), whatever the seat's status: a seat `up` on the
+    /// server of a config it was re-placed from, while the new one's inputs
+    /// are fetched, has verified the old ones, which vouch for none of the
+    /// new; and a node that says nothing verified, as one from before says,
+    /// vouches for nothing. What a seat's state says verified counts only
+    /// as a ready status does (store.hl `verified_for`, `status_for`'s rule):
+    /// written by a report of the assignment that carries the seat's config
+    /// as it is, or a later one.
+    @unbounded
+    fn readied_on(node: String) -> String fallible(CtlError) {
+        let states = self.store.seat_states(node) or fail store_down(err);
+        let mut out = "\n";
+        for s in states.rows {
+            if len(s.verified) == 0 { continue; }
+            let seat = self.store.seat(node, s.seat) or fail store_down(err);
+            if !seat.present || st::verified_for(s, seat) != work::inputs_key(seat.config) {
+                continue;
+            }
+            let v = std::json::find_field_raw(seat.config, "variant");
+            let mut it = std::json::array_first(std::json::find_field_raw(v, "file_sets"));
+            while !it.done {
+                let m = std::json::find_field_raw(it.element, "manifest");
+                if len(m) > 0 { out = out + std::json::find_string_field(m, "sha256") + "\n"; }
+                it = std::json::array_next(it);
+            }
+            if len(std::json::find_field_raw(v, "prepared")) > 0 {
+                let cluster = std::str::trim(std::json::find_field_raw(seat.config, "cluster"));
+                let rank = if len(cluster) > 0 {
+                    std::json::find_int_field(cluster, "rank")
+                } else {
+                    0
+                };
+                out = out + "prepared "
+                    + prepared_key(v, std::json::find_field_raw(seat.config, "runtime"), rank)
+                    + "\n";
             }
         }
         return out;
@@ -845,49 +1233,57 @@ locus Placements {
         return hw;
     }
 
-    /// Placement `out`'s seat on `node`, on its managed engine `engine`, its
-    /// config its variant and runtime pinned, the `contract` its model is
-    /// served as and, across two nodes, its part (`cluster`, "" for none).
-    fn make_seat(
-        c: PlacementCreate,
-        node: String,
-        engine: String,
-        out: Placement,
-        recipe: Recipe,
-        contract: String,
-        all: RuntimeList,
-        cluster: String
-    ) -> Bool fallible(CtlError) {
+    /// Seat `s`, made: on its node's managed engine, serving its model from
+    /// `recipe` alone, its config (`managed_config`) its variant and
+    /// runtime (of `all`) pinned.
+    fn make_seat(s: SeatMade, recipe: Recipe, all: RuntimeList) -> Bool fallible(CtlError) {
         let mut seat = SeatCreate {
-            node: node,
-            id: c.id,
-            engine: engine,
-            account: c.account,
+            node: s.node,
+            id: s.id,
+            engine: s.engine,
+            account: s.account,
             config: std::json::Value::parse(
                 managed_config(
-                    c.id,
-                    c.model,
-                    contract,
+                    s.placement,
+                    s.model,
+                    s.contract,
                     recipe.context_length,
-                    out.cache_tokens,
-                    out.reserved_bytes,
-                    variant_body_of(recipe.variants.text, out.variant),
-                    runtime_body_of(all, out.runtime),
-                    cluster,
+                    s.cache_tokens,
+                    s.reserved_bytes,
+                    variant_body_of(recipe.variants.text, s.variant),
+                    runtime_body_of(all, s.runtime),
+                    s.cluster,
+                    s.standby,
                 ),
-            ) or fail bad("the placement's seat config is too large to keep", "model"),
+            ) or fail bad("the placement's seat config is too large to keep", s.field),
         };
-        seat.serves.push(st::SeatModel { model: c.model }) or discard;
+        seat.serves.push(st::SeatModel { model: s.model }) or discard;
         self.seats.create_read(seat) or raise;
         return true;
     }
 
-    /// The seats placement `p` made, removed.
+    /// The seats placement `p` made, removed, each while it is still its own.
     fn unmake_seats(p: Placement) {
-        self.seats.remove_read(SeatRef { node: p.leader, seat: p.id }) or discard;
+        self.seats.remove_placed(SeatRef { node: p.leader, seat: p.id }, p.id) or discard;
         if p.has_follower_seat {
             let follower = p.nodes.at(1) or "";
-            self.seats.remove_read(SeatRef { node: follower, seat: p.id }) or discard;
+            self.seats.remove_placed(SeatRef { node: follower, seat: p.id }, p.id) or discard;
+        }
+    }
+
+    /// The seats of dynamic placement `p`'s first `made` models, removed:
+    /// those it made before one was refused, or all of them.
+    @bounded_by(p.models)
+    fn unmake_models(p: Placement, made: Int) {
+        let mut i = 0;
+        for pm in p.models {
+            if i < made {
+                self.seats.remove_placed(
+                    SeatRef { node: p.leader, seat: p.id + "-" + to_string(i + 1) },
+                    p.id,
+                ) or discard;
+            }
+            i = i + 1;
         }
     }
 
@@ -921,14 +1317,25 @@ locus Placements {
 
     fn remove_in_gate(id: String) -> Placement fallible(CtlError) {
         let v = self.get_in_gate(id) or raise;
-        // only the seat it made: a placement from before placements made
-        // seats records none, and a seat of that id is someone else's
+        // only the seats it made, and only while each is still its own (its
+        // config names it: nodes.hl `remove_placed`): a placement from before
+        // placements made seats records none, and a seat of that id made
+        // since its own was removed is someone else's
         if v.seat == v.leader + "/" + v.id {
-            self.seats.remove_read(SeatRef { node: v.leader, seat: v.id }) or discard;
+            self.seats.remove_placed(SeatRef { node: v.leader, seat: v.id }, v.id) or discard;
         }
         let follower = v.nodes.at(1) or "";
         if v.has_follower_seat && v.follower_seat == follower + "/" + v.id {
-            self.seats.remove_read(SeatRef { node: follower, seat: v.id }) or discard;
+            self.seats.remove_placed(SeatRef { node: follower, seat: v.id }, v.id) or discard;
+        }
+        // a dynamic placement's, one a model, each the one it made
+        let mut n = 0;
+        for pm in v.models {
+            n = n + 1;
+            let seat = v.id + "-" + to_string(n);
+            if pm.seat == v.leader + "/" + seat {
+                self.seats.remove_placed(SeatRef { node: v.leader, seat: seat }, v.id) or discard;
+            }
         }
         self.store.remove_placement(
             st::PlacementRow { id: id, removed: true, removed_at: now_seconds() },
@@ -1293,13 +1700,29 @@ locus Placements {
     /// was configured to serve: its leader's seat's config (lib/work
     /// `seat_contract`, with its reading of a config from before the
     /// field), not its model's catalog entry now, which may have changed
-    /// since; the catalog's only when the seat is gone.
+    /// since; the catalog's only when the seat is gone. A dynamic placement
+    /// is the operator's and its scheduler's, which a plan leaves as it is:
+    /// marked so, with its models and their recipes, and the memory it
+    /// holds (its largest model's).
     fn placed_now_in_gate() -> ArrangePlacedList fallible(CtlError) {
         let mut out = ArrangePlacedList { };
         let catalog = self.store.models() or fail store_down(err);
         let rows = self.store.placements() or fail store_down(err);
         for r in rows.rows {
-            if !r.removed {
+            if !r.removed && dynamic_body(r.body) {
+                let p = placement_of(r) or raise;
+                let mut d = ArrangePlaced {
+                    id: p.id,
+                    nodes: node_set(p.nodes),
+                    held: self.held_by(r) or raise,
+                    dynamic: true,
+                };
+                for pm in p.models {
+                    d.models.push(pm.model) or discard;
+                    d.recipes.push(pm.recipe) or discard;
+                }
+                out.items.push(d) or discard;
+            } else if !r.removed {
                 let p = placement_of(r) or raise;
                 let seat = self.store.seat(p.leader, p.id) or fail store_down(err);
                 let mut contract = "generative";
@@ -1439,31 +1862,43 @@ locus Placements {
     }
 }
 
-/// A row as the surface's `Placement`. The body is what `create` decided.
+/// A row as the surface's `Placement`. The body is what `create` decided,
+/// and the scheduler since (`active`, `revision`); a body from before
+/// placements had kinds is a pinned placement's, at revision 1.
 fn placement_of(r: st::PlacementRow) -> Placement fallible(CtlError) {
     let b = r.body;
+    let dynamic = dynamic_body(b);
+    let revision = std::json::find_int_field(b, "revision");
     let mut out = Placement {
         id: r.id,
+        kind: if dynamic { PlacementKind::dynamic } else { PlacementKind::pinned },
+        has_model: !dynamic,
         model: r.model,
         account: std::json::find_string_field(b, "account"),
+        has_recipe: !dynamic,
         recipe: std::json::find_string_field(b, "recipe"),
+        has_variant: !dynamic,
         variant: std::json::find_string_field(b, "variant"),
+        has_runtime: !dynamic,
         runtime: std::json::find_string_field(b, "runtime"),
-        chosen_by: if std::json::find_string_field(b, "chosen_by") == "operator" {
-            PlacementChooser::operator
-        } else {
-            PlacementChooser::coordinator
-        },
+        has_chosen_by: !dynamic,
+        chosen_by: chooser_of(std::json::find_string_field(b, "chosen_by")),
         leader: std::json::find_string_field(b, "leader"),
+        has_seat: !dynamic,
         seat: std::json::find_string_field(b, "seat"),
         has_follower_seat: len(std::json::find_string_field(b, "follower_seat")) > 0,
         follower_seat: std::json::find_string_field(b, "follower_seat"),
+        has_fit: !dynamic,
         has_cache_tokens: std::json::find_int_field(b, "cache_tokens") > 0,
         cache_tokens: std::json::find_int_field(b, "cache_tokens"),
         has_reserved_bytes: std::json::find_int_field(b, "reserved_bytes") > 0,
         reserved_bytes: std::json::find_int_field(b, "reserved_bytes"),
         has_held_bytes: std::json::find_int_field(b, "reserved_bytes") > 0,
         held_bytes: footprint(std::json::find_int_field(b, "reserved_bytes")),
+        has_models: dynamic,
+        has_tenure: dynamic,
+        tenure: std::json::find_int_field(b, "tenure"),
+        revision: if revision > 0 { revision } else { 1 },
         created_at: r.created_at
     };
     let mut nodes = std::json::array_first(std::json::find_field_raw(b, "nodes"));
@@ -1473,7 +1908,49 @@ fn placement_of(r: st::PlacementRow) -> Placement fallible(CtlError) {
         ) or discard;
         nodes = std::json::array_next(nodes);
     }
-    let mut it = std::json::array_first(std::json::find_field_raw(b, "fit"));
+    out.fit = fits_of(std::json::find_field_raw(b, "fit")).fit;
+    let mut it = std::json::array_first(std::json::find_field_raw(b, "models"));
+    while !it.done {
+        let e = it.element;
+        let mut pm = PlacementModel {
+            model: std::json::find_string_field(e, "model"),
+            recipe: std::json::find_string_field(e, "recipe"),
+            variant: std::json::find_string_field(e, "variant"),
+            runtime: std::json::find_string_field(e, "runtime"),
+            chosen_by: chooser_of(std::json::find_string_field(e, "chosen_by")),
+            seat: std::json::find_string_field(e, "seat"),
+            cache_tokens: std::json::find_int_field(e, "cache_tokens"),
+            reserved_bytes: std::json::find_int_field(e, "reserved_bytes"),
+            held_bytes: footprint(std::json::find_int_field(e, "reserved_bytes")),
+        };
+        pm.fit = fits_of(std::json::find_field_raw(e, "fit")).fit;
+        out.models.push(pm) or discard;
+        it = std::json::array_next(it);
+    }
+    let active = std::str::trim(std::json::find_field_raw(b, "active"));
+    if std::json::valid_object(active) {
+        out.has_active = true;
+        out.active = PlacementActive {
+            model: std::json::find_string_field(active, "model"),
+            since: std::time::parse_time(
+                std::json::find_string_field(active, "since"),
+            ) or out.created_at,
+            why: std::json::find_string_field(active, "why"),
+        };
+    }
+    return out;
+}
+
+/// Who `s` says chose a variant: the operator, or else the coordinator.
+fn chooser_of(s: String) -> PlacementChooser {
+    return if s == "operator" { PlacementChooser::operator } else { PlacementChooser::coordinator };
+}
+
+/// A body's list of `VariantFit`s (`fits`, JSON) as the surface's.
+@bounded_by(fits)
+fn fits_of(fits: String) -> Judged {
+    let mut out = Judged { };
+    let mut it = std::json::array_first(fits);
     while !it.done {
         out.fit.push(VariantFit {
             variant: std::json::find_string_field(it.element, "variant"),
@@ -1487,15 +1964,11 @@ fn placement_of(r: st::PlacementRow) -> Placement fallible(CtlError) {
     return out;
 }
 
-/// The change log's JSON for `p`, and the body kept: the `Placement` the api answers.
-@bounded_by(p)
-fn placement_json(p: Placement) -> String {
-    let nodes = st::JsonList { };
-    for n in p.nodes {
-        nodes.add(jq(n));
-    }
+/// `fit` as the body keeps it: a JSON list of `VariantFit`s.
+@bounded_by(fit)
+fn fits_json(fit: bounded[VariantFit; 8]) -> String {
     let fits = st::JsonList { };
-    for f in p.fit {
+    for f in fit {
         fits.add(
             "{\"variant\": " + jq(f.variant) + ", \"runtime\": "
                 + (if f.has_runtime { jq(f.runtime) } else { "null" }) + ", \"fits\": "
@@ -1503,8 +1976,56 @@ fn placement_json(p: Placement) -> String {
                 + ", \"reason\": " + jq(f.reason) + "}",
         );
     }
-    return "{\"id\": " + jq(p.id) + ", \"model\": " + jq(p.model) + ", \"account\": "
-        + jq(p.account)
+    return "[" + fits.text() + "]";
+}
+
+/// The change log's JSON for `p`, and the body kept: the `Placement` the
+/// api answers, but for what is told and not kept (`held_bytes`). A pinned
+/// placement's model, recipe, variant, runtime, chooser, seat and fit; a
+/// dynamic one's models, each with its own, its tenure and its active model
+/// (null until the scheduler starts one); and either's kind and revision.
+@bounded_by(p)
+fn placement_json(p: Placement) -> String {
+    let nodes = st::JsonList { };
+    for n in p.nodes {
+        nodes.add(jq(n));
+    }
+    let head = "{\"id\": " + jq(p.id) + ", \"kind\": " + jq(placement_kind_name(p.kind));
+    let tail = (
+        if p.has_reserved_bytes {
+            ", \"reserved_bytes\": " + to_string(p.reserved_bytes)
+        } else {
+            ""
+        }
+    )
+        + ", \"revision\": " + to_string(p.revision) + ", \"created_at\": " + jtime(p.created_at)
+        + "}";
+    if p.kind == PlacementKind::dynamic {
+        let models = st::JsonList { };
+        for m in p.models {
+            models.add(
+                "{\"model\": " + jq(m.model) + ", \"recipe\": " + jq(m.recipe) + ", \"variant\": "
+                    + jq(m.variant) + ", \"runtime\": " + jq(m.runtime) + ", \"chosen_by\": "
+                    + jq(placement_chooser_name(m.chosen_by)) + ", \"seat\": " + jq(m.seat)
+                    + ", \"fit\": " + fits_json(m.fit) + ", \"cache_tokens\": "
+                    + to_string(m.cache_tokens) + ", \"reserved_bytes\": "
+                    + to_string(m.reserved_bytes) + "}",
+            );
+        }
+        return head + ", \"account\": " + jq(p.account) + ", \"nodes\": [" + nodes.text() + "]"
+            + ", \"leader\": " + jq(p.leader) + ", \"models\": [" + models.text() + "]"
+            + ", \"tenure\": " + to_string(p.tenure) + ", \"active\": "
+            + (
+                if p.has_active {
+                    "{\"model\": " + jq(p.active.model) + ", \"since\": " + jtime(p.active.since)
+                        + ", \"why\": " + jq(p.active.why) + "}"
+                } else {
+                    "null"
+                }
+            )
+            + tail;
+    }
+    return head + ", \"model\": " + jq(p.model) + ", \"account\": " + jq(p.account)
         + ", \"nodes\": [" + nodes.text()
         + "]"
         + ", \"recipe\": " + jq(p.recipe) + ", \"variant\": " + jq(p.variant) + ", \"runtime\": "
@@ -1512,17 +2033,409 @@ fn placement_json(p: Placement) -> String {
         + jq(placement_chooser_name(p.chosen_by)) + ", \"leader\": " + jq(p.leader) + ", \"seat\": "
         + jq(p.seat)
         + (if p.has_follower_seat { ", \"follower_seat\": " + jq(p.follower_seat) } else { "" })
-        + ", \"fit\": ["
-        + fits.text() + "]"
+        + ", \"fit\": " + fits_json(p.fit)
         + (if p.has_cache_tokens { ", \"cache_tokens\": " + to_string(p.cache_tokens) } else { "" })
-        + (
-            if p.has_reserved_bytes {
-                ", \"reserved_bytes\": " + to_string(p.reserved_bytes)
-            } else {
-                ""
+        + tail;
+}
+
+/// True when a placement's body (`body`) is a dynamic placement's.
+@bounded_by(body)
+fn dynamic_body(body: String) -> Bool {
+    return std::json::find_string_field(body, "kind") == "dynamic";
+}
+
+/// One model a placement places, as its row keeps it.
+type PlacedModel {
+    model: String = "";
+    recipe: String = "";
+    variant: String = "";
+    runtime: String = "";
+    seat: String = "";
+}
+
+type PlacedModels { items: bounded[PlacedModel; 8]; }
+
+/// The models placement row `r` places: a pinned placement's one, with its
+/// recipe, variant, runtime and leader's seat; each of a dynamic one's.
+@bounded_by(r)
+fn placed_models(r: st::PlacementRow) -> PlacedModels {
+    let b = r.body;
+    let mut out = PlacedModels { };
+    if !dynamic_body(b) {
+        out.items.push(PlacedModel {
+            model: r.model,
+            recipe: std::json::find_string_field(b, "recipe"),
+            variant: std::json::find_string_field(b, "variant"),
+            runtime: std::json::find_string_field(b, "runtime"),
+            seat: std::json::find_string_field(b, "seat"),
+        }) or discard;
+        return out;
+    }
+    let mut it = std::json::array_first(std::json::find_field_raw(b, "models"));
+    while !it.done {
+        out.items.push(PlacedModel {
+            model: std::json::find_string_field(it.element, "model"),
+            recipe: std::json::find_string_field(it.element, "recipe"),
+            variant: std::json::find_string_field(it.element, "variant"),
+            runtime: std::json::find_string_field(it.element, "runtime"),
+            seat: std::json::find_string_field(it.element, "seat"),
+        }) or discard;
+        it = std::json::array_next(it);
+    }
+    return out;
+}
+
+/// True when placement row `r` places model `model`, as its own or as one
+/// of a dynamic placement's.
+fn places_model(r: st::PlacementRow, model: String) -> Bool {
+    let theirs = placed_models(r);
+    for t in theirs.items {
+        if t.model == model { return true; }
+    }
+    return false;
+}
+
+/// Why placement row `r` keeps a placement of `model` on `parts` nodes off
+/// node `on`, "" when it does not: `beside_problem`, for each model it
+/// places.
+fn beside_row(r: st::PlacementRow, model: String, parts: Int, on: String) -> String {
+    let theirs = placed_models(r);
+    for t in theirs.items {
+        let why = beside_problem(model, parts, r.id, t.model, spans(r.body), on);
+        if len(why) > 0 { return why; }
+    }
+    return "";
+}
+
+/// The recipe each model placement row `r` places is made from, a line
+/// `<recipe>\t<placement>` each, as a suggestion reads what a node serves.
+fn serving_lines(r: st::PlacementRow) -> String {
+    let mut out = "";
+    let theirs = placed_models(r);
+    for t in theirs.items {
+        out = out + t.recipe + "\t" + r.id + "\n";
+    }
+    return out;
+}
+
+/// What a placement asks of a model's fit (`choose_fit`): the operator's
+/// variant and runtime, when it names them; the nodes it goes on, as a
+/// refusal names them; and, for a dynamic placement's model, the model, so
+/// a refusal names it and its field is `models`.
+type FitAsk {
+    has_variant: Bool = false;
+    variant: String = "";
+    has_runtime: Bool = false;
+    runtime: String = "";
+    nodes_said: String = "";
+    model: String = "";
+}
+
+/// A model's fit as a placement takes it: the variant and runtime chosen,
+/// by whom, and what that reserves (`fitted`, every variant judged).
+type Chosen {
+    fitted: PlacementFit = PlacementFit { };
+    variant: String = "";
+    runtime: String = "";
+    chosen_by: PlacementChooser = PlacementChooser::coordinator;
+}
+
+/// What `recipe`'s model, its requests served as `contract`'s, is placed as
+/// on the nodes of `j` (`a` what is asked of it): served by a runtime of
+/// `all` that may serve it on so many nodes (`serves_on`), only the one the
+/// operator names when it names one; the variant the operator names,
+/// refused when it does not fit there, or else the one voice picks, refused
+/// when none fits; and what it reserves there (`reserve`). Who chose: the
+/// operator, when it named the variant or the runtime.
+@bounded_by(all)
+fn choose_fit(
+    recipe: Recipe,
+    j: Judging,
+    all: RuntimeList,
+    contract: String,
+    a: FitAsk
+) -> Chosen fallible(CtlError) {
+    let parts = j.hw.count();
+    let dynamic = len(a.model) > 0;
+    let said = if dynamic { "model " + a.model + ": " } else { "" };
+    let mut usable = RuntimeList { };
+    let mut named_any = false;
+    for r in all.data {
+        if !a.has_runtime || r.id == a.runtime {
+            named_any = true;
+            // across two nodes, only a runtime whose server spans them;
+            // on one, none that runs only across two
+            if serves_on(r, parts) { usable.data.push(r) or discard; }
+        }
+    }
+    if a.has_runtime && !named_any {
+        fail bad(
+            said + "no runtime " + a.runtime
+                + ": voice ships none, nor has the operator allowed one",
+            if dynamic { "models" } else { "runtime" }
+        );
+    }
+    if a.has_runtime && usable.data.count() == 0 {
+        fail bad(
+            said + (
+                if parts == 2 {
+                    "runtime " + a.runtime + " does not span nodes"
+                } else {
+                    "runtime " + a.runtime + " runs only across two nodes"
+                }
+            ),
+            if dynamic { "models" } else { "runtime" }
+        );
+    }
+    let fitted = fit_recipe(recipe, j, usable, contract);
+    let mut out = Chosen { fitted: fitted };
+    if a.has_variant {
+        let mut named = -1;
+        let mut i = 0;
+        for f in fitted.judged.fit {
+            if f.variant == a.variant { named = i; }
+            i = i + 1;
+        }
+        if named < 0 {
+            fail bad(
+                said + "recipe " + recipe.id + " has no variant " + a.variant,
+                if dynamic { "models" } else { "variant" }
+            );
+        }
+        let chosen = fitted.judged.fit.at(named) or VariantFit { };
+        if !chosen.fits {
+            fail bad(
+                said + "variant " + a.variant + " does not fit " + a.nodes_said + ": "
+                    + chosen.reason,
+                if dynamic { "models" } else { "variant" }
+            );
+        }
+        out.variant = a.variant;
+        out.runtime = chosen.runtime;
+        out.chosen_by = PlacementChooser::operator;
+        out.fitted = reserve(fitted, recipe, a.variant, chosen.runtime, j, usable, contract);
+        return out;
+    }
+    if fitted.judged.best < 0 {
+        fail bad(
+            said + "no variant of recipe " + recipe.id + " fits " + a.nodes_said + ": "
+                + reasons(fitted.judged.fit),
+            if dynamic { "models" } else { "nodes" },
+        );
+    }
+    let chosen = fitted.judged.fit.at(fitted.judged.best) or VariantFit { };
+    out.variant = chosen.variant;
+    out.runtime = chosen.runtime;
+    if a.has_runtime { out.chosen_by = PlacementChooser::operator; }
+    return out;
+}
+
+/// A placement's seat, as it is made (`Placements.make_seat`): its
+/// placement, node and id, the managed engine it runs on, the account it
+/// spends, the model it serves as `contract`'s, its variant and runtime
+/// (ids), its cache and what it reserves; across two nodes its part
+/// (`cluster`, "" for none); on standby when a dynamic placement's; and the
+/// field a refusal of its config names.
+type SeatMade {
+    placement: String = "";
+    node: String = "";
+    id: String = "";
+    engine: String = "";
+    account: String = "";
+    model: String = "";
+    contract: String = "generative";
+    variant: String = "";
+    runtime: String = "";
+    cache_tokens: Int = 0;
+    reserved_bytes: Int = 0;
+    cluster: String = "";
+    standby: Bool = false;
+    field: String = "model";
+}
+
+/// A dynamic placement's models' recipes and contracts, in its models'
+/// order, for their seats and the disk they take.
+type ModelsMade {
+    recipes: bounded[Recipe; 8];
+    contracts: bounded[String; 8];
+}
+
+/// What variant `v` (as JSON) fetches that a node's store (`held`) does not
+/// hold, each counted once across calls (`counted`, which this adds to): its
+/// own files and a listed set's, each by its sha256; and for a set pinned by
+/// a manifest, the manifest by its sha256 and, apart, what it lists (the
+/// set's `bytes`), whose files the recipe does not name, so the store's
+/// report cannot say it holds them: counted, by the manifest's sha256, until
+/// a seat on the node has fetched the set whole (`readied`, a sha256 a line,
+/// `readied_on`), however much of it the store holds by then. A manifest
+/// held with its fetch cut off is no set held.
+@unbounded
+fn unheld_bytes(v: String, held: HeldBlobs, counted: HeldBlobs, readied: String) -> Int {
+    let mut size = 0;
+    let mut f = std::json::array_first(std::json::find_field_raw(v, "files"));
+    while !f.done {
+        size = size + not_held(
+            std::json::find_string_field(f.element, "sha256"),
+            std::json::find_int_field(f.element, "bytes"),
+            held,
+            counted,
+        );
+        f = std::json::array_next(f);
+    }
+    let mut it = std::json::array_first(std::json::find_field_raw(v, "file_sets"));
+    while !it.done {
+        let m = std::json::find_field_raw(it.element, "manifest");
+        if len(m) > 0 {
+            let sha = std::json::find_string_field(m, "sha256");
+            size = size + not_held(sha, std::json::find_int_field(m, "bytes"), held, counted);
+            if !std::str::contains(readied, "\n" + sha + "\n") {
+                size = size + not_held(
+                    "set " + sha,
+                    std::json::find_int_field(it.element, "bytes"),
+                    HeldBlobs { },
+                    counted,
+                );
             }
-        )
-        + ", \"created_at\": " + jtime(p.created_at) + "}";
+        } else {
+            let mut g = std::json::array_first(std::json::find_field_raw(it.element, "files"));
+            while !g.done {
+                size = size + not_held(
+                    std::json::find_string_field(g.element, "sha256"),
+                    std::json::find_int_field(g.element, "bytes"),
+                    held,
+                    counted,
+                );
+                g = std::json::array_next(g);
+            }
+        }
+        it = std::json::array_next(it);
+    }
+    return size;
+}
+
+/// `bytes`, the size of the file of sha256 `sha`, when `held` does not hold
+/// it and `counted` has not counted it yet, which it then has; else 0.
+@unbounded
+fn not_held(sha: String, bytes: Int, held: HeldBlobs, counted: HeldBlobs) -> Int {
+    let h = held.get(sha) or HeldBlob { };
+    if len(h.sha) > 0 { return 0; }
+    let c = counted.get(sha) or HeldBlob { };
+    if len(c.sha) > 0 { return 0; }
+    counted.set(HeldBlob { sha: sha, bytes: bytes });
+    return bytes;
+}
+
+/// What variant `v`, served by runtime `runtime` (its `RuntimeCreate`
+/// JSON) as rank `rank`, adds to the disk of a node whose store holds what
+/// it last reported (`stored`, `InventoryText.blobs`) and that is known to
+/// hold `readied` (`readied_on`): what it fetches that is not held there
+/// (`unheld_bytes`), the runtime's archive when it is not held
+/// (`unheld_runtime`), and what its prepare step makes there unless a seat
+/// there readied those same inputs (`readying_bytes`). A node checks its
+/// readied inputs apart from its store and makes again what is missing, so
+/// its inputs held are no inputs readied.
+@unbounded
+fn disk_now(v: String, runtime: String, rank: Int, stored: String, readied: String) -> Int {
+    let held = HeldBlobs { };
+    hold_blobs(held, stored);
+    let counted = HeldBlobs { };
+    return unheld_bytes(v, held, counted, readied) + unheld_runtime(runtime, held, counted)
+        + readying_bytes(v, runtime, rank, readied);
+}
+
+/// What runtime `runtime` (its `RuntimeCreate` JSON) fetches to a node's
+/// store (`held`) beside a variant, each file once across calls
+/// (`counted`): its archive, or the engine archive its image runs, by its
+/// sha256, as the node fetches it (node/fetch.hl `archive_pins`); an image
+/// is pulled into the container runtime, not the store, and is none.
+@unbounded
+fn unheld_runtime(runtime: String, held: HeldBlobs, counted: HeldBlobs) -> Int {
+    let artifact = std::json::find_field_raw(runtime, "artifact");
+    let a = if std::json::find_string_field(artifact, "kind") == "archive" {
+        artifact
+    } else {
+        std::json::find_field_raw(artifact, "archive")
+    };
+    if len(a) == 0 { return 0; }
+    return not_held(
+        std::json::find_string_field(a, "sha256"),
+        std::json::find_int_field(a, "bytes"),
+        held,
+        counted,
+    );
+}
+
+/// What variant `v`, served by `runtime` as rank `rank`, adds to a node's
+/// disk beside what is counted already (`counted`, which this adds to): its
+/// files and its set's payloads not held (`unheld_bytes`), its runtime's
+/// archive not held (`unheld_runtime`), and what readying its inputs makes
+/// unless the node is known to hold it (`readying_bytes`), once by its key.
+@unbounded
+fn disk_once(
+    v: String,
+    runtime: String,
+    rank: Int,
+    held: HeldBlobs,
+    counted: HeldBlobs,
+    readied: String
+) -> Int {
+    let made = readying_bytes(v, runtime, rank, readied);
+    return unheld_bytes(v, held, counted, readied) + unheld_runtime(runtime, held, counted)
+        + (
+            if made > 0 {
+                not_held("prepared " + prepared_key(v, runtime, rank), made, HeldBlobs { }, counted)
+            } else {
+                0
+            }
+        );
+}
+
+/// Node `node`'s rank in a placement (`body` its row's body): its place in
+/// the placement's `nodes`, the leader 0.
+@bounded_by(body)
+fn rank_on(body: String, node: String) -> Int {
+    let mut i = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "nodes"));
+    while !it.done {
+        if std::str::trim(it.element) == jq(node) { return i; }
+        i = i + 1;
+        it = std::json::array_next(it);
+    }
+    return 0;
+}
+
+/// What variant `v`'s prepare step makes on a node as rank `rank` under
+/// runtime `runtime` (`disk_need` past its files): none when a seat there
+/// readied the same inputs (`prepared <key>` in `readied`, `prepared_key`).
+@unbounded
+fn readying_bytes(v: String, runtime: String, rank: Int, readied: String) -> Int {
+    let made = disk_need(v, rank) - fetched_bytes(v);
+    if made <= 0 { return 0; }
+    if std::str::contains(readied, "\nprepared " + prepared_key(v, runtime, rank) + "\n") {
+        return 0;
+    }
+    return made;
+}
+
+/// What a seat's readied inputs are made from, as a key: lib/work
+/// `prepared_key` of variant `v`, runtime `runtime`'s artifact and the
+/// rank, the one the node keeps them under (node/tensorfold.hl
+/// `prepared_dir`), every file by its name and digest among it. Two seats
+/// with the same key read the same inputs; a file renamed, kept whole, is
+/// read by the node from inputs of their own.
+@unbounded
+fn prepared_key(v: String, runtime: String, rank: Int) -> String {
+    return work::prepared_key(v, std::json::find_field_raw(runtime, "artifact"), rank);
+}
+
+/// `j` with what its next node holds (in the order `judging_add` added
+/// them): its store's files as it last reported them (`stored`) and the
+/// file sets a seat there fetched whole (`readied`).
+fn judging_store(j: Judging, stored: String, readied: String) -> Judging {
+    let mut out = j;
+    out.stored.push(stored) or discard;
+    out.readied.push(readied) or discard;
+    return out;
 }
 
 // ---- the fit rules a placement and the arranger share --------------------
@@ -1768,7 +2681,9 @@ fn runtime_body_of(rts: RuntimeList, id: String) -> String {
 
 /// A managed seat's config (protocol.yaml `ManagedConfig`): what it serves
 /// (`contract`, always written, which the node starts and checks its
-/// server by), its variant and runtime pinned.
+/// server by), its variant and runtime pinned; a dynamic placement's on
+/// standby (`standby`), fetched and readied and not started until the
+/// scheduler runs it.
 fn managed_config(
     placement: String,
     model: String,
@@ -1778,7 +2693,8 @@ fn managed_config(
     reserved_bytes: Int,
     variant: String,
     runtime: String,
-    cluster: String
+    cluster: String,
+    standby: Bool
 ) -> String {
     // the most context the model is made for, which a server is not
     // started past (node/run.hl); left out when the recipe does not say
@@ -1799,7 +2715,8 @@ fn managed_config(
         + variant
         + ", \"runtime\": " + runtime
     // across two nodes, its part (protocol.yaml `ClusterPart`)
-        + (if len(cluster) > 0 { ", \"cluster\": " + cluster } else { "" }) + "}";
+        + (if len(cluster) > 0 { ", \"cluster\": " + cluster } else { "" })
+        + (if standby { ", \"standby\": true" } else { "" }) + "}";
 }
 
 /// A seat's part of a placement across two nodes (`ClusterPart`): its rank,
@@ -2083,6 +3000,13 @@ type Judging {
     // the disk each has free: what it declared, less what a plan has
     // already put there (arranger.hl)
     disk: bounded[Int; 2];
+    // what each holds, for a placement made now (`with_stores`): its
+    // store's files as it last reported them (`InventoryText.blobs`), and
+    // the manifests whose file sets a seat there fetched whole
+    // (`readied_on`); none for a judgment of the hardware alone, which
+    // counts every variant's every file
+    stored: bounded[String; 2];
+    readied: bounded[String; 2];
 }
 
 /// `j` with node `name` added: its hardware `hw`, and `held` of its memory
@@ -2305,8 +3229,20 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
         memory = if i == 0 { said } else { memory + "; " + said };
         if need > room { short = true; }
         let free = j.disk.at(i) or 0;
-        let size = disk_need(v, i);
-        let on_disk = name + gb(size) + " of " + gb(free) + " free";
+        // what it adds to the disk: all of it, or, judged with what the
+        // node holds (`stored`, `readied`), what it fetches and makes that
+        // the node does not hold yet, its runtime's archive among it
+        // (`disk_now`)
+        let whole = disk_need(v, i);
+        let stored = j.stored.at(i) or "";
+        let readied = j.readied.at(i) or "";
+        let size = if len(stored) > 0 || len(readied) > 0 {
+            disk_now(v, runtime_body_of(rts, rt), i, stored, readied)
+        } else {
+            whole
+        };
+        let on_disk = name + gb(size) + " of " + gb(free) + " free"
+            + (if size < whole { " (" + gb(whole - size) + " of it held already)" } else { "" });
         disk = if i == 0 { on_disk } else { disk + "; " + on_disk };
         if size > free { full = true; }
         i = i + 1;

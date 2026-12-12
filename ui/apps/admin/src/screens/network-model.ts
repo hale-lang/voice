@@ -28,6 +28,8 @@ export type RequestContext = { repository?: string; apiInstance?: string };
 export type Fleet = { nodes: NodeSummary[]; accounts: Account[]; projects: Schemas['Project'][]; usage: FleetRequest[]; placements?: Schemas['Placement'][]; contexts?: Record<string, RequestContext>; instances?: { id: string; at: string; up: boolean }[]; inFlight?: string[]; queues?: Board };
 /** A seat's part in a placement across two hosts: its role, and its partner's seat vertex. */
 export type SeatPart = { placement: string; role: 'leader' | 'follower'; partner: string };
+/** A placement across two hosts: a pinned one, with its seat and its model (a dynamic one is on one node). */
+type Pinned = Schemas['Placement'] & { seat: string; model: string };
 /**
  * `aliases`: on a model, the names projects give it now (`ModelAlias`), each once: a label on the model, never a vertex of its own.
  * `queue`: on a model, its tickets waiting across its partitions and its oldest's age, from the brain's board when it is fresh.
@@ -161,13 +163,18 @@ export function buildGraph(fleet: Fleet, options: GraphOptions = {}): Graph {
   };
   // each seat of a placement, its placement: a leader's and follower's of one
   // across two hosts, by their refs
+  // (a dynamic placement's seats, one a model, each its own)
   const placedAt = new Map<string, Schemas['Placement']>();
-  for (const p of fleet.placements ?? []) { placedAt.set(p.seat, p); if (p.follower_seat) placedAt.set(p.follower_seat, p); }
+  for (const p of fleet.placements ?? []) {
+    const models = p.models as Schemas['PlacementModel'][] | undefined;
+    for (const ref of models ? models.map(m => m.seat) : [p.seat, p.follower_seat]) if (ref) placedAt.set(ref, p);
+  }
   const seatAt = new Map(fleet.nodes.flatMap(n => n.seats.map(s => [s.ref, s] as const)));
-  const partOf = (ref: string): (SeatPart & { at: Schemas['Placement'] }) | undefined => {
+  const partOf = (ref: string): (SeatPart & { at: Pinned }) | undefined => {
     const p = placedAt.get(ref);
-    if (!p?.follower_seat || !seatAt.has(p.seat) || !seatAt.has(p.follower_seat)) return undefined;
-    return ref === p.seat ? { placement: p.id, role: 'leader', partner: entityId('seat', p.follower_seat), at: p } : { placement: p.id, role: 'follower', partner: entityId('seat', p.seat), at: p };
+    if (!p?.seat || !p.follower_seat || !seatAt.has(p.seat) || !seatAt.has(p.follower_seat)) return undefined;
+    const at = { ...p, seat: p.seat, model: p.model ?? p.id };
+    return ref === p.seat ? { placement: p.id, role: 'leader', partner: entityId('seat', p.follower_seat), at } : { placement: p.id, role: 'follower', partner: entityId('seat', p.seat), at };
   };
   for (const a of fleet.accounts) add({ id: entityId('account', a.id), name: a.id, kind: 'account', state: a.exhausted_until ? 'exhausted' : a.status, active: 0, href: href('accounts', a.id), details: [['Billing', a.billing ?? 'none'], ['State', a.status], ...a.windows.map((w): [string, string] => [w.name.replaceAll('_', ' '), `${w.used_percent}% used · reported ${w.observed_at}`])] });
   for (const n of fleet.nodes) {
@@ -206,7 +213,7 @@ export function buildGraph(fleet: Fleet, options: GraphOptions = {}): Graph {
   const pairs: Pair[] = [];
   const pairBySeat = new Map<string, Pair>();
   for (const p of fleet.placements ?? []) {
-    if (!p.follower_seat || !partOf(p.seat)) continue;
+    if (!p.seat || !p.follower_seat || !partOf(p.seat)) continue;
     const leaderSeat = seatAt.get(p.seat)!, followerSeat = seatAt.get(p.follower_seat)!;
     const leader = entityId('seat', p.seat), follower = entityId('seat', p.follower_seat);
     const hosts: [string, string] = [entityId('node', leaderSeat.node), entityId('node', followerSeat.node)];
@@ -221,7 +228,7 @@ export function buildGraph(fleet: Fleet, options: GraphOptions = {}): Graph {
     ];
     const worst = parts.find(x => BAD_STATES.includes(x.v.state)) ?? parts.find(x => WAITING_STATES.includes(x.v.state));
     const state: Pair['state'] = !worst ? 'up' : BAD_STATES.includes(worst.v.state) ? 'down' : 'waiting';
-    const pair: Pair = { id: p.id, model: p.model, runtime: leaderSeat.runtime ?? p.runtime, leader, follower, hosts, bond, cable, edges: [bond, cable, edgeId(hosts[0], leader), edgeId(hosts[1], follower)], state, ...(worst ? { reason: `${worst.what} is ${worst.v.state}${worst.reason ? `: ${worst.reason}` : ''}` } : {}), active: leaderSeat.in_flight };
+    const pair: Pair = { id: p.id, model: p.model ?? p.id, runtime: leaderSeat.runtime ?? p.runtime ?? "", leader, follower, hosts, bond, cable, edges: [bond, cable, edgeId(hosts[0], leader), edgeId(hosts[1], follower)], state, ...(worst ? { reason: `${worst.what} is ${worst.v.state}${worst.reason ? `: ${worst.reason}` : ''}` } : {}), active: leaderSeat.in_flight };
     pairs.push(pair);
     pairBySeat.set(leader, pair);
   }

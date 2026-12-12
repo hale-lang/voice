@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { placementState, modelState, NO_SEAT } from './placement-state.ts';
+import { placementState, modelState, NO_SEAT, placedModels, placementSeatRefs } from './placement-state.ts';
 
 const GiB = 1024 ** 3;
 const seat = (ref, status, over = {}) => ({ ref, node: ref.split('/')[0], status, ...over });
@@ -62,4 +62,21 @@ test("a model's availability: starting while a placement of it comes up, else wh
   // a seat assigned by hand, still fetching
   const hand = modelState({ id: 'small', available: false, seats: ['node-e/small'] }, [], at(seat('node-e/small', 'fetching')));
   assert.deepEqual(hand, { state: 'starting', label: 'starting', detail: 'node-e fetching' });
+});
+
+const flex = { kind: 'dynamic', models: [{ model: 'small', seat: 'node-a/flex-1' }, { model: 'medium', seat: 'node-a/flex-2' }], active: null };
+
+test("a dynamic placement's models and seats are each its models'", () => {
+  assert.deepEqual(placedModels(flex), ['small', 'medium']);
+  assert.deepEqual(placementSeatRefs(flex), ['node-a/flex-1', 'node-a/flex-2']);
+  assert.deepEqual(placedModels({ model: 'big', ...two }), ['big']);
+  assert.deepEqual(placementSeatRefs(two), ['node-a/llm', 'node-e/llm']);
+});
+
+test('a dynamic placement with no model active: standby once its seats are ready, starting while one is fetched', () => {
+  assert.deepEqual(placementState(flex, at(seat('node-a/flex-1', 'standby'), seat('node-a/flex-2', 'standby'))), { state: 'standby', label: 'standby', detail: 'no model active; 2 ready' });
+  assert.deepEqual(placementState(flex, at(seat('node-a/flex-1', 'standby'), seat('node-a/flex-2', 'fetching'))), { state: 'starting', label: 'starting', detail: '1 of 2 ready · node-a fetching' });
+  assert.equal(placementState(flex, at(seat('node-a/flex-1', 'standby'), seat('node-a/flex-2', 'refused', { reason: 'no room' }))).detail, 'node-a/flex-2 refused: no room');
+  // its active model's seat is its state, the model named
+  assert.deepEqual(placementState({ ...flex, active: { model: 'medium' } }, at(seat('node-a/flex-1', 'standby'), seat('node-a/flex-2', 'up'))), { state: 'up', label: 'up', detail: 'medium' });
 });

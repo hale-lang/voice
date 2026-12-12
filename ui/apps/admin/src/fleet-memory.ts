@@ -116,11 +116,14 @@ export function nameBeside(n: { id: string; name?: string }): string {
   return (n.name ?? '').split(' · ').map((x) => x.trim()).filter((x) => x && x !== n.id).join(' · ');
 }
 
-/** What is placed now, a block a placement. */
+/**
+ * What is placed now, a block a placement: a dynamic one's its models
+ * together, holding what its largest does, one running at a time.
+ */
 export function placedBlocks(placements: Placement[]): FleetBlock[] {
   return placements.map((p) => ({
     key: p.id,
-    model: p.model,
+    model: p.models ? p.models.map((m) => m.model).join(', ') : (p.model ?? ''),
     recipe: p.recipe,
     variant: p.variant,
     runtime: p.runtime,

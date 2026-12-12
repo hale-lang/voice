@@ -167,6 +167,13 @@ type ArrangePlaced {
     // lib/work `seat_contract` of the seat's config), which may differ
     // from what its model's catalog entry says now
     contract: String = "generative";
+    // a dynamic placement: the operator's, run by its scheduler, which a
+    // plan never keeps for a want, removes or reuses, and whose memory it
+    // counts as taken; `model` and `recipe` are "", its models and their
+    // recipes in `models` and `recipes`
+    dynamic: Bool = false;
+    models: bounded[String; 8];
+    recipes: bounded[String; 8];
 }
 
 type ArrangePlacedList { items: bounded[ArrangePlaced; 64]; }
@@ -579,10 +586,14 @@ fn check_wants(f: ArrangeFleet, w: ArrangementWants, roles: ArrangementRoles) ->
 
 // ---- the search ---------------------------------------------------------
 
-/// The placements now of `kept` (indices in `fleet.placed`).
+/// The placements now that stay: each dynamic one, which a plan leaves as
+/// it is, and those of `kept` (indices in `fleet.placed`).
 @bounded_by(kept)
 fn kept_list(f: ArrangeFleet, kept: Indices) -> ArrangePlacedList {
     let mut out = ArrangePlacedList { };
+    for p in f.placed.items {
+        if p.dynamic { out.items.push(p) or discard; }
+    }
     for i in kept.items {
         out.items.push(f.placed.items.at(i) or ArrangePlaced { }) or discard;
     }
@@ -636,7 +647,7 @@ fn held_on(placed: ArrangePlacedList, n: String) -> Int {
 }
 
 /// Why model `model` cannot go on `nodes` beside `placed`, "" when it can
-/// (`beside_problem`).
+/// (`beside_problem`; for a dynamic placement, for each of its models).
 fn beside_placed(placed: ArrangePlacedList, model: String, nodes: NodeSet) -> String {
     for p in placed.items {
         for n in nodes.items {
@@ -650,6 +661,10 @@ fn beside_placed(placed: ArrangePlacedList, model: String, nodes: NodeSet) -> St
                     n,
                 );
                 if len(why) > 0 { return why; }
+                for m in p.models {
+                    let theirs = beside_problem(model, nodes.items.count(), p.id, m, false, n);
+                    if len(theirs) > 0 { return theirs; }
+                }
             }
         }
     }
@@ -922,6 +937,8 @@ fn kept_in(path: ArrangePath, si: Int, pi: Int) -> Bool {
 /// on nodes the slot may go on; for a pin naming a catalog model, that
 /// model itself, since requests are routed by model.
 fn serves_slot(s: ArrangeSlot, model: ArrangeModel, p: ArrangePlaced) -> Bool {
+    // a dynamic placement's seats are its scheduler's, never a want's
+    if p.dynamic { return false; }
     if p.recipe != model.recipe.id || p.contract != model.contract { return false; }
     if s.exact && p.model != model.model { return false; }
     return fits_slot(s, p.nodes);
@@ -1015,7 +1032,22 @@ fn path_cost(f: ArrangeFleet, path: ArrangePath) -> PathCost {
         if c.kind == ChoiceKind::add { out.moves = out.moves + 1; }
         if c.kind == ChoiceKind::keep { kept = kept + 1; }
     }
-    out.moves = out.moves + f.placed.items.count() - kept;
+    // each placement now not kept is removed, but a dynamic one, which stays
+    for p in f.placed.items {
+        if !p.dynamic { out.moves = out.moves + 1; }
+    }
+    out.moves = out.moves - kept;
+    return out;
+}
+
+/// `names`, a comma between: a dynamic placement's models (or their
+/// recipes) where a plan names a placement's one.
+@bounded_by(names)
+fn names_listed(names: bounded[String; 8]) -> String {
+    let mut out = "";
+    for n in names {
+        out = if len(out) > 0 { out + ", " + n } else { n };
+    }
     return out;
 }
 
@@ -1233,9 +1265,25 @@ fn plan_fleet(f: ArrangeFleet, w: ArrangementWants, roles: ArrangementRoles) -> 
         }
         return out;
     }
-    // the placements now: kept when a slot keeps one, else removed
+    // the placements now: kept when a slot keeps one, else removed; a
+    // dynamic one kept, whatever the wants, its memory counted as taken
     let mut pi = 0;
     for p in f.placed.items {
+        if p.dynamic {
+            let mut keep = PlanKeep {
+                placement: p.id,
+                model: names_listed(p.models),
+                recipe: names_listed(p.recipes),
+                held_bytes: p.held,
+                reason: "a dynamic placement: its scheduler runs one of its models at a time, and a plan leaves it as it is",
+            };
+            for n in p.nodes.items {
+                keep.nodes.push(n) or discard;
+            }
+            out.keep.push(keep) or discard;
+            pi = pi + 1;
+            continue;
+        }
         let mut serves = Whys { };
         let mut si = 0;
         for c in path.items {

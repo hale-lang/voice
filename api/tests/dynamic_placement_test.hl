@@ -1,0 +1,628 @@
+// A dynamic placement on the admin plane (docs/design/dynamic-placement.md,
+// "The dynamic placement"): catalog models on one node, the scheduler's to
+// run one at a time. Each model is fitted as a pinned placement's is and
+// the placement refused, naming it, when one does not fit; the node's
+// memory it holds is its largest model's footprint; their files fit the
+// node's disk together, less the downloads under way there; each has a
+// seat on standby, on a node that registered it keeps them; it is removed
+// with all its seats, carries a revision every change raises, and the
+// arranger leaves it as it is.
+import ".." as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+fn blank() -> api::Placement { return api::Placement { id: "refused" }; }
+
+const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}]";
+
+/// A node that registered `features` (a JSON list, "" for none), its
+/// hardware `model_memory` bytes for models and `disk` free.
+fn node(store: st::Store, id: String, model_memory: Int, disk: Int, features: String) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": "
+                + to_string(model_memory) + ", \"accelerators\": " + GB10
+                + ", \"disk_free_bytes\": " + to_string(disk) + "}}",
+            features: features,
+            present: true,
+        },
+    ) or discard;
+}
+
+/// Recipe `id` of one GGUF variant, `q4`: one file of `bytes`, its sha256
+/// `c` 64 times, taking `memory` to run; and catalog model `id` of it.
+fn model(
+    recipes: api::Recipes,
+    catalog: api::Catalog,
+    id: String,
+    c: String,
+    bytes: Int,
+    memory: Int
+) {
+    let text = "[{\"id\": \"q4\", \"format\": \"gguf\", \"quantization\": \"q4_k_m\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \""
+        + id + ".gguf\", \"bytes\": " + to_string(bytes) + ", \"sha256\": \""
+        + std::str::repeat(c, 64)
+        + "\"}], \"memory_bytes\": " + to_string(memory) + "}]";
+    recipes.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or discard;
+    catalog.create(api::CatalogModelCreate { id: id, has_recipe: true, recipe: id }) or discard;
+}
+
+/// A dynamic placement `id` of `models` (a model a line) on `node`.
+fn dynamic(id: String, node: String, models: String) -> api::PlacementCreate {
+    let mut c = api::PlacementCreate {
+        id: id,
+        kind: api::PlacementKind::dynamic,
+        account: "local",
+    };
+    c.nodes.push(node) or discard;
+    let mut rest = models;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        c.models.push(api::PlacementModelCreate { model: rest[0..nl] }) or discard;
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return c;
+}
+
+/// What placing `c` was refused with, `<class> <param>: <message>`; "" when
+/// it was placed.
+fn refused(placements: api::Placements, c: api::PlacementCreate) -> String {
+    let mut why = "";
+    placements.create(c) or {
+        let p = api::ctl_problem(err);
+        why = api::ctl_class(err) + " " + p.param + ": " + p.message;
+        blank()
+    };
+    return why;
+}
+
+fn seat_of(store: st::Store, node: String, id: String) -> st::SeatRow {
+    return store.seat(node, id) or st::SeatRow { };
+}
+
+/// Node `node`'s store reported holding wide-1's one file, 60 GB.
+fn holds_wide(store: st::Store, node: String) {
+    store.put_inventory(
+        st::InventoryRow {
+            node: node,
+            blobs: std::str::repeat("e", 64) + " 60000000000\n",
+            files: 1,
+            bytes: 60000000000,
+            reported_at: api::now_seconds(),
+            present: true,
+        },
+    ) or discard;
+}
+
+fn main() {
+    manifests();
+    prepared();
+    let store = st::MemoryStore { };
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seats = api::Seats { store: store, link: api::NatsLink { } };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+    };
+    api::Accounts { store: store }.create(
+        api::AccountCreate { id: "local", name: "Local" },
+    ) or discard;
+    let standby = "[\"standby\"]";
+    let overhead = api::SEAT_OVERHEAD_BYTES;
+    // models whose recipes say no cost a token of cache: each reserves its
+    // variant's memory, no more
+    model(recipes, catalog, "small", "a", 4000000000, 6000000000);
+    model(recipes, catalog, "medium", "b", 18000000000, 20000000000);
+    model(recipes, catalog, "huge", "c", 150000000000, 200000000000);
+    model(recipes, catalog, "other", "d", 4000000000, 6000000000);
+    model(recipes, catalog, "wide-1", "e", 60000000000, 10000000000);
+    model(recipes, catalog, "wide-2", "f", 60000000000, 10000000000);
+    catalog.create(
+        api::CatalogModelCreate { id: "wide-1-too", has_recipe: true, recipe: "wide-1" },
+    ) or discard;
+    node(store, "spark", 128000000000, 3500000000000, standby);
+
+    // ---- made: each model fitted, the largest held, a seat on standby each
+    let made = placements.create(dynamic("flex", "spark", "small\nmedium\n")) or blank();
+    std::test::assert_eq_str(made.id, "flex", "a dynamic placement is made");
+    std::test::assert(made.kind == api::PlacementKind::dynamic, "of its kind");
+    std::test::assert(
+        !made.has_model && !made.has_recipe && !made.has_variant && !made.has_seat
+            && !made.has_fit,
+        "with no model, recipe, variant, seat or fit of its own",
+    );
+    std::test::assert(made.has_tenure && made.tenure == 3600, "an hour's tenure, named none");
+    std::test::assert(!made.has_active, "no model active until the scheduler starts one");
+    std::test::assert_eq_int(made.revision, 1, "at revision 1");
+    std::test::assert_eq_int(made.models.count(), 2, "both its models");
+    let small = made.models.at(0) or api::PlacementModel { };
+    let medium = made.models.at(1) or api::PlacementModel { };
+    std::test::assert(
+        small.model == "small" && small.recipe == "small" && small.variant == "q4"
+            && small.runtime == "fixture-runtime"
+            && small.chosen_by == api::PlacementChooser::coordinator,
+        "each fitted as a pinned placement's model is",
+    );
+    std::test::assert(
+        small.seat == "spark/flex-1" && medium.seat == "spark/flex-2",
+        "each with its seat, in order",
+    );
+    std::test::assert(
+        small.reserved_bytes == 6000000000 && medium.reserved_bytes == 20000000000
+            && small.held_bytes == 6000000000 + overhead,
+        "each with what its seat reserves and holds",
+    );
+    std::test::assert(
+        made.reserved_bytes == 20000000000 && made.held_bytes == 20000000000 + overhead,
+        "the placement holds its largest model's, one running at a time",
+    );
+    let s1 = seat_of(store, "spark", "flex-1");
+    let s2 = seat_of(store, "spark", "flex-2");
+    std::test::assert(
+        s1.present && s2.present && work::seat_standby(s1.config)
+            && work::seat_standby(s2.config),
+        "its seats are on standby: " + s1.config,
+    );
+    let served = s2.serves.items.at(0) or st::SeatModel { };
+    std::test::assert(
+        served.model == "medium" && std::json::find_string_field(s2.config, "placement") == "flex"
+            && std::json::find_string_field(s2.config, "model") == "medium",
+        "each serving its model, the placement's",
+    );
+    let got = placements.get(api::PlacementRef { placement: "flex" }) or blank();
+    std::test::assert(
+        got.kind == api::PlacementKind::dynamic && got.models.count() == 2
+            && got.reserved_bytes == 20000000000 && got.revision == 1 && !got.has_model,
+        "and read back as it was made",
+    );
+    let both = got.models.at(1) or api::PlacementModel { };
+    std::test::assert(
+        both.seat == "spark/flex-2"
+            && both.fit.count() == 1
+            && both.held_bytes == 20000000000 + overhead,
+        "each model with its fit",
+    );
+
+    // ---- refused: a model that does not fit, named; and the shapes
+    let too_big = refused(placements, dynamic("flex-big", "spark", "other\nhuge\n"));
+    std::test::assert(
+        std::str::starts_with(
+            too_big,
+            "invalid models: model huge: no variant of recipe huge fits node spark: q4: ",
+        )
+            && std::str::contains(too_big, "needs 202.1 GB of "),
+        "a model too big is refused, with its fit's reason: " + too_big,
+    );
+    std::test::assert(
+        !seat_of(store, "spark", "flex-big-1").present,
+        "and no seat is made for the others",
+    );
+    std::test::assert(
+        std::str::starts_with(
+            refused(placements, dynamic("twice", "spark", "other\nother\n")),
+            "invalid models: `models` names model other twice",
+        ),
+        "a model named twice is refused",
+    );
+    let mut long = dynamic("lasting", "spark", "other\n");
+    long.has_tenure = true;
+    long.tenure = 600;
+    std::test::assert(
+        std::str::starts_with(refused(placements, long), "invalid tenure: "),
+        "a tenure under 15 minutes is refused",
+    );
+    let mut pinned_too = api::PlacementCreate { id: "mixed", model: "other", account: "local" };
+    pinned_too.nodes.push("spark") or discard;
+    pinned_too.models.push(api::PlacementModelCreate { model: "small" }) or discard;
+    std::test::assert(
+        std::str::starts_with(refused(placements, pinned_too), "invalid models: "),
+        "a pinned placement naming `models` is refused",
+    );
+    let mut beside = api::PlacementCreate {
+        id: "small-on-spark",
+        model: "small",
+        account: "local",
+    };
+    beside.nodes.push("spark") or discard;
+    std::test::assert_eq_str(
+        refused(placements, beside),
+        "conflict : model small is placed on node spark by flex",
+        "a node serves a model once: a pinned placement of a dynamic one's model is refused there",
+    );
+
+    // ---- the memory it holds: its largest model's, which a pinned
+    // placement after it is fitted beside
+    node(store, "mid", 29000000000, 3500000000000, standby);
+    std::test::assert_eq_str(
+        refused(placements, dynamic("mid-flex", "mid", "small\nmedium\n")),
+        "",
+        "both fit, one at a time, though together they would not",
+    );
+    let mut after = api::PlacementCreate { id: "other-on-mid", model: "other", account: "local" };
+    after.nodes.push("mid") or discard;
+    let crowded = refused(placements, after);
+    std::test::assert(
+        std::str::contains(
+            crowded,
+            "needs 8.1 GB of 6.9 GB free for models (22.1 GB held by its other placements)",
+        ),
+        "a pinned placement after it fits only beside its largest model: " + crowded,
+    );
+
+    // ---- the disk: every model's files together, less downloads under way
+    node(store, "disk", 128000000000, 100000000000, standby);
+    let full = refused(placements, dynamic("wide", "disk", "wide-1\nwide-2\n"));
+    std::test::assert_eq_str(
+        full,
+        "invalid models: its models need 120.0 GB of node disk's disk together, for the files it does not hold yet and what readying them makes, and it has 100.0 GB free",
+        "two models whose files together pass the node's free disk are refused, though each fits alone",
+    );
+    std::test::assert_eq_str(
+        refused(placements, dynamic("same", "disk", "wide-1\nwide-1-too\n")),
+        "",
+        "a file two models share is fetched once",
+    );
+    node(store, "held", 128000000000, 100000000000, standby);
+    store.put_inventory(
+        st::InventoryRow {
+            node: "held",
+            blobs: std::str::repeat("e", 64) + " 60000000000\n",
+            files: 1,
+            bytes: 60000000000,
+            reported_at: api::now_seconds(),
+            present: true,
+        },
+    ) or discard;
+    std::test::assert_eq_str(
+        refused(placements, dynamic("held-wide", "held", "wide-1\nwide-2\n")),
+        "",
+        "a file the node holds is not fetched again",
+    );
+    node(store, "busy", 128000000000, 100000000000, standby);
+    let mut pinned = api::PlacementCreate { id: "wide-on-busy", model: "wide-1", account: "local" };
+    pinned.nodes.push("busy") or discard;
+    std::test::assert_eq_str(refused(placements, pinned), "", "a pinned placement fetching 60 GB");
+    std::test::assert_eq_str(
+        refused(placements, dynamic("busy-wide", "busy", "wide-2\n")),
+        "invalid models: its models need 60.0 GB of node busy's disk together, for the files it does not hold yet and what readying them makes, and it has 100.0 GB free, less 60.0 GB its other placements' downloads under way will take",
+        "what the node's other placements still fetch is taken",
+    );
+
+    // ---- a variant the node holds whole takes none of its free disk,
+    // chosen by voice or named
+    node(store, "cached", 128000000000, 10000000000, standby);
+    node(store, "cached-2", 128000000000, 10000000000, standby);
+    holds_wide(store, "cached");
+    holds_wide(store, "cached-2");
+    let mut cached = api::PlacementCreate {
+        id: "wide-on-cached",
+        model: "wide-1",
+        account: "local",
+        has_variant: true,
+        variant: "q4",
+    };
+    cached.nodes.push("cached") or discard;
+    std::test::assert_eq_str(
+        refused(placements, cached),
+        "",
+        "a pinned placement of a 60 GB variant held whole fits 10 GB free",
+    );
+    let mut held_flex = dynamic("cached-flex", "cached-2", "wide-1-too\n");
+    held_flex.models.push(
+        api::PlacementModelCreate { model: "wide-1", has_variant: true, variant: "q4" },
+    ) or discard;
+    std::test::assert_eq_str(
+        refused(placements, held_flex),
+        "",
+        "as is a dynamic one of two models sharing it",
+    );
+    std::test::assert_eq_str(
+        refused(placements, dynamic("cached-more", "cached-2", "wide-2\n")),
+        "invalid models: model wide-2: no variant of recipe wide-2 fits node cached-2: q4: fixture-runtime runs gguf on cuda; 12.1 GB of 115.9 GB free for models (12.1 GB held by its other placements); needs 60.0 GB of 10.0 GB free",
+        "one it does not hold is judged by what it fetches",
+    );
+
+    // ---- a node that has not registered standby seats
+    node(store, "old", 128000000000, 3500000000000, "");
+    let old = refused(placements, dynamic("old-flex", "old", "small\nmedium\n"));
+    std::test::assert(
+        std::str::starts_with(
+            old,
+            "conflict : seat old-flex-1 is on standby, and node old registered without standby seats",
+        ),
+        "a node that has not registered standby is refused, 409: " + old,
+    );
+    std::test::assert(
+        !seat_of(store, "old", "old-flex-1").present
+            && !(store.placement("old-flex") or st::PlacementRow { }).present,
+        "with nothing made",
+    );
+
+    // ---- the revision: raised by every change, which the store compares
+    let at = store.placement("flex") or st::PlacementRow { };
+    let mut next = got;
+    next.revision = 2;
+    next.has_active = true;
+    next.active = api::PlacementActive {
+        model: "medium",
+        since: api::now_seconds(),
+        why: "asked for most",
+    };
+    std::test::assert(
+        store.revise_placement(
+            st::PlacementRow { id: "flex", body: api::placement_json(next) },
+            1,
+            api::change("update", "placements/flex", at.body, api::placement_json(next)),
+        ) or false,
+        "a change at the revision read",
+    );
+    let changed = placements.get(api::PlacementRef { placement: "flex" }) or blank();
+    std::test::assert(
+        changed.revision == 2 && changed.has_active && changed.active.model == "medium"
+            && changed.active.why == "asked for most",
+        "raises it, its active model read back",
+    );
+    std::test::assert(
+        !(store.revise_placement(
+            st::PlacementRow { id: "flex", body: api::placement_json(next) },
+            1,
+            api::change("update", "placements/flex", at.body, api::placement_json(next)),
+        ) or true),
+        "one made from a stale read is refused",
+    );
+
+    // ---- the arranger leaves it as it is
+    let plan = placements.plan_arrangement(api::ArrangementWants { }) or api::ArrangementPlan { };
+    let mut kept = "";
+    for k in plan.keep {
+        if k.placement == "flex" { kept = k.model + " / " + k.reason; }
+    }
+    let mut removed = false;
+    for r in plan.remove {
+        if r.placement == "flex" || r.placement == "mid-flex" { removed = true; }
+    }
+    std::test::assert(
+        std::str::starts_with(kept, "small, medium / a dynamic placement")
+            && !removed,
+        "a plan with no wants keeps it, never removes it: " + kept,
+    );
+    let mut pin = api::ArrangementWants { };
+    let mut on_mid = api::ArrangementPin { model: "other", count: 1 };
+    on_mid.nodes.push("mid") or discard;
+    pin.pins.push(on_mid) or discard;
+    let crowded_plan = placements.plan_arrangement(pin) or api::ArrangementPlan { };
+    let unmet = crowded_plan.unmet.at(0) or api::PlanUnmet { };
+    std::test::assert(
+        crowded_plan.add.count() == 0 && crowded_plan.unmet.count() == 1
+            && std::str::contains(unmet.reason, "22.1 GB held by its other placements"),
+        "its memory counted as taken: " + unmet.reason,
+    );
+    let mut wants = api::ArrangementWants { };
+    let mut on_spark = api::ArrangementPin { model: "medium", count: 1 };
+    on_spark.nodes.push("spark") or discard;
+    wants.pins.push(on_spark) or discard;
+    let reuse = placements.plan_arrangement(wants) or api::ArrangementPlan { };
+    let not_reused = reuse.unmet.at(0) or api::PlanUnmet { };
+    std::test::assert(
+        reuse.unmet.count() == 1
+            && std::str::contains(
+                not_reused.reason,
+                "model medium is placed on node spark by flex",
+            ),
+        "its seats are never a want's: " + not_reused.reason,
+    );
+
+    // ---- removed with all its seats
+    let gone = placements.remove(api::PlacementRef { placement: "flex" }) or blank();
+    std::test::assert_eq_str(gone.id, "flex", "it is removed");
+    std::test::assert(
+        !seat_of(store, "spark", "flex-1").present && !seat_of(store, "spark", "flex-2").present,
+        "and every seat it made with it",
+    );
+    std::test::assert_eq_str(
+        refused(placements, dynamic("flex", "spark", "small\n")),
+        "conflict : placement flex exists; a placement id is never reused",
+        "its id is never reused",
+    );
+
+    // ---- removed with only the seats still its own: one the operator
+    // removed and made again, of the same id, for something else, stays
+    seats.remove_read(api::SeatRef { node: "mid", seat: "mid-flex-1" }) or discard;
+    let mut newcomer = api::SeatCreate {
+        node: "mid",
+        id: "mid-flex-1",
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse("{}") or std::json::Value::null(),
+    };
+    newcomer.serves.push(st::SeatModel { model: "other" }) or discard;
+    let mut made_again = "";
+    seats.create_read(newcomer) or {
+        made_again = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(made_again, "", "a seat of the freed id, someone else's");
+    placements.remove(api::PlacementRef { placement: "mid-flex" }) or discard;
+    std::test::assert(
+        seat_of(store, "mid", "mid-flex-1").present && !seat_of(store, "mid", "mid-flex-2").present,
+        "removing the placement removes its own seat and leaves the newcomer",
+    );
+    archived(store, recipes, catalog, placements);
+}
+
+/// What variant `id` pins: one file of its own, and a file set pinned by a
+/// manifest of sha256 `m` 64 times, listing `payload` bytes.
+fn manifested(id: String, m: String, payload: Int) -> String {
+    return "{\"id\": \"" + id
+        + "\", \"files\": [{\"path\": \"config.json\", \"bytes\": 10, \"sha256\": \""
+        + std::str::repeat("1", 64)
+        + "\"}], \"file_sets\": [{\"name\": \"kit\", \"manifest\": {\"path\": \"kit/MANIFEST\", \"bytes\": 300, \"sha256\": \""
+        + std::str::repeat(m, 64) + "\"}, \"bytes\": " + to_string(payload) + "}]}";
+}
+
+/// A file set pinned by a manifest is fetched whole only once a seat says
+/// so: its manifest held is no set held (the payload is counted apart, by
+/// the manifest, against a node's disk), until a seat on the node has
+/// fetched it (`readied`).
+fn manifests() {
+    let a = manifested("kit-a", "7", 60000000000);
+    let b = manifested("kit-b", "8", 60000000000);
+    // the node holds the shared config and both manifests, and nothing else
+    let stored = std::str::repeat("1", 64) + " 10\n" + std::str::repeat("7", 64) + " 300\n"
+        + std::str::repeat("8", 64) + " 300\n";
+    let held = api::HeldBlobs { };
+    api::hold_blobs(held, stored);
+    let counted = api::HeldBlobs { };
+    let need = api::unheld_bytes(a, held, counted, "\n")
+        + api::unheld_bytes(b, held, counted, "\n");
+    std::test::assert_eq_int(need, 120000000000, "two payloads whose manifests alone are held");
+    std::test::assert(need > 100000000000, "do not fit 100 GB free together");
+    std::test::assert_eq_int(
+        api::disk_now(a, "{}", 0, stored, "\n"),
+        60000000000,
+        "one of them is its payload, its manifest held",
+    );
+    std::test::assert_eq_int(
+        api::disk_now(a, "{}", 0, stored, "\n" + std::str::repeat("7", 64) + "\n"),
+        0,
+        "and nothing once a seat on the node has fetched its set whole",
+    );
+    std::test::assert_eq_int(
+        api::disk_now(a, "{}", 0, "", "\n"),
+        60000000310,
+        "a node holding none of it: every file and the payload",
+    );
+    let twice = api::HeldBlobs { };
+    std::test::assert_eq_int(
+        api::unheld_bytes(a, held, twice, "\n") + api::unheld_bytes(a, held, twice, "\n"),
+        60000000000,
+        "a set two models share is counted once",
+    );
+}
+
+/// A variant whose inputs are all held and whose prepare step makes 20 GB
+/// on rank 0: those 20 GB are counted until a seat on the node readied the
+/// same inputs (`prepared <key>` in what it is known to hold), whatever
+/// its store holds, since the node checks its readied inputs apart and
+/// makes again what is missing; another rank's, or another runtime's, are
+/// inputs of their own.
+fn prepared() {
+    let v = "{\"id\": \"exl3\", \"prepare\": \"dsv41-tp2\", \"files\": [{\"path\": \"config.json\", \"bytes\": 10, \"sha256\": \""
+        + std::str::repeat("1", 64)
+        + "\"}], \"prepared\": [{\"path\": \"cache/rank0.bin\", \"bytes\": 20000000000, \"sha256\": \""
+        + std::str::repeat("2", 64) + "\", \"rank\": 0}]}";
+    let rt = "{\"artifact\": {\"kind\": \"container\", \"image\": \"img\", \"digest\": \"sha256:1\"}}";
+    let stored = std::str::repeat("1", 64) + " 10\n";
+    std::test::assert_eq_int(
+        api::disk_now(v, rt, 0, stored, "\n"),
+        20000000000,
+        "every input held, the 20 GB it makes are still to be made",
+    );
+    let key = api::prepared_key(v, rt, 0);
+    std::test::assert_eq_int(
+        api::disk_now(v, rt, 0, stored, "\nprepared " + key + "\n"),
+        0,
+        "and none once a seat there readied the same inputs",
+    );
+    std::test::assert(
+        key != api::prepared_key(v, rt, 1)
+            && key
+            != api::prepared_key(
+                v,
+                "{\"artifact\": {\"image\": \"img\", \"digest\": \"sha256:2\"}}",
+                0,
+            ),
+        "another rank's or another runtime's are their own",
+    );
+    std::test::assert_eq_int(
+        api::disk_now(v, rt, 1, stored, "\nprepared " + key + "\n"),
+        0,
+        "rank 1 makes none of rank 0's",
+    );
+    // an input renamed, its digest, the runtime, the rank and the output
+    // the same: the node keys its inputs by name too, and makes them again
+    let renamed = std::str::replace(v, "\"path\": \"config.json\"", "\"path\": \"settings.json\"");
+    std::test::assert_eq_int(
+        api::disk_now(renamed, rt, 0, stored, "\nprepared " + key + "\n"),
+        20000000000,
+        "a file renamed is inputs of their own, 20 GB to make beside the first's",
+    );
+    std::test::assert_eq_str(
+        key,
+        work::prepared_key(v, std::json::find_field_raw(rt, "artifact"), 0),
+        "the key is the node's own (lib/work `prepared_key`)",
+    );
+}
+
+/// A node on Apple silicon, its disk `disk` free: what fixture-archive, a
+/// runtime fetched as an archive into the store, runs on.
+fn mac(store: st::Store, id: String, disk: Int) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"darwin\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": [{\"kind\": \"metal\", \"name\": \"Apple M4 Max\", \"memory_bytes\": 137438953472, \"unified\": true}], \"disk_free_bytes\": "
+                + to_string(disk) + "}}",
+            features: "[\"standby\"]",
+            present: true,
+        },
+    ) or discard;
+}
+
+/// A runtime fetched as an archive is fetched into the node's store beside
+/// the weights, once by its digest however many seats run it: two models
+/// whose weights fill the disk exactly leave no room for it.
+fn archived(
+    store: st::Store,
+    recipes: api::Recipes,
+    catalog: api::Catalog,
+    placements: api::Placements
+) {
+    model(recipes, catalog, "arch-small", "3", 4000000000, 5000000000);
+    model(recipes, catalog, "arch-big", "4", 18000000000, 20000000000);
+    mac(store, "mac", 22000000000);
+    std::test::assert_eq_str(
+        refused(placements, dynamic("on-mac", "mac", "arch-small\narch-big\n")),
+        "invalid models: its models need 22.0 GB of node mac's disk together, for the files it does not hold yet and what readying them makes, and it has 22.0 GB free",
+        "their runtime's archive, 16.3 MB, counted once beside 22 GB of weights on 22 GB free",
+    );
+    mac(store, "roomy-mac", 22100000000);
+    let placed = placements.create(dynamic("on-roomy", "roomy-mac", "arch-small\narch-big\n"))
+    or blank();
+    let first = placed.models.at(0) or api::PlacementModel { };
+    std::test::assert(
+        placed.id == "on-roomy" && first.runtime == "fixture-archive",
+        "with room for it as well, both are placed, served from the archive: " + placed.id
+            + " " + first.runtime,
+    );
+}

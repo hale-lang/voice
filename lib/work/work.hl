@@ -171,6 +171,94 @@ fn inputs_key(config: String) -> String {
     return std::hex::encode(std::crypto::sha256(std::bytes::from_string(serving_identity(config))));
 }
 
+// ---- a seat's readied inputs ---------------------------------------------
+
+/// What a seat's readied inputs are made from and must be, as one text:
+/// the prepare step of `variant` (protocol.yaml `RecipeVariant`), the image
+/// its runtime's `artifact` names (by digest) and the engine archive that
+/// makes and reads them (its sha256), every file of the variant and of its
+/// sets, each by its name and sha256 (a file by its path, a set's by
+/// `<set>/<path>`, a manifest's for a set it pins), every file the step
+/// must make as the variant pins it (path, size, sha256, rank or `-`), and
+/// the seat's `rank`. Two seats with the same read the same inputs; any of
+/// it changed, inputs of their own. The node keeps them by it
+/// (node/tensorfold.hl `prepared_dir`) and the api judges a node's disk by
+/// what a seat there readied (api/placements.hl `readying_bytes`): one text,
+/// so the two never key them apart.
+@unbounded
+fn prepared_identity(variant: String, artifact: String, rank: Int) -> String {
+    let b = std::bytes::BytesBuilder { };
+    b.append_str("prepare " + std::json::find_string_field(variant, "prepare") + "\n");
+    b.append_str(
+        "image " + std::json::find_string_field(artifact, "image") + "@"
+            + std::json::find_string_field(artifact, "digest")
+            + "\n",
+    );
+    b.append_str(
+        "engine "
+            + std::json::find_string_field(std::json::find_field_raw(artifact, "archive"), "sha256")
+            + "\n",
+    );
+    let mut it = std::json::array_first(std::json::find_field_raw(variant, "files"));
+    while !it.done {
+        b.append_str(
+            "file " + std::json::find_string_field(it.element, "path") + " "
+                + std::json::find_string_field(it.element, "sha256")
+                + "\n",
+        );
+        it = std::json::array_next(it);
+    }
+    let mut sets = std::json::array_first(std::json::find_field_raw(variant, "file_sets"));
+    while !sets.done {
+        let set = sets.element;
+        let name = std::json::find_string_field(set, "name");
+        let m = std::json::find_field_raw(set, "manifest");
+        let mut f = std::json::array_first(
+            if len(m) > 0 { "[" + m + "]" } else { std::json::find_field_raw(set, "files") },
+        );
+        while !f.done {
+            b.append_str(
+                "file " + name + "/" + std::json::find_string_field(f.element, "path") + " "
+                    + std::json::find_string_field(f.element, "sha256")
+                    + "\n",
+            );
+            f = std::json::array_next(f);
+        }
+        sets = std::json::array_next(sets);
+    }
+    let mut p = std::json::array_first(std::json::find_field_raw(variant, "prepared"));
+    while !p.done {
+        let ranked = len(std::json::find_field_raw(p.element, "rank")) > 0;
+        b.append_str(
+            "makes " + std::json::find_string_field(p.element, "path") + " "
+                + to_string(std::json::find_int_field(p.element, "bytes"))
+                + " "
+                + std::json::find_string_field(p.element, "sha256") + " "
+                + (
+                    if ranked {
+                        to_string(std::json::find_int_field(p.element, "rank"))
+                    } else {
+                        "-"
+                    }
+                )
+                + "\n",
+        );
+        p = std::json::array_next(p);
+    }
+    b.append_str("rank " + to_string(rank) + " of 2\n");
+    return std::str::clone(b.text_view());
+}
+
+/// A seat's readied inputs' key: the first 32 hex digits of the sha256 of
+/// their identity (`prepared_identity`), the folder the node keeps them in.
+@unbounded
+fn prepared_key(variant: String, artifact: String, rank: Int) -> String {
+    let key = std::hex::encode(
+        std::crypto::sha256(std::bytes::from_string(prepared_identity(variant, artifact, rank))),
+    );
+    return key[0..32];
+}
+
 // ---- the work stream (internal.yaml `WorkStream`) -------------------------
 //
 // Named as pond's `StreamSpec` and `ConsumerSpec` name them, in their units

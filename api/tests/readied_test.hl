@@ -1,0 +1,261 @@
+// What a node is known to hold, for a placement's disk (placements.hl
+// `readied_on`), as its node reports its seats on the node plane: the inputs
+// it says it has verified for a seat (`SeatState.verified`), and only when
+// they are those of the seat's config now (lib/work `inputs_key`), whatever
+// its status. A seat re-placed from A to B, `up` on A's server while B's
+// 60 GB is fetched, A's inputs verified: B's payload stays reserved until
+// the node says B's verified; a node that says nothing verified releases
+// nothing.
+import ".." as api;
+import "../../store" as st;
+import "../../lib/work" as work;
+
+/// A link that publishes nothing.
+locus Recorder {
+    params { assigned: Int = 0; }
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn queues() -> Int { return 0; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return Lost { };
+    }
+    fn assign(node: String, body: String) -> Bool {
+        self.assigned = self.assigned + 1;
+        return true;
+    }
+}
+
+/// An attempt no seat answers.
+locus Lost {
+    fn next(wait: Duration) -> api::LinkMsg { return api::LinkMsg { kind: "lost" }; }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
+        return "no_stream";
+    }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {\"type\": \"object\"}}]}";
+const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
+
+fn plane(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    token: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + token,
+            body: body,
+        },
+    );
+}
+
+fn expect(r: std::http::Response, status: Int, what: String) {
+    std::test::assert_eq_int(r.status, status, what + ": " + r.body);
+}
+
+/// A seat's config, its variant's one set pinned by a manifest of sha256
+/// `m` 64 times, listing 60 GB.
+fn kit(m: String) -> std::json::Value {
+    let text = "{\"placement\": \"kit\", \"model\": \"m\", \"variant\": {\"id\": \"kit\", \"files\": [{\"path\": \"config.json\", \"bytes\": 10, \"sha256\": \""
+        + std::str::repeat("1", 64)
+        + "\"}], \"file_sets\": [{\"name\": \"kit\", \"manifest\": {\"path\": \"kit/MANIFEST\", \"bytes\": 300, \"sha256\": \""
+        + std::str::repeat(m, 64) + "\"}, \"bytes\": 60000000000}]}}";
+    return std::json::Value::parse(text) or std::json::Value::null();
+}
+
+/// The node's assignment's version, as it reads it.
+fn version(e: api::DataPlane, token: String) -> Int {
+    return std::json::find_int_field(
+        plane(e, "GET", "/node/v1/assignment", token, "").body,
+        "version",
+    );
+}
+
+/// The config of seat kit as its node holds it: the assignment's, as the
+/// node reads it from what it is sent.
+fn assigned_config(e: api::DataPlane, token: String) -> String {
+    let body = plane(e, "GET", "/node/v1/assignment", token, "").body;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "seats"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "id") == "kit" {
+            return std::str::trim(std::json::find_field_raw(it.element, "config"));
+        }
+        it = std::json::array_next(it);
+    }
+    return "";
+}
+
+/// Seat kit `status`, in a report of `path` answering assignment `v`, its
+/// fetch `done` of `total` bytes (none when `total` is 0) and the inputs
+/// its node has verified `verified` (a key; "" to say none, as a node from
+/// before).
+fn report(
+    e: api::DataPlane,
+    token: String,
+    path: String,
+    v: Int,
+    status: String,
+    done: Int,
+    total: Int,
+    verified: String
+) {
+    expect(
+        plane(
+            e,
+            "POST",
+            path,
+            token,
+            "{\"assignment_version\": " + to_string(v)
+                + ", \"in_flight\": 0, \"seats\": [{\"id\": \"kit\", \"status\": \"" + status
+                + "\", \"in_flight\": 0"
+                + (
+                    if total > 0 {
+                        ", \"progress\": {\"done_bytes\": " + to_string(done)
+                            + ", \"total_bytes\": " + to_string(total) + "}"
+                    } else {
+                        ""
+                    }
+                )
+                + (if len(verified) > 0 { ", \"verified\": \"" + verified + "\"" } else { "" })
+                + "}]}",
+        ),
+        204,
+        "seat kit " + status + " for assignment " + to_string(v) + " on " + path,
+    );
+}
+
+/// What set `m`'s variant adds to the disk of a node whose store holds its
+/// config and its manifest, and that is known to hold `readied`: its
+/// payload, until a seat there has verified it.
+fn payload_due(m: String, readied: String) -> Int {
+    let variant = std::json::find_field_raw(kit(m).text, "variant");
+    let stored = std::str::repeat("1", 64) + " 10\n" + std::str::repeat(m, 64) + " 300\n";
+    return api::disk_now(variant, "{}", 0, stored, readied);
+}
+
+fn main() {
+    let link = Recorder { };
+    let e = api::DataPlane { link: link };
+    let seats = api::Seats { store: e.store, link: link };
+    let placements = api::Placements { store: e.store, seats: seats };
+    api::Catalog { store: e.store }.create(api::CatalogModelCreate { id: "m" }) or discard;
+    api::Accounts { store: e.store }.create(api::AccountCreate { id: "acct", name: "Acct" })
+    or discard;
+    let made = api::Nodes { store: e.store, link: link }.create(api::NodeCreate { id: "box" })
+    or {
+        api::Node { status: api::NodeStatus::down }
+    };
+    let token = made.enrollment_token;
+    expect(
+        plane(
+            e,
+            "POST",
+            "/node/v1/register",
+            token,
+            "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\"], \"capabilities\": "
+                + CAPS + ", \"local\": " + LOCAL + "}",
+        ),
+        200,
+        "registered",
+    );
+    let mut seat = api::SeatCreate {
+        node: "box",
+        id: "kit",
+        engine: "managed",
+        account: "acct",
+        config: kit("7"),
+    };
+    seat.serves.push(st::SeatModel { model: "m" }) or discard;
+    let mut why = "";
+    seats.create_read(seat) or {
+        why = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(why, "", "a seat of a set pinned by a manifest");
+    let sevens = "\n" + std::str::repeat("7", 64) + "\n";
+    let eights = "\n" + std::str::repeat("8", 64) + "\n";
+
+    // its node, A fetched and verified, A's server up: A's set is on it,
+    // the key of the config as the node holds it the api's own
+    let first = version(e, token);
+    let a = work::inputs_key(assigned_config(e, token));
+    std::test::assert_eq_str(
+        a,
+        work::inputs_key((e.store.seat("box", "kit") or st::SeatRow { }).config),
+        "the node keys the config it is sent as the api keys the one it keeps",
+    );
+    report(e, token, "/node/v1/seats", first, "up", 0, 0, a);
+    std::test::assert(
+        std::str::contains(placements.readied_on("box") or "", sevens),
+        "A verified: its set is on the node",
+    );
+
+    // re-placed by B: A's server serving, `up`, while B is fetched, 10 of
+    // 60,000,000,310 bytes, and the node still says A's inputs verified
+    seats.update_read(
+        api::SeatUpdate { node: "box", seat: "kit", has_config: true, config: kit("8") },
+    ) or {
+        why = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(why, "", "its config changed to another set");
+    let second = version(e, token);
+    std::test::assert(second > first, "in a new assignment");
+    report(e, token, "/node/v1/seats", second, "up", 10, 60000000310, a);
+    let during = placements.readied_on("box") or "";
+    std::test::assert(
+        !std::str::contains(during, eights) && !std::str::contains(during, sevens),
+        "up on A's server, B's set is not on the node, nor is A vouched for now: " + during,
+    );
+    std::test::assert_eq_int(
+        payload_due("8", during),
+        60000000000,
+        "B's 60 GB payload stays reserved, its manifest held",
+    );
+    // and a heartbeat of the old assignment changes nothing of it
+    report(e, token, "/node/v1/heartbeat", first, "up", 0, 0, a);
+    std::test::assert(
+        !std::str::contains(placements.readied_on("box") or "", eights),
+        "nor does a heartbeat of the old assignment, A verified",
+    );
+
+    // B fetched and verified: its set is on the node, its payload released
+    let b = work::inputs_key(assigned_config(e, token));
+    std::test::assert(b != a, "B's inputs are other inputs");
+    report(e, token, "/node/v1/seats", second, "starting", 0, 0, b);
+    let after = placements.readied_on("box") or "";
+    std::test::assert(
+        std::str::contains(after, eights),
+        "B verified, whatever its server's status: its set is on the node",
+    );
+    std::test::assert_eq_int(payload_due("8", after), 0, "and its payload released");
+
+    // a node from before says nothing verified: nothing is released
+    report(e, token, "/node/v1/heartbeat", second, "up", 0, 0, "");
+    let old = placements.readied_on("box") or "";
+    std::test::assert(
+        !std::str::contains(old, eights) && !std::str::contains(old, sevens),
+        "a node that says none verified vouches for nothing: " + old,
+    );
+    std::test::assert_eq_int(payload_due("8", old), 60000000000, "B's payload reserved again");
+    // a key that is no key is refused, the report with it
+    expect(
+        plane(
+            e,
+            "POST",
+            "/node/v1/seats",
+            token,
+            "{\"assignment_version\": " + to_string(second)
+                + ", \"seats\": [{\"id\": \"kit\", \"status\": \"up\", \"in_flight\": 0, \"verified\": \"B\"}]}",
+        ),
+        400,
+        "a verified that is not a hex sha256",
+    );
+}

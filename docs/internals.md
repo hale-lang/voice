@@ -960,6 +960,81 @@ in the api alike (fleet.hl `seat_stands_by`, by the engine kind the node
 declared): a static or openai-compatible seat whose config says `standby`
 is served as any, never refused or held for it.
 
+A dynamic placement (`PlacementCreate.kind: dynamic`) is made by the same
+gate as a pinned one (api/placements.hl `create_dynamic_in_gate`): its one
+node, its `models` (1 to 8, each a catalog model made from a recipe, each
+at most once) and its `tenure` (900 to 86400 s, 3600 when it names none).
+Each model is fitted to the node as a pinned placement's model is
+(`choose_fit`, the one path both take: the runtimes that may serve it, the
+operator's variant and runtime per model, `fit_recipe` and `reserve`),
+beside what the node's other placements hold, and the placement is refused
+`422`, naming the model, with the same reasons when one does not fit.
+Either kind is judged with what its nodes hold (`judging_store`: each
+node's last `Inventory`, and what a seat there is known to have fetched and
+readied, `readied_on`): a variant's files a node holds take none of its
+free disk (`disk_now`); its runtime's archive (or the engine archive its
+image runs), fetched into the same store, counts when the node does not
+hold it (`unheld_runtime`); a set pinned by a manifest counts its manifest
+and, apart, what it lists (its `bytes`, whose files the recipe does not
+name, so no report can say they are held), so a manifest held from a fetch
+cut off is no set held (`unheld_bytes`); and what a variant's prepare step
+makes counts unless a seat there readied the same inputs (`readying_bytes`,
+lib/work `prepared_key`, the one the node keeps them under: the step, the
+runtime's image and engine, every file by its name and digest, every
+output pinned, and the rank), since the node checks its readied inputs
+apart from its store and makes again what is missing. A seat counts as
+having fetched and readied what its config names only when its node says
+it has verified the inputs of that very config (`SeatState.verified`, kept
+with the seat's state, migration 56, equal to lib/work `inputs_key` of the
+config now), whatever its status: a seat `up` on the server of the config
+it was re-placed from, while the new one's are fetched, says the old
+inputs verified, which vouch for none of the new; a node that says nothing
+verified, as one from before, vouches for nothing; and what a row says
+verified counts only as its ready status would (store.hl `verified_for`,
+`status_for`'s rule: a row a report of the seat's config's version, or a
+later one, wrote). A judgment of
+the hardware alone (the fit view, the arranger) counts every file, as
+before. A node serves a model once: no model of it may be one another
+placement there places, pinned or dynamic (`beside_row`, for each model a
+row places, `placed_models`), and the store holds it across api instances,
+which could both pass that check at once: a placement's insert claims each
+model it places on each of its nodes in its transaction (`placement_claim`,
+migration 56, its primary key the node and the model), a claim another
+holds refuses it `409` (`claimed`, naming the holder), and its removal gives
+them back. What it holds of the node's memory for models is its
+largest model's footprint, one running at a time: its body's
+`reserved_bytes` is that model's, so `held_by`, and through it every later
+placement's fit, the fit view and the arranger, count that and nothing
+more; and since each model was fitted in what the others leave, that much
+is free when it is made. Every model is fetched and readied, so
+`disk_together` holds them to the node's disk at once (`disk_once`): what
+none of them the node holds, each file and archive once by its sha256 and
+each set of readied inputs once by its key however many models need it,
+against the disk it declared free less what its other placements will
+still fetch and make there, the downloads under way; two models that each fit alone may not
+fit together. Each model gets a seat, `<id>-<n>` in its order, config
+`standby: true`, through the one `make_seat`, so the first refused on a
+node that has not registered `standby` (`check_standby`, `409`) is refused
+before any is made, and those made are withdrawn when a later one or the
+row's insert is refused. After the insert the node is read again, as for a
+pinned placement, and the placement withdrawn if, its largest model
+counted, the node is overfilled (`still_room`). Removing it removes every
+seat it made that is still its own: each is read and removed under its
+node's hold only while its config names the placement (nodes.hl
+`remove_placed`), so a seat of the same id the operator made since for
+something else stays; a pinned placement's are removed the same way. Its body (`placement_json`) keeps its models, each with its
+recipe, variant, runtime, chooser, seat, fit, cache and reservation; its
+tenure; its active model (`null` until the scheduler starts one); and a
+`revision`, as a pinned placement's body does: 1 as it is made, and raised
+by one on every change, which the store writes only at the revision its
+writer read (`revise_placement`, compared in the `UPDATE` itself, so two
+api instances never both apply a change decided from one read). The
+placement's `model` column is empty for a dynamic one, whose models are in
+its body. The arranger treats it as the operator's: `placed_now_in_gate`
+marks it `dynamic`, a plan always keeps it (its memory taken, its models
+beside every add on its node) and never keeps it for a want, removes it or
+reuses its seats.
+
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an
 openai-compatible seat whose upstream draws images, or a managed seat

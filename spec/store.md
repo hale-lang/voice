@@ -448,6 +448,23 @@ change, bumps `node.assignment_version`. The api publishes the node's new
 assignment on `voice.node.<id>.assign`; a node that is offline gets it
 when it registers.
 
+### A placement's revision
+
+A placement's body carries `revision`: 1 as it is made, raised by one on
+every change to it (a dynamic placement's scheduler's, which acts on what
+it read). A change is written only at the revision its writer read, the
+new body at the next, compared in the update itself, so of two writers
+that read one revision one writes and the other changes no row and is
+refused; Postgres re-reads a row another transaction changed before it
+writes it. No column: the body is the placement, and a body from before
+the field is at revision 1.
+
+```sql
+update placement set body = $body
+ where id = $id and removed_at is null
+   and coalesce((body->>'revision')::bigint, 1) = $read;  -- $body's revision is $read + 1
+```
+
 ## The brain's read
 
 Each tick, the brain judges each seat from `seat`, `seat_state`, `node`,
@@ -626,7 +643,8 @@ alter table catalog_model add column recipe text;
 A local model put on nodes (`createPlacement`): the `Placement` the api
 decided, with the variant it chose and each variant's fit, as of the
 hardware the nodes declared when it was made. `model` is kept beside the
-body so a model's placements are found without reading every body. A
+body so a model's placements are found without reading every body; a
+dynamic placement's is empty, its models each in its body (`models`). A
 removed placement keeps its row, so its id is never reused.
 
 ```sql
@@ -1883,4 +1901,75 @@ alter table node_state add column features jsonb;  -- what the node last registe
 alter table seat add column config_version integer;  -- the node's assignment version that carries the seat's config as it is: a report of an older one makes it no readier (store.hl put_seat_report)
 update seat s set config_version = n.assignment_version from node n where n.id = s.node;
 alter table seat_state add column report_version integer;  -- the assignment version of the report that wrote the row; null for none, as every row from before migration 55: a ready status counts only while it is not null and not below its seat's config_version (store.hl status_for), so a seat ready before the upgrade is ready again on its node's next versioned report, never on its word from before
+```
+
+### Migration 56: a node serves a model once
+
+A node serves a model once: no two live placements place one model on one
+node, a pinned placement's on its leader and its follower alike, a dynamic
+one's each of its models on its node. The api checks it before it places,
+and two api instances placing at once both pass that check, so the store
+holds it: a placement's row claims each of its node's models in the
+transaction that inserts it, the claim's primary key refuses a second, and
+its removal gives them back. Of two transactions claiming one, the second
+waits on the first and finds it taken once it commits.
+
+The live placements migrated claim what they place. Two of them that
+place one model on one node already (two api instances placed them at
+once before this) cannot both hold it, and neither is the store's to drop:
+the migration fails, naming each such model, node and the placements that
+share it, and changes nothing; the operator removes all but one of each and
+migrates again. Claiming one and skipping the other would leave a live
+placement that claims nothing, whose model a removal of the other frees
+while it still runs.
+
+A seat's state keeps the inputs its node last said it has verified for the
+seat (`SeatState.verified`: lib/work `inputs_key` of the config they are
+of), apart from its status. What a seat on a node is known to have fetched
+and readied, which a placement's disk is judged by, is read from it alone,
+and only when it is the key of the seat's config now: a seat `up` on the
+server of a config it was re-placed from has verified the old inputs, not
+the new; a node that says none verified, as one from before, vouches for
+nothing. The inputs a report names are written by the rule a ready status
+is: only by a report of the version that carries the seat as it is
+(`seat.config_version`, migration 55), or a later one; any other report,
+one naming no version or one of a seat removed and made again under its
+id, keeps those the seat holds or clears them, and never names new ones.
+And they count as a ready status does (`verified_for`, `status_for`'s rule):
+only from a row a report of that version, or a later one, wrote.
+
+```sql
+create table placement_claim (
+  node      text not null,
+  model     text not null,
+  placement text not null references placement (id),  -- the live placement that places the model there
+  primary key (node, model)                             -- a node serves a model once
+);
+create index placement_claim_placement on placement_claim (placement);
+create temporary view placement_live_claim as
+  select n.node, p.model, p.id
+    from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node)
+   where p.removed_at is null and p.model <> ''
+  union all
+  select n.node, m->>'model', p.id
+    from placement p, jsonb_array_elements_text(p.body->'nodes') as n(node), jsonb_array_elements(p.body->'models') as m
+   where p.removed_at is null and p.body->>'kind' = 'dynamic';
+do '
+declare
+  shared text;
+begin
+  select string_agg(model || '' on node '' || node || '': '' || ids, ''; '' order by node, model)
+    into shared
+    from (select node, model, string_agg(id, '' and '' order by id) as ids
+            from placement_live_claim
+           group by node, model
+          having count(*) > 1) d;
+  if shared is not null then
+    raise exception ''live placements place one model on one node, which serves a model once: %. Remove all but one of each, then migrate again'', shared;
+  end if;
+end';
+insert into placement_claim (node, model, placement)
+  select node, model, id from placement_live_claim;
+drop view placement_live_claim;
+alter table seat_state add column verified text;  -- the inputs its node last said it has verified for the seat (protocol.yaml SeatState.verified, lib/work inputs_key of their config), whatever its status; null for none
 ```

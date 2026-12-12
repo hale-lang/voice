@@ -422,6 +422,11 @@ type SeatStateRow {
     // status counts only while this is not below the seat's
     // `config_version` (`status_for`)
     report_version: Int = -1;
+    // the inputs its node last said it has verified for it (protocol.yaml
+    // `SeatState.verified`, lib/work `inputs_key` of the config they are
+    // of), whatever its status says: "" for none, a node from before that
+    // says none, or a row from before migration 56
+    verified: String = "";
 }
 
 /// How many of the latest loads a load time is the median of.
@@ -551,6 +556,17 @@ fn status_for(st: SeatStateRow, s: SeatRow) -> String {
         return "";
     }
     return st.status;
+}
+
+/// The inputs state `st` says seat `s` has verified, as a placement's disk
+/// counts them (api/placements.hl `readied_on`): its `verified`, but ""
+/// for a row a report of an assignment older than the one that carries the
+/// seat's config wrote, or one no versioned report wrote (`status_for`'s
+/// rule): the word of a seat's previous incarnation or config vouches for
+/// none of its inputs now.
+fn verified_for(st: SeatStateRow, s: SeatRow) -> String {
+    if st.report_version < 0 || st.report_version < s.config_version { return ""; }
+    return st.verified;
 }
 
 /// A page of changes; `more` when older ones match too.
@@ -752,6 +768,62 @@ fn decode_key_added(keys: DecodeKeys, key: String) -> DecodeKeys {
 fn decode_key(body: String) -> String {
     return std::json::find_string_field(body, "recipe") + "\n"
         + std::json::find_string_field(body, "variant") + "\n" + placement_nodes_key(body);
+}
+
+/// Placement body `body`'s revision: raised on every change to it
+/// (`revise_placement`), 1 as it is made, and for a body from before
+/// placements kept one.
+fn body_revision(body: String) -> Int {
+    let r = std::json::find_int_field(body, "revision");
+    return if r > 0 { r } else { 1 };
+}
+
+/// A placement's new body (`body`), checked to be at `revision + 1`.
+fn revised_at(body: String, revision: Int) -> Bool fallible(StoreError) {
+    if body_revision(body) != revision + 1 {
+        fail StoreError {
+            kind: "invalid",
+            message: "a placement's changed body is at its revision raised by one, "
+                + to_string(revision + 1) + ", not " + to_string(body_revision(body)),
+        };
+    }
+    return true;
+}
+
+/// What placement `row` claims, `<node>\t<model>` each: every model it
+/// places (a pinned placement's `model`, each of a dynamic one's body's
+/// `models`) on every node it names (its body's `nodes`, a leader and a
+/// follower alike): a node serves a model once.
+@bounded_by(row)
+fn placement_claims(row: PlacementRow) -> Names {
+    let mut models = Names { };
+    if len(row.model) > 0 {
+        models.items.push(row.model) or discard;
+    } else {
+        let mut m = std::json::array_first(std::json::find_field_raw(row.body, "models"));
+        while !m.done {
+            models.items.push(std::json::find_string_field(m.element, "model")) or discard;
+            m = std::json::array_next(m);
+        }
+    }
+    let mut out = Names { };
+    let mut it = std::json::array_first(std::json::find_field_raw(row.body, "nodes"));
+    while !it.done {
+        let node = std::json::find_string_field("{\"n\": " + it.element + "}", "n");
+        for model in models.items {
+            out.items.push(node + "\t" + model) or discard;
+        }
+        it = std::json::array_next(it);
+    }
+    return out;
+}
+
+/// Why claim `key` (`<node>\t<model>`) is refused: placement `holder` has
+/// it, as the api says it (api/placements.hl `beside_problem`).
+fn claimed_message(key: String, holder: String) -> String {
+    let tab = std::str::index_of(key, "\t");
+    return "model " + key[(tab + 1)..len(key)] + " is placed on node " + key[0..tab] + " by "
+        + holder;
 }
 
 /// Placement body `body`'s nodes in byte order, a tab between.
@@ -1114,10 +1186,27 @@ interface Store {
     /// The placement row for `id`; `present` is false when there is none.
     fn placement(id: String) -> PlacementRow fallible(StoreError);
     fn placements() -> PlacementRows fallible(StoreError);
-    /// Add a row; false, and nothing written, when its id is taken.
+    /// Add a row; false, and nothing written, when its id is taken. With it,
+    /// in the same write, it claims each model it places on each of its
+    /// nodes (`placement_claims`): a node serves a model once, so a claim
+    /// another live placement holds refuses the row (`claimed`, naming it),
+    /// whichever api instance made either.
     fn insert_placement(row: PlacementRow, change: ChangeRow) -> Bool fallible(StoreError);
-    /// Mark the row with `row.id` removed, at `row.removed_at`.
+    /// Mark the row with `row.id` removed, at `row.removed_at`, giving back
+    /// its claims.
     fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError);
+    /// Write `row.body` over the placement of `row.id`, a change to it: only
+    /// while the row is live and its body still at `revision`
+    /// (`body_revision`), the one its writer read, and the body written at
+    /// `revision + 1`, so every change raises it once and one made from a
+    /// stale read is refused (false, nothing written); compared in the
+    /// write itself, so it holds across api instances. A body not at
+    /// `revision + 1` is refused (`invalid`).
+    fn revise_placement(
+        row: PlacementRow,
+        revision: Int,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError);
 
     fn project(id: String) -> ProjectRow fallible(StoreError);
     fn projects() -> ProjectRows fallible(StoreError);
@@ -1270,8 +1359,12 @@ interface Store {
     /// applied. And a ready status is written only for a seat the store
     /// holds whose `config_version` the report's version is not below: the
     /// word of a seat's previous incarnation (removed and made again under
-    /// the same id) or previous config, delayed, never makes it ready. True
-    /// when taken; false when superseded, or the node has not registered.
+    /// the same id) or previous config, delayed, never makes it ready. The
+    /// inputs a report says a seat has verified (`verified`) are written
+    /// by the same rule: only by a report of the version that carries the
+    /// seat as it is, or a later one; any other keeps those the seat holds
+    /// or clears them, never names new ones. True when taken; false when
+    /// superseded, or the node has not registered.
     fn put_seat_report(
         node: String,
         version: Int,
@@ -1373,6 +1466,14 @@ locus RuntimeTable { capacity { pool rows of RuntimeRow indexed_by id; } }
 @form(hashmap)
 locus PlacementTable { capacity { pool rows of PlacementRow indexed_by id; } }
 
+/// A `placement_claim` row: a node's model (`key`, `<node>\t<model>`) and
+/// the live placement that places it there; `placement` "" once it is
+/// given back.
+type ClaimRow { key: String = ""; placement: String = ""; }
+
+@form(hashmap)
+locus ClaimTable { capacity { pool rows of ClaimRow indexed_by key; } }
+
 @form(hashmap)
 locus ProjectTable { capacity { pool rows of ProjectRow indexed_by id; } }
 
@@ -1429,6 +1530,7 @@ locus MemoryStore {
         runtime_order: IdOrder = IdOrder { };
         placement_rows: PlacementTable = PlacementTable { };
         placement_order: IdOrder = IdOrder { };
+        placement_claims: ClaimTable = ClaimTable { };
         project_rows: ProjectTable = ProjectTable { };
         project_order: IdOrder = IdOrder { };
         key_rows: KeyTable = KeyTable { };
@@ -1641,6 +1743,16 @@ locus MemoryStore {
         if self.placement_order.len() >= 256 {
             fail StoreError { kind: "full", message: "voice holds at most 256 placements" };
         }
+        let claims = placement_claims(row);
+        for k in claims.items {
+            let held = self.placement_claims.get(k) or ClaimRow { };
+            if len(held.placement) > 0 {
+                fail StoreError { kind: "claimed", message: claimed_message(k, held.placement) };
+            }
+        }
+        for k in claims.items {
+            self.placement_claims.set(ClaimRow { key: k, placement: row.id });
+        }
         let mut r = row;
         r.present = true;
         self.placement_rows.set(r);
@@ -1653,10 +1765,30 @@ locus MemoryStore {
     fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError) {
         let mut r = self.placement_rows.get(row.id) or PlacementRow { };
         if !r.present { return; }
+        let claims = placement_claims(r);
+        for k in claims.items {
+            let held = self.placement_claims.get(k) or ClaimRow { };
+            if held.placement == r.id { self.placement_claims.set(ClaimRow { key: k }); }
+        }
         r.removed = true;
         r.removed_at = row.removed_at;
         self.placement_rows.set(r);
         self.append(change);
+    }
+
+    @unbounded
+    fn revise_placement(
+        row: PlacementRow,
+        revision: Int,
+        change: ChangeRow
+    ) -> Bool fallible(StoreError) {
+        revised_at(row.body, revision) or raise;
+        let mut r = self.placement_rows.get(row.id) or PlacementRow { };
+        if !r.present || r.removed || body_revision(r.body) != revision { return false; }
+        r.body = row.body;
+        self.placement_rows.set(r);
+        self.append(change);
+        return true;
     }
 
     // ---- projects
@@ -2063,7 +2195,10 @@ locus MemoryStore {
                 j = j + 1;
                 if p.removed && std::time::unix(p.removed_at) <= since { continue; }
                 if decode_key(p.body) != key { continue; }
+                // a dynamic placement names no seat of its own, as Postgres
+                // matches none to its null
                 let seat = std::json::find_string_field(p.body, "seat");
+                if len(seat) == 0 { continue; }
                 let from = if std::time::unix(p.created_at) > since {
                     std::time::unix(p.created_at)
                 } else {
@@ -2669,8 +2804,8 @@ locus MemoryStore {
             self.fleet_rows.set(f);
         }
         for r in rows.rows {
+            let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
             if version < 0 && ready_status(r.status) {
-                let cur = self.seat_state_rows.get(r.ref) or SeatStateRow { };
                 if !cur.present || cur.status != r.status { continue; }
             } else if ready_status(r.status) {
                 // ready only on a report of the assignment that carries the
@@ -2681,6 +2816,16 @@ locus MemoryStore {
             }
             let mut w = r;
             w.report_version = version;
+            // the inputs it says verified, written only by a report of the
+            // assignment that carries the seat as it is, or a later one, as
+            // a ready status is; any other keeps or clears those it holds,
+            // never names new ones
+            if len(w.verified) > 0 && w.verified != cur.verified {
+                let seat = self.seat_rows.get(r.ref) or SeatRow { };
+                if version < 0 || !seat.present || version < seat.config_version {
+                    w.verified = "";
+                }
+            }
             self.put_seat_state(w) or raise;
         }
         return true;
@@ -2700,6 +2845,7 @@ locus MemoryStore {
             && (len(row.pull) == 0 || cur.pull == row.pull)
             && (row.prefill_rate <= 0 || cur.prefill_rate == row.prefill_rate)
             && (row.report_version < 0 || cur.report_version == row.report_version)
+            && cur.verified == row.verified
         {
             return;
         }

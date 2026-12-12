@@ -19,6 +19,31 @@ fn report_of(status: String) -> st::SeatStateRows {
     return out;
 }
 
+/// A report of laptop/static on standby, its inputs `key` verified.
+fn verified_report(key: String) -> st::SeatStateRows {
+    let mut out = st::SeatStateRows { };
+    out.rows.push(
+        st::SeatStateRow {
+            ref: "laptop/static",
+            node: "laptop",
+            seat: "static",
+            status: "standby",
+            reason: "fetched and ready",
+            verified: key,
+        },
+    ) or discard;
+    return out;
+}
+
+/// The inputs laptop/static's node says it verified, as the store holds them.
+fn verified_of(s: st::Store) -> String {
+    let rows = s.seat_states("laptop") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == "static" { return r.verified; }
+    }
+    return "";
+}
+
 /// laptop/static's status, as the store holds it.
 fn status_of(s: st::Store) -> String {
     let rows = s.seat_states("laptop") or st::SeatStateRows { };
@@ -588,6 +613,46 @@ fn exercise(s: st::Store, label: String) {
     std::test::assert(
         !(s.put_seat_report("nowhere", 9, report_of("up")) or true),
         label + ": a node not registered takes none",
+    );
+    // the inputs its node says it verified, kept with it, the last report's
+    // whatever its status repeats, none when it says none (migration 56)
+    for key in [std::str::repeat("a", 64), std::str::repeat("b", 64), ""] {
+        s.put_seat_state(
+            st::SeatStateRow {
+                ref: "laptop/static",
+                node: "laptop",
+                seat: "static",
+                status: "standby",
+                reason: "fetched and ready",
+                verified: key,
+            },
+        ) or discard;
+        std::test::assert_eq_str(
+            (
+                (
+                    s.seat_states("laptop") or st::SeatStateRows { }
+                ).rows.at(0) or st::SeatStateRow { }
+            ).verified,
+            key,
+            label + ": a report saying verified " + (if len(key) > 0 { key[0..1] } else { "none" })
+                + ", the status the same",
+        );
+    }
+    // a report naming no assignment version keeps or clears the inputs a
+    // seat has verified, and never says new ones
+    let now_applied = (s.fleet("laptop") or st::FleetRow { }).applied_version;
+    let c = std::str::repeat("c", 64);
+    s.put_seat_report("laptop", -1, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), "", label + ": no version, no new inputs verified");
+    s.put_seat_report("laptop", now_applied, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), c, label + ": a report of its version says them");
+    s.put_seat_report("laptop", -1, verified_report(c)) or discard;
+    std::test::assert_eq_str(verified_of(s), c, label + ": no version, the same kept");
+    s.put_seat_report("laptop", -1, verified_report(std::str::repeat("d", 64))) or discard;
+    std::test::assert_eq_str(
+        verified_of(s),
+        "",
+        label + ": no version, others cleared, not taken",
     );
     // `since`: the time of the report that changed the seat's status or
     // its reason, kept while reports repeat them
@@ -2190,7 +2255,11 @@ fn main() {
     delayed(st::MemoryStore { }, "memory");
     churned(st::MemoryStore { }, "memory");
     recreated(st::MemoryStore { }, "memory");
+    reverified(st::MemoryStore { }, "memory");
     bounded_replay();
+    revisions(st::MemoryStore { }, "memory");
+    let shared = st::MemoryStore { };
+    claims(shared, shared, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2231,7 +2300,7 @@ fn main() {
         0,
         "postgres: the rollup the trigger kept is a fresh sum of the ledger, hour for hour",
     );
-    pg.conn.exec("TRUNCATE usage, usage_hourly, placement RESTART IDENTITY");
+    pg.conn.exec("TRUNCATE usage, usage_hourly, placement_claim, placement RESTART IDENTITY");
     speeds(pg, "postgres");
     pg.conn.exec("TRUNCATE board, seat_conversation");
     boards(pg, "postgres");
@@ -2242,6 +2311,7 @@ fn main() {
     delayed(pg, "postgres");
     churned(pg, "postgres");
     recreated(pg, "postgres");
+    reverified(pg, "postgres");
 
     // two reports of one node at once, on two connections (`Race`)
     let at = t("2026-12-12T00:00:00Z");
@@ -2283,6 +2353,60 @@ fn main() {
         third: Holder { url: url, dir: dir, name: "third", deletes: true },
     };
     std::process::run("rm\n-rf\n" + dir) or discard;
+    pg.conn.exec("TRUNCATE placement_claim, placement");
+    revisions(pg, "postgres");
+    pg.conn.exec("TRUNCATE placement_claim, placement");
+    claims(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
+    shared_before(pg);
+}
+
+/// Migration 56 over placements two api instances placed at once before
+/// it, one model on one node: it fails, naming them, and changes nothing;
+/// with one of them removed, it claims what the other places.
+fn shared_before(pg: st::PgStore) {
+    let file = "store/migrations/0056_placement_claim.sql";
+    let at = if std::io::fs::file_exists(file) { file } else { "../" + file };
+    let sql = std::io::fs::read_file(at) or "";
+    std::test::assert(len(sql) > 0, "postgres: migration 56 is read from " + at);
+    pg.conn.exec("TRUNCATE placement_claim, placement");
+    pg.conn.exec("DROP TABLE placement_claim");
+    pg.conn.exec("ALTER TABLE seat_state DROP COLUMN verified");
+    pg.conn.exec(
+        "INSERT INTO placement (id, model, body) VALUES ('one', 'big', '{\"nodes\": [\"node-a\"]}'), ('two', 'big', '{\"kind\": \"pinned\", \"nodes\": [\"node-a\", \"node-b\"]}'), ('flex', '', '{\"kind\": \"dynamic\", \"nodes\": [\"node-b\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"big\"}]}'), ('gone', 'big', '{\"nodes\": [\"node-a\"]}')",
+    );
+    pg.conn.exec("UPDATE placement SET removed_at = now() WHERE id = 'gone'");
+    let refused = pg.conn.exec(sql);
+    std::test::assert(
+        !refused.ok,
+        "postgres: two live placements of one model on one node fail it",
+    );
+    std::test::assert(
+        std::str::contains(refused.err.detail, "big on node node-a: one and two")
+            && std::str::contains(refused.err.detail, "big on node node-b: flex and two")
+            && std::str::contains(refused.err.detail, "Remove all but one of each"),
+        "postgres: naming each model, node and the placements that share it: "
+            + refused.err.detail,
+    );
+    std::test::assert(
+        !pg.conn.exec("SELECT 1 FROM placement_claim").ok
+            && !pg.conn.exec("SELECT verified FROM seat_state").ok,
+        "postgres: and changes nothing",
+    );
+    pg.conn.exec("UPDATE placement SET removed_at = now() WHERE id = 'two'");
+    std::test::assert(pg.conn.exec(sql).ok, "postgres: one of them removed, it migrates");
+    std::test::assert_eq_str(
+        claims_said(pg),
+        "node-a big one,node-b big flex,node-b small flex",
+        "postgres: claiming what the live placements place",
+    );
+}
+
+/// The claims Postgres holds, `<node> <model> <placement>`, a comma between.
+fn claims_said(pg: st::PgStore) -> String {
+    let r = pg.conn.query_one(
+        "SELECT string_agg(node || ' ' || model || ' ' || placement, ',' ORDER BY node, model) FROM placement_claim",
+    );
+    return if r.ok { r.data } else { "refused: " + r.err.detail };
 }
 
 // ---- two reports of one node at once, on two connections ------------------
@@ -2417,6 +2541,116 @@ main locus Race {
     }
 }
 
+/// A dynamic placement's body as the api keeps it (api/placements.hl
+/// `placement_json`), at `revision`, its active model `active` ("" for
+/// none).
+fn dynamic_body(revision: Int, active: String) -> String {
+    return "{\"id\": \"flex\", \"kind\": \"dynamic\", \"account\": \"local\", \"nodes\": [\"node-a\"], \"leader\": \"node-a\", \"models\": [{\"model\": \"m-1\", \"recipe\": \"r-1\", \"variant\": \"q4\", \"runtime\": \"rt\", \"chosen_by\": \"coordinator\", \"seat\": \"node-a/flex-1\", \"fit\": [], \"cache_tokens\": 32768, \"reserved_bytes\": 5000000000}, {\"model\": \"m-2\", \"recipe\": \"r-2\", \"variant\": \"q8\", \"runtime\": \"rt\", \"chosen_by\": \"operator\", \"seat\": \"node-a/flex-2\", \"fit\": [], \"cache_tokens\": 32768, \"reserved_bytes\": 9000000000}], \"tenure\": 3600, \"active\": "
+        + (
+            if len(active) > 0 {
+                "{\"model\": \"" + active
+                    + "\", \"since\": \"2026-12-11T10:00:00Z\", \"why\": \"most asked for\"}"
+            } else {
+                "null"
+            }
+        ) + ", \"reserved_bytes\": 9000000000, \"revision\": " + to_string(revision)
+        + ", \"created_at\": \"2026-12-11T09:00:00Z\"}";
+}
+
+/// A placement's body kept as it is given, a dynamic one's models and
+/// active model with it, and changed only at the revision its writer read,
+/// raised by one (`revise_placement`): a stale one, or a removed
+/// placement's, writes nothing; a body not at the next revision is refused.
+fn revisions(s: st::Store, label: String) {
+    let at = t("2026-12-11T09:00:00Z");
+    std::test::assert(
+        s.insert_placement(
+            st::PlacementRow { id: "flex", model: "", body: dynamic_body(1, ""), created_at: at },
+            ch("create", "placements/flex"),
+        ) or false,
+        label + ": a dynamic placement is added",
+    );
+    let kept = s.placement("flex") or st::PlacementRow { };
+    std::test::assert(kept.present && kept.model == "", label + ": with no model of its own");
+    std::test::assert_eq_str(
+        std::json::find_string_field(kept.body, "kind"),
+        "dynamic",
+        label + ": its kind kept",
+    );
+    let second = std::json::array_next(
+        std::json::array_first(std::json::find_field_raw(kept.body, "models")),
+    );
+    std::test::assert(
+        std::json::find_string_field(second.element, "seat") == "node-a/flex-2"
+            && std::json::find_int_field(second.element, "reserved_bytes") == 9000000000,
+        label + ": each model with its seat and what it reserves: " + kept.body,
+    );
+    std::test::assert(
+        std::json::find_field_raw(kept.body, "active") == "null"
+            && st::body_revision(kept.body) == 1,
+        label + ": no model active, at revision 1",
+    );
+    std::test::assert(
+        s.revise_placement(
+            st::PlacementRow { id: "flex", body: dynamic_body(2, "m-2") },
+            1,
+            ch("update", "placements/flex"),
+        ) or false,
+        label + ": a change at the revision read is written",
+    );
+    let changed = s.placement("flex") or st::PlacementRow { };
+    std::test::assert(
+        st::body_revision(changed.body) == 2
+            && std::json::find_string_field(
+                std::json::find_field_raw(changed.body, "active"),
+                "model",
+            ) == "m-2",
+        label + ": its revision raised, its active model kept: " + changed.body,
+    );
+    std::test::assert(
+        !(s.revise_placement(
+            st::PlacementRow { id: "flex", body: dynamic_body(2, "m-1") },
+            1,
+            ch("update", "placements/flex"),
+        ) or true),
+        label + ": one made from a stale read writes nothing",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(
+            std::json::find_field_raw((s.placement("flex") or st::PlacementRow { }).body, "active"),
+            "model",
+        ),
+        "m-2",
+        label + ": the first stands",
+    );
+    let mut why = "";
+    s.revise_placement(
+        st::PlacementRow { id: "flex", body: dynamic_body(2, "m-1") },
+        2,
+        ch("update", "placements/flex"),
+    ) or {
+        why = err.kind;
+        false
+    };
+    std::test::assert_eq_str(
+        why,
+        "invalid",
+        label + ": a body not at the next revision is refused",
+    );
+    s.remove_placement(
+        st::PlacementRow { id: "flex", removed_at: at },
+        ch("delete", "placements/flex"),
+    ) or discard;
+    std::test::assert(
+        !(s.revise_placement(
+            st::PlacementRow { id: "flex", body: dynamic_body(3, "m-1") },
+            2,
+            ch("update", "placements/flex"),
+        ) or true),
+        label + ": nor is a removed placement changed",
+    );
+}
+
 /// A load of `ms` by seat `seat` on node `loader`, its id `id`, as the
 /// node reported it.
 fn load_of(seat: String, variant: String, id: Int, ms: Int) -> st::SeatLoadRow {
@@ -2429,6 +2663,111 @@ fn load_of(seat: String, variant: String, id: Int, ms: Int) -> st::SeatLoadRow {
         runtime: "llama-server-b12977-cuda",
         load_ms: ms,
     };
+}
+
+/// What placing `row` in `s` was refused with, `<kind>: <message>`; "" when
+/// it was placed, "taken" when its id was.
+fn placed(s: st::Store, row: st::PlacementRow) -> String {
+    let mut why = "";
+    let added = s.insert_placement(row, ch("create", "placements/" + row.id)) or {
+        why = err.kind + ": " + err.message;
+        true
+    };
+    return if !added { "taken" } else { why };
+}
+
+/// A node serves a model once, held by the store whichever api instance
+/// places it (`a` and `b`, two stores on one database): a placement claims
+/// each model it places on each of its nodes as it is inserted, a pinned
+/// placement's on its follower too and a dynamic one's every model, and
+/// another claiming one of them is refused, naming who has it, nothing of
+/// it written; a removal gives its claims back.
+fn claims(a: st::Store, b: st::Store, label: String) {
+    let at = t("2026-12-11T09:00:00Z");
+    std::test::assert_eq_str(
+        placed(
+            a,
+            st::PlacementRow {
+                id: "pair",
+                model: "big",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-a\", \"node-b\"]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": a pinned placement across two nodes claims its model on both",
+    );
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "big-on-b",
+                model: "big",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-b\"]}",
+                created_at: at,
+            },
+        ),
+        "claimed: model big is placed on node node-b by pair",
+        label + ": another instance's placement of it on its follower is refused",
+    );
+    std::test::assert(
+        !(b.placement("big-on-b") or st::PlacementRow { }).present,
+        label + ": and not written",
+    );
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "flex",
+                body: "{\"kind\": \"dynamic\", \"nodes\": [\"node-a\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"big\"}]}",
+                created_at: at,
+            },
+        ),
+        "claimed: model big is placed on node node-a by pair",
+        label + ": as is a dynamic placement naming it there among its models",
+    );
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "flex-2",
+                body: "{\"kind\": \"dynamic\", \"nodes\": [\"node-a\"], \"models\": [{\"model\": \"small\"}, {\"model\": \"medium\"}]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": one of other models is placed, its claims none of the refused one's",
+    );
+    std::test::assert_eq_str(
+        placed(
+            a,
+            st::PlacementRow {
+                id: "small-on-a",
+                model: "small",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-a\"]}",
+                created_at: at,
+            },
+        ),
+        "claimed: model small is placed on node node-a by flex-2",
+        label + ": and claims each of its models against the first instance too",
+    );
+    a.remove_placement(
+        st::PlacementRow { id: "pair", removed_at: at },
+        ch("delete", "placements/pair"),
+    ) or discard;
+    std::test::assert_eq_str(
+        placed(
+            b,
+            st::PlacementRow {
+                id: "big-on-b",
+                model: "big",
+                body: "{\"kind\": \"pinned\", \"nodes\": [\"node-b\"]}",
+                created_at: at,
+            },
+        ),
+        "",
+        label + ": a removal gives its claims back",
+    );
 }
 
 fn load_time(s: st::Store, variant: String) -> st::LoadTime {
@@ -3162,4 +3501,145 @@ fn ledger_unlike_rollup(pg: st::PgStore) -> Int {
 /// `h` hours after `base` (Unix seconds).
 fn hours_after(base: Int, h: Int) -> Time {
     return std::time::time_from_unix(base + h * 3600);
+}
+
+/// The inputs node verifier's seat `seat` is said to have verified, as the
+/// store holds them; "-" for no state.
+fn verifier_verified(s: st::Store, seat: String) -> String {
+    let rows = s.seat_states("verifier") or st::SeatStateRows { };
+    for r in rows.rows {
+        if r.seat == seat { return r.verified; }
+    }
+    return "-";
+}
+
+/// A report of verifier/kit `status`, its inputs `key` verified.
+fn kit_report(status: String, key: String) -> st::SeatStateRows {
+    let mut out = st::SeatStateRows { };
+    out.rows.push(
+        st::SeatStateRow {
+            ref: "verifier/kit",
+            node: "verifier",
+            seat: "kit",
+            status: status,
+            verified: key,
+        },
+    ) or discard;
+    return out;
+}
+
+fn verifier_seat(s: st::Store) {
+    let mut row = st::SeatRow {
+        node: "verifier",
+        id: "kit",
+        engine: "managed",
+        account: "a0",
+        config: "{\"placement\": \"qwen\"}",
+    };
+    row.serves.items.push(st::SeatModel { model: "qwen3-8b" }) or discard;
+    s.insert_seat(row, ch("create", "nodes/verifier/seats/kit")) or discard;
+}
+
+/// The inputs a report says a seat has verified are written by the rule
+/// its ready statuses follow: only by a report of the version that carries
+/// the seat as it is, or a later one. The word of a seat removed and made
+/// again under its id, delayed, names none for the one made again, whatever
+/// status it says, nor does an unversioned report name any; either keeps
+/// those the seat holds, or clears them.
+fn reverified(s: st::Store, label: String) {
+    // what a row says verified counts as its ready status does
+    // (`verified_for`, `status_for`'s rule): only from a report of the
+    // version that carries the seat's config as it is, or a later one
+    let said = st::SeatStateRow {
+        status: "starting",
+        verified: std::str::repeat("e", 64),
+        report_version: 3,
+    };
+    std::test::assert(
+        st::verified_for(said, st::SeatRow { config_version: 3 }) == said.verified
+            && st::verified_for(said, st::SeatRow { config_version: 2 }) == said.verified,
+        label + ": a row of the seat's config's version, or later, vouches for its inputs",
+    );
+    std::test::assert_eq_str(
+        st::verified_for(said, st::SeatRow { config_version: 4 }),
+        "",
+        label + ": one of a version before the seat's config, none",
+    );
+    let unversioned = st::SeatStateRow { status: "up", verified: said.verified };
+    std::test::assert_eq_str(
+        st::verified_for(unversioned, st::SeatRow { config_version: 0 }),
+        "",
+        label + ": nor one no versioned report wrote",
+    );
+    s.insert_node(
+        st::NodeRow {
+            id: "verifier",
+            name: "verifier",
+            token_digest: "ab02",
+            created_at: `2026-12-01T00:00:00Z`,
+        },
+        ch("create", "nodes/verifier"),
+    )
+    or discard;
+    s.put_fleet(
+        st::FleetRow {
+            node: "verifier",
+            version: "0.1.0",
+            capabilities: "{\"engines\": []}",
+            local: "{\"paused\": false, \"paused_seats\": []}",
+            registered_at: t("2026-12-12T00:00:00Z"),
+        },
+    ) or discard;
+    verifier_seat(s);
+    let k = std::str::repeat("e", 64);
+    let v = (s.node("verifier") or st::NodeRow { }).assignment_version;
+    s.put_seat_report("verifier", v, kit_report("starting", k)) or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        k,
+        label + ": a report of the assignment that carries a seat names its inputs",
+    );
+    s.put_seat_report("verifier", -1, kit_report("starting", k)) or discard;
+    std::test::assert_eq_str(verifier_verified(s, "kit"), k, label + ": no version, the same kept");
+    s.put_seat_report("verifier", -1, kit_report("starting", std::str::repeat("f", 64)))
+    or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        "",
+        label + ": no version, others cleared, never named",
+    );
+    s.put_seat_report("verifier", v, kit_report("starting", k)) or discard;
+    // removed, and made again under its id in a later assignment
+    s.delete_seat(
+        st::SeatRow { node: "verifier", id: "kit", engine: "managed", account: "a0" },
+        ch("delete", "nodes/verifier/seats/kit"),
+    ) or discard;
+    verifier_seat(s);
+    let again = (s.seat("verifier", "kit") or st::SeatRow { }).config_version;
+    std::test::assert(again > v, label + ": the seat made again carries a later version");
+    // the delayed word of the seat before, of the old assignment, naming
+    // its inputs: none named for the one made again
+    s.put_seat_report("verifier", v, kit_report("starting", k)) or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        "",
+        label + ": the delayed word of a seat before names no inputs of the one made again",
+    );
+    s.put_seat_report("verifier", v, kit_report("standby", k)) or discard;
+    std::test::assert(
+        verifier_verified(s, "kit") == "" || verifier_verified(s, "kit") == "-",
+        label + ": nor with a ready status: " + verifier_verified(s, "kit"),
+    );
+    // the node's acknowledgment of the new assignment, with no seats
+    s.put_seat_report("verifier", again, st::SeatStateRows { }) or discard;
+    std::test::assert(
+        verifier_verified(s, "kit") == "" || verifier_verified(s, "kit") == "-",
+        label + ": nor after the acknowledgment of the new assignment",
+    );
+    s.put_seat_report("verifier", again, kit_report("standby", k)) or discard;
+    std::test::assert_eq_str(
+        verifier_verified(s, "kit"),
+        k,
+        label + ": a report of the new assignment names them",
+    );
 }

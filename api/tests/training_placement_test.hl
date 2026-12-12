@@ -362,6 +362,100 @@ fn main() {
             node: "node-a",
             seat: "tune-1",
             report_version: applied.assignment_version,
+            status: "standby",
+            verified: current,
+        },
+    ) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "",
+        "reported again for its config: ready",
+    );
+    let before = store.fleet("node-a") or st::FleetRow { };
+    // its node restarts and registers again, which leaves its applied
+    // version unknown (-1) until it acknowledges its assignment: its report
+    // from before is no readiness meanwhile
+    let mut restarted = before;
+    restarted.applied_version = -1;
+    store.put_fleet(restarted) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "the node of seat tune-1 (node-a) has not applied its assignment yet",
+        "a node registered again is not ready before it acknowledges its assignment",
+    );
+    store.put_fleet(before) or discard;
+    // a change to a sibling seat pending on its node: its own report is of
+    // its config as it is, and still the node has not taken the assignment
+    seats.update_read(
+        api::SeatUpdate { node: "node-a", seat: "tune-2", has_enabled: true, enabled: false },
+    ) or discard;
+    let pending = store.node("node-a") or st::NodeRow { };
+    std::test::assert(
+        pending.assignment_version > before.applied_version - 10,
+        "the change raised the node's assignment",
+    );
+    let mut behind = before;
+    behind.applied_version = pending.assignment_version - 1;
+    store.put_fleet(behind) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "the node of seat tune-1 (node-a) has not applied its assignment yet",
+        "a node with a sibling's change pending is not ready either",
+    );
+    seats.update_read(
+        api::SeatUpdate { node: "node-a", seat: "tune-2", has_enabled: true, enabled: true },
+    ) or discard;
+    let caught = store.node("node-a") or st::NodeRow { };
+    let mut acked = before;
+    acked.applied_version = caught.assignment_version;
+    store.put_fleet(acked) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "",
+        "acknowledged, it is ready",
+    );
+    // its node registers again without the managed engine its seat runs
+    // on (an empty engine list), training still registered: the seat is
+    // assigned disabled, and not ready
+    let mut engineless = acked;
+    engineless.capabilities = "{\"engines\": []}";
+    store.put_fleet(engineless) or discard;
+    let told_engineless = api::assignment_of(store, caught) or api::AssignmentRead { };
+    let mut runs = true;
+    for a in told_engineless.seats {
+        if a.id == "tune-1" { runs = a.enabled; }
+    }
+    std::test::assert(!runs, "a seat whose managed engine its node dropped is assigned disabled");
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 is a placement's, and node node-a registered without its managed engine managed, so it is assigned disabled",
+        "and is not ready",
+    );
+    // it registers features without `training` (none at all): it keeps no
+    // training seat, as a node from before the field does
+    let mut featureless = acked;
+    featureless.features = "";
+    store.put_fleet(featureless) or discard;
+    std::test::assert_eq_str(
+        api::training_unready(store, s1) or "store down",
+        "seat tune-1 is on standby, and node node-a registered without standby seats, so it is assigned disabled",
+        "a node that registers no features keeps no training seat",
+    );
+    // and whatever engines it declares: one that registers `standby` alone
+    // and no engine is training-incapable, beside its engine dropped
+    let mut standby_only = engineless;
+    standby_only.features = "[\"standby\"]";
+    std::test::assert(
+        api::training_unknown(standby_only, s1) && !api::training_unknown(acked, s1),
+        "a node that registers features without training keeps no training seat, whatever its engines",
+    );
+    store.put_fleet(acked) or discard;
+    store.put_seat_state(
+        st::SeatStateRow {
+            ref: "node-a/tune-1",
+            node: "node-a",
+            seat: "tune-1",
+            report_version: applied.assignment_version,
             status: "fetching",
             verified: current,
         },

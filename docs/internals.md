@@ -872,8 +872,11 @@ when the seat asks the same; on standby on the same inputs, `standby`,
 its inputs verified and its server stopped (`stood_by`); off standby on
 the same inputs, the fetcher's word or the runner's `standby` until the
 runner starts it; on other inputs while both assignments run a server
-(a re-place), the old server's `up` while the new inputs are fetched, as
-the runner keeps it serving the model until the new one replaces it;
+of the same model, models served and contract (a re-place,
+`serves_alike`), the old server's `up` while the new inputs are fetched,
+as the runner keeps it serving the model until the new one replaces it
+(a seat moved to another model is not up on a server of the old one,
+since its pulls follow the new assignment);
 else (other inputs, a seat new to the node or a local control's)
 `fetching`, nothing kept but its last load, until the fetcher verifies
 what it is assigned now. Apart
@@ -881,7 +884,11 @@ from all word, the session keeps the inputs the fetcher has verified for
 each seat (`verified_after`): set when a fetch is done, all of it
 fetched and verified (`FetchState.verified`, as the fetcher hands the
 seat to the runner), taken back when a fetch of those very inputs finds
-bytes missing or fails, never touched by the runner's word. A seat is
+bytes missing or fails, never touched by the runner's word. A fetch done
+says only that: whether the seat is then `standby` or `starting` is the
+current assignment's to say (`as_assigned`), so a fetch begun before a
+flip to standby on the same inputs, done after it, leaves the seat
+`standby`, never the start its own config would have had. A seat is
 `standby` only on the inputs its config names as verified (`reported`);
 `up` is a server of the seat serving the model, during a re-place the
 old inputs' server, whatever is verified; and the runner's `up` or

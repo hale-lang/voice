@@ -291,6 +291,9 @@ locus Session {
         // the word itself, only when it is of what the seat is assigned
         // now; the load it carries whatever it is (`with_sample`)
         let take = fresh(f, seat);
+        // a fetch done says its inputs verified; what the seat then is, the
+        // current assignment says (`as_assigned`)
+        let word = as_assigned(f, seat);
         let standby = work::seat_standby(seat.config);
         let mut next = FetchStates { };
         let mut found = false;
@@ -298,7 +301,7 @@ locus Session {
             if held.seat == f.seat {
                 next.items.push(
                     if take {
-                        with_load(fetch_kept(held, f, standby), held)
+                        with_load(fetch_kept(held, word, standby), held)
                     } else {
                         with_sample(held, f.load)
                     },
@@ -308,7 +311,7 @@ locus Session {
                 next.items.push(held) or discard;
             }
         }
-        if !found { next.items.push(if take { f } else { waiting(f) }) or discard; }
+        if !found { next.items.push(if take { word } else { waiting(f) }) or discard; }
         self.fetches = next;
         self.overlay();
         self.applied();
@@ -807,8 +810,9 @@ fn adopted(
 ///   its server stopped as the assignment comes (run.hl `on_assigned`);
 /// - the same inputs, taken off standby: `f`, the fetcher's word of them
 ///   or the runner's `standby`, until the runner starts it and says so;
-/// - other inputs, both assignments running a server, and the old one
-///   `up`: `f`, the old server serving the model while the new inputs are
+/// - other inputs, both assignments running a server of the same model,
+///   models served and contract (`serves_alike`), and the old one `up`:
+///   `f`, the old server serving the model while the new inputs are
 ///   fetched (a re-place, `merged_fetch`), as the runner keeps it until the
 ///   new one replaces it; the seat's `verified` says the old inputs, so
 ///   the coordinator knows the new are not on disk yet;
@@ -824,11 +828,43 @@ fn carried(f: FetchState, prev: NodeSeat, s: NodeSeat) -> FetchState {
         return if work::seat_standby(s.config) { stood_by(f) } else { f };
     }
     if both && !work::seat_standby(prev.config) && !work::seat_standby(s.config) && f.by_runner
-        && f.status == "up"
+        && f.status == "up" && serves_alike(prev, s)
     {
         return f;
     }
     return waiting(f);
+}
+
+/// True when a server started for `prev` can serve what `s` is assigned:
+/// the same catalog model its server answers to, the same models served
+/// (`serves`) and the same contract (lib/work `seat_contract`). A re-place
+/// on other weights of the same model keeps the old server serving; one
+/// that changes the model, what is served or the contract does not, since
+/// the seat's pulls follow the new assignment and would hand the old
+/// server requests it cannot answer.
+fn serves_alike(prev: NodeSeat, s: NodeSeat) -> Bool {
+    return std::json::find_string_field(prev.config, "model")
+        == std::json::find_string_field(s.config, "model") && prev.serves == s.serves
+        && work::seat_contract(prev.config) == work::seat_contract(s.config);
+}
+
+/// The fetcher's word `f` as seat `s` is assigned now. A fetch done
+/// (`FetchState.verified`) says only that its inputs are verified; what the
+/// seat is then is the current assignment's to say, whatever config the
+/// fetch began for (a flip of `standby` keeps the inputs): `standby` when
+/// the seat is on standby, else `starting`, its server for the runner to
+/// start once the fetch of what it is assigned hands it on.
+fn as_assigned(f: FetchState, s: NodeSeat) -> FetchState {
+    if f.by_runner || !f.verified { return f; }
+    let mut out = f;
+    if work::seat_standby(s.config) {
+        out.status = "standby";
+        out.reason = STANDBY_REASON;
+    } else if f.status != "starting" {
+        out.status = "starting";
+        out.reason = "fetched and verified: its server is to start";
+    }
+    return out;
 }
 
 /// A seat's word once its server is stopped for standby, its inputs the

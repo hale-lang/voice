@@ -28,7 +28,12 @@
 //     it, not ready on the old server's up (review finding);
 // 10. the old server's last word, carrying its first load, coming after an
 //     assignment moved the seat on: its status dropped, its load reported,
-//     and an older load coming later never over it (review finding).
+//     and an older load coming later never over it (review finding);
+// 11. a seat re-placed on another model: not up on the old server, no
+//     endpoint, no pulls, until its own server is up (review finding);
+// 12. a fetch begun before a flip to standby on the same inputs, done
+//     after it: verified and `standby`, never the start its config would
+//     have had (review finding).
 import ".." as node;
 
 const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
@@ -43,8 +48,13 @@ fn sha(s: String) -> String {
 /// on variant `variant` (its one file's bytes `variant` too), standby as
 /// given ("" for no field), its placement `placement`.
 fn cfg(variant: String, standby: String, placement: String) -> String {
+    return of_model(variant, standby, placement, "m");
+}
+
+/// `cfg` of catalog model `model`.
+fn of_model(variant: String, standby: String, placement: String, model: String) -> String {
     return "{\"placement\": \"" + placement
-        + "\", \"model\": \"m\", \"variant\": {\"id\": \"" + variant
+        + "\", \"model\": \"" + model + "\", \"variant\": {\"id\": \"" + variant
         + "\", \"source\": {\"repo\": \"org/model\", \"revision\": \"" + REVISION
         + "\"}, \"files\": [{\"path\": \"w.gguf\", \"bytes\": 7, \"sha256\": \"" + sha(variant)
         + "\"}]}, \"runtime\": {\"id\": \"rt\", \"server\": \"llama-server\", \"artifact\": {\"kind\": \"archive\", \"url\": \"https://example.invalid/rt.tar.gz\", \"sha256\": \""
@@ -56,7 +66,8 @@ fn a(variant: String) -> String { return cfg(variant, "", "p"); }
 
 fn on_standby(variant: String) -> String { return cfg(variant, "true", "p"); }
 
-/// The seats `lines` ("seat\tconfig" a line) as an assignment of `version`.
+/// The seats `lines` ("seat\tconfig" a line) as an assignment of `version`,
+/// each serving its config's model, as a placement's seat does.
 @unbounded
 fn assignment(version: Int, lines: String) -> String {
     let mut seats = "";
@@ -68,9 +79,10 @@ fn assignment(version: Int, lines: String) -> String {
         let tab = std::str::index_of(line, "\t");
         if tab < 0 { continue; }
         if len(seats) > 0 { seats = seats + ", "; }
+        let config = line[(tab + 1)..len(line)];
         seats = seats + "{\"id\": \"" + line[0..tab]
-            + "\", \"engine\": \"managed\", \"account\": \"x\", \"serves\": [{\"model\": \"m\"}], \"config\": "
-            + line[(tab + 1)..len(line)] + "}";
+            + "\", \"engine\": \"managed\", \"account\": \"x\", \"serves\": [{\"model\": \""
+            + std::json::find_string_field(config, "model") + "\"}], \"config\": " + config + "}";
     }
     return "{\"version\": " + to_string(version) + ", \"seats\": [" + seats + "]}";
 }
@@ -226,6 +238,38 @@ main locus App {
 
     run() {
         std::time::sleep(300ms);
+        // 11. model m up on v; the seat re-placed on model n (its weights,
+        // its serves): the old server serves m, not n, so the seat is not up
+        // on it, holds no endpoint and pulls nothing until n's runner says
+        // its own server is up
+        self.put("s11", a("v"));
+        self.fetched("s11", a("v"));
+        self.runner("s11", "up", "http://127.0.0.1:47111/v1", false, a("v"));
+        self.expect("s11", "up", "m up");
+        self.put("s11", of_model("w", "", "p", "n"));
+        self.expect("s11", "fetching", "re-placed on another model: not up on the old server");
+        self.fetcher("s11", of_model("w", "", "p", "n"), "fetching", 3, 7);
+        self.expect("s11", "fetching", "n 3 of 7 fetched");
+        self.fetched("s11", of_model("w", "", "p", "n"));
+        self.runner("s11", "starting", "", false, of_model("w", "", "p", "n"));
+        self.expect("s11", "starting", "n's server starting");
+        self.runner("s11", "up", "http://127.0.0.1:47121/v1", false, of_model("w", "", "p", "n"));
+        self.expect("s11", "up", "n up on its own server");
+
+        // 12. a fetch of v begun as the seat ran, the seat put on standby on
+        // v, the first fetch then done: verified, and standby, never the
+        // start that fetch's config would have had
+        self.put("s12", a("v"));
+        self.fetcher("s12", a("v"), "fetching", 3, 7);
+        self.put("s12", on_standby("v"));
+        self.fetched("s12", a("v"));
+        self.expect("s12", "standby", "a fetch done says only verified; the seat is on standby");
+        std::test::assert_eq_str(
+            self.field("s12", "verified"),
+            "\"" + node::input_key(a("v")) + "\"",
+            "s12: v's inputs verified",
+        );
+
         // 9. v serving while w downloads; w's bytes 3 of 7; then w on
         // standby: fetching through it, never ready on v's up
         self.put("s9", a("v"));

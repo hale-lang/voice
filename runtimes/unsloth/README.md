@@ -3,8 +3,9 @@
 Voice's trainer image, `ghcr.io/hale-lang/voice-trainer:cuda-<version>`:
 [Unsloth](https://github.com/unslothai/unsloth) on PyTorch's CUDA 13.0
 build, for linux arm64 (the DGX Spark's GB10 first) and x86_64, and voice's
-own entrypoint. It trains a QLoRA adapter (rank 16) on a chat dataset, and
-nothing else; the contract a node holds it to is in
+own entrypoint. It trains a QLoRA adapter (rank 16), supervised on a chat
+dataset or by DPO on a preference dataset, and nothing else; the contract a
+node holds it to is in
 [`../README.md`](../README.md#unsloth).
 
 | File | What it is |
@@ -14,7 +15,8 @@ nothing else; the contract a node holds it to is in
 | [`requirements.lock`](requirements.lock) | Every package, by version and sha256, for both architectures; installed with `--no-deps --require-hashes` |
 | [`check-env.py`](check-env.py) | Run as the image is built: each package at its pin, each requirement held (`pip check` for the lock alone), each license written to `/voice/licenses` |
 | [`train.py`](train.py) | The entrypoint: `--config CONFIG`, `--config CONFIG --validate`, `--self-test` |
-| [`sample.jsonl`](sample.jsonl) | The self-test's dataset, and an example of the format |
+| [`sample.jsonl`](sample.jsonl) | The self-test's chat dataset, and an example of the format |
+| [`sample-preference.jsonl`](sample-preference.jsonl) | The self-test's preference dataset (`dpo`), and an example of that format |
 | [`NOTICE`](NOTICE) | What the image holds, under which licenses |
 
 The [`runtime: unsloth`](../../.github/workflows/runtime-unsloth.yml)

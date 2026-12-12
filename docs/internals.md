@@ -740,7 +740,11 @@ as any seat is, on a report for its config as it is (store.hl
 `status_for`). In a dynamic placement, no caller waits for a trained
 model's seat its node is told is disabled (interest.hl `would_take`), and
 the scheduler's decision to start it there is refused `409`, naming why
-(schedule.hl `model_seat`), its seat left on standby. A trained recipe and the
+(schedule.hl `model_seat`), its seat left on standby and the interests
+it would answer kept; so is a start on a node that registered again
+without the managed engine a placement's seat runs on, whatever features
+it says (fleet.hl `engine_unknown`, which `assigned_disabled` asks first
+of a node's rules). A trained recipe and the
 removal of its base are serialized across api instances on the base's
 row (`FOR UPDATE`), each checking again inside its transaction, so a
 trained recipe never names a withdrawn base. The runner lays

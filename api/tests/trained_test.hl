@@ -658,6 +658,70 @@ fn exercise(store: st::Store, label: String, run: String) {
         label + ": its seat stays on standby",
     );
     store.put_fleet(flex_fleet) or discard;
+    // a live interest in it, and its node registered again still saying
+    // `adapters` but without the managed engine its seat runs on: the
+    // scheduler's start is refused 409, naming the engine, the interest
+    // kept and the seat on standby (fleet.hl `engine_unknown`)
+    let asked = api::now_seconds();
+    let interest_id = "oi_flex_" + run;
+    store.renew_interest(
+        st::InterestRow {
+            id: interest_id,
+            model: flex_model,
+            project: "work",
+            key: "k_" + run,
+            placements: "[\"flex-home-" + run + "\"]",
+            first_at: asked,
+            last_at: asked,
+            lease_until: std::time::time_from_unix(std::time::unix(asked) + 600),
+        },
+        false,
+    ) or discard;
+    std::test::assert(
+        (store.interest(interest_id, api::now_seconds()) or st::InterestRow { }).present,
+        label + ": an interest in the trained model is live",
+    );
+    let mut no_engine = flex_fleet;
+    no_engine.capabilities = std::str::replace(
+        flex_fleet.capabilities,
+        "\"kind\": \"managed\"",
+        "\"kind\": \"static\"",
+    );
+    store.put_fleet(no_engine) or discard;
+    sched_status = 200;
+    sched_why = "";
+    placements.schedule(
+        api::ScheduleDecision {
+            placement: "flex-home-" + run,
+            model: flex_model,
+            revision: 1,
+            asked_through: 1000000000,
+        },
+    ) or {
+        sched_status = api::ctl_status(err);
+        sched_why = api::ctl_message(err);
+    };
+    std::test::assert(
+        sched_status == 409 && std::str::contains(sched_why, "cannot be started")
+            && std::str::contains(sched_why, "registered without its managed engine managed"),
+        label + ": nor on a node that says adapters and no longer declares the managed engine: "
+            + to_string(sched_status) + " " + sched_why,
+    );
+    std::test::assert(
+        (store.interest(interest_id, api::now_seconds()) or st::InterestRow { }).present,
+        label + ": its interest kept",
+    );
+    let unstarted = store.seat(trainer, "flex-home-" + run + "-1") or st::SeatRow { };
+    std::test::assert(
+        std::str::contains(unstarted.config, "\"standby\": true"),
+        label + ": its seat on standby",
+    );
+    let unchanged = store.placement("flex-home-" + run) or st::PlacementRow { };
+    std::test::assert(
+        !std::str::contains(unchanged.body, "\"active\": {"),
+        label + ": and the placement names no model active",
+    );
+    store.put_fleet(flex_fleet) or discard;
 
     // the fit page says the same (its first page, which the memory store
     // holds it on)

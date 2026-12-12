@@ -18,6 +18,7 @@ URL and sha256. A runtime names no command.
 | `llama-server-b12977-metal` | gguf | Metal, macOS arm64 | llama.cpp's b12977 build (release v1.1.1) for macOS arm64 |
 | `sd-server-1218-cuda-arm64` | safetensors and gguf, image models | CUDA, linux arm64; compute capability 9.0 or 12.1 | `ghcr.io/hale-lang/voice-sd-server:cuda-1218`, voice's own image, built by [`sd-server/build.sh`](sd-server/build.sh) |
 | `sd-server-1218-cuda-x86-64` | safetensors and gguf, image models | CUDA, linux x86_64; compute capability 8.0, 8.6, 8.9, 9.0 or 12.0 | the same image |
+| `unsloth-0.1.0-cuda` | safetensors, a training placement's bases (it serves no requests) | CUDA, linux arm64 and x86_64; compute capability 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 or 12.1; host driver R580 or later | `ghcr.io/hale-lang/voice-trainer:cuda-0.1.0`, voice's own trainer image, built from [`unsloth/`](unsloth) |
 | `decision-0.3.0-mlx` | mlx, decision models only | Metal, macOS arm64 | voice's own archive, built by [`decision-mlx/build.sh`](decision-mlx/build.sh) |
 | `decision-0.1.2-metal` | gguf, decision models only | Metal, macOS 14+ arm64 | voice's own archive: `voice-decide` and `jev-score-v2`, built by [`decision/build.sh`](decision/build.sh) |
 | `decision-0.1.2-cpu` | gguf, decision models only | CPU, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:cpu-0.1.2` |
@@ -213,9 +214,18 @@ base image rather than NVIDIA's PyTorch image, whose license does not allow
 an image built on it to be published; it runs on a host driver of R580 or
 later. PyTorch's build carries machine code for sm_80 to sm_120 and
 compute_120 PTX: the DGX Spark's GB10 (sm_121) runs its sm_120 code, and
-bitsandbytes' CUDA 13.0 library carries sm_121 code of its own. No runtime
-file pins it yet: that comes with the api's training placements, once the
-workflow has published a digest.
+bitsandbytes' CUDA 13.0 library carries sm_121 code of its own.
+
+`unsloth-0.1.0-cuda` pins `cuda-0.1.0` by its manifest list's digest, one
+tag over linux arm64 and x86_64. It serves no requests: only a training
+placement's seats run it (`ManagedConfig.contract: training`), and the api
+picks it for them as the one runtime whose server serves that contract
+(`unsloth`). Its license is Unsloth's, Apache 2.0, at the commit that made
+2026.12.7 (`339a5c8`, upstream's `v0.1.933-beta`); every other package in
+the image runs under its own. It names compute capabilities 8.0, 8.6, 8.9,
+9.0, 10.0, 12.0 and 12.1, the GPUs its code runs on (the DGX Spark's GB10
+among them), so a placement chooses it on no other, and it needs a host
+driver of R580 or later (CUDA 13.0).
 
 The node runs it as it runs every image: by digest, as its own account
 (`--user`, `HOME=/tmp`), with `--gpus all` and **no network**

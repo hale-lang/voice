@@ -321,15 +321,26 @@ locus Datasets {
         return dataset_json(r, places);
     }
 
-    /// `deleteDataset`: dataset `id`, the caller's project's, gone. No job
-    /// names a dataset yet (they come with fine-tuning jobs), so nothing
-    /// holds one back. A node keeps what it adopted. Every node's adopt list
-    /// is reconciled after, found or not: a node whose inbox holds the file
-    /// is sent an assignment that no longer names it unless another dataset
-    /// declares it, also when the request that removed it stopped before it
-    /// could, and its retry finds nothing to remove.
+    /// `deleteDataset`: dataset `id`, the caller's project's, gone, unless a
+    /// fine-tuning job that has not ended names it (`409`): its node takes
+    /// the file in only while a dataset declares it. A node keeps what it
+    /// adopted. Every node's adopt list is reconciled after, found or not: a
+    /// node whose inbox holds the file is sent an assignment that no longer
+    /// names it unless another dataset declares it, also when the request
+    /// that removed it stopped before it could, and its retry finds nothing
+    /// to remove.
     fn delete(id: String, ctx: std::api::Context) fallible(ApiError) {
         let project = self.project_of(ctx) or raise;
+        let r = self.store.dataset(id) or fail metering_failed(err);
+        if r.present && r.project == project {
+            let job = job_naming(self.store, id) or fail metering_failed(err);
+            if len(job) > 0 {
+                fail conflict(
+                    "fine-tuning job " + job + " names dataset " + id
+                        + " and has not ended: cancel it, or wait for it to end",
+                );
+            }
+        }
         let gone = self.store.delete_dataset(id, project) or fail metering_failed(err);
         reconciled(self.store, self.link, "") or fail metering_failed(err);
         if !gone { fail not_found("no dataset " + id); }

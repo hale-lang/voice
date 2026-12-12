@@ -1,5 +1,19 @@
 # Fine-tuning
 
+Implementation status: in part. Merged: this design
+[#302](https://github.com/hale-lang/voice/pull/302); the node's inbox
+source [#305](https://github.com/hale-lang/voice/pull/305) (migration 59);
+datasets on the api [#306](https://github.com/hale-lang/voice/pull/306)
+(migration 60); the trainer image
+[#304](https://github.com/hale-lang/voice/pull/304), its runtime
+`unsloth-0.1.0-cuda` shipped with the training placement
+[#307](https://github.com/hale-lang/voice/pull/307); trained recipes and
+their serving [#303](https://github.com/hale-lang/voice/pull/303). Not
+built yet: jobs (slice 6), and so runs, `/v1/fine_tuning/jobs`, billing
+and `RuntimeCreate.methods`; DPO (slice 8). No recipe voice ships carries
+a training figure yet. Notes marked "As built" say where what shipped
+differs from what follows.
+
 Proposed, 2026-12-11. Decided with the operator the same day
 ([hale-lang/voice#295](https://github.com/hale-lang/voice/issues/295)); the
 first iteration's data rule was approved the same day.
@@ -75,6 +89,10 @@ refused at start (`git` and `s3` today), as is a kind the node does not
 know. The coordinator and the brain never see a credential. Later, the
 Hugging Face path reads as one more source kind; nothing is refactored for
 it now.
+
+As built (#305): a node declares at most 8 sources
+(`Capabilities.sources`), and the api keeps a kind it does not know, so a
+node upgraded before its api still registers.
 
 ### The inbox
 
@@ -255,6 +273,18 @@ its slice 4 adds). A training placement names:
 - Disk is checked for every base together, as a dynamic placement's models
   are.
 
+As built (#307): `models` takes 1 to 8 bases, each generative and with a
+training figure on some variant; a refusal names the model. Disk counts
+the bases' weights together, and a runtime's archive when its runtime
+declares one (`unheld_runtime`). The trainer declares none: it is a
+container image, and placement counts no image's size, so a node that has
+room for the weights can take the placement and then fail to pull the
+trainer, its seat down with Docker's reason (the image is about 7 GB
+unpacked, [`runtimes/README.md`](../../runtimes/README.md)). A documented
+limit; counting a declared image size is a possible follow-up. A training
+placement takes no serving claim, so a pinned or dynamic placement of the
+same base may sit beside it, each counting the other's memory.
+
 **Seats.** Each base gets a seat with `contract: training`, on standby
 (`ManagedConfig.standby`, [`protocol.yaml`](../../spec/protocol.yaml)): the
 node fetches and verifies the base's weights and the trainer's image when
@@ -264,6 +294,16 @@ never a run's. A base's weights are on the node when its seat's `verified`
 run is assigned only to such a seat. A training seat consumes no queue: a
 run is no ticket. The api assigns a training placement only to a node that
 registered the `training` feature (`Registration.features`).
+
+As built (#307): a training seat is `<placement>-<n>`, the base's variant
+on the trainer runtime, with no `serves`, so eligibility, `/v1/models`
+and queue planning never see it, and the brain holds it, pulling no
+queue. `training` is a seat contract only, never a catalog model's
+(`ModelContract` is unchanged). A node that re-registers without the
+`training` feature is sent its training seats disabled. A seat is ready
+to train only when it stands by with `verified` equal to its config's
+`inputs_key` (lib/work `inputs_verified`; the api's `training_unready`
+says why not).
 
 **Runs are durable Postgres rows.** State stays in Postgres. They are not
 tickets on the work queues ([`queue-routing.md`](./queue-routing.md)): no
@@ -380,11 +420,14 @@ assignment, its adapter already in the store.
 - **Image:** `runtimes/unsloth/` builds `ghcr.io/hale-lang/voice-trainer`,
   CUDA arm64 first (GB10, sm_121), in the pattern of `runtimes/sd-server/`
   and `.github/workflows/runtime-*.yml`
-  ([`runtimes/README.md`](../../runtimes/README.md)).
+  ([`runtimes/README.md`](../../runtimes/README.md)). As built (#304): for
+  linux arm64 and x86_64 from the start, on CUDA 13, the host on driver
+  R580 or later; `unsloth-0.1.0-cuda` pins its manifest list by digest.
 - **Runtime:** a new `SERVERS` entry, `unsloth`
   ([`api/runtimes.hl`](../../api/runtimes.hl)), that serves the `training`
   contract alone, and a runtime JSON per architecture.
-- **Methods:** a trainer runtime declares the methods it trains,
+- **Methods** (not built yet; comes with the jobs and DPO): a trainer
+  runtime declares the methods it trains,
   `RuntimeCreate.methods` (`supervised`, `dpo`): required for server
   `unsloth`, and refused for any other. A training seat's methods are its
   runtime's. Assignment takes a job only to a seat whose runtime trains
@@ -396,7 +439,11 @@ assignment, its adapter already in the store.
   writes progress JSONL. It loads safetensors with
   `trust_remote_code=False`. Voice sets no knobs beyond the OpenAI
   hyperparameters (epochs, learning rate multiplier, batch size, and DPO's
-  beta).
+  beta). As built (#304): the config takes `method: supervised` (`dpo`
+  reserved), `n_epochs`, `learning_rate_multiplier`, `batch_size` and
+  `seed`; `--validate` checks a dataset and counts its tokens without a
+  GPU; the contract, its events and exit codes are in
+  [`runtimes/README.md`](../../runtimes/README.md).
 - **Versions:** `unsloth-0.1.0-cuda` declares `[supervised]`; DPO needs
   the trainer image 0.2.0, published once its slice merges and pinned by
   `runtimes/unsloth-0.2.0-cuda.json`, which declares
@@ -461,6 +508,15 @@ POST /v1/datasets
   is refused `400`, naming it.
 - `GET /v1/datasets` and `GET /v1/datasets/{id}`.
 
+As built (#306): `GET /v1/datasets` is paged (`limit`, `cursor`), as
+`/v1/open-interest` is; `DELETE /v1/datasets/{id}` removes a dataset for
+its own project (another project's is `404`), a hard delete that is not
+in the change log, and a node keeps what it adopted; unknown fields are
+`400`; `GET /admin/v1/datasets` lists every project's, and the admin UI
+shows them on a Datasets screen under Models. `Assignment.adopt` names at
+most 64 digests, sorted. `preference` is accepted now; matching a job's
+method to a dataset's format comes with the jobs.
+
 **Jobs** are OpenAI-shaped:
 
 - `POST /v1/fine_tuning/jobs`: `model` (the base), `training_file` and
@@ -520,6 +576,21 @@ waiting for it.
   blobs, at first the training node. The base's files are fetched as any
   recipe's.
 
+As built (#303): the operator names a trained recipe's id; it records
+`trained: {run?, node}`, so a hand-made one over a shipped base is placed
+and served before any job exists. Its base is a generative recipe's
+safetensors variant, itself not trained; everything else is the base's,
+its license included, and a base a trained recipe names cannot be
+removed. Its memory is the base's plus twice the adapter's bytes (vLLM's
+CPU cache and its GPU slot). Only a runtime with `adapters: true` serves
+it (`vllm-26.09`), and only on a node that registered the `adapters`
+feature; a node that re-registers without it is sent its trained seats
+disabled. The node takes the adapter only from its own store, checked by
+size and sha256, and starts vLLM with `--enable-lora --max-lora-rank 16`,
+the adapter under the model's name and the base as `<model>-base`. A
+trained recipe makes no catalog model by itself: the operator makes one,
+as for any recipe. Voice ships none.
+
 ## Not in this
 
 - `git` and `s3` sources, `s3` as the output sink, and a node-to-node fetch
@@ -536,7 +607,10 @@ waiting for it.
 
 ## Slices
 
-Each a pull request, with its part of the contract (openapi.yaml,
+Merged: 1 (#302), 2 (#305), 3 (#306), 4 (#304; its runtime JSON with
+#307, and no shipped recipe carries a training figure yet), 5 (#307), 7
+(#303, ahead of 6: a hand-made trained recipe stands on its own). Open: 6
+and 8. Each a pull request, with its part of the contract (openapi.yaml,
 protocol.yaml, node.yaml, store.md) beside its code:
 
 1. This design and DIRECTION.md.

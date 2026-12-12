@@ -17,12 +17,15 @@ request, encodes the answer, and answers 404, 405, `OPTIONS` and `HEAD` itself
 ([`api/front.hl`](../api/front.hl)). Everything Rest does not serve goes to
 the data plane ([`api/data_plane.hl`](../api/data_plane.hl)), a `std::http`
 handler on the same listener and connection: the OpenAI-compatible inference
-wire (`/v1/responses`, `/v1/chat/completions`, streamed), the caller plane's
-`/v1/models` and `/v1/capabilities`, the node link (`/node/v1/*`), the admin
-event stream, the board (`/admin/v1/queues`, the brain's JSON as it is
-stored), the probes (`/healthz`, `/readyz`) and the app. The data plane
+wire (`/v1/responses`, `/v1/chat/completions`, streamed,
+`/v1/images/generations`, `/v1/audio/transcriptions`), the caller plane's
+`/v1/models`, `/v1/capabilities`, `/v1/datasets` and `/v1/open-interest`,
+the node link (`/node/v1/*`), the admin event stream, the board
+(`/admin/v1/queues`, the brain's JSON as it is stored), the admin lists of
+interests and datasets (`/admin/v1/open-interest`, `/admin/v1/datasets`),
+the probes (`/healthz`, `/readyz`) and the app. The data plane
 authenticates its own callers (a project key, a node's token, the operator
-token on the event stream and the board) and keeps the OpenAI error
+token on the event stream, the board and the two admin lists) and keeps the OpenAI error
 shape, which never moves; the exposure's gate judges only the rows. The probes
 ignore credentials: the exposure judges every credential a request sends
 before it routes it, so a probe as a row refused a project key; the data plane
@@ -69,12 +72,15 @@ id"}}`. The rows are the contract: `hale api export` of the surface is
 |---|---|
 | health | `GET /healthz`, `GET /readyz`; the runtime's own `/healthz`, `/readyz` and `/capacity` on port 9090 (`VOICE_PROBE_PORT`), which a deployment's healthcheck asks |
 | the caller plane | `GET /v1/models`, `GET /v1/models/{model}`, `GET /v1/capabilities` (a project key required) |
-| inference | `POST /v1/responses`, `POST /v1/chat/completions`, served by a node's seat over NATS, streamed or not (as SSE with `"stream": true`) |
+| inference | `POST /v1/responses`, `POST /v1/chat/completions`, served by a node's seat over NATS, streamed or not (as SSE with `"stream": true`); `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, answered whole |
+| interest | `GET`, `POST /v1/open-interest`; `PUT`, `DELETE /v1/open-interest/{interest}` (a project key); `GET /admin/v1/open-interest` |
+| datasets | `GET`, `POST /v1/datasets`; `GET`, `DELETE /v1/datasets/{dataset}` (a project key); `GET /admin/v1/datasets` |
 | the catalog | `GET`, `POST /admin/v1/models`; `GET`, `PATCH`, `DELETE /admin/v1/models/{model}` |
 | projects, budgets, limits | `/admin/v1/projects`, `.../{project}`, `.../{project}/budget`, `.../{project}/limits` |
 | keys | `GET`, `POST .../keys`; `GET`, `PATCH`, `DELETE .../keys/{key}` |
 | accounts | `GET`, `POST /admin/v1/accounts`; `GET`, `PATCH`, `DELETE /admin/v1/accounts/{account}` |
 | nodes and seats | `/admin/v1/nodes`, `.../{node}`, `.../{node}/token`, `.../{node}/seats`, `.../{node}/seats/{seat}` |
+| the schedule | `POST /admin/v1/placements/{placement}/schedule` (the scheduler token alone); `POST /admin/v1/scheduler/token` |
 | the change log | `GET /admin/v1/changes`, written by every admin write above |
 | the node plane | `/node/v1/register`, `assignment`, `heartbeat`, `seats`, `capabilities`, `local`, `quota`, `draining` (an enrollment token required) |
 
@@ -183,9 +189,7 @@ any is `429 rate_limited` with `Retry-After` and the limit in
 headers of the limit with the fewest left. The counters are each api
 instance's own. Token limits are shown, not yet enforced: they wait on
 the reservation in [`spec/store.md`](../spec/store.md). `concurrent` is
-shown and not enforced: an instance serves one request at a time (its
-HTTP server is serial), so a limit on requests in flight could never
-refuse one.
+shown and not enforced either.
 
 ```sh
 api/api --head http://127.0.0.1:8792 --application <id> --issuer http://127.0.0.1:8794 --client voice-api
@@ -224,7 +228,9 @@ deadline_exceeded`) or for 60 s (`429 no_capacity`, `Retry-After`).
 Chat Completions messages are converted to
 the standard's input items (content parts, tool calls and tool results),
 and what has no standard form is refused `400 unsupported`. The api serves
-its callers one at a time, and opens a NATS connection for each attempt.
+its callers at once, each request waiting on its own seat's answer while
+others are admitted, served and streamed (only the moments a request
+touches the store take turns), and opens a NATS connection for each attempt.
 With `"stream": true` the answer is Server-Sent Events over a chunked
 body (hale's `std::http::SseWriter`): `/v1/responses` sends the standard
 event stream, a `voice:attempt` event before the next seat's first when a
@@ -268,10 +274,10 @@ closes is accepted (the caller answers it with a reset), so each keep-alive
 is followed a second later by an empty comment (`:`), the write that fails:
 a caller that leaves while the seat is quiet is found within about 16 s, and
 the stream ends there and the seat is sent `cancel`. `http::Rest` reads a
-request body of at most 1 MiB (hale's transport, no knob yet): a larger one,
-inference prompts included, is refused `400 malformed` before the data plane
-sees it, where the api used to take 12 MiB; and a chunked one (hale reads
-`Content-Length` bodies only) is refused `400`.
+request body of at most 12 MiB (`max_request_bytes`, api/front.hl, the rows
+and the data plane alike): a larger one, inference prompts included, is
+refused `413 too_large` before the data plane sees it; and a chunked one
+(hale reads `Content-Length` bodies only) is refused `400`.
 
 ### Usage and the admin event stream
 
@@ -288,8 +294,9 @@ each seat's error, `served` the last seat tried), one that waited in its
 queue and no seat took it in time (`no_capacity`, `deadline_exceeded`),
 and one whose caller went away while it waited (`cancelled`). A request
 refused before it was queued (its key, its model, a rate limit, its body,
-every provider account it may spend exhausted: `401`, `404`, `429
-rate_limited`, `400`, `503 no_capacity`) has no row. The row holds the whole `UsageRecord` beside the columns a read
+every provider account it may spend exhausted, its model not loaded on
+a dynamic placement: `401`, `404`, `429 rate_limited`, `400`, `503
+no_capacity`, `503 model_not_loaded`) has no row. The row holds the whole `UsageRecord` beside the columns a read
 filters and sums by: `GET /admin/v1/usage` pages it newest first (cursor =
 the row's order), `/usage/{request_id}` reads one, `/usage/summary`
 totals requests, tokens and spend by any of project, key, model, account,
@@ -623,10 +630,11 @@ api judges a recipe's variants only against runtimes whose server serves
 that contract ([`lib/work`](../lib/work/work.hl) `serves_contract`: vLLM
 generative and transcription models, llama-server and TensorFold
 generative ones, the decision server decision models, sd-server image
-models), and writes the contract into the seat's config
-(`ManagedConfig.contract`), which the node, the brain and the api read
-rather than infer from the server; a config from before the field reads as
-`generative`, or `decision` under a decision server. A managed seat (a
+models, and the trainer, `unsloth`, a training seat), and writes the
+contract into the seat's config (`ManagedConfig.contract`), which the
+node, the brain and the api read rather than infer from the server; a
+config from before the field reads as `generative`, `decision` under a
+decision server, or `training` under the trainer. A managed seat (a
 placement's) is fetched on a thread of its
 own (`fetch.hl`): each of its files from the hub, following the hub's
 redirect to its CDN and resuming a part already on disk, into
@@ -1040,8 +1048,8 @@ old inputs' server, whatever is verified; and the runner's `up` or
 (`fresh`), so a new word of the old server is not. The node reports the
 verified inputs beside the
 status (`SeatState.verified`, lib/work `inputs_key`, which the api
-computes alike of the config it assigned), and the api is to judge a
-fetch complete by it, never by status: a seat up on a server of other
+computes alike of the config it assigned), and the api judges a fetch
+complete by it (`readied_on`, below), never by status: a seat up on a server of other
 inputs while its own are fetched is no fetch done. So a seat moved to
 standby on other weights, or on weights partly fetched, is `fetching`,
 never `standby`, until they are all fetched, and one taken off standby
@@ -1056,7 +1064,7 @@ what a server serves (`serving_identity`), so a flip is a start or a stop,
 never a replacement: the fetcher finds every file held and downloads
 nothing. A node from before would start every seat, so the node registers
 what it does beyond its endpoints (`Registration.features`, lib/work
-`FEATURES`: `standby`), and the api keeps the features it knows with the
+`FEATURES`: `standby`, `training` and `adapters`, each below), and the api keeps the features it knows with the
 node (`node_state.features`; one it does not know is read past, so a node
 upgraded first still registers). A seat on standby is refused `409` on a
 node that has not registered `standby` (api/nodes.hl `check_standby`,
@@ -1069,6 +1077,24 @@ before it reports. Only a managed engine's seat stands by, on the node and
 in the api alike (fleet.hl `seat_stands_by`, by the engine kind the node
 declared): a static or openai-compatible seat whose config says `standby`
 is served as any, never refused or held for it.
+
+A managed seat's load is timed by its runner, on the node's monotonic
+clock, from starting its server to the seat going `up`; fetching and
+readying its files come before and are not counted (run.hl
+`completed_load`). A server that ended before `up` loaded nothing, and a
+pair's follower reports none, the leader's load being the model's. The node
+sends its last load on every seat-state report (`SeatState.load`: `id`,
+when the server was started, so each start is a new load; `model`,
+`variant`, `runtime` and `load_ms`). The api records each whole load it
+has not seen once, whatever assignment the report answers, since a load
+names what it loaded (`seat_load`, migration 54, keyed by node, seat and
+id; the memory store keeps the last 256 and dedupes by the same identity),
+and reads past one it cannot read whole, logging it once. A load time is
+the median of the last five loads of a model's variant under a runtime on
+a node (`Store.load_time`), rounded alike by both stores: a placement's
+seat's view and summary carry it as `load_ms` with how many `loads` it is
+of, once one is measured (the Nodes screen's "loads in"), and an interest's
+estimate reads it (below).
 
 A dynamic placement (`PlacementCreate.kind: dynamic`) is made by the same
 gate as a pinned one (api/placements.hl `create_dynamic_in_gate`): its one
@@ -1084,7 +1110,10 @@ node's last `Inventory`, and what a seat there is known to have fetched and
 readied, `readied_on`): a variant's files a node holds take none of its
 free disk (`disk_now`); its runtime's archive (or the engine archive its
 image runs), fetched into the same store, counts when the node does not
-hold it (`unheld_runtime`); a set pinned by a manifest counts its manifest
+hold it (`unheld_runtime`), but a container image, pulled into Docker's own
+storage, counts nothing: that storage must hold the image (the trainer's
+is about 7 GB unpacked), and a pull that runs out of room puts the seat
+down with the node's reason (node/fetch.hl `pull_image`); a set pinned by a manifest counts its manifest
 and, apart, what it lists (its `bytes`, whose files the recipe does not
 name, so no report can say they are held), so a manifest held from a fetch
 cut off is no set held (`unheld_bytes`); and what a variant's prepare step
@@ -1406,10 +1435,9 @@ went out is `incomplete`. No engine prices audio, so the result carries no
 cost.
 
 The node's calls to the api's node plane run on a thread of their own
-(`Plane`), apart from the NATS session (`Session`): the api serves one
-caller at a time, so a heartbeat can wait for as long as a request holds
-the api, and a session waiting there could not pull, claim or relay the
-attempt that fails that request over to it. The static engine's `fail_after_ms` makes a
+(`Plane`), apart from the NATS session (`Session`): a heartbeat that
+waits on the api blocks only that thread, and the session keeps pulling,
+claiming and relaying meanwhile. The static engine's `fail_after_ms` makes a
 seat fail every request after that long, for drills.
 
 Datasets reach a node through the sources its capabilities file names
@@ -1501,15 +1529,18 @@ URL with its password in it warns the same way; `?vault=ENTRY` in its
 place names the password's vault entry.
 
 [`scripts/e2e.sh`](../scripts/e2e.sh) runs the whole path on one machine:
-NATS (in a container of its own, or the one `NATS_URL` names), the api and
-a node, the node created and its seat configured through the admin plane,
-a response and a chat completion served and validated against the spec,
-a local pause that takes the seat out of service, and a seat change that
-reaches the node over NATS. CI runs it (`end to end`).
+NATS (in a container of its own, or the one `NATS_URL` names), Postgres
+(`DATABASE_URL`, required, since the brain keeps the work stream), the api,
+the brain and a node, the node created and its seat configured through the
+admin plane, a response and a chat completion queued, pulled, served and
+validated against the spec, a local pause that takes the seat out of
+service, a seat change that reaches the node over NATS, a body just under
+12 MiB served with the api grown by under six bodies and a half (seven
+streamed), and a standby brain taking over. CI runs it (`end to end`).
 
 ## Running the process model
 
-[`compose.yaml`](../compose.yaml) runs voice as the MVP will: Postgres, NATS,
+[`compose.yaml`](../compose.yaml) runs voice's process model: Postgres, NATS,
 the api and the brain, each its own process, from one image built with
 hale's released toolchain ([`Dockerfile`](../Dockerfile)). It runs no node:
 each is added on purpose and runs natively on its host, this machine
@@ -1533,7 +1564,9 @@ so it survives a restart of the api. Postgres, NATS, the api and the brain
 are restarted when they stop (`restart: unless-stopped`); `migrate` is
 not, and a restart does not wait on it again, since the schema it brought
 up stands. The brain writes node liveness and the board to Postgres every
-second, and keeps the work stream on NATS.
+second, keeps the work stream on NATS, and schedules dynamic placements
+through the api (`--api http://api:8080`, the scheduler token read from
+the `scheduler-vault` volume, mounted read-only).
 
 ## The brain
 
@@ -1684,14 +1717,20 @@ hale test brain     # VOICE_TEST_DATABASE_URL=... for the Postgres half,
 ## The admin UI
 
 [`ui/`](../ui/) holds voice's own admin UI, one application for all of
-voice, served by the api from its own origin. A first slice runs against
-the stub: tokens, components and five screens. The backend is Hale; the UI is
-not, because Hale's front-end story is not far enough along to build on. So
-**the api is the trust boundary**: the compiler's claims about the system
-graph stop at the api's edge, the UI is an untrusted client like any other,
-and every rule is enforced by the api. The seam, the proposed stack and the
-screens are in [`ui/README.md`](../ui/README.md). It builds against the stub,
-and follows changes through the admin event stream (`GET /admin/v1/events`).
+voice, served by the api from its own origin: its screens, in layers, are
+the README's "The admin UI" (ui/apps/admin/src/nav.ts). The backend is
+Hale; the UI is not, because Hale's front-end story is not far enough
+along to build on. So **the api is the trust boundary**: the compiler's
+claims about the system graph stop at the api's edge, the UI is an
+untrusted client like any other, and every rule is enforced by the api.
+The seam and the stack are in [`ui/README.md`](../ui/README.md). Its types
+are generated from `openapi.yaml`, and it follows changes through the admin event stream
+(`GET /admin/v1/events`). The Datasets screen, in the Models layer, lists
+every project's datasets (`GET /admin/v1/datasets`): name, project,
+format, digest, size, status, the nodes that hold each and the nodes whose
+inbox has it. A training placement's inspector lists its bases, each
+with its training seat, and the placement reads ready to train only when
+every base's seat is on standby with its inputs verified.
 Queue routing's board has a screen of its own in the Models layer, Queues
 (`GET /admin/v1/queues`): each model's partitions with their tickets
 waiting and their oldest's age, and each seat's plan beside how its node
@@ -1768,7 +1807,8 @@ and what it travels over. A tool reads the table as it is written.
           | SQL                 |                 |
   +------- brain (x 1) -------+ |                 |
   |  reads state, writes the  | |                 |
-  |  board, keeps the queues  | |                 |
+  |  board, keeps the queues, | |                 |
+  |  schedules (via the api)  | |                 |
   +---------------------------+ |                 |
           |                     |                 |
           v                     v                 ^
@@ -1787,9 +1827,10 @@ and what it travels over. A tool reads the table as it is written.
 - **The brain** keeps the work queues and plans them. It reads what the api
   instances write (seat states, heartbeats, quota windows, configuration)
   and decides which queues each seat consumes, in what order, and which it
-  holds. There is exactly one, it is not on the request path, and it talks
-  to nothing but Postgres and NATS (the work stream it keeps on JetStream,
-  and each node's plan).
+  holds, and which model each dynamic placement runs. There is exactly
+  one, it is not on the request path, and it talks to Postgres, NATS (the
+  work stream it keeps on JetStream, and each node's plan) and, to apply a
+  schedule, the api's schedule row with the scheduler token.
 - **A node** runs on each machine that has engines, on the private network.
   It offers the engines its operator listed on the machine, runs the seats
   the coordinator assigns it within them, registers and reports over the
@@ -1922,18 +1963,23 @@ when it cannot reach the coordinator.
    `MEDIA_FIRST` to the transcript, which no `alive` renews, the caller's
    deadline a cutoff as an image request's, the path no `Idempotency-Key`,
    and it counts against the same `MEDIA_IN_FLIGHT`.
-2. **Reserve,** in one transaction. The api reserves the estimated input
-   plus the requested maximum output against every limit that applies
-   (project, key, model and account) and against the project's budget, at
-   the model's current price, and records the request as in flight on this
-   instance. If a limit does not fit, nothing is held and the answer is
-   `429`. The transactions are in [`spec/store.md`](../spec/store.md).
+2. **Record.** The api counts the request against its request limits
+   (`429 rate_limited` past one, above) and records it as in flight on
+   this instance as a seat is offered it (`in_flight`, which the admin
+   event stream tells). Reserving the estimated input and the requested
+   maximum output against the token limits and the project's budget, at
+   the model's current price, is [`spec/store.md`](../spec/store.md)'s
+   "Reserve", not done yet: budgets are configuration, and token limits
+   are shown.
 3. **Queue** (queue routing, [`design/queue-routing.md`](./design/queue-routing.md)).
    The seats it may go to are those that could serve it (enabled, on a
    node not revoked, not a pair's follower, spending an account the
    request may spend, carrying its data class) on a node that pulls; a
    seat on a node of protocol 2 is none. With none up, the answer is `503
-   no_eligible_seat`, naming why; if every provider account the request
+   no_eligible_seat`, naming why, or, for a model a dynamic placement lists
+   whose seat would take the request once it runs, `503 model_not_loaded`
+   with a `Retry-After`, the request's interest kept (see "The node",
+   above); if every provider account the request
    may spend on the model is exhausted (a provider window at 100%), it is
    `503 no_capacity`, naming them, with `Retry-After` the seconds until the
    first of them has no window at 100% (the latest reset of its full
@@ -2033,10 +2079,10 @@ when it cannot reach the coordinator.
    is one, every seat that failed the request in its `avoid` (at most 8).
    The move is recorded as an attempt. After output has begun, a failure
    fails the response.
-7. **Settle,** in one transaction. The node's `result` carries the model
-   that actually ran, cache writes, timing and, from the CLI engines, the
-   account's quota windows. The api settles the reservation on actual
-   usage and writes the usage record: of the input, what the seat's prompt
+7. **Settle.** The node's `result` carries the model that actually ran,
+   cache writes and timing (and the account's quota windows, from an engine
+   that reports them; none of voice's engines does now). The api writes the
+   usage record: of the input, what the seat's prompt
    cache held (`cached_input_tokens`), and of the output, the model's
    thinking (`reasoning_tokens`), as the standard's `usage` carries them
    from the node. The openai-compatible engine reads them off its server's
@@ -2170,11 +2216,15 @@ State lives in one of three places, and each piece has exactly one home.
   across instances and across restarts.
 - **The board.** One row the brain rewrites every second.
 - **The fleet as reported.** Api instances' heartbeats, each node's
-  registration, heartbeats, declared capabilities and local controls, its
-  seats' states, and each account's quota windows as an engine last
-  reported them.
+  registration, heartbeats, declared capabilities, features and local
+  controls, its inventory and inbox candidates, its seats' states and
+  verified inputs, its managed seats' loads (`seat_load`), and each
+  account's quota windows as an engine last reported them.
 - **Datasets.** Each a project's file, by its digest, size and format
   (`api/datasets.hl`); where it is, is read from the nodes' inventories.
+- **Interests.** Each a key's want of a model a dynamic placement runs,
+  leased and renewed by asking again (`interest`, migration 57). Like
+  datasets, the callers' own records, never in the change log.
 - **The ledger.** One usage record per request: project, key, requested and
   served model, node, seat, account, tokens, price, timing, attempts and the
   caller's `metadata`. It is append-only. Usage summaries are queries over
@@ -2240,10 +2290,11 @@ changes through
 
 ### Metering is not optional
 
-A request reserves in Postgres before it runs and writes its usage in the
-same transaction that settles it. If Postgres is unreachable, nothing is
-served (`503 metering_unavailable`): a budget is a circuit breaker, and an
-unmetered request would go around it. There is no batch to lose; a request
+A request is admitted against Postgres before it runs and its usage
+written when it settles (reserving against budgets before it runs is
+spec/store.md's "Reserve", not done yet). If Postgres is unreachable,
+nothing is served (`503 metering_unavailable`): a budget is a circuit
+breaker, and an unmetered request would go around it. There is no batch to lose; a request
 that dies with its api instance is recorded as abandoned by the brain.
 
 ## Security
@@ -2261,6 +2312,12 @@ that dies with its api instance is recorded as abandoned by the brain.
   environment or a log; `voice-api admin-token` prints it. The api is
   published on the host's address under a habitat placement, so nothing of
   the admin plane rests on loopback. OIDC principals come later.
+- **The scheduler** presents its own token (`vs-...`) on the one row it
+  may call, a placement's schedule; every other admin row refuses it
+  `403`, the event stream, the board and the caller plane `401`, and the
+  operator token is refused on the schedule row. The api keeps its digest;
+  the brain reads it from a vault, revealed only into the call's header
+  (see "The node", above, and "The brain").
 - **Provider credentials** stay with the engines on their nodes. A key is
   a vault entry on the node, named by a seat's config (`api_key_vault`) or
   the capabilities file (`hub_token_vault`), and never declared; the
@@ -2354,12 +2411,14 @@ cannot yet in [constitution.md](./constitution.md).
   Postgres advisory lock before doing anything, so only one brain works at a
   time; a second brain process waits on the lock as a standby and takes over
   when the first one's connection drops.
-- It shares nothing with the api except Postgres. The process boundary
-  enforces that.
+- It shares nothing with the api except Postgres, and the one call its
+  scheduler makes to the api's schedule row. The process boundary enforces
+  that.
 - Each tick it reads the fleet's reported state (seat states, heartbeats,
   quota windows, configuration), writes node liveness and the board to
-  Postgres, hands its keeper the queues and plans to keep and publish, and
-  reclaims what dead api instances held. Per-tick work runs in a method, so each tick's memory is
+  Postgres, hands its keeper the queues and plans to keep and publish,
+  reclaims what dead api instances held, schedules dynamic placements, and
+  once a minute deletes lapsed interests. Per-tick work runs in a method, so each tick's memory is
   reclaimed.
 
 **Subjects.** A `keyed_by` topic over a binding is one subject that every

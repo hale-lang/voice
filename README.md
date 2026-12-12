@@ -13,7 +13,9 @@ can serve the model, enforces the project's limits and budget, and records
 what the request used against the project, the key and the account that pays.
 It speaks the OpenAI-compatible `/v1/chat/completions` and `/v1/responses`,
 streamed or not, `/v1/images/generations` and `/v1/audio/transcriptions`,
-and serves many requests at once.
+and serves many requests at once. Its own `/v1/open-interest` keeps a
+caller's wait for a model run on demand, and `/v1/datasets` declares
+training data by its digest.
 
 A seat is a hosted model under one of your accounts (any OpenAI-compatible
 endpoint) or a model voice runs itself on your own GPUs, pinned to the byte.
@@ -38,12 +40,15 @@ Voice is written in [Hale](https://github.com/hale-lang/hale).
   - `managed`: a local model voice fetches, verifies and runs, as the
     operator places it: text on llama.cpp (Metal, CUDA, ROCm, Vulkan), vLLM
     or TensorFold (the last two also one model across two cabled DGX
-    Sparks), decisions on voice's own decision engine, speech to text on
-    vLLM, images on stable-diffusion.cpp;
+    Sparks), a trained recipe's LoRA adapter over its base on vLLM,
+    decisions on voice's own decision engine, speech to text on vLLM,
+    images on stable-diffusion.cpp;
   - `openai-compatible`: an endpoint that speaks the OpenAI API;
   - `static`: a canned answer, for trying voice and for tests.
 - **brain** keeps the work queues and plans which each seat pulls, in
-  what order, from the state of the fleet.
+  what order, from the state of the fleet; for each dynamic placement it
+  decides which model runs, a tenure at a time, and the api carries it
+  out.
 
 Coding harnesses and agent CLIs (Claude Code, Codex and the like) are not
 run by voice: they run outside it, as clients of its API, and their model
@@ -242,14 +247,21 @@ The operator decides which weights and which servers may run:
   every file by its sha256, and only tensor, tokenizer and settings files
   (never a pickle or code, so nothing runs when they load);
 - a **runtime** pins the server that runs them (llama-server, vLLM,
-  TensorFold, voice's decision engine, or sd-server, the image server voice
-  builds in [`runtimes/sd-server/`](./runtimes/sd-server/)) by its container
-  digest or archive sha256, for the GPUs its build carries code for;
+  TensorFold, voice's decision engine, sd-server, the image server voice
+  builds in [`runtimes/sd-server/`](./runtimes/sd-server/), or the trainer,
+  Unsloth in voice's own image, [`runtimes/unsloth/`](./runtimes/unsloth/))
+  by its container digest or archive sha256, for the GPUs its build carries
+  code for;
 - a **placement** puts a catalog model on a node: voice picks the variant
   and runtime that fit the node's hardware, the node fetches and checks every
   file, and the seat comes up. A model too large for one machine is placed
   across two cabled to each other, once their link passed its check
-  ([`docs/adding-a-node.md`](./docs/adding-a-node.md));
+  ([`docs/adding-a-node.md`](./docs/adding-a-node.md)). That is a `pinned`
+  placement. A `dynamic` one names a node and up to eight models, each
+  fetched and held on standby, and runs whichever callers wait for, one at
+  a time, holding the largest one's memory. A `training` one holds a node's
+  memory for fine-tuning up to eight bases, each on a standby seat of the
+  trainer;
 - an **arrangement** states what the whole fleet is for: models pinned to
   nodes, and roles to fill (coder, decider, small…, from
   [`catalog/roles.json`](./catalog/roles.json)). Voice proposes a plan, a
@@ -285,8 +297,11 @@ screens in layers:
 
 - **Overview**;
 - **Models**: the **Catalogue** (every model, however it is served),
-  **Placements**, **Nodes** (and **Arrange**), **Recipes**, **Runtimes**,
-  **Accounts**, **Queues** (the brain's board: each queue's depth and
+  **Placements** (a dynamic one's schedule: the model it runs, its tenure
+  counting down, each model's queue, the interests waiting and the
+  scheduler's decisions), **Nodes** (and **Arrange**), **Recipes**,
+  **Runtimes**, **Datasets** (every project's, by digest, and the nodes that
+  hold each), **Accounts**, **Queues** (the brain's board: each queue's depth and
   oldest wait, each seat's plan), **Requests** (the ledger,
   each request, filtered by project, key, model, status and time, paged,
   the filters kept in the URL; one opened shows its recording, for a
@@ -346,11 +361,13 @@ need their own of each.
 | [`dna/`](./dna/) | the DNA organization voice is developed under (its purpose, its application) |
 | [`scripts/`](./scripts/) | end-to-end, race and catalog scripts; [the shell tools](#from-a-shell) |
 
-CI checks format and `hale verify`, the tests (the store's over Postgres too),
-the api's export against the contract, the UI's build, a node on macOS, an
+CI checks format, `hale verify` and the constitution (`hale check --matrix .`,
+[docs/constitution.md](./docs/constitution.md)), the tests (the store's over
+Postgres too), the api's export and the API reference against the contract,
+the UI's build, a node on macOS, an
 end-to-end run over Postgres and NATS, a fresh clone as a graft takes it, and the image.
-The runtimes voice builds (the decision engine, TensorFold's archive, sd-server)
-each have a workflow of their own.
+The runtimes voice builds (the decision engine, TensorFold's archive, sd-server,
+the trainer) each have a workflow of their own.
 
 ## Status
 
@@ -374,8 +391,9 @@ operator hands to training, from datasets copied into a node's inbox and
 pinned by digest, through OpenAI-shaped `/v1/fine_tuning/jobs`; the result
 is a trained recipe the operator places
 ([design](./docs/design/fine-tuning.md)). Nodes' inboxes, `/v1/datasets`,
-training placements and the trainer image are in; the jobs and trained
-recipes follow.
+training placements, the trainer image and trained recipes (a base and a
+LoRA adapter pinned by digest, served by vLLM on a node that holds the
+adapter) are in; the jobs, then DPO, follow.
 
 ## More
 

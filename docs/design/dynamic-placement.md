@@ -1,5 +1,19 @@
 # Dynamic placement
 
+Implementation status: built, every slice merged: this design
+[#294](https://github.com/hale-lang/voice/pull/294); load times
+[#296](https://github.com/hale-lang/voice/pull/296) (migration 54); standby
+seats and the `standby` feature
+[#297](https://github.com/hale-lang/voice/pull/297) (migration 55); the
+dynamic placement, one placement per model on a node and the seats'
+`verified` inputs [#298](https://github.com/hale-lang/voice/pull/298)
+(migration 56); interest and `503 model_not_loaded`
+[#299](https://github.com/hale-lang/voice/pull/299) (migration 57); the
+scheduler and its token [#300](https://github.com/hale-lang/voice/pull/300)
+(migration 58); the UI's schedule
+[#311](https://github.com/hale-lang/voice/pull/311). Notes marked "As
+built" say where what shipped differs from what follows.
+
 Proposed, 2026-12-11. Decided with the operator the same day. wand's side
 (a caller that waits on `Retry-After` and says so on its turn) is built,
 and nothing on the habitat's side is needed.
@@ -67,6 +81,13 @@ The node's memory it holds is the **largest** of its models' footprints,
 since one runs at a time: a pinned placement made after it cannot take
 that memory, and it cannot be made where that memory is not free.
 
+As built (#298): `models` takes 1 to 8 entries, each `{model, variant?,
+runtime?}`, and `nodes` exactly one. A node serves a model through one
+live placement only (`placement_claim`, migration 56): a pinned placement
+of a model a dynamic one lists on that node is refused, and so is the
+reverse. A third kind, `training`, came after
+([fine-tuning.md](./fine-tuning.md), #307).
+
 Disk is checked for all of them together, since every model is fetched:
 the distinct files the node does not hold yet, across every model's
 variant, must fit the node's free disk less what downloads already under
@@ -88,6 +109,14 @@ server and starts the new one as it does for any seat change. A node from
 before `standby` would start every seat: the api assigns a dynamic
 placement only to a node that registered it knows standby
 (`Registration`, as endpoints are registered).
+
+As built (#297, #298): a node registers `features: ["standby"]`; a
+standby seat for a node that has not is refused `409`, naming the node,
+and a node that re-registers from an older release is sent its standby
+seats disabled, with a problem on the seat saying why. Flipping `standby`
+never fetches again: it is not part of the seat's serving identity. A
+seat's `verified` (`SeatState.verified`, migration 56) says which inputs
+the node has fetched and verified, whatever its status.
 
 ### Interest
 
@@ -142,6 +171,11 @@ path cannot say:
   placement's schedule, for the policy page.
 - `PUT /v1/open-interest/{id}` renews the lease; `DELETE` withdraws it.
 
+As built (#299): the `Retry-After` with several compatible placements is
+the least of theirs, and the estimate the earliest. `GET
+/v1/open-interest` is paged (`limit`, `cursor`); `PUT` and `DELETE` are
+the owning key's alone.
+
 ### The scheduler
 
 The brain, the one singleton voice has (its advisory lock), decides, and
@@ -159,10 +193,21 @@ Interest during a tenure never switches the model: the tenure's end is a
 prerequisite of every switch, and what came during it only decides what
 runs next.
 
+As built (#300, brain/schedule.hl): each tick the working brain reads
+every dynamic placement in one query (store `DYNAMIC_PLACEMENTS`), and,
+for each placement due and not inside its tenure, its models' summed
+live interest (`PLACEMENT_SCORES`). A placement is decided at most once
+every 30 s, the brain makes at most one call a tick, and each tick's scan
+starts past the placement it last called for, so one that keeps failing
+holds back none after it. The brain schedules only when started with
+`--api` and with the token in its vault; until then it says so in its
+log.
+
 **The choice**: among the placement's models, the one with the most weight
 of live interest **that names this placement**, each interest counting its
 `weight` times one plus the minutes it has waited, so an old request is
-not starved by a busy newer model. An interest that names several
+not starved by a busy newer model (as built, in whole numbers: `weight ×
+(60 + seconds waited)`, lib/work). An interest that names several
 placements counts for each; the first to start its model consumes it.
 On a tie the active model stays, when it is one of those tied, so equal
 demand never unloads what runs; else the first of the placement's models
@@ -175,7 +220,10 @@ It reads what it decides from as it reads the fleet today, from Postgres
 placement with its **revision**, a number every change to the placement
 raises). It acts by calling `POST /admin/v1/placements/{id}/schedule`
 with the model to run, the revision it decided on, and when it read
-what it decided from. The api takes it as any placement change: it
+what it decided from (as built: `asked_through`, the highest `seq` of the
+interests in that model it read; each interest takes the next `seq` when
+recorded, a renewal keeps its own, migration 58). The api takes it as
+any placement change: it
 checks the placement is dynamic and the model one of its own, and then,
 in one Postgres transaction, compares the revision (a stale one is
 refused `409`), claims every interest still live that names this
@@ -216,6 +264,12 @@ reads (compose's `scheduler-vault`). Grafted, the habitat draws it
 brain, and the api issues none. Every change the scheduler makes is
 written under the principal `scheduler`.
 
+The scheduler token is good on the schedule row alone: elsewhere on the
+admin plane it is refused `403`, and on the admin event stream, the
+board and the caller plane `401`. The operator token is refused `403` on
+the schedule row. Running `voice-api scheduler-token` again rotates the
+token, as `POST /admin/v1/scheduler/token` does.
+
 ### Load times and the estimate
 
 Each node measures each load of a seat's server: from its runner starting
@@ -223,7 +277,10 @@ the server (a new seat's, or one leaving `standby`) to the seat's `up`, on
 its own clock, and reports it with the seat's state (protocol.yaml
 `SeatLoad`); the api records it once, per node, model variant and runtime
 (a variant's id is its recipe's own, so the model is part of the key), in
-`seat_load` (migration 54). Its fetch is not part of it. A
+`seat_load` (migration 54). Its fetch is not part of it. As built (#296):
+the report is `SeatState.load {id, model, variant, runtime, load_ms}`,
+the `id` being when the server was started, and the measured time is the
+median of the last five loads. A
 caller's estimate is when the model would be up: the end of the active
 model's tenure (or now, if the node is idle or keeping a model nobody
 wants), plus its median measured load time on that node, or, never
@@ -250,7 +307,7 @@ choice as the scheduler would make it now, from
 
 ## Slices
 
-Each a pull request, in order, each with its part of the contract
+All merged (the status above). Each a pull request, in order, each with its part of the contract
 (openapi.yaml, protocol.yaml, store.md) beside its code:
 
 1. This design and DIRECTION.md.
@@ -267,8 +324,9 @@ Each a pull request, in order, each with its part of the contract
 ## Open questions
 
 1. **The interest's weight on the implicit path.** *Recommend 1*; a caller
-   that wants more says so with `POST /v1/open-interest`.
+   that wants more says so with `POST /v1/open-interest`. As built: 1.
 2. **A project's share.** Should one project's interests be capped at a
    share of the score, so one busy project cannot hold a node? *Recommend
    not first*: one node, one tenure at a time, and the age weighting
    already move the choice on; add it when a second tenant shares a node.
+   As built: no cap.

@@ -3,10 +3,8 @@
 Voice's admin UI: one application that administers all of voice, the
 nodes included. The api serves its built files from its own origin.
 
-A first slice exists: the tokens, the components, and five screens against
-the api (Overview, Nodes with a node inspector, Usage with a request
-inspector, Route table, Changes). This file records the decisions it is
-built on.
+The tokens, the components, and a screen for each part of the admin API
+(Screens, below). This file records the decisions it is built on.
 
 ## The seam
 
@@ -39,7 +37,7 @@ instrument, adopted from DNA's face), the legibility rules (color is
 earned), the screens as instruments, and the layering that lets the
 reusable parts become a library.
 
-## Stack (proposed)
+## Stack
 
 - TypeScript, React, Vite, as a workspace: `packages/tokens` (framework-free
   CSS custom properties), `packages/components` (React), `apps/admin`
@@ -124,26 +122,29 @@ One per part of the admin API, listed on the rail in layers
 (`apps/admin/src/nav.ts`, which places each screen under its layer's
 route, `#/models/nodes/<node>`; a route from before the layers opens where
 its screen lives now): Overview; Models (Catalogue, Placements, Nodes,
-Recipes, Runtimes, Accounts, Routes, Queues, Requests, Live); Projects;
+Recipes, Runtimes, Datasets, Accounts, Queues, Requests, Live); Projects;
 Conversations (Chat, Conversations, Tools: the hosted tools Chat offers);
 and apart, Changes and API. A route of the Harness layer from before opens
 the overview, its Tools under Conversations.
 
 - **Overview:** quota headroom per account, node health, spend against
   budget, recent usage.
-- **Route table:** per model, the ranked slots and why.
 - **Queues:** queue routing's board: per model its partitions with their
   tickets waiting and their oldest's age, and per seat its plan beside how
   its node says it pulls and the plan it follows.
 - **Requests** and **Conversations:** the ledger, each a live table filtered and paged in the URL; a row opens the request or the conversation.
-- **Placements:** what is placed where and its seats' state; a dynamic
+- **Placements:** what is placed where and its seats' state, pinned,
+  dynamic or training (a training one ready to train once every base's
+  seat stands by with its weights verified); a dynamic
   placement's row says the model it runs (or idle) and how many callers
   wait, and opened, its tenure counting down, the scheduler's next
   choice, each model's queue, the interests waiting and the scheduler's
   recent decisions.
 - **Accounts:** quota windows, limits.
 - **Nodes:** capabilities, cap, seats and their state, enrollment and token
-  rotation.
+  rotation, the sources (inboxes) it declares.
+- **Datasets:** every project's datasets: format, digest, size, status,
+  the nodes that hold each and the nodes whose inbox has it.
 - **Seats:** a form per engine, rendered from its `config_schema`.
 - **Models:** every model, however it is served, in one list: its source
   read off what serves it (a placement: local; an `openai-compatible`

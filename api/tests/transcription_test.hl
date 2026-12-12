@@ -1,0 +1,424 @@
+// A transcription as it is read (POST /v1/audio/transcriptions): a
+// multipart/form-data form over the body's bytes, its audio holding a NUL
+// and 0xFF; its defaults, its container from the file name or the part's
+// media type, what is refused and on which field, the `TranscriptionBody`
+// its seat is sent (the audio base64, every byte) and the request recorded
+// without it; and the answer in each format the caller may ask for.
+import ".." as api;
+
+const BOUNDARY: String = "----voiceTranscribe9q";
+const FORM: String = "multipart/form-data; boundary=----voiceTranscribe9q";
+
+/// Audio with a NUL, 0xFF and a CR LF in it: bytes no String holds whole.
+fn audio() -> Bytes {
+    let b = std::bytes::BytesBuilder { initial_cap: 16 };
+    b.append_str("ID3");
+    b.append_u8(0);
+    b.append_u8(255);
+    b.append_u8(13);
+    b.append_u8(10);
+    b.append_str("--");
+    b.append_u8(0);
+    b.append_str("frame");
+    b.append_u8(255);
+    return b.finish() or b"";
+}
+
+fn text_part(out: std::bytes::BytesBuilder, name: String, value: String) {
+    out.append_str("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"" + name
+            + "\"\r\n\r\n" + value + "\r\n");
+}
+
+fn file_part(out: std::bytes::BytesBuilder, filename: String, media: String, data: Bytes) {
+    out.append_str(
+        "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
+            + filename + "\"\r\n"
+            + (if len(media) > 0 { "Content-Type: " + media + "\r\n" } else { "" })
+            + "\r\n");
+    out.append(data);
+    out.append_str("\r\n");
+}
+
+/// A form: `fields` its text parts, `name\tvalue` a line, then the file
+/// (none when `filename` is "-").
+fn form(fields: String, filename: String, media: String, data: Bytes) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: len(data) + len(fields) + 1024 };
+    let mut rest = fields;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = if nl < 0 { rest } else { rest[0..nl] };
+        rest = if nl < 0 { "" } else { rest[(nl + 1)..len(rest)] };
+        let tab = std::str::index_of(line, "\t");
+        if tab > 0 { text_part(out, line[0..tab], line[(tab + 1)..len(line)]); }
+    }
+    if filename != "-" { file_part(out, filename, media, data); }
+    out.append_str("--" + BOUNDARY + "--\r\n");
+    return out.finish() or b"";
+}
+
+fn read(body: Bytes) -> api::InferenceRequest {
+    return api::read_transcription(body, FORM) or api::InferenceRequest { endpoint: "refused" };
+}
+
+/// The error of a refused request: `status code param message`.
+fn refused_as(body: Bytes, content_type: String) -> String {
+    let mut why = "";
+    api::read_transcription(body, content_type) or {
+        why = to_string(err.status) + " " + api::error_code_name(err.code) + " " + err.param + " "
+            + err.message;
+        api::InferenceRequest { }
+    };
+    return why;
+}
+
+fn refused(body: Bytes) -> String { return refused_as(body, FORM); }
+
+/// `s` `n` times.
+fn times(s: String, n: Int) -> String {
+    let out = std::bytes::BytesBuilder { initial_cap: len(s) * n + 1 };
+    let mut i = 0;
+    while i < n {
+        out.append_str(s);
+        i = i + 1;
+    }
+    let b = out.finish() or b"";
+    return std::str::from_bytes(b);
+}
+
+/// `n` bytes of audio.
+fn sized(n: Int) -> Bytes {
+    let chunk = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let mut i = 0;
+    while i < 1024 {
+        chunk.append_u8(i % 256);
+        i = i + 1;
+    }
+    let block = chunk.finish() or b"";
+    let out = std::bytes::BytesBuilder { initial_cap: n + 1 };
+    while out.len() + 1024 <= n {
+        out.append(block);
+    }
+    while out.len() < n {
+        out.append_u8(7);
+    }
+    return out.finish() or b"";
+}
+
+const ANSWER: String = "{\"text\": \" Hello there. General Kenobi.\", \"language\": \"en\", \"duration\": 4.2, \"segments\": [{\"id\": 0, \"start\": 1.5, \"end\": 3.25, \"text\": \" Hello there.\"}, {\"id\": 1, \"start\": 3.25, \"end\": 4.2, \"text\": \" General Kenobi.\"}]}";
+
+fn served(answer: String) -> api::Served {
+    return api::Served {
+        request_id: "resp_t1",
+        response: answer,
+        voice: api::VoiceExtension { request_id: "resp_t1", price_micros: 9050 },
+    };
+}
+
+fn main() {
+    let a = audio();
+    std::test::assert(len(a) == 16, "the audio is 16 bytes, a NUL among them");
+
+    // the defaults: json, the container from the file name in any case
+    let r = read(form("model\twhisper-1", "talk.MP3", "", a));
+    std::test::assert(
+        r.endpoint == "transcription" && r.seat_endpoint == "transcription" && r.has_model
+            && r.model == "whisper-1" && !r.stream,
+        "a transcription, asked of its seat as one: " + r.endpoint,
+    );
+    std::test::assert_eq_str(r.data_class, "internal", "the data class defaults");
+    std::test::assert_eq_str(api::transcription_format(r), "json", "json by default");
+    let file = std::json::find_field_raw(r.served_body, "file");
+    std::test::assert_eq_str(
+        std::json::find_string_field(file, "format"),
+        "mp3",
+        "mp3, from the extension",
+    );
+    std::test::assert_eq_str(std::json::find_string_field(file, "name"), "talk.MP3", "its name");
+    let data = std::json::find_string_field(file, "data");
+    std::test::assert_eq_str(data, std::text::base64::encode(a), "the audio, base64, every byte");
+    std::test::assert_eq_str(
+        std::hex::encode(std::text::base64::decode(data)),
+        std::hex::encode(a),
+        "which decodes to exactly the bytes sent",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(r.served_body, "model"),
+        "whisper-1",
+        "the TranscriptionBody names the model",
+    );
+    std::test::assert(
+        std::json::valid_object(r.served_body) && std::json::valid_object(r.body),
+        "both are JSON objects",
+    );
+    std::test::assert(
+        !std::str::contains(r.body, data) && !std::str::contains(r.body, "\"data\""),
+        "the request as recorded holds none of the audio: " + r.body,
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(r.body, "file"), "bytes"),
+        16,
+        "only its size",
+    );
+    std::test::assert(
+        !std::str::contains(r.served_body, "language")
+            && !std::str::contains(r.served_body, "prompt")
+            && !std::str::contains(r.served_body, "temperature"),
+        "no option the caller did not give: " + r.served_body,
+    );
+
+    // the container from the part's media type, when the name says none
+    let wav = read(form("model\twhisper-1", "recording", "audio/x-wav", a));
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(wav.served_body, "file"), "format"),
+        "wav",
+        "wav, from audio/x-wav",
+    );
+    let ogg = read(form("model\twhisper-1", "clip.bin", "Audio/Ogg; codecs=opus", a));
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(ogg.served_body, "file"), "format"),
+        "ogg",
+        "ogg, its parameters passed over",
+    );
+    std::test::assert(
+        std::str::starts_with(
+            refused(form("model\twhisper-1", "notes.txt", "text/plain", a)),
+            "400 invalid_request file the audio's container is named",
+        ),
+        "a container no engine reads: "
+            + refused(form("model\twhisper-1", "notes.txt", "text/plain", a)),
+    );
+
+    // everything named
+    let full = read(
+        form(
+            "model\twhisper-1\nlanguage\ten\nprompt\tKenobi, Skywalker.\nresponse_format\tsrt\ntemperature\t0.2\nstream\tfalse\nvoice\t{\"account\": \"lab\", \"data_class\": \"public\", \"deadline\": \"2030-01-01T00:00:00Z\"}",
+            "talk.wav",
+            "audio/wav",
+            a,
+        ),
+    );
+    std::test::assert(
+        full.account == "lab" && full.data_class == "public"
+            && full.deadline == "2030-01-01T00:00:00Z",
+        "the voice part read as a text request's voice object: " + full.endpoint,
+    );
+    std::test::assert_eq_str(api::transcription_format(full), "srt", "srt asked");
+    std::test::assert(
+        std::str::contains(full.served_body, "\"language\": \"en\"")
+            && std::str::contains(full.served_body, "\"prompt\": \"Kenobi, Skywalker.\"")
+            && std::str::contains(full.served_body, "\"temperature\": 0.2"),
+        "the options, in the TranscriptionBody: " + full.served_body,
+    );
+    std::test::assert(
+        std::str::contains(full.body, "\"voice\": {\"account\": \"lab\"")
+            && std::str::contains(full.body, "\"response_format\": \"srt\""),
+        "and in the request as recorded: " + full.body,
+    );
+
+    // what is refused, on which field
+    std::test::assert_eq_str(
+        refused(form("language\ten", "talk.mp3", "", a)),
+        "400 invalid_request model `model` is a required field",
+        "no model",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\nresponse_format\tdocx", "talk.mp3", "", a)),
+        "400 invalid_request response_format `response_format` is json, text, verbose_json, srt or vtt",
+        "a format there is none of",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\ntemperature\t2", "talk.mp3", "", a)),
+        "400 invalid_request temperature `temperature` is a number from 0 to 1",
+        "temperature 2",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\ntemperature\twarm", "talk.mp3", "", a)),
+        "400 invalid_request temperature `temperature` is a number from 0 to 1",
+        "a temperature that is no number",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\nstream\ttrue", "talk.mp3", "", a)),
+        "400 unsupported stream a transcription answers whole, once the audio is transcribed: send no `stream`",
+        "stream",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\nvoice\tlab", "talk.mp3", "", a)),
+        "400 invalid_request voice `voice` is a JSON object",
+        "a voice part that is no object",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\nlanguage\t" + times("e", 17), "talk.mp3", "", a)),
+        "400 invalid_request language `language` is at most 16 characters, an ISO 639-1 code",
+        "a language of 17",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\nfile\tnot a file", "-", "", a)),
+        "400 invalid_request file the audio is the form's `file` part, sent with a file name",
+        "a file part with no file name",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1", "talk.mp3", "", b"")),
+        "400 invalid_request file the `file` part holds no audio",
+        "no audio",
+    );
+    let not_form = refused_as(
+        std::bytes::from_string("{\"model\": \"whisper-1\"}"),
+        "application/json",
+    );
+    std::test::assert(
+        std::str::starts_with(
+            not_form,
+            "400 invalid_request  send the audio as multipart/form-data with a `file` part",
+        ),
+        "a body that is not a form: " + not_form,
+    );
+
+    // the prompt, counted in characters: 4096 of three bytes each (past
+    // the form reader's own text limit) and of four, then one more
+    std::test::assert_eq_str(
+        read(form("model\twhisper-1\nprompt\t" + times("€", 4096), "talk.mp3", "", a)).endpoint,
+        "transcription",
+        "4096 characters of three bytes",
+    );
+    std::test::assert_eq_str(
+        read(form("model\twhisper-1\nprompt\t" + times("𝄞", 4096), "talk.mp3", "", a)).endpoint,
+        "transcription",
+        "4096 characters of four bytes",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\nprompt\t" + times("€", 4097), "talk.mp3", "", a)),
+        "400 invalid_request prompt `prompt` is at most 4096 characters",
+        "4097 characters of three bytes",
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1\nprompt\t" + times("𝄞", 4097), "talk.mp3", "", a)),
+        "400 invalid_request prompt `prompt` is at most 4096 characters",
+        "4097 characters of four bytes",
+    );
+
+    // the size: 10 MiB of audio is taken, a byte more is 413
+    let most = read(form("model\twhisper-1", "long.flac", "", sized(10485760)));
+    std::test::assert_eq_str(most.endpoint, "transcription", "10 MiB of audio");
+    std::test::assert(
+        len(most.served_body) < 16 * 1048576 - 4096,
+        "as base64, inside the broker's 16 MiB message: " + to_string(len(most.served_body)),
+    );
+    std::test::assert_eq_str(
+        refused(form("model\twhisper-1", "long.flac", "", sized(10485761))),
+        "413 request_too_large file the audio is 10485761 bytes: a transcription takes at most 10485760 (10 MiB)",
+        "a byte past 10 MiB",
+    );
+
+    // the audio's length: the engine's, rounded up; voice's own estimate
+    std::test::assert_eq_int(api::audio_ms_of(ANSWER), 4200, "4.2 s");
+    std::test::assert_eq_int(
+        api::audio_ms_of("{\"text\": \"x\", \"duration\": 90.5}"),
+        90500,
+        "90.5 s",
+    );
+    std::test::assert_eq_int(
+        api::audio_ms_of("{\"text\": \"x\", \"duration\": 1.0001}"),
+        1001,
+        "rounded up",
+    );
+    std::test::assert_eq_int(
+        api::audio_ms_of("{\"text\": \"x\", \"duration\": 4.03}"),
+        4030,
+        "exactly, from its digits (lib/work duration_ms)",
+    );
+    std::test::assert_eq_int(api::audio_ms_of("{\"text\": \"x\"}"), 0, "none given");
+    std::test::assert_eq_int(api::estimated_audio_ms(160000, "wav"), 908, "WAV at 1411 kb/s");
+    std::test::assert_eq_int(api::estimated_audio_ms(800000, "flac"), 8000, "FLAC at 800");
+    std::test::assert_eq_int(api::estimated_audio_ms(16000, "mp3"), 1000, "the rest at 128");
+    std::test::assert_eq_int(api::estimated_audio_ms_of(r.body), 1, "from the request recorded");
+    std::test::assert_eq_int(api::audio_price(90500, 6000), 9050, "90.5 s at 6000 a minute");
+    std::test::assert_eq_int(api::audio_price(90500, 7), 11, "rounded up");
+    std::test::assert_eq_int(
+        api::audio_price(api::audio_ms_of("{\"text\": \"x\", \"duration\": 4.03}"), 6000),
+        403,
+        "4.03 s at 6000 a minute",
+    );
+
+    // the answer, in each format
+    let s = served(ANSWER);
+    let json = api::transcription_json(s);
+    std::test::assert_eq_str(
+        std::json::find_string_field(json, "text"),
+        " Hello there. General Kenobi.",
+        "json: the text",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(json, "voice"), "request_id"),
+        "resp_t1",
+        "and the voice object",
+    );
+    std::test::assert(!std::str::contains(json, "segments"), "nothing else: " + json);
+    let verbose = api::transcription_verbose(s);
+    std::test::assert(std::json::valid_object(verbose), "verbose_json is JSON: " + verbose);
+    std::test::assert(
+        std::json::find_string_field(verbose, "task") == "transcribe"
+            && std::json::find_string_field(verbose, "language") == "en"
+            && std::str::trim(std::json::find_field_raw(verbose, "duration")) == "4.2",
+        "verbose_json: the task, language and duration: " + verbose,
+    );
+    std::test::assert(
+        std::str::contains(
+            verbose,
+            "\"segments\": [{\"id\": 0, \"start\": 1.5, \"end\": 3.25, \"text\": \" Hello there.\"}, {\"id\": 1, \"start\": 3.25, \"end\": 4.2, \"text\": \" General Kenobi.\"}]",
+        ),
+        "its segments: " + verbose,
+    );
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(verbose, "voice"), "price_micros"),
+        9050,
+        "and the voice object",
+    );
+    let bare = api::transcription_verbose(
+        api::Served { request_id: "resp_t1", response: "{\"text\": \" Hi.\"}", audio_ms: 90500 },
+    );
+    std::test::assert_eq_str(
+        std::str::trim(std::json::find_field_raw(bare, "duration")),
+        "90.5",
+        "verbose_json of a text alone: the length the request settled on, in seconds",
+    );
+    std::test::assert_eq_str(api::ms_seconds(90500), "90.5", "90500 ms");
+    std::test::assert_eq_str(api::ms_seconds(4030), "4.03", "4030 ms");
+    std::test::assert_eq_str(api::ms_seconds(1), "0.001", "1 ms");
+    std::test::assert_eq_str(api::ms_seconds(1001), "1.001", "1001 ms");
+    std::test::assert_eq_str(api::ms_seconds(2000), "2", "2000 ms");
+    std::test::assert_eq_str(api::ms_seconds(0), "0", "none");
+    std::test::assert_eq_str(
+        api::transcription_text(ANSWER),
+        " Hello there. General Kenobi.",
+        "text: the transcript",
+    );
+    std::test::assert_eq_str(
+        api::transcription_cues(ANSWER, false, 4200),
+        "1\n00:00:01,500 --> 00:00:03,250\nHello there.\n\n2\n00:00:03,250 --> 00:00:04,200\nGeneral Kenobi.\n\n",
+        "srt: a cue a segment",
+    );
+    std::test::assert_eq_str(
+        api::transcription_cues(ANSWER, true, 4200),
+        "WEBVTT\n\n00:00:01.500 --> 00:00:03.250\nHello there.\n\n00:00:03.250 --> 00:00:04.200\nGeneral Kenobi.\n\n",
+        "vtt: WEBVTT, then a cue a segment",
+    );
+    std::test::assert_eq_str(
+        api::transcription_cues("{\"text\": \" Hi.\", \"duration\": 2.0}", false, 2000),
+        "1\n00:00:00,000 --> 00:00:02,000\nHi.\n\n",
+        "no segments: one cue, 0 to the audio's length",
+    );
+    std::test::assert_eq_str(
+        api::transcription_cues("{\"text\": \" Hi.\"}", false, 90500),
+        "1\n00:00:00,000 --> 00:01:30,500\nHi.\n\n",
+        "no segments and no duration: to the length the request settled on",
+    );
+    std::test::assert_eq_str(
+        api::transcription_cues(
+            "{\"text\": \"x\", \"segments\": [{\"id\": 0, \"start\": 3725.042, \"end\": 3726, \"text\": \"x\"}]}",
+            true,
+            3726000,
+        ),
+        "WEBVTT\n\n01:02:05.042 --> 01:02:06.000\nx\n\n",
+        "past an hour",
+    );
+}

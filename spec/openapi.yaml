@@ -654,6 +654,127 @@ paths:
         '504':
           $ref: '#/components/responses/DeadlineExceeded'
 
+  /v1/audio/transcriptions:
+    post:
+      tags: [inference]
+      operationId: createTranscription
+      summary: Transcribe audio (transcription models)
+      description: |
+        OpenAI's audio transcriptions, for a model whose contract is
+        `transcription` (`Model.voice.contract`): audio in, its transcript
+        out. The request is `multipart/form-data`, as every OpenAI client
+        sends it, the audio under `file`, sent with a file name. Admission,
+        routing, retries, limits, the usage record and the `voice`
+        extension behave as on `/v1/responses`; the `voice` object, when
+        given, is a part of its own holding the JSON. The request is paired
+        with its model: a transcription to a model that answers text,
+        decides or makes images is refused `400 invalid_request` on
+        `model`, as a text request to a transcription model is. The audio
+        is at most 10 MiB, `413 request_too_large` past it (so the audio,
+        base64 in its seat's grant, fits the node protocol's message), in
+        a container its file name's extension names (`flac`, `mp3`, `mp4`,
+        `mpeg`, `mpga`, `m4a`, `ogg`, `wav`, `webm`, in any case) or, when
+        that names none, its part's media type. The answer comes whole
+        once the audio is transcribed (`stream` is refused `400
+        unsupported`), in the `response_format` asked: `json` (the
+        default) and `verbose_json` with the `voice` object; `text`, `srt`
+        and `vtt` as themselves, which have no room for it, so what served
+        the request and its price come as the `Voice-Served-Seat`,
+        `Voice-Price-Micros` and `Voice-Currency` headers, and its usage
+        record keeps all of it. The seat has ten minutes from the grant to
+        its transcript, which its keep-alives do not extend; a seat that
+        sends none in that time has failed the attempt, as one that sends
+        no output in time does. The request's `voice.deadline`, when set,
+        bounds the whole: a deadline that passes while the seat works is
+        `504 deadline_exceeded`, whatever the seat sends meanwhile, and a
+        transcript that lands after it is not taken. A transcription model
+        is priced per minute of audio (`ModelPrice.audio_per_minute_micros`):
+        `voice.price_micros` is the audio's length as the engine measured
+        it (the transcript's `duration`) at that price, rounded up to a
+        micro; audio no engine measured is priced nothing, its usage
+        record keeping voice's estimate (`audio_ms_estimated`). The usage
+        record counts `audio_ms` on the endpoint `audio.transcriptions`.
+        One api instance serves at most 8 image and transcription requests
+        at once; a ninth is refused `503 no_capacity` with `Retry-After:
+        1`. This path takes no `Idempotency-Key`: voice stores no result to
+        replay, so a retry transcribes and bills again.
+      security:
+        - projectKey: []
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/VoiceProject'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/TranscriptionRequest'
+            encoding:
+              file:
+                contentType: audio/flac, audio/mpeg, audio/mp4, audio/ogg, audio/wav, audio/webm, application/octet-stream
+              voice:
+                contentType: application/json
+      responses:
+        '200':
+          description: |
+            The transcript, in the format asked: `json` (`Transcription`),
+            `verbose_json` (`TranscriptionVerbose`), or `text`, `srt` or
+            `vtt` as themselves.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/X-Request-Id'
+            x-ratelimit-remaining-requests:
+              $ref: '#/components/headers/x-ratelimit-remaining-requests'
+            x-ratelimit-remaining-tokens:
+              $ref: '#/components/headers/x-ratelimit-remaining-tokens'
+            voice-budget-remaining-micros:
+              $ref: '#/components/headers/voice-budget-remaining-micros'
+            Voice-Served-Seat:
+              $ref: '#/components/headers/Voice-Served-Seat'
+            Voice-Price-Micros:
+              $ref: '#/components/headers/Voice-Price-Micros'
+            Voice-Currency:
+              $ref: '#/components/headers/Voice-Currency'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Transcription'
+                  - $ref: '#/components/schemas/TranscriptionVerbose'
+            text/plain:
+              schema:
+                type: string
+                description: '`text`: the transcript.'
+            application/x-subrip:
+              schema:
+                type: string
+                description: '`srt`: a cue a segment, `HH:MM:SS,mmm` times; a transcript with no segments one cue from 0 to its length.'
+            text/vtt:
+              schema:
+                type: string
+                description: '`vtt`: WebVTT, `WEBVTT` then a cue a segment, `HH:MM:SS.mmm` times.'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ModelNotFound'
+        '413':
+          description: The request body is over 12 MiB, or its audio over 10 MiB.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '502':
+          $ref: '#/components/responses/Upstream'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '504':
+          $ref: '#/components/responses/DeadlineExceeded'
+
   /v1/models:
     get:
       tags: [catalog]
@@ -3906,6 +4027,18 @@ components:
     Retry-After:
       description: Seconds to wait before retrying.
       schema: { type: integer }
+    Voice-Served-Seat:
+      description: |
+        The seat that served a transcription answered as `text`, `srt` or
+        `vtt`, `<node>/<seat>`: `voice.served.seat`, which such an answer
+        has no room for.
+      schema: { type: string }
+    Voice-Price-Micros:
+      description: What a transcription answered as `text`, `srt` or `vtt` cost, `voice.price_micros`.
+      schema: { type: integer }
+    Voice-Currency:
+      description: The currency of `Voice-Price-Micros`, `voice.currency`.
+      schema: { type: string }
 
   responses:
     BadRequest:
@@ -4707,6 +4840,102 @@ components:
         voice:
           $ref: '#/components/schemas/VoiceResponseExtension'
 
+    TranscriptionRequest:
+      type: object
+      required: [file, model]
+      additionalProperties: true
+      description: |
+        A transcription (`createTranscription`), a `multipart/form-data`
+        form of at most 8 parts. Parts voice does not list are passed over;
+        `stream` other than `false` is refused.
+      properties:
+        file:
+          type: string
+          contentMediaType: application/octet-stream
+          description: |
+            The audio, at most 10 MiB, sent with a file name; its container
+            is the name's extension (`flac`, `mp3`, `mp4`, `mpeg`, `mpga`,
+            `m4a`, `ogg`, `wav`, `webm`, in any case), else the part's media
+            type (`audio/mpeg`, `audio/wav`, `audio/x-wav`, `audio/flac`,
+            `audio/ogg`, `audio/webm`, `audio/mp4`).
+        model:
+          type: string
+          description: A transcription model (`Model.voice.contract` of `transcription`).
+        language:
+          type: string
+          maxLength: 16
+          description: The audio's language, ISO 639-1; the engine finds it when not given.
+        prompt:
+          type: string
+          maxLength: 4096
+          description: |
+            Text to guide the engine's style or continue a prior segment, at
+            most 4096 characters (code points, not bytes).
+        response_format:
+          type: string
+          enum: [json, text, verbose_json, srt, vtt]
+          default: json
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 1
+        stream:
+          type: boolean
+          default: false
+          description: A transcription is answered whole; `true` is refused `400 unsupported`.
+        voice:
+          $ref: '#/components/schemas/VoiceRequestExtension'
+
+    Transcription:
+      type: object
+      required: [text, voice]
+      description: A transcription as `json`.
+      properties:
+        text:
+          type: string
+          description: The whole transcript.
+        voice:
+          $ref: '#/components/schemas/VoiceResponseExtension'
+
+    TranscriptionVerbose:
+      type: object
+      required: [task, language, duration, text, segments, voice]
+      description: A transcription as `verbose_json`.
+      properties:
+        task:
+          type: string
+          const: transcribe
+        language:
+          type: [string, 'null']
+          description: The language the engine found or was told, ISO 639-1; null when it said none.
+        duration:
+          type: number
+          minimum: 0
+          description: The audio's length in seconds, as the engine measured it; 0 when it measured none.
+        text:
+          type: string
+        segments:
+          type: array
+          description: The transcript in timed pieces, as the engine gave them.
+          items:
+            $ref: '#/components/schemas/TranscriptionSegment'
+        voice:
+          $ref: '#/components/schemas/VoiceResponseExtension'
+
+    TranscriptionSegment:
+      type: object
+      required: [id, start, end, text]
+      properties:
+        id: { type: integer, minimum: 0 }
+        start:
+          type: number
+          minimum: 0
+          description: Seconds from the start of the audio.
+        end:
+          type: number
+          minimum: 0
+        text: { type: string }
+
     # ---- catalog and capabilities ---------------------------------------
 
     ModelPrice:
@@ -4786,8 +5015,9 @@ components:
                 `POST /v1/images/generations` (a prompt in, images out,
                 `createImage`) and nothing else; a transcription model
                 answers `POST /v1/audio/transcriptions` (audio in, text
-                out), which comes with a later release. A request to the
-                wrong surface is refused `400` on `model`, never translated.
+                out, `createTranscription`) and nothing else. A request to
+                the wrong surface is refused `400` on `model`, never
+                translated.
             capabilities:
               type: object
               description: What a seat that could serve this key carries through to the model.
@@ -5779,8 +6009,7 @@ components:
             What it answers. `generative` (the default): text. `transcription`:
             a model that answers `POST /v1/audio/transcriptions`, audio in and
             text out. `image`: one that answers `POST /v1/images/generations`,
-            a prompt in and images out. Both endpoints come with a later
-            release; until then, and after, a request to the wrong surface is
+            a prompt in and images out. A request to the wrong surface is
             refused (`400 invalid_request` on `model`, naming the right one),
             never translated. `decision`: a
             model that answers only a structured request: `response_format`

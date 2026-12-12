@@ -257,9 +257,6 @@ tooling through voice and see how many tokens each project uses.
   default must change.
 - **Caller-defined tools.** A backend that cannot return tool calls should
   refuse caller tools with a clear error.
-- **Binary request bodies.** A multipart upload (a transcription's audio)
-  cannot be read whole until hale hands the Rest fallback the body as bytes
-  (hale-lang/hale#2356); `/v1/audio/transcriptions` waits for that release.
 - **License.** Not chosen yet.
 - The open questions in issue #1 on residency, coordinator placement and
   fair-share limits still stand.

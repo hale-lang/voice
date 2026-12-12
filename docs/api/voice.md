@@ -201,7 +201,7 @@ client can pace itself instead of discovering the wall by failing.
 
 ## Contents
 
-- [inference](#tag-inference) (3)
+- [inference](#tag-inference) (4)
 - [catalog](#tag-catalog) (2)
 - [capabilities](#tag-capabilities) (1)
 - [projects](#tag-projects) (9)
@@ -528,6 +528,89 @@ Responses:
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 413 | The request body is over 12 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 504 | The request's `voice.deadline` passed before it was served: while it waited in its queue, every seat that could serve it busy. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/v1/audio/transcriptions`
+
+**Transcribe audio (transcription models)** · `createTranscription`
+
+Authentication: projectKey, or operatorToken
+
+OpenAI's audio transcriptions, for a model whose contract is
+`transcription` (`Model.voice.contract`): audio in, its transcript
+out. The request is `multipart/form-data`, as every OpenAI client
+sends it, the audio under `file`, sent with a file name. Admission,
+routing, retries, limits, the usage record and the `voice`
+extension behave as on `/v1/responses`; the `voice` object, when
+given, is a part of its own holding the JSON. The request is paired
+with its model: a transcription to a model that answers text,
+decides or makes images is refused `400 invalid_request` on
+`model`, as a text request to a transcription model is. The audio
+is at most 10 MiB, `413 request_too_large` past it (so the audio,
+base64 in its seat's grant, fits the node protocol's message), in
+a container its file name's extension names (`flac`, `mp3`, `mp4`,
+`mpeg`, `mpga`, `m4a`, `ogg`, `wav`, `webm`, in any case) or, when
+that names none, its part's media type. The answer comes whole
+once the audio is transcribed (`stream` is refused `400
+unsupported`), in the `response_format` asked: `json` (the
+default) and `verbose_json` with the `voice` object; `text`, `srt`
+and `vtt` as themselves, which have no room for it, so what served
+the request and its price come as the `Voice-Served-Seat`,
+`Voice-Price-Micros` and `Voice-Currency` headers, and its usage
+record keeps all of it. The seat has ten minutes from the grant to
+its transcript, which its keep-alives do not extend; a seat that
+sends none in that time has failed the attempt, as one that sends
+no output in time does. The request's `voice.deadline`, when set,
+bounds the whole: a deadline that passes while the seat works is
+`504 deadline_exceeded`, whatever the seat sends meanwhile, and a
+transcript that lands after it is not taken. A transcription model
+is priced per minute of audio (`ModelPrice.audio_per_minute_micros`):
+`voice.price_micros` is the audio's length as the engine measured
+it (the transcript's `duration`) at that price, rounded up to a
+micro; audio no engine measured is priced nothing, its usage
+record keeping voice's estimate (`audio_ms_estimated`). The usage
+record counts `audio_ms` on the endpoint `audio.transcriptions`.
+One api instance serves at most 8 image and transcription requests
+at once; a ninth is refused `503 no_capacity` with `Retry-After:
+1`. This path takes no `Idempotency-Key`: voice stores no result to
+replay, so a retry transcribes and bills again.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Request body
+
+`multipart/form-data`
+
+Schema: [TranscriptionRequest](#schema-transcriptionrequest)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `file` | string | yes | The audio, at most 10 MiB, sent with a file name; its container is the name's extension (`flac`, `mp3`, `mp4`, `mpeg`, `mpga`, `m4a`, `ogg`, `wav`, `webm`, in any case), else the part's media type (`audio/mpeg`, `audio/wav`, `audio/x-wav`, `audio/flac`, `audio/ogg`, `audio/webm`, `audio/mp4`). |  |
+| `model` | string | yes | A transcription model (`Model.voice.contract` of `transcription`). |  |
+| `language` | string |  | The audio's language, ISO 639-1; the engine finds it when not given. | length ≤ 16 |
+| `prompt` | string |  | Text to guide the engine's style or continue a prior segment, at most 4096 characters (code points, not bytes). | length ≤ 4096 |
+| `response_format` | string, one of `json`, `text`, `verbose_json`, `srt`, `vtt` |  |  | default `"json"` |
+| `temperature` | number |  |  | ≥ 0; ≤ 1 |
+| `stream` | boolean |  | A transcription is answered whole; `true` is refused `400 unsupported`. | default `false` |
+| `voice` | [VoiceRequestExtension](#schema-voicerequestextension) |  |  |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The transcript, in the format asked: `json` (`Transcription`), `verbose_json` (`TranscriptionVerbose`), or `text`, `srt` or `vtt` as themselves. | `application/json` [Transcription](#schema-transcription) \| [TranscriptionVerbose](#schema-transcriptionverbose)<br>`text/plain` string<br>`application/x-subrip` string<br>`text/vtt` string |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 413 | The request body is over 12 MiB, or its audio over 10 MiB. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 429 | A rate limit or the project's budget refuses the request. `code` is `rate_limited` or `budget_exhausted`; `voice.limit` names the limit. Or `no_capacity`: no seat that could serve the request took it in the 60 s it waited in its queue, every one busy serving its most at once, or its queue was full; the message names the model, and `voice.attempts` lists any seat that failed it meanwhile. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 502 | Every eligible seat failed; `voice.attempts` lists them. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
@@ -1419,7 +1502,7 @@ Schema: [CatalogModelCreate](#schema-catalogmodelcreate)
 | `max_output_tokens` | integer |  | Default and maximum output; used for reservation when a request sets none. | ≥ 1 |
 | `price` | [ModelPrice](#schema-modelprice) \| null |  | What a request costs. For a subscription account this is the list-price equivalent. Null means free. |  |
 | `recipe` | string |  | The recipe a local model's weights come from (`Recipe`): one voice ships or the operator allowed. Refused for a hosted model and for a recipe there is not. Fixed at creation, like the id. |  |
-| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers. `generative` (the default): text. `transcription`: a model that answers `POST /v1/audio/transcriptions`, audio in and text out. `image`: one that answers `POST /v1/images/generations`, a prompt in and images out. Both endpoints come with a later release; until then, and after, a request to the wrong surface is refused (`400 invalid_request` on `model`, naming the right one), never translated. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers. `generative` (the default): text. `transcription`: a model that answers `POST /v1/audio/transcriptions`, audio in and text out. `image`: one that answers `POST /v1/images/generations`, a prompt in and images out. A request to the wrong surface is refused (`400 invalid_request` on `model`, naming the right one), never translated. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
 
 Responses:
 
@@ -3875,6 +3958,70 @@ Type: object
 | `data[].format` | string, one of `png` | yes |  |  |
 | `voice` | [VoiceResponseExtension](#schema-voiceresponseextension) | yes |  |  |
 
+<a id="schema-transcriptionrequest"></a>
+
+### TranscriptionRequest
+
+A transcription (`createTranscription`), a `multipart/form-data`
+form of at most 8 parts. Parts voice does not list are passed over;
+`stream` other than `false` is refused.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `file` | string | yes | The audio, at most 10 MiB, sent with a file name; its container is the name's extension (`flac`, `mp3`, `mp4`, `mpeg`, `mpga`, `m4a`, `ogg`, `wav`, `webm`, in any case), else the part's media type (`audio/mpeg`, `audio/wav`, `audio/x-wav`, `audio/flac`, `audio/ogg`, `audio/webm`, `audio/mp4`). |  |
+| `model` | string | yes | A transcription model (`Model.voice.contract` of `transcription`). |  |
+| `language` | string |  | The audio's language, ISO 639-1; the engine finds it when not given. | length ≤ 16 |
+| `prompt` | string |  | Text to guide the engine's style or continue a prior segment, at most 4096 characters (code points, not bytes). | length ≤ 4096 |
+| `response_format` | string, one of `json`, `text`, `verbose_json`, `srt`, `vtt` |  |  | default `"json"` |
+| `temperature` | number |  |  | ≥ 0; ≤ 1 |
+| `stream` | boolean |  | A transcription is answered whole; `true` is refused `400 unsupported`. | default `false` |
+| `voice` | [VoiceRequestExtension](#schema-voicerequestextension) |  |  |  |
+
+<a id="schema-transcription"></a>
+
+### Transcription
+
+A transcription as `json`.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `text` | string | yes | The whole transcript. |  |
+| `voice` | [VoiceResponseExtension](#schema-voiceresponseextension) | yes |  |  |
+
+<a id="schema-transcriptionverbose"></a>
+
+### TranscriptionVerbose
+
+A transcription as `verbose_json`.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `task` | `"transcribe"` | yes |  |  |
+| `language` | string \| null | yes | The language the engine found or was told, ISO 639-1; null when it said none. |  |
+| `duration` | number | yes | The audio's length in seconds, as the engine measured it; 0 when it measured none. | ≥ 0 |
+| `text` | string | yes |  |  |
+| `segments` | array of [TranscriptionSegment](#schema-transcriptionsegment) | yes | The transcript in timed pieces, as the engine gave them. |  |
+| `voice` | [VoiceResponseExtension](#schema-voiceresponseextension) | yes |  |  |
+
+<a id="schema-transcriptionsegment"></a>
+
+### TranscriptionSegment
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `id` | integer | yes |  | ≥ 0 |
+| `start` | number | yes | Seconds from the start of the audio. | ≥ 0 |
+| `end` | number | yes |  | ≥ 0 |
+| `text` | string | yes |  |  |
+
 <a id="schema-modelprice"></a>
 
 ### ModelPrice
@@ -3917,7 +4064,7 @@ Type: object
 | `voice.data_classes` | array of [DataClass](#schema-dataclass) | yes | Data classes some eligible seat may carry for this model. |  |
 | `voice.price` | [ModelPrice](#schema-modelprice) \| null |  |  |  |
 | `voice.available` | boolean | yes | True when at least one enabled seat on a connected node serves it, spending an account this key may spend, and its account has headroom. |  |
-| `voice.contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers (`CatalogModel.contract`): a decision model answers only a structured request; an image model answers `POST /v1/images/generations` (a prompt in, images out, `createImage`) and nothing else; a transcription model answers `POST /v1/audio/transcriptions` (audio in, text out), which comes with a later release. A request to the wrong surface is refused `400` on `model`, never translated. |  |
+| `voice.contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers (`CatalogModel.contract`): a decision model answers only a structured request; an image model answers `POST /v1/images/generations` (a prompt in, images out, `createImage`) and nothing else; a transcription model answers `POST /v1/audio/transcriptions` (audio in, text out, `createTranscription`) and nothing else. A request to the wrong surface is refused `400` on `model`, never translated. |  |
 | `voice.capabilities` | object |  | What a seat that could serve this key carries through to the model. |  |
 | `voice.capabilities.tools` | boolean | yes | A request's `tools` reach the model and come back as tool calls: an openai-compatible seat, a managed seat under llama-server or TensorFold (which reads DeepSeek's DSML calls itself), one under vLLM whose variant names its tool-call parser (`RecipeVariant.tool_call_parser`), or the static engine's tool-call drill. False under vLLM for a variant that names none. |  |
 
@@ -4392,7 +4539,7 @@ Type: object
 | `max_output_tokens` | integer |  | Default and maximum output; used for reservation when a request sets none. | ≥ 1 |
 | `price` | [ModelPrice](#schema-modelprice) \| null |  | What a request costs. For a subscription account this is the list-price equivalent. Null means free. |  |
 | `recipe` | string |  | The recipe a local model's weights come from (`Recipe`): one voice ships or the operator allowed. Refused for a hosted model and for a recipe there is not. Fixed at creation, like the id. |  |
-| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers. `generative` (the default): text. `transcription`: a model that answers `POST /v1/audio/transcriptions`, audio in and text out. `image`: one that answers `POST /v1/images/generations`, a prompt in and images out. Both endpoints come with a later release; until then, and after, a request to the wrong surface is refused (`400 invalid_request` on `model`, naming the right one), never translated. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
+| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers. `generative` (the default): text. `transcription`: a model that answers `POST /v1/audio/transcriptions`, audio in and text out. `image`: one that answers `POST /v1/images/generations`, a prompt in and images out. A request to the wrong surface is refused (`400 invalid_request` on `model`, naming the right one), never translated. `decision`: a model that answers only a structured request: `response_format` (or `text.format`) a `json_schema` whose every property is a question, a string `enum` (or `oneOf` of `{const, description}`) a choice of 1 to 255, a `boolean` a yes or no, an integer `enum` (or `oneOf`) of 2 to 10 levels in order a score; each property's `description` its instructions. Its messages are text only, and it takes no `tools`, sampling or length settings, nor `stream`. The answer's text is JSON matching the schema, each question's most likely answer, and `voice.decision` holds every probability. Whatever serves it, a Jev-Style decision model on a node or one behind a service, is asked as `/v1/systemone` asks. Left out, its recipe's, else `generative`. |  |
 
 <a id="schema-catalogmodelupdate"></a>
 

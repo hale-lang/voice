@@ -1,0 +1,456 @@
+// A transcription model's contract (`CatalogModel.contract: transcription`):
+// it answers `POST /v1/audio/transcriptions`, audio in and text out, and
+// nothing else. The request is `multipart/form-data`, as every OpenAI
+// client sends it (lib/multipart reads it over the body's bytes, which hale
+// hands the data plane whole: `std::http::Request.body_bytes`). It is read
+// here into the `TranscriptionBody` its seat is granted (protocol.yaml,
+// `Serve.endpoint: transcription`), the audio base64 in the message: the
+// node posts it to its engine, which answers once the audio is transcribed,
+// and the node publishes that answer, `verbose_json` whole, as one
+// `transcription.answer` event (link.hl `take_event`). The caller's
+// `response_format` stays with the api, which shapes the answer from it. A
+// transcription model is priced per minute of audio (`ModelPrice.
+// audio_per_minute_micros`), and its usage record counts `audio_ms`.
+
+import "../lib/multipart" as mp;
+
+/// The most audio one request carries, raw: as base64 (a third more) with
+/// the grant's head it fits the broker's 16 MiB message (protocol.yaml
+/// `TranscriptionBody`), and with the form's framing the transport's 12 MiB
+/// body (front.hl `max_request_bytes`).
+const TRANSCRIPTION_AUDIO_MAX: Int = 10485760;
+
+/// The most characters a prompt has, counted as code points.
+const TRANSCRIPTION_PROMPT_MOST: Int = 4096;
+
+/// The most characters a `language` has: an ISO 639-1 code is two, and a
+/// tag with a region a few more.
+const TRANSCRIPTION_LANGUAGE_MOST: Int = 16;
+
+/// The most bytes a text part is read to: a prompt's characters at four
+/// bytes each, the most UTF-8 takes; a longer part is too long, whatever
+/// it holds.
+const TRANSCRIPTION_PART_MOST: Int = 16384;
+
+/// The containers an engine reads, as a file's extension names them.
+const TRANSCRIPTION_FORMATS: String = "flac, mp3, mp4, mpeg, mpga, m4a, ogg, wav, webm";
+
+/// A text part of the form: whether it was given, its bytes, and its text
+/// when those are at most `TRANSCRIPTION_PART_MOST` ("" past it).
+type FormText {
+    given: Bool = false;
+    bytes: Int = 0;
+    text: String = "";
+}
+
+/// The text part `name` of `form`: the file part, or none, is not given.
+fn form_text(form: mp::Form, body: Bytes, name: String) -> FormText {
+    let i = mp::part_named(form, name);
+    if i < 0 { return FormText { }; }
+    let p = form.parts.at(i) or mp::no_part();
+    if p.is_file { return FormText { }; }
+    let n = p.end - p.start;
+    if n > TRANSCRIPTION_PART_MOST { return FormText { given: true, bytes: n }; }
+    return FormText {
+        given: true,
+        bytes: n,
+        text: std::str::from_bytes(std::bytes::slice(body, p.start, p.end)),
+    };
+}
+
+/// `createTranscription`'s request as an `InferenceRequest`, from the body's
+/// bytes and its `Content-Type`: a `multipart/form-data` form with the audio
+/// under `file` (at most `TRANSCRIPTION_AUDIO_MAX`, a container its file
+/// name's extension or its part's media type names) and `model` required;
+/// `response_format` `json` (the default), `text`, `verbose_json`, `srt` or
+/// `vtt`; `temperature` 0 to 1; `language` at most
+/// `TRANSCRIPTION_LANGUAGE_MOST` characters; `prompt` at most
+/// `TRANSCRIPTION_PROMPT_MOST`; no `stream` but `false`; a `voice` part, a
+/// JSON object, read as a text request's `voice` is (account, data class,
+/// deadline). Parts it does not list are passed over. `body` is the request
+/// without its audio, what records read (the file's format, name and size
+/// in its place); `served_body` the `TranscriptionBody` its seat is sent,
+/// the audio base64 in it.
+fn read_transcription(body: Bytes, content_type: String) -> InferenceRequest fallible(ApiError) {
+    let boundary = mp::boundary_of(content_type) or fail invalid(
+        "send the audio as multipart/form-data with a `file` part (" + err.message + ")",
+        ""
+    );
+    let form = mp::parse(body, boundary) or fail invalid(
+        "the body is not a multipart/form-data form voice can read: " + err.message,
+        ""
+    );
+    let model = form_text(form, body, "model");
+    if len(model.text) == 0 {
+        fail invalid("`model` is a required field", "model");
+    }
+    let stream = form_text(form, body, "stream");
+    if stream.given && std::str::lower(std::str::trim(stream.text)) != "false" {
+        fail unsupported(
+            "a transcription answers whole, once the audio is transcribed: send no `stream`",
+            "stream"
+        );
+    }
+    let format_part = form_text(form, body, "response_format");
+    let response_format = if format_part.given { std::str::trim(format_part.text) } else { "json" };
+    if response_format != "json" && response_format != "text"
+        && response_format != "verbose_json" && response_format != "srt"
+        && response_format != "vtt"
+    {
+        fail invalid(
+            "`response_format` is json, text, verbose_json, srt or vtt",
+            "response_format"
+        );
+    }
+    let temperature = transcription_temperature(form_text(form, body, "temperature")) or raise;
+    let language = form_text(form, body, "language");
+    let lang = std::str::trim(language.text);
+    if language.bytes > TRANSCRIPTION_PART_MOST
+        || code_points(lang) > TRANSCRIPTION_LANGUAGE_MOST
+    {
+        fail invalid(
+            "`language` is at most " + to_string(TRANSCRIPTION_LANGUAGE_MOST)
+                + " characters, an ISO 639-1 code",
+            "language"
+        );
+    }
+    let prompt = form_text(form, body, "prompt");
+    if prompt.bytes > TRANSCRIPTION_PART_MOST
+        || code_points(prompt.text) > TRANSCRIPTION_PROMPT_MOST
+    {
+        fail invalid(
+            "`prompt` is at most " + to_string(TRANSCRIPTION_PROMPT_MOST) + " characters",
+            "prompt"
+        );
+    }
+    let voice_part = form_text(form, body, "voice");
+    let voice = std::str::trim(voice_part.text);
+    if voice_part.given && !std::json::valid_object(voice) {
+        fail invalid("`voice` is a JSON object", "voice");
+    }
+    // the audio: the one part with a file name, named `file`
+    let file = mp::file_part(form);
+    if !file.is_file || file.name != "file" {
+        fail invalid(
+            "the audio is the form's `file` part, sent with a file name",
+            "file"
+        );
+    }
+    let size = file.end - file.start;
+    if size > TRANSCRIPTION_AUDIO_MAX {
+        fail ApiError {
+            status: 413,
+            kind: "invalid_request",
+            code: ErrorCode::request_too_large,
+            message: "the audio is " + to_string(size) + " bytes: a transcription takes at most "
+                + to_string(TRANSCRIPTION_AUDIO_MAX) + " (10 MiB)",
+            has_param: true,
+            param: "file",
+        };
+    }
+    if size == 0 { fail invalid("the `file` part holds no audio", "file"); }
+    let format = audio_format(file.filename, file.content_type);
+    if len(format) == 0 {
+        fail invalid(
+            "the audio's container is named by its file name's extension or its part's media type: one of "
+                + TRANSCRIPTION_FORMATS,
+            "file"
+        );
+    }
+    let name = if len(file.filename) > 0 { file.filename } else { "audio." + format };
+    let has_voice = len(voice) > 0;
+    let options = (if len(lang) > 0 { ", \"language\": " + jq(lang) } else { "" })
+        + (if len(prompt.text) > 0 { ", \"prompt\": " + jq(prompt.text) } else { "" })
+        + (if len(temperature) > 0 { ", \"temperature\": " + temperature } else { "" });
+    return InferenceRequest {
+        endpoint: "transcription",
+        seat_endpoint: "transcription",
+        has_model: true,
+        model: model.text,
+        stream: false,
+        account: if has_voice { nullable_string(voice, "account") or raise } else { "" },
+        data_class: if has_voice {
+            string_or(voice, "data_class", "internal") or raise
+        } else {
+            "internal"
+        },
+        deadline: if has_voice { nullable_string(voice, "deadline") or raise } else { "" },
+        body: "{\"model\": " + jq(model.text) + ", \"response_format\": " + jq(response_format)
+            + options + ", \"file\": {\"format\": " + jq(format) + ", \"name\": " + jq(name)
+            + ", \"bytes\": " + to_string(size) + "}"
+            + (if has_voice { ", \"voice\": " + voice } else { "" }) + "}",
+        served_body: transcription_body(model.text, format, name, body, file, options),
+    };
+}
+
+/// The request's `temperature` as the number it wrote, "" when it gave
+/// none: a JSON number from 0 to 1.
+fn transcription_temperature(t: FormText) -> String fallible(ApiError) {
+    if !t.given { return ""; }
+    let raw = std::str::trim(t.text);
+    let why = "`temperature` is a number from 0 to 1";
+    if len(raw) == 0 || std::json::number_end(raw, 0, len(raw)) != len(raw) {
+        fail invalid(why, "temperature");
+    }
+    let x = std::str::parse_float(raw) or fail invalid(why, "temperature");
+    if x < 0.0 || x > 1.0 { fail invalid(why, "temperature"); }
+    return raw;
+}
+
+/// The container of an audio file: its file name's extension when that is
+/// one an engine reads (in any case), else its part's media type's, "" for
+/// neither.
+fn audio_format(filename: String, content_type: String) -> String {
+    let dot = std::str::last_index_of(filename, ".");
+    if dot >= 0 && dot < len(filename) - 1 {
+        let ext = std::str::lower(filename[(dot + 1)..len(filename)]);
+        if ext == "flac" || ext == "mp3" || ext == "mp4" || ext == "mpeg" || ext == "mpga"
+            || ext == "m4a" || ext == "ogg" || ext == "wav" || ext == "webm"
+        {
+            return ext;
+        }
+    }
+    let semi = std::str::index_of(content_type, ";");
+    let media = std::str::lower(
+        std::str::trim(if semi >= 0 { content_type[0..semi] } else { content_type }),
+    );
+    if media == "audio/mpeg" || media == "audio/mp3" { return "mp3"; }
+    if media == "audio/wav" || media == "audio/x-wav" || media == "audio/wave" { return "wav"; }
+    if media == "audio/flac" || media == "audio/x-flac" { return "flac"; }
+    if media == "audio/ogg" { return "ogg"; }
+    if media == "audio/webm" { return "webm"; }
+    if media == "audio/mp4" || media == "audio/m4a" || media == "audio/x-m4a" { return "mp4"; }
+    return "";
+}
+
+/// The `TranscriptionBody` a seat is granted (protocol.yaml): the model,
+/// the audio of `file` (a part of `body`) base64 with its container and
+/// name, and the request's `options` (`, "language": …` and the rest, as
+/// written). Laid down in a buffer: the audio is megabytes, as base64 a
+/// third more.
+fn transcription_body(
+    model: String,
+    format: String,
+    name: String,
+    body: Bytes,
+    file: mp::Part,
+    options: String
+) -> String {
+    let data = std::text::base64::encode(std::bytes::slice(body, file.start, file.end));
+    let head = "{\"model\": " + jq(model) + ", \"file\": {\"format\": " + jq(format)
+        + ", \"name\": " + jq(name) + ", \"data\": \"";
+    let tail = "\"}" + options + "}";
+    let out = std::bytes::BytesBuilder { initial_cap: len(head) + len(data) + len(tail) + 1 };
+    out.append_str(head);
+    out.append_str(data);
+    out.append_str(tail);
+    let b = out.finish() or b"{}";
+    return std::str::from_bytes(b);
+}
+
+// ---- the audio's length ------------------------------------------------
+
+/// The audio's length in milliseconds from a transcription answer's
+/// `duration` (seconds, as the engine measured them), exactly and rounded
+/// up (lib/work `duration_ms`, as the node reads it); 0 when the answer
+/// gives none.
+fn audio_ms_of(answer: String) -> Int {
+    return work::duration_ms(std::json::find_field_raw(answer, "duration"));
+}
+
+/// Voice's measure of audio of `bytes` in container `format`, in
+/// milliseconds, rounded up, for a request whose engine measured none (it
+/// failed, or answered with no duration): at the rate the container
+/// usually carries, 1411 kb/s for WAV (16-bit stereo at 44.1 kHz), 800 for
+/// FLAC, 128 for the compressed ones. It tells long audio from short,
+/// never what an engine heard, and is never priced.
+fn estimated_audio_ms(bytes: Int, format: String) -> Int {
+    let kbps = if format == "wav" { 1411 } else if format == "flac" { 800 } else { 128 };
+    return (bytes * 8 + kbps - 1) / kbps;
+}
+
+/// `estimated_audio_ms` of a transcription's request as it is recorded
+/// (`InferenceRequest.body`): its file's size and container.
+fn estimated_audio_ms_of(body: String) -> Int {
+    let file = std::json::find_field_raw(body, "file");
+    return estimated_audio_ms(
+        std::json::find_int_field(file, "bytes"),
+        std::json::find_string_field(file, "format"),
+    );
+}
+
+/// What a transcription is priced: `audio_ms` at `per_minute` micros a
+/// minute, rounded up.
+fn audio_price(audio_ms: Int, per_minute: Int) -> Int {
+    return (audio_ms * per_minute + 59999) / 60000;
+}
+
+// ---- the answer, in the caller's format -----------------------------------
+
+/// The `response_format` a transcription asked for, as its request is
+/// recorded: `json` when it named none.
+fn transcription_format(r: InferenceRequest) -> String {
+    let f = std::json::find_string_field(r.body, "response_format");
+    return if len(f) > 0 { f } else { "json" };
+}
+
+/// `json`: the transcript, and voice's `voice` object.
+fn transcription_json(s: Served) -> String {
+    return "{\"text\": " + jq(std::json::find_string_field(s.response, "text"))
+        + ", \"voice\": " + voice_json(s.voice) + "}";
+}
+
+/// `verbose_json`: the task, the language and the audio's length as the
+/// engine gave them (the length the request settled on, `Served.audio_ms`,
+/// when the answer gives none, as `transcription_cues` ends its cue), the
+/// transcript, its segments (each its id, start, end and text), and
+/// voice's `voice` object.
+@bounded_by(s)
+fn transcription_verbose(s: Served) -> String {
+    let answer = s.response;
+    let out = std::bytes::BytesBuilder { initial_cap: len(answer) + 512 };
+    out.append_str("{\"task\": \"transcribe\", \"language\": ");
+    out.append_str(
+        if kind_of(answer, "language") == "string" {
+            jq(std::json::find_string_field(answer, "language"))
+        } else {
+            "null"
+        },
+    );
+    out.append_str(", \"duration\": ");
+    out.append_str(
+        if seconds_ms(answer, "duration") > 0 {
+            number_or_zero(answer, "duration")
+        } else {
+            ms_seconds(s.audio_ms)
+        },
+    );
+    out.append_str(", \"text\": ");
+    out.append_str(jq(std::json::find_string_field(answer, "text")));
+    out.append_str(", \"segments\": [");
+    let mut it = std::json::array_first(std::json::find_field_raw(answer, "segments"));
+    let mut first = true;
+    while !it.done {
+        let seg = it.element;
+        if !first { out.append_str(", "); }
+        first = false;
+        out.append_str(
+            "{\"id\": " + to_string(std::json::find_int_field(seg, "id")) + ", \"start\": "
+                + number_or_zero(seg, "start") + ", \"end\": " + number_or_zero(seg, "end")
+                + ", \"text\": " + jq(std::json::find_string_field(seg, "text")) + "}",
+        );
+        it = std::json::array_next(it);
+    }
+    out.append_str("], \"voice\": ");
+    out.append_str(voice_json(s.voice));
+    out.append_str("}");
+    let b = out.finish() or b"{}";
+    return std::str::from_bytes(b);
+}
+
+/// `ms` milliseconds as a JSON number of seconds, exactly: its whole
+/// seconds, and its milliseconds as three decimals without the 0s that end
+/// them, so 90500 is `90.5`, 1 `0.001` and 2000 `2`.
+fn ms_seconds(ms: Int) -> String {
+    if ms <= 0 { return "0"; }
+    let mut frac = ms % 1000;
+    if frac == 0 { return to_string(ms / 1000); }
+    let mut digits = 3;
+    while frac % 10 == 0 {
+        frac = frac / 10;
+        digits = digits - 1;
+    }
+    let mut text = to_string(frac);
+    while len(text) < digits { text = "0" + text; }
+    return to_string(ms / 1000) + "." + text;
+}
+
+/// The number `name` of `obj` as written, `0` when it is no number.
+fn number_or_zero(obj: String, name: String) -> String {
+    if kind_of(obj, name) != "number" { return "0"; }
+    return std::str::trim(std::json::find_field_raw(obj, name));
+}
+
+/// `text`: the transcript alone.
+fn transcription_text(answer: String) -> String {
+    return std::json::find_string_field(answer, "text");
+}
+
+/// `srt` (`vtt` false) or WebVTT (`vtt` true): a cue per segment, numbered
+/// from 1 in SubRip, its times `HH:MM:SS,mmm` (`.` in WebVTT) and its text
+/// trimmed; a transcript with no segments is one cue, from 0 to the audio's
+/// length, holding it whole: the answer's `duration`, else `audio_ms`, the
+/// length its request settled on (`Served.audio_ms`: its result's
+/// `usage.audio_ms`, or voice's estimate), so the cue is never empty when
+/// the audio was measured. WebVTT opens with its `WEBVTT` line.
+@bounded_by(answer)
+fn transcription_cues(answer: String, vtt: Bool, audio_ms: Int) -> String {
+    let out = std::bytes::BytesBuilder { initial_cap: len(answer) + 64 };
+    if vtt { out.append_str("WEBVTT\n\n"); }
+    let mut it = std::json::array_first(std::json::find_field_raw(answer, "segments"));
+    if it.done {
+        let measured = seconds_ms(answer, "duration");
+        cue(
+            out,
+            1,
+            0,
+            if measured > 0 { measured } else { audio_ms },
+            std::json::find_string_field(answer, "text"),
+            vtt,
+        );
+    }
+    let mut n = 0;
+    while !it.done {
+        n = n + 1;
+        cue(
+            out,
+            n,
+            seconds_ms(it.element, "start"),
+            seconds_ms(it.element, "end"),
+            std::json::find_string_field(it.element, "text"),
+            vtt,
+        );
+        it = std::json::array_next(it);
+    }
+    let b = out.finish() or b"";
+    return std::str::from_bytes(b);
+}
+
+/// One cue, `n` its number (SubRip's alone), from `start` to `end` ms.
+fn cue(out: std::bytes::BytesBuilder, n: Int, start: Int, end: Int, text: String, vtt: Bool) {
+    if !vtt { out.append_str(to_string(n) + "\n"); }
+    out.append_str(
+        cue_time(start, vtt) + " --> " + cue_time(end, vtt) + "\n" + std::str::trim(text) + "\n\n",
+    );
+}
+
+/// The seconds `name` of `obj` as whole milliseconds, rounded; 0 when it
+/// is no number, or less.
+fn seconds_ms(obj: String, name: String) -> Int {
+    if kind_of(obj, name) != "number" { return 0; }
+    let s = std::str::parse_float(std::str::trim(std::json::find_field_raw(obj, name))) or 0.0;
+    if s <= 0.0 { return 0; }
+    return std::math::round(s * 1000.0);
+}
+
+/// `ms` as a cue's time: `HH:MM:SS,mmm`, `.` before the milliseconds in
+/// WebVTT.
+fn cue_time(ms: Int, vtt: Bool) -> String {
+    let h = ms / 3600000;
+    let m = (ms / 60000) % 60;
+    let s = (ms / 1000) % 60;
+    return two(h) + ":" + two(m) + ":" + two(s) + (if vtt { "." } else { "," })
+        + three(ms % 1000);
+}
+
+fn two(n: Int) -> String { return if n < 10 { "0" + to_string(n) } else { to_string(n) }; }
+
+fn three(n: Int) -> String {
+    return if n < 10 {
+        "00" + to_string(n)
+    } else if n < 100 {
+        "0" + to_string(n)
+    } else {
+        to_string(n)
+    };
+}

@@ -1,8 +1,8 @@
-// Inference, served: POST /v1/responses, POST /v1/chat/completions and
-// POST /v1/images/generations through a node that answers in process (the
-// node's own static engine, behind a link of the test's; an image seat's
-// answer scripted), with retries on another seat, and the seats that are
-// not eligible.
+// Inference, served: POST /v1/responses, POST /v1/chat/completions, POST
+// /v1/images/generations and POST /v1/audio/transcriptions through a node
+// that answers in process (the node's own static engine, behind a link of
+// the test's; an image or transcription seat's answer scripted), with
+// retries on another seat, and the seats that are not eligible.
 import ".." as api;
 import "../../node" as node;
 import "../../store" as st;
@@ -55,6 +55,16 @@ locus Nodes {
         image_late_ms: Int = 0;
         image_stall: Bool = false;
         drawing: String = "";
+        // a transcription seat's answer: its `duration` as written ("" for
+        // none) and its result's `usage.audio_ms` (0 for none); a node named
+        // in `drawing` says it is at work every wait, and never answers
+        transcript_duration: String = "90.5";
+        transcript_usage: Int = 90500;
+        // with `transcript_bare`, the answer is its text alone: no
+        // language, duration or segments
+        transcript_bare: Bool = false;
+        // with `transcript_stall`, no result follows the answer
+        transcript_stall: Bool = false;
         // when set, every seat answers as an openai-compatible one whose
         // upstream streamed this SSE (a tool call in fragments)
         compat_sse: String = "";
@@ -162,6 +172,42 @@ locus Nodes {
                 hold: hold,
                 late_ms: self.image_late_ms,
                 then_alive: self.image_stall,
+                ended: false,
+            };
+        }
+        // a transcription (transcription.hl): its one `transcription.answer`,
+        // then the result measuring the audio
+        if std::json::find_string_field(body, "endpoint") == "transcription" {
+            if to == self.drawing {
+                return Scripted { tally: self.tally, alive_forever: true, ended: false };
+            }
+            script = if self.transcript_bare {
+                "{\"type\":\"transcription.answer\",\"answer\":{\"text\":\" Hello there. General Kenobi.\"}}\n"
+            } else {
+                "{\"type\":\"transcription.answer\",\"answer\":{\"text\":\" Hello there. General Kenobi.\",\"language\":\"en\""
+                    + (
+                        if len(self.transcript_duration) > 0 {
+                            ",\"duration\":" + self.transcript_duration
+                        } else {
+                            ""
+                        }
+                    )
+                    + ",\"segments\":[{\"id\":0,\"start\":1.5,\"end\":3.25,\"text\":\" Hello there.\"},{\"id\":1,\"start\":3.25,\"end\":90.5,\"text\":\" General Kenobi.\"}]}}\n"
+            };
+            result = "{\"type\":\"result\",\"request_id\":\"" + id
+                + "\",\"outcome\":\"served\",\"served\":{\"model\":\"whisper\",\"quantization\":null,\"provider\":null},\"usage\":{"
+                + (
+                    if self.transcript_usage > 0 {
+                        "\"audio_ms\":" + to_string(self.transcript_usage)
+                    } else {
+                        ""
+                    }
+                ) + "},\"timing\":{\"first_output_ms\":800,\"engine_ms\":900}}";
+            return Scripted {
+                tally: self.tally,
+                script: script,
+                result: if self.transcript_stall { "" } else { result },
+                hold: hold,
                 ended: false,
             };
         }
@@ -1931,6 +1977,306 @@ fn images(e: api::DataPlane, key: String, nodes: Nodes) {
     nodes.order = "laptop/static\ndesktop/static\n";
 }
 
+/// The boundary of the transcription forms below.
+const FORM_BOUNDARY: String = "----voiceServeTest4k";
+
+/// A transcription's form: `fields` its text parts (`name\tvalue` a line),
+/// then audio holding a NUL and 0xFF, as `talk.mp3`.
+fn transcription_form(fields: String) -> Bytes {
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let mut rest = fields;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = if nl < 0 { rest } else { rest[0..nl] };
+        rest = if nl < 0 { "" } else { rest[(nl + 1)..len(rest)] };
+        let tab = std::str::index_of(line, "\t");
+        out.append_str("--" + FORM_BOUNDARY + "\r\nContent-Disposition: form-data; name=\""
+                + line[0..tab] + "\"\r\n\r\n" + line[(tab + 1)..len(line)] + "\r\n");
+    }
+    out.append_str("--" + FORM_BOUNDARY
+            + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"talk.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\nID3");
+    out.append_u8(0);
+    out.append_u8(255);
+    out.append_str("frames");
+    out.append_u8(0);
+    out.append_str("\r\n--" + FORM_BOUNDARY + "--\r\n");
+    return out.finish() or b"";
+}
+
+/// A transcription asked with `key`, its form in the body's bytes, as the
+/// Rest fallback hands them (its String view ends at the audio's NUL).
+fn transcribe(e: api::DataPlane, key: String, form: Bytes) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: "POST",
+            path: "/v1/audio/transcriptions",
+            headers: "Authorization: Bearer " + key
+                + "\r\nContent-Type: multipart/form-data; boundary=" + FORM_BOUNDARY,
+            body: std::str::from_bytes(form),
+            body_bytes: form,
+        },
+    );
+}
+
+/// The header `name` of a response's headers, "" for none.
+fn header_of(headers: String, name: String) -> String {
+    let at = std::str::index_of(headers, name + ": ");
+    if at < 0 { return ""; }
+    let rest = headers[(at + len(name) + 2)..len(headers)];
+    let end = std::str::index_of(rest, "\r\n");
+    return if end < 0 { rest } else { rest[0..end] };
+}
+
+/// A transcription model's request (transcription.hl), paired with its
+/// model both ways. Granted to a seat on a node that registered the
+/// endpoint, the audio base64 in its grant, it is answered from the one
+/// `transcription.answer`: `json` with the `voice` object, `srt` as
+/// itself with what served it and its price as headers; priced per minute
+/// of the audio the answer measured, rounded up, and recorded with its
+/// `audio_ms` on the audio endpoint. An answer that measures none takes
+/// the result's, and with neither the audio is voice's estimate, recorded
+/// so and priced nothing. A seat still at work at the deadline is `504`.
+fn transcriptions(e: api::DataPlane, key: String, nodes: Nodes) {
+    let catalog = api::Catalog { store: e.store };
+    catalog.create(
+        api::CatalogModelCreate {
+            id: "whisper-1",
+            has_contract: true,
+            contract: api::ModelContract::transcription,
+            has_price: true,
+            price: st::ModelPrice { audio_per_minute_micros: 6007 },
+        },
+    ) or discard;
+    nodes.order = "laptop/static\ndesktop/static\nbooth/static\n";
+    bring_up_serving(
+        e,
+        "booth",
+        "whisper-1",
+        "whisper",
+        "[\"responses\", \"decision\", \"transcription\"]",
+    );
+    let usage = api::Usage { store: e.store };
+
+    let r = transcribe(e, key, transcription_form("model\twhisper-1\nlanguage\ten"));
+    expect(r, 200, "a transcription served");
+    std::test::assert_eq_str(r.content_type, "application/json", "json by default");
+    std::test::assert_eq_str(
+        std::json::find_string_field(r.body, "text"),
+        " Hello there. General Kenobi.",
+        "the transcript",
+    );
+    let v = std::json::find_field_raw(r.body, "voice");
+    let id = std::json::find_string_field(v, "request_id");
+    // 90.5 s at 6007 a minute: 9060.558…, rounded up
+    std::test::assert_eq_int(
+        std::json::find_int_field(v, "price_micros"),
+        (90500 * 6007 + 59999) / 60000,
+        "priced per minute of the audio, rounded up: " + v,
+    );
+    std::test::assert_eq_int(std::json::find_int_field(v, "price_micros"), 9061, "9061");
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(v, "served"), "seat"),
+        "booth/static",
+        "served by the booth's seat",
+    );
+    std::test::assert_eq_str(r.headers, "X-Request-Id: " + id, "under its request id");
+    let grant_body = std::str::trim(std::json::find_field_raw(nodes.last_body, "body"));
+    std::test::assert(
+        std::str::contains(nodes.last_body, "\"endpoint\": \"transcription\"")
+            && std::json::find_string_field(std::json::find_field_raw(grant_body, "file"), "data")
+            == "SUQzAP9mcmFtZXMA"
+            && std::json::find_string_field(grant_body, "language") == "en",
+        "the seat is granted the TranscriptionBody, the audio base64, every byte: "
+            + nodes.last_body,
+    );
+    let g = usage.get(api::UsageRef { request_id: id }) or api::UsageRecord { };
+    std::test::assert_eq_str(g.endpoint, "audio.transcriptions", "on the audio endpoint");
+    std::test::assert(
+        g.status == "served" && g.audio_ms == 90500 && !g.audio_ms_estimated
+            && g.price_micros == 9061 && g.input_tokens == 0 && g.output_tokens == 0,
+        "recorded with its audio and price, no tokens: " + g.status + " "
+            + to_string(g.audio_ms),
+    );
+
+    // srt: the cues, and what a voice object would say, as headers
+    let srt = transcribe(e, key, transcription_form("model\twhisper-1\nresponse_format\tsrt"));
+    expect(srt, 200, "an srt transcription");
+    std::test::assert_eq_str(srt.content_type, "application/x-subrip", "as SubRip");
+    std::test::assert_eq_str(
+        srt.body,
+        "1\n00:00:01,500 --> 00:00:03,250\nHello there.\n\n2\n00:00:03,250 --> 00:01:30,500\nGeneral Kenobi.\n\n",
+        "a cue a segment",
+    );
+    std::test::assert(
+        std::str::starts_with(header_of(srt.headers, "X-Request-Id"), "resp_")
+            && header_of(srt.headers, "Voice-Served-Seat") == "booth/static"
+            && header_of(srt.headers, "Voice-Price-Micros") == "9061"
+            && header_of(srt.headers, "Voice-Currency") == "USD",
+        "what served it and its price, as headers: " + srt.headers,
+    );
+    let vtt = transcribe(e, key, transcription_form("model\twhisper-1\nresponse_format\tvtt"));
+    std::test::assert(
+        vtt.content_type == "text/vtt" && std::str::starts_with(vtt.body, "WEBVTT\n\n00:00:01.500"),
+        "vtt: " + vtt.body,
+    );
+    let plain = transcribe(e, key, transcription_form("model\twhisper-1\nresponse_format\ttext"));
+    std::test::assert(
+        std::str::starts_with(plain.content_type, "text/plain")
+            && plain.body == " Hello there. General Kenobi.",
+        "text: " + plain.body,
+    );
+    let verbose = transcribe(
+        e,
+        key,
+        transcription_form("model\twhisper-1\nresponse_format\tverbose_json"),
+    );
+    std::test::assert(
+        std::str::trim(std::json::find_field_raw(verbose.body, "duration")) == "90.5"
+            && std::str::contains(verbose.body, "\"segments\": [{\"id\": 0")
+            && std::json::find_int_field(
+                std::json::find_field_raw(verbose.body, "voice"),
+                "price_micros",
+            )
+            == 9061,
+        "verbose_json, with the voice object: " + verbose.body,
+    );
+
+    // an answer with no duration: the result's measure
+    nodes.transcript_duration = "";
+    let bare = transcribe(e, key, transcription_form("model\twhisper-1"));
+    std::test::assert_eq_int(
+        std::json::find_int_field(std::json::find_field_raw(bare.body, "voice"), "price_micros"),
+        9061,
+        "the result's audio_ms, when the answer measured none",
+    );
+    // an answer of its text alone: its one cue to the result's measure
+    nodes.transcript_bare = true;
+    let bare_srt = transcribe(e, key, transcription_form("model\twhisper-1\nresponse_format\tsrt"));
+    let bare_vtt = transcribe(e, key, transcription_form("model\twhisper-1\nresponse_format\tvtt"));
+    let bare_verbose = transcribe(
+        e,
+        key,
+        transcription_form("model\twhisper-1\nresponse_format\tverbose_json"),
+    );
+    nodes.transcript_bare = false;
+    std::test::assert(
+        std::str::contains(bare_verbose.body, "\"duration\": 90.5,"),
+        "verbose_json of a text alone: the result's audio_ms, in seconds: " + bare_verbose.body,
+    );
+    std::test::assert_eq_str(
+        bare_srt.body,
+        "1\n00:00:00,000 --> 00:01:30,500\nHello there. General Kenobi.\n\n",
+        "srt of a text alone: one cue, to the result's audio_ms",
+    );
+    std::test::assert_eq_str(
+        bare_vtt.body,
+        "WEBVTT\n\n00:00:00.000 --> 00:01:30.500\nHello there. General Kenobi.\n\n",
+        "vtt of a text alone: one cue, to the result's audio_ms",
+    );
+    // and with neither: voice's estimate, recorded so, priced nothing
+    nodes.transcript_usage = 0;
+    let unmeasured = transcribe(e, key, transcription_form("model\twhisper-1"));
+    nodes.transcript_duration = "90.5";
+    nodes.transcript_usage = 90500;
+    expect(unmeasured, 200, "a transcript with no measure of its audio");
+    let uv = std::json::find_field_raw(unmeasured.body, "voice");
+    std::test::assert_eq_int(std::json::find_int_field(uv, "price_micros"), 0, "priced nothing");
+    let ug = usage.get(
+        api::UsageRef { request_id: std::json::find_string_field(uv, "request_id") },
+    ) or api::UsageRecord { };
+    std::test::assert(
+        ug.audio_ms_estimated && ug.audio_ms == 1 && ug.price_micros == 0,
+        "the audio voice's estimate, marked so: " + to_string(ug.audio_ms),
+    );
+
+    // a transcript whose result never follows: answered once the idle span
+    // passes, incomplete, priced for the audio it measured
+    nodes.transcript_stall = true;
+    e.inference.idle = 1s;
+    let t_stall = std::time::monotonic_ns();
+    let stalled = transcribe(e, key, transcription_form("model\twhisper-1"));
+    let stall_ms = (std::time::monotonic_ns() - t_stall) / 1000000;
+    e.inference.idle = 30s;
+    nodes.transcript_stall = false;
+    expect(stalled, 200, "a transcript whose result never came");
+    std::test::assert(stall_ms < 5000, "at the idle span: " + to_string(stall_ms) + " ms");
+    let sv = std::json::find_field_raw(stalled.body, "voice");
+    let sg = usage.get(
+        api::UsageRef { request_id: std::json::find_string_field(sv, "request_id") },
+    ) or api::UsageRecord { };
+    std::test::assert(
+        std::json::find_string_field(stalled.body, "text") == " Hello there. General Kenobi."
+            && sg.status == "incomplete" && sg.audio_ms == 90500 && sg.price_micros == 9061,
+        "the transcript, recorded incomplete, priced for its audio: " + sg.status,
+    );
+
+    // the pairing, both ways
+    let to_text = transcribe(e, key, transcription_form("model\techo-1"));
+    expect(to_text, 400, "a transcription to a text model");
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(to_text.body, "error"), "message"),
+        "model echo-1 answers text, not audio: send /v1/audio/transcriptions a model whose contract is transcription",
+        "on model, naming the surface",
+    );
+    let to_audio = ask(
+        e,
+        "/v1/responses",
+        key,
+        "{\"model\": \"whisper-1\", \"input\": \"hi\"}",
+    );
+    expect(to_audio, 400, "a text request to a transcription model");
+    std::test::assert_eq_str(
+        std::json::find_string_field(std::json::find_field_raw(to_audio.body, "error"), "message"),
+        "model whisper-1 transcribes audio: send it to /v1/audio/transcriptions",
+        "on model, naming the surface",
+    );
+    let to_painter = transcribe(e, key, transcription_form("model\tpainter-1"));
+    expect(to_painter, 400, "a transcription to an image model");
+
+    // a seat at work past the deadline: 504 at the deadline, the audio
+    // voice's estimate in its record, nothing charged
+    nodes.drawing = "booth";
+    let soon = std::time::iso8601(
+        std::time::from_nanos(std::time::nanos(std::time::current()) + 2000000000),
+    );
+    let t0 = std::time::monotonic_ns();
+    let late = transcribe(
+        e,
+        key,
+        transcription_form(
+            "model\twhisper-1\nvoice\t{\"deadline\": \"" + soon + "\"}",
+        ),
+    );
+    let late_ms = (std::time::monotonic_ns() - t0) / 1000000;
+    nodes.drawing = "";
+    expect(late, 504, "a seat at work past the deadline");
+    let late_error = std::json::find_field_raw(late.body, "error");
+    std::test::assert_eq_str(
+        std::json::find_string_field(late_error, "code"),
+        "deadline_exceeded",
+        "deadline_exceeded",
+    );
+    std::test::assert(
+        late_ms >= 1500 && late_ms < 6000,
+        "at the deadline, not stretched by the keep-alives: " + to_string(late_ms) + " ms",
+    );
+    let late_row = usage.get(
+        api::UsageRef {
+            request_id: std::json::find_string_field(
+                std::json::find_field_raw(late_error, "voice"),
+                "request_id",
+            ),
+        },
+    ) or api::UsageRecord { };
+    std::test::assert(
+        late_row.status == "deadline_exceeded" && late_row.endpoint == "audio.transcriptions"
+            && late_row.audio_ms_estimated && late_row.audio_ms == 1
+            && late_row.price_micros == 0,
+        "recorded as such, the audio estimated, nothing charged: " + late_row.status,
+    );
+    nodes.order = "laptop/static\ndesktop/static\n";
+}
+
 /// A request every seat failed, in the ledger: `failed`, its input voice's
 /// estimate, the model it was routed as, and every seat's attempt with its
 /// error, the last one's saying `why`.
@@ -2384,6 +2730,7 @@ fn main() {
     );
 
     images(e, key, nodes);
+    transcriptions(e, key, nodes);
     let before = requests_of_work(e);
     streamed_with_sse(e, key, nodes);
     std::test::assert_eq_int(

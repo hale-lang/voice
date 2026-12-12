@@ -243,11 +243,12 @@ chunk finished `error` with an `error` object and `voice`; a truncated
 answer never ends as a complete one. A seat is waited for between messages,
 not for the whole answer: 120 s until its first output (`--seat-first-s`; a
 slow model, or an engine that answers at the end), then 30 s between events
-(`--seat-idle-s`); a seat granted an image request is instead waited for up
-to the request's deadline, at most ten minutes, to each image
-(`MEDIA_FIRST`, inference.hl): its engine answers only when an image is
-done. That span is the current image's expiry (link.hl `read_over`'s
-`each`), set at the grant and renewed only when an image comes, never by
+(`--seat-idle-s`); a seat granted an image request or a transcription is
+instead waited for up to the request's deadline, at most ten minutes, to
+each image or to the transcript (`MEDIA_FIRST`, inference.hl): its engine
+answers only when an image or the transcript is done. That span is the
+current answer's expiry (link.hl `read_over`'s `each`), set at the grant
+and renewed only when an answer comes, never by
 the node's `alive` (which it sends while the engine draws): a seat that
 says it is at work and draws nothing fails the attempt when the span
 passes, as a seat with no output in time does, and one that drew some
@@ -1220,8 +1221,8 @@ when it cannot reach the coordinator.
    what the model answers, its `contract`: a decision model's request is
    checked against that contract and asked as the decision server asks it;
    a transcription or image model answers only its own surface
-   (`/v1/audio/transcriptions`, which a later release serves;
-   `/v1/images/generations`), so a request for text to one is refused `400`
+   (`/v1/audio/transcriptions`, `/v1/images/generations`), so a request
+   for text to one is refused `400`
    on `model`, naming the right endpoint, never translated. The contract is
    also the model's unit: it is priced per minute of audio or per image as
    a text model is per million tokens, and its usage record counts
@@ -1259,6 +1260,35 @@ when it cannot reach the coordinator.
    image requests at once (`MEDIA_IN_FLIGHT`), each holding its images while
    it is answered; a ninth is refused `503 no_capacity` with `Retry-After:
    1` before anything is held for it.
+
+   **A transcription** (`POST /v1/audio/transcriptions`,
+   [`api/transcription.hl`](../api/transcription.hl)) comes as
+   `multipart/form-data`, the audio under `file`: the one request the data
+   plane reads as bytes (`std::http::Request.body_bytes`, which `http::Rest`
+   fills before the handler runs; the String view of a body ends at its
+   first NUL), with lib/multipart's strict reader. Its container is the
+   file name's extension, else the part's media type; the audio is at most
+   10 MiB (`413 request_too_large`), so as base64 in the grant it fits the
+   broker's 16 MiB message. It is read into the `TranscriptionBody` its
+   seat is granted, the audio base64 in it, and the request as recorded
+   (what peeks and usage read) holds only the file's format, name and size.
+   Paired with its model as an image request is (`400` on `model` either
+   way), it is queued with `endpoint: transcription`, and the seat answers
+   with one `transcription.answer` event, the engine's `verbose_json`
+   whole. The api takes the first, and answers in the caller's
+   `response_format`: `json` and `verbose_json` with the `voice` object;
+   `text`, `srt` and `vtt` (a cue a segment, or one cue from 0 to the
+   audio's length when there are none) as themselves, what served it and
+   its price as `Voice-Served-Seat`, `Voice-Price-Micros` and
+   `Voice-Currency` headers. It is priced per minute of the audio the
+   transcript's `duration` measured (else the result's `usage.audio_ms`),
+   rounded up to a micro; audio no engine measured is priced nothing and
+   recorded as voice's estimate from the file's size
+   (`audio_ms_estimated`), as a transcription that failed is. Its usage
+   record counts `audio_ms` on `audio.transcriptions`. Its seat has
+   `MEDIA_FIRST` to the transcript, which no `alive` renews, the caller's
+   deadline a cutoff as an image request's, the path no `Idempotency-Key`,
+   and it counts against the same `MEDIA_IN_FLIGHT`.
 2. **Reserve,** in one transaction. The api reserves the estimated input
    plus the requested maximum output against every limit that applies
    (project, key, model and account) and against the project's budget, at

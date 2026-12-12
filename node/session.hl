@@ -232,9 +232,11 @@ locus Session {
         self.verified = verified_for(self.verified, next);
         self.generation = g;
         self.seats = next;
-        self.pulls.configure(self.client, self.seats, assignment, self.capabilities);
         self.schedule();
+        // the queues each seat consumes, by what its serving server can
+        // serve (`serving_config`), known once the word on it is laid over
         self.overlay();
+        self.pulls.configure(self.client, self.seats, assignment, self.capabilities);
         self.applied();
     }
 
@@ -313,7 +315,13 @@ locus Session {
         }
         if !found { next.items.push(if take { word } else { waiting(f) }) or discard; }
         self.fetches = next;
+        let serving = serving_config(seat_of(self.seats, f.seat));
         self.overlay();
+        // a server of another config now serving it (a re-place's own up):
+        // its queues follow what that one can serve
+        if serving_config(seat_of(self.seats, f.seat)) != serving {
+            self.pulls.configure(self.client, self.seats, self.assignment, self.capabilities);
+        }
         self.applied();
     }
 
@@ -391,12 +399,15 @@ locus Session {
         let ticket = std::str::from_bytes(got.msg.data);
         let claimant = self.id + "/" + seat.id;
         let kind = engine_kind(self.capabilities, seat.engine);
+        // what the server serving it can serve, not what it is assigned
+        // (`serving_config`)
+        let serving = serving_config(seat);
         let v = verdict(
             ticket,
             claimant,
             len(pull_off_reason(seat)) == 0 && consumed,
             free_for(self.busy, seat, SLOTS),
-            work::carries_tools(kind, seat.config),
+            work::carries_tools(kind, serving),
             self.pulls.ineligible_for(seat.id, now),
             std::time::current(),
         );
@@ -449,7 +460,7 @@ locus Session {
             seat: seat.id,
             engine: seat.engine,
             kind: kind,
-            config: seat.config,
+            config: serving,
             endpoint: seat.endpoint,
             key: seat.key,
             nats_url: self.client.url,
@@ -492,13 +503,15 @@ locus Session {
     fn conversations_held(id: String) -> Int {
         let s = seat_of(self.seats, id);
         let kind = engine_kind(self.capabilities, s.engine);
-        let runtime = std::json::find_field_raw(s.config, "runtime");
+        // the server serving it holds them, by its own config
+        let serving = serving_config(s);
+        let runtime = std::json::find_field_raw(serving, "runtime");
         return concurrency::conversations_held(
             kind,
             std::json::find_string_field(runtime, "server"),
-            work::seat_contract(s.config),
-            std::json::find_int_field(s.config, "cache_tokens"),
-            std::json::find_int_field(s.config, "context_length"),
+            work::seat_contract(serving),
+            std::json::find_int_field(serving, "cache_tokens"),
+            std::json::find_int_field(serving, "context_length"),
             s.concurrency,
         );
     }
@@ -935,6 +948,12 @@ fn reported(s: NodeSeat, f: FetchState, verified: String) -> NodeSeat {
         out.key = "";
         out.context = 0;
     }
+    // up, it serves by the config its server was started with, an earlier
+    // assignment's during a re-place (`serving_config`): so many at once,
+    // and what it carries
+    out.running = if out.status == "up" { f.config } else { "" };
+    let placed = concurrency::placed(serving_config(out));
+    if placed >= 1 { out.concurrency = placed; }
     return out;
 }
 

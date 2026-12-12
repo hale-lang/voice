@@ -35,6 +35,7 @@
 //     after it: verified and `standby`, never the start its config would
 //     have had (review finding).
 import ".." as node;
+import "../../lib/work" as work;
 
 const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
 
@@ -65,6 +66,34 @@ fn of_model(variant: String, standby: String, placement: String, model: String) 
 fn a(variant: String) -> String { return cfg(variant, "", "p"); }
 
 fn on_standby(variant: String) -> String { return cfg(variant, "true", "p"); }
+
+/// `a`, under vLLM, its variant naming tool-call parser `parser` ("" for
+/// none): with one voice knows, it carries tools (lib/work
+/// `carries_tools`).
+fn under_vllm(variant: String, parser: String) -> String {
+    let c = std::str::replace(a(variant), "\"server\": \"llama-server\"", "\"server\": \"vllm\"");
+    if len(parser) == 0 { return c; }
+    return std::str::replace(
+        c,
+        "\"variant\": {\"id\": \"" + variant + "\"",
+        "\"variant\": {\"id\": \"" + variant + "\", \"tool_call_parser\": \"" + parser + "\"",
+    );
+}
+
+/// Seat `seat` as an assignment holds it, assigned `config`.
+fn seat_json(seat: String, config: String) -> String {
+    return "{\"id\": \"" + seat
+        + "\", \"engine\": \"managed\", \"account\": \"x\", \"serves\": [{\"model\": \"m\"}], \"config\": "
+        + config + "}";
+}
+
+/// True when the queues `p` consumes hold a `tools` one.
+fn has_tools(p: node::SeatPull) -> Bool {
+    for q in p.queues {
+        if std::str::ends_with(q, ".tools") { return true; }
+    }
+    return false;
+}
 
 /// The seats `lines` ("seat\tconfig" a line) as an assignment of `version`,
 /// each serving its config's model, as a placement's seat does.
@@ -172,6 +201,8 @@ main locus App {
                 by_runner: true,
                 generation: if late { self.generation - 1 } else { self.generation },
                 inputs: node::input_key(config),
+                // a server up says the config it was started with
+                config: if status == "up" { config } else { "" },
             },
         );
         std::time::sleep(300ms);
@@ -236,8 +267,105 @@ main locus App {
         std::test::assert_eq_str(self.status(seat), status, seat + ": " + what);
     }
 
+    /// The config seat `seat` serves by, as the session holds it.
+    fn serving(seat: String) -> String {
+        return node::serving_config(node::seat_of(self.session.seats, seat));
+    }
+
+    /// Whether seat `seat`, assigned `assigned`, takes tool requests as the
+    /// session holds it: the queues it consumes, on its own eligibility and
+    /// on a plan naming the model's tools queue, and the claim's check
+    /// (session.hl `on_pulled`, `work::carries_tools` of what it serves by),
+    /// all three, said as "queues/plan/claim".
+    fn tools(seat: String, assigned: String) -> String {
+        let serving = self.serving(seat);
+        let mut plan = work::ConsumePlan { version: 1 };
+        let mut sp = work::SeatPlan { seat: seat };
+        sp.consume.push("voice.work.m.m.internal.any") or discard;
+        sp.consume.push("voice.work.m.m.internal.tools") or discard;
+        plan.seats.push(sp) or discard;
+        let own = node::seat_pull_of(
+            "voice",
+            "laptop",
+            seat_json(seat, assigned),
+            "managed",
+            work::ConsumePlan { },
+            false,
+            serving,
+        );
+        let planned = node::seat_pull_of(
+            "voice",
+            "laptop",
+            seat_json(seat, assigned),
+            "managed",
+            plan,
+            true,
+            serving,
+        );
+        return (if has_tools(own) { "tools" } else { "none" }) + "/"
+            + (if has_tools(planned) { "tools" } else { "none" }) + "/"
+            + (if work::carries_tools("managed", serving) { "tools" } else { "none" });
+    }
+
     run() {
         std::time::sleep(300ms);
+        // 13. a vLLM seat up on v, which carries no tools, re-placed on w
+        // of the same model, whose variant names the hermes parser: v's
+        // server serves, up, while w is fetched, and takes no tool request
+        // (no tools queue, on its own or a plan, no tool claim), every
+        // request dispatched by v's config; w's server up, tools
+        self.put("s13", under_vllm("v", ""));
+        self.fetched("s13", under_vllm("v", ""));
+        self.runner("s13", "up", "http://127.0.0.1:47113/v1", false, under_vllm("v", ""));
+        std::test::assert_eq_str(
+            self.tools("s13", under_vllm("v", "")),
+            "none/none/none",
+            "s13: v carries no tools",
+        );
+        self.put("s13", under_vllm("w", "hermes"));
+        self.fetcher("s13", under_vllm("w", "hermes"), "fetching", 3, 7);
+        self.expect("s13", "up", "v's server serves while w is fetched");
+        std::test::assert_eq_str(
+            self.tools("s13", under_vllm("w", "hermes")),
+            "none/none/none",
+            "s13: no tool request while v's server serves",
+        );
+        std::test::assert_eq_str(
+            self.serving("s13"),
+            under_vllm("v", ""),
+            "s13: requests dispatched by v's config",
+        );
+        self.fetched("s13", under_vllm("w", "hermes"));
+        self.runner("s13", "starting", "", false, under_vllm("w", "hermes"));
+        self.runner("s13", "up", "http://127.0.0.1:47123/v1", false, under_vllm("w", "hermes"));
+        self.expect("s13", "up", "w up");
+        std::test::assert_eq_str(
+            self.tools("s13", under_vllm("w", "hermes")),
+            "tools/tools/tools",
+            "s13: tools once w's server is up",
+        );
+
+        // 14. the reverse: up on v, which carries tools, re-placed on w,
+        // which does not: v's server keeps taking tool requests, which it
+        // can serve, until w's replaces it
+        self.put("s14", under_vllm("v", "hermes"));
+        self.fetched("s14", under_vllm("v", "hermes"));
+        self.runner("s14", "up", "http://127.0.0.1:47114/v1", false, under_vllm("v", "hermes"));
+        self.put("s14", under_vllm("w", ""));
+        self.expect("s14", "up", "v's server serves while w is fetched");
+        std::test::assert_eq_str(
+            self.tools("s14", under_vllm("w", "")),
+            "tools/tools/tools",
+            "s14: v's server takes tool requests still",
+        );
+        self.fetched("s14", under_vllm("w", ""));
+        self.runner("s14", "up", "http://127.0.0.1:47124/v1", false, under_vllm("w", ""));
+        std::test::assert_eq_str(
+            self.tools("s14", under_vllm("w", "")),
+            "none/none/none",
+            "s14: none once w's server is up",
+        );
+
         // 11. model m up on v; the seat re-placed on model n (its weights,
         // its serves): the old server serves m, not n, so the seat is not up
         // on it, holds no endpoint and pulls nothing until n's runner says

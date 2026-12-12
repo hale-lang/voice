@@ -876,7 +876,18 @@ of the same model, models served and contract (a re-place,
 `serves_alike`), the old server's `up` while the new inputs are fetched,
 as the runner keeps it serving the model until the new one replaces it
 (a seat moved to another model is not up on a server of the old one,
-since its pulls follow the new assignment);
+since its pulls follow the new assignment). While a server serves a seat,
+the seat serves by the config that server was started with, which the
+runner's `up` carries (`FetchState.config`, `NodeSeat.running`,
+`serving_config`), not by what it is assigned: the queues it consumes and
+whether one is `tools` (pull.hl `seat_pull_of`, `eligible_queues`, a
+plan's `tools` queue left out when the server carries none), the claim's
+check that it carries tools, the config a request is dispatched with,
+the conversations its engine holds, how many it serves at once and
+whether it is a pair's follower; the new server's own `up` makes the new
+config the one. So during a re-place onto a variant that adds tools the
+old server takes no tool request, and onto one that drops them it takes
+them until it is replaced;
 else (other inputs, a seat new to the node or a local control's)
 `fetching`, nothing kept but its last load, until the fetcher verifies
 what it is assigned now. Apart

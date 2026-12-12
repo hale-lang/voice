@@ -58,8 +58,8 @@ The capabilities file ([`node.yaml`](../../spec/node.yaml), "The
 capabilities file") gains `sources`, each named, with a kind:
 
 - `inbox` (first): a directory on the node, `<data>/inbox` unless the file
-  names one: an absolute, clean path, never inside `blobs/`, on the data
-  directory's filesystem. The operator scps files there. No credential.
+  names one: an absolute, clean path, never inside `blobs/`. The operator
+  scps files there. No credential.
 - `git` (later): a host and the repos it allows, with `token_vault`. A
   dataset pins `repo`, `commit` (40 hex) and `path`.
 - `s3` (later): an S3-compatible endpoint and bucket, credentials in the
@@ -119,9 +119,10 @@ The node watches each `inbox` source on a thread of its own, every 10 s:
    recomputes the list, and sends the assignment again when it changes,
    when a dataset is created or a node reports its candidates.
 5. **The node adopts a named candidate by copying it.** It copies the file
-   to `blobs/<sha256>.inbox`, which the inventory never counts: a reflink
-   where the filesystem supports one (`cp --reflink=auto`), else a plain
-   streamed copy. It closes the copy and hashes it. Only if the copy's
+   to `blobs/<sha256>.inbox`, which the inventory never counts: a clone
+   where the filesystem can make one, else a plain copy
+   (`cp --reflink=auto` on Linux; `cp -c`, clonefile, on macOS, falling
+   back to a plain `cp`). It closes the copy and hashes it. Only if the copy's
    digest and size are the declared ones is it made read-only
    (`chmod a-w`; fetched files are not) and renamed to `blobs/<sha256>`;
    otherwise the copy is removed and the original stays a candidate, to be
@@ -146,24 +147,26 @@ copied onto the node in either order.
 inode a sender may still be writing through its descriptor; a hard link
 would too, and scp to an existing name truncates and rewrites that inode.
 A copy is a new inode no writer holds, and its digest is taken from it as
-it rests in the store. **Disk:** an adopted file is on disk twice for up
-to the quiet period, the original and the blob, unless the filesystem
-reflinks the copy (XFS with reflink, btrfs), which shares the bytes until
-the original changes. On ext4 it is a second copy for that hour. A copy
-the node's free disk cannot hold waits, and the node logs why.
+it rests in the store. A copy works across filesystems, so the inbox need
+not be on the data directory's. **Disk:** an inbox on the data directory's filesystem, where
+that filesystem can clone (APFS, btrfs, XFS with reflink), costs its bytes
+once: the clone shares them with the original until the original
+changes. Anywhere else (ext4, or another filesystem than the data
+directory's) an adopted file is on disk twice, the original and the blob,
+until the original is removed after its quiet hour. A copy the node's
+free disk cannot hold waits, and the node logs why.
 
 The node logs each candidate, each adoption and each removal (the name,
 the digest, the size), and records in `inbox.json` in its data directory
-the files waiting, each with its digest, the originals waiting out their
-quiet period, and the last 16 adopted; its local API serves them
-(`GET /node/v1/status`, [`node.yaml`](../../spec/node.yaml)
-`NodeStatus.inbox`), so the operator who sent a file can read its digest
-there.
+what its local API serves (`GET /node/v1/status`,
+[`node.yaml`](../../spec/node.yaml) `NodeStatus.inbox`): `waiting`, the
+files waiting, each with its digest; `originals`, the originals waiting
+out their quiet hour (`InboxOriginal`: source, name, size, mtime, digest,
+`taken_at`); and `adopted`, the last 16 adopted. The operator who sent a
+file reads its digest there.
 
-The inbox must be on the data directory's filesystem, so that a reflink
-can share the bytes: an `inbox` source elsewhere is refused at start,
-saying so. The node makes the directory when it is missing, the node's
-user's alone (0700).
+The node makes the inbox when it is missing, the node's user's alone
+(0700).
 
 `practice` **Send under a hidden name and rename.** `rsync` writes to a
 dot-name and renames it at the end; scp to a dot-name and then `mv` does

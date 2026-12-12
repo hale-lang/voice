@@ -362,6 +362,52 @@ type InventoryRow {
     present: Bool = false;
 }
 
+/// A `dataset` row (migration 60; docs/design/fine-tuning.md, "Datasets"):
+/// one JSONL file a project's key declared by its digest, never its bytes.
+/// `format` is `chat` or `preference`; `sha256` (64 lowercase hex digits)
+/// and `bytes` are what the file is; `source` the JSON of where its bytes
+/// come from (`{"kind": "inbox"}`); `name` "" for none; `metadata` the
+/// caller's object. A project holds one dataset of a format and sha256.
+type DatasetRow {
+    id: String = "";
+    project: String = "";
+    format: String = "chat";
+    sha256: String = "";
+    bytes: Int = 0;
+    source: String = "{}";
+    name: String = "";
+    metadata: String = "{}";
+    created_at: Time = `1970-01-01T00:00:00Z`;
+    present: Bool = false;
+}
+
+/// The most datasets one page holds (`Store.dataset_page`).
+const DATASET_PAGE: Int = 100;
+
+/// A page of datasets, in the order of `created_at` and then `id`: at most
+/// `DATASET_PAGE`, `more` when another follows.
+type DatasetPage { rows: bounded[DatasetRow; 100]; more: Bool = false; }
+
+/// Where a page of datasets begins: past the dataset made at `created_at`
+/// (Unix seconds) with id `id`, in the order of the two; `id` "" for the
+/// first page.
+type DatasetAfter { created_at: Int = 0; id: String = ""; }
+
+/// True when dataset `r` comes after `a` in the order of `created_at` and
+/// then `id`.
+fn dataset_after(r: DatasetRow, a: DatasetAfter) -> Bool {
+    if len(a.id) == 0 { return true; }
+    let at = std::time::unix(r.created_at);
+    return at > a.created_at || (at == a.created_at && r.id > a.id);
+}
+
+/// The most datasets the memory store holds, as Postgres holds any number.
+const DATASET_HELD: Int = 4096;
+
+/// The most digests a node's assignment names to adopt (protocol.yaml
+/// `Assignment.adopt`).
+const ADOPT_MAX: Int = 64;
+
 /// A `link_check` row: a check of the link between two nodes, rank 0
 /// (`node_a`) and rank 1 (`node_b`), and what each reported of it, its
 /// `LinkCheckResult` JSON, "" until it does (api/links.hl).
@@ -1239,6 +1285,16 @@ interface Store {
     fn inventory_summary(node: String) -> InventoryRow fallible(StoreError);
     /// Replace it with what the node reported now.
     fn put_inventory(row: InventoryRow) fallible(StoreError);
+    /// The digests node `node` is to take from its inboxes into its store
+    /// (protocol.yaml `Assignment.adopt`): of the files its inboxes last
+    /// reported, each one a dataset declares at its size and that its store
+    /// does not hold, by sha256, at most `ADOPT_MAX`, one a line; "" for
+    /// none.
+    fn adopt_wanted(node: String) -> String fallible(StoreError);
+    /// Each node `nodes` names (one a line) has its `assignment_version`
+    /// moved on by one: what it is assigned changed with no configuration
+    /// written (the digests it is to adopt).
+    fn move_assignments(nodes: String) fallible(StoreError);
     /// The newest link checks, newest first, at most 64.
     fn link_checks() -> LinkCheckRows fallible(StoreError);
     /// Add a check; both its nodes' `assignment_version`s move on with it,
@@ -1261,6 +1317,31 @@ interface Store {
 
     fn windows(account: String) -> String fallible(StoreError);
     fn put_windows(account: String, json: String) fallible(StoreError);
+
+    // ---- datasets (the callers'; no change log)
+
+    /// Add `row`, or answer the dataset of its project, format and sha256
+    /// already there, writing nothing: the row kept, `present`, whose id
+    /// says which.
+    fn insert_dataset(row: DatasetRow) -> DatasetRow fallible(StoreError);
+    /// Dataset `id`; `present` false when there is none.
+    fn dataset(id: String) -> DatasetRow fallible(StoreError);
+    /// A page of the datasets of `project` (every project's when ""),
+    /// those after `after` in the order of `created_at` and then `id`, at
+    /// most `limit` (1 to `DATASET_PAGE`), `more` when another follows.
+    fn dataset_page(
+        project: String,
+        after: DatasetAfter,
+        limit: Int
+    ) -> DatasetPage fallible(StoreError);
+    /// Remove dataset `id` of `project`; false when it has none.
+    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError);
+    /// Where the files `lines` names are (`<sha256> <bytes>` a line): for
+    /// each, every node not revoked whose last report lists it at that
+    /// size, in its store (`held`) or else among its inboxes' files
+    /// (`inbox`), as `<sha256> <bytes> <node> held|inbox` a line, in an
+    /// order of the store's; "" for none.
+    fn dataset_places(lines: String) -> String fallible(StoreError);
 }
 
 // ---- in memory -------------------------------------------------------
@@ -1332,6 +1413,11 @@ locus AccountTable { capacity { pool rows of AccountRow indexed_by id; } }
 
 @form(hashmap)
 locus NodeTable { capacity { pool rows of NodeRow indexed_by id; } }
+
+/// The memory store's datasets, by id (`MemoryStore.dataset_order` has
+/// their ids, made first first).
+@form(hashmap)
+locus DatasetTable { capacity { pool rows of DatasetRow indexed_by id; } }
 
 @form(hashmap)
 locus SeatTable { capacity { pool rows of SeatRow indexed_by ref; } }
@@ -1421,6 +1507,10 @@ locus MemoryStore {
         board_at: Time = `1970-01-01T00:00:00Z`;
         // each conversation's seat, oldest first
         conversation_rows: SeatConversationRows = SeatConversationRows { };
+        // datasets, by id, and their ids made first first (by id within a
+        // second), as Postgres pages them
+        dataset_rows: DatasetTable = DatasetTable { };
+        dataset_order: IdOrder = IdOrder { };
     }
 
     fn kind() -> String { return "memory"; }
@@ -2815,6 +2905,170 @@ locus MemoryStore {
         let cur = self.window_rows.get(account) or WindowRow { };
         if cur.present && cur.json == json { return; }
         self.window_rows.set(WindowRow { account: account, json: json, present: true });
+    }
+
+    // ---- datasets
+    //
+    // Each row in a table by its id, and its id in `dataset_order`: no
+    // method holds the rows in a list of its own past a page.
+
+    @unbounded
+    fn insert_dataset(row: DatasetRow) -> DatasetRow fallible(StoreError) {
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let held = self.dataset_rows.get(self.dataset_order.get(i) or "") or DatasetRow { };
+            if held.project == row.project && held.format == row.format
+                && held.sha256 == row.sha256
+            {
+                return held;
+            }
+            i = i + 1;
+        }
+        if self.dataset_order.len() >= DATASET_HELD {
+            fail StoreError {
+                kind: "full",
+                message: "the memory store holds at most 4096 datasets",
+            };
+        }
+        let mut out = row;
+        out.present = true;
+        self.dataset_rows.set(out);
+        // made first first, by id within a second, as Postgres reads them:
+        // its id moved back past those made after it
+        self.dataset_order.push(out.id);
+        let at = std::time::unix(out.created_at);
+        let mut j = self.dataset_order.len() - 1;
+        while j > 0 {
+            let before = self.dataset_order.get(j - 1) or "";
+            let b = self.dataset_rows.get(before) or DatasetRow { };
+            let b_at = std::time::unix(b.created_at);
+            if b_at < at || (b_at == at && b.id < out.id) { break; }
+            self.dataset_order.set(j, before) or discard;
+            j = j - 1;
+        }
+        self.dataset_order.set(j, out.id) or discard;
+        return out;
+    }
+
+    fn dataset(id: String) -> DatasetRow fallible(StoreError) {
+        return self.dataset_rows.get(id) or DatasetRow { };
+    }
+
+    @bounded_by(self.dataset_rows)
+    fn dataset_page(
+        project: String,
+        after: DatasetAfter,
+        limit: Int
+    ) -> DatasetPage fallible(StoreError) {
+        let most = if limit < 1 || limit > DATASET_PAGE { DATASET_PAGE } else { limit };
+        let mut out = DatasetPage { };
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let id = self.dataset_order.get(i) or "";
+            i = i + 1;
+            let r = self.dataset_rows.get(id) or DatasetRow { };
+            if (len(project) == 0 || r.project == project) && dataset_after(r, after) {
+                if out.rows.count() >= most {
+                    out.more = true;
+                    return out;
+                }
+                out.rows.push(r) or discard;
+            }
+        }
+        return out;
+    }
+
+    @unbounded
+    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError) {
+        let held = self.dataset_rows.get(id) or DatasetRow { };
+        if !held.present || held.project != project { return false; }
+        self.dataset_rows.remove(id) or discard;
+        let mut kept = 0;
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let other = self.dataset_order.get(i) or "";
+            i = i + 1;
+            if other != id {
+                self.dataset_order.set(kept, other) or discard;
+                kept = kept + 1;
+            }
+        }
+        while self.dataset_order.len() > kept {
+            self.dataset_order.pop() or discard;
+        }
+        return true;
+    }
+
+    /// True when a dataset declares the file `line` (`<sha256> <bytes>`).
+    @bounded_by(self.dataset_rows)
+    fn declares(line: String) -> Bool {
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let r = self.dataset_rows.get(self.dataset_order.get(i) or "") or DatasetRow { };
+            i = i + 1;
+            if r.sha256 + " " + to_string(r.bytes) == line { return true; }
+        }
+        return false;
+    }
+
+    @unbounded
+    fn adopt_wanted(node: String) -> String fallible(StoreError) {
+        let inv = self.inventory_rows.get(node) or InventoryRow { };
+        let held = "\n" + inv.blobs;
+        let mut out = "";
+        let mut n = 0;
+        let v = std::str::bytes_view(inv.inbox);
+        let mut start = 0;
+        while start < v.n && n < ADOPT_MAX {
+            let nl = line_end(v, start);
+            let line = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(line) < 66 || std::str::contains(held, "\n" + line + "\n") { continue; }
+            if self.declares(line) {
+                out = out + line[0..64] + "\n";
+                n = n + 1;
+            }
+        }
+        return out;
+    }
+
+    @unbounded
+    fn move_assignments(nodes: String) fallible(StoreError) {
+        let v = std::str::bytes_view(nodes);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let id = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(id) > 0 { self.bump(id); }
+        }
+    }
+
+    @unbounded
+    fn dataset_places(lines: String) -> String fallible(StoreError) {
+        let mut out = "";
+        let v = std::str::bytes_view(lines);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let line = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(line) == 0 { continue; }
+            let mut i = 0;
+            while i < self.node_order.len() {
+                let id = self.node_order.get(i) or "";
+                i = i + 1;
+                let n = self.node_rows.get(id) or NodeRow { };
+                let inv = self.inventory_rows.get(id) or InventoryRow { };
+                if !n.present || n.revoked || !inv.present { continue; }
+                if std::str::contains("\n" + inv.blobs, "\n" + line + "\n") {
+                    out = out + line + " " + id + " held\n";
+                } else if std::str::contains("\n" + inv.inbox, "\n" + line + "\n") {
+                    out = out + line + " " + id + " inbox\n";
+                }
+            }
+        }
+        return out;
     }
 }
 

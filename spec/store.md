@@ -1835,3 +1835,49 @@ from before, or one whose inboxes hold nothing, reports none (`''`).
 ```sql
 alter table node_inventory add column inbox text not null default '';  -- "<sha256> <bytes>" a file, a line, by sha256: the files the node's inboxes hold, hashed and not taken into its store yet (protocol.yaml Inventory.inbox)
 ```
+
+### Migration 60: datasets
+
+Fine-tuning's datasets (docs/design/fine-tuning.md, "Datasets"): one JSONL
+file a project's key declares on the caller plane (`POST /v1/datasets`) by
+its sha256 and size, never its bytes. The api never holds or reads a
+dataset's content; how its bytes reach a node is the node's business, by
+the source it declares (`Capabilities.sources`), and the row keeps only
+the source's kind (`{"kind": "inbox"}`: an inbox has no locator, and the
+file's name on the node is never part of it). Numbered after migration 59
+(a node's inbox files) and the dynamic placement stack's 55 to 58, which
+land apart; each is a table or a column of its own, so they apply in any
+order of merging.
+
+A project holds one dataset of a format and sha256 (`dataset_once`): made
+again, the one already there is answered, in one statement (`INSERT ...
+ON CONFLICT DO NOTHING`, then the row there). Which nodes hold a dataset
+is never stored: it is read from their inventories when the dataset is
+read (`node_inventory`, its `blobs` at its size; its `inbox` for a file
+hashed and not yet taken). What each node is to take from its inbox into
+its store (`Assignment.adopt`) is the same join, read with its assignment:
+the files its inboxes last reported that a dataset declares at their size
+(`dataset_by_sha`) and its store does not hold, at most 64, by sha256. A
+dataset made, or a report that changes that list, moves the node's
+`assignment_version` on, as a seat written does, and the node is sent its
+assignment again. Datasets are the callers', never in the change log; one
+is removed by its project's key, and a node keeps what it adopted, as it
+keeps weights a placement no longer uses. Listed a page at a time, a keyset
+over (`created_at`, `id`) (`dataset_listed`), ids compared byte for byte.
+
+```sql
+create table dataset (
+  id         text primary key,             -- ds_ and 24 hex digits
+  project    text not null,                -- the project whose key made it; only its keys see it
+  format     text not null check (format in ('chat', 'preference')),
+  sha256     text not null check (length(sha256) = 64 and sha256 !~ '[^0-9a-f]'),  -- what the file is: a node uses a file only if its digest is this
+  bytes      bigint not null check (bytes between 1 and 4294967296),
+  source     jsonb not null check (jsonb_typeof(source) = 'object'),  -- where its bytes come from (DatasetSource): {"kind": "inbox"}
+  name       text not null default '',     -- the caller's, '' for none
+  metadata   jsonb not null default '{}',  -- the caller's metadata, untouched
+  created_at timestamptz not null
+);
+create unique index dataset_once on dataset (project, format, sha256);
+create index dataset_by_sha on dataset (sha256);
+create index dataset_listed on dataset (project, created_at, id);
+```

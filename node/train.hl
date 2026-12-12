@@ -1,0 +1,738 @@
+// A training seat's run (docs/design/fine-tuning.md, "A run on the node"):
+// a fine-tuning job's, which the coordinator puts in the seat's config
+// (protocol.yaml `ManagedConfig.run`) once a training placement takes the
+// job, and moves on from stage to stage there. The runner hands a training
+// seat over once the fetcher has verified its base's weights and the
+// trainer's image (`TrainReady`); the session says which runs the
+// assignment holds (`TrainAssigned`). Its steps are here; the runner never
+// starts a server for a training seat.
+//
+// A run's two stages each run the trainer (runtimes/README.md, `unsloth`),
+// voice's image, by digest, under `--network none`, as the node's own
+// account (`--user`, `HOME=/tmp`), the base's weights (laid out in
+// `models/<seat>` as links into the store) and the store mounted read-only,
+// and one writable directory, the run's (`train/<id>/`), where voice writes
+// the trainer's config (`voice-config.json`) and the trainer its own files:
+//
+// 1. `validate`: each dataset's blob checked against its digest, then the
+//    trainer's `--validate` (no GPU): every line checked, its tokens
+//    counted with the base's tokenizer (`validation.json`). Its count is
+//    reported (`validated`); the coordinator reserves the job's budget on
+//    it and sets the stage to `train`, or fails the job.
+// 2. `train`: the trainer on the GPU, its progress (`progress.jsonl`)
+//    tailed and reported, its checkpoints in the run's directory alone, so
+//    a run started again after the node restarted resumes from its last
+//    whole one. Done, its adapter's two files are hashed into the store
+//    (`blobs/<sha256>`, read-only, as an adopted file is: inbox.hl
+//    `adopt_file`), the inventory reported again (`BlobKept`), and their
+//    digests reported (`done`).
+//
+// Each stage's end is kept in the run's directory (`voice-state.json`), so
+// a node that restarted reports it again rather than running it again. A
+// trainer that ends with neither (it crashed, or was killed as the node
+// stopped) is started again on the same config after a wait, resuming from
+// its last checkpoint, up to `TRAIN_TRIES` times in a row; the trainer's own
+// refusals (exit codes 1 to 4) end the stage `failed`. Each launch keeps the
+// container's exact id (`--cidfile`) and its exit code in files of its own,
+// so a stop names that container alone and a launch from before is never
+// read as this one's. A run that leaves the assignment (its job cancelled,
+// failed or ended) has its trainer stopped and its directory removed; the
+// adapter it trained stays in the store.
+//
+// It reports each run on the node plane (`PUT /node/v1/runs/{id}`, through
+// the plane): at each change of state and at most every 10 s between, with
+// the progress lines from the first the coordinator does not hold yet, at
+// most 200 a report.
+
+/// A training seat whose inputs the fetcher verified: its id, and the key
+/// of the inputs verified (run.hl `input_key`).
+type TrainReadyMsg { seat: String = ""; inputs: String = ""; }
+
+topic TrainReady { payload: TrainReadyMsg; }
+
+/// The runs the assignment holds, a line each: the seat, a tab, its config
+/// escaped (`std::json::escape_string`).
+type TrainRunsMsg { runs: String = ""; }
+
+topic TrainAssigned { payload: TrainRunsMsg; }
+
+/// A run's report to send (`RunReport` JSON), by its id.
+type RunReportMsg { id: String = ""; body: String = ""; }
+
+topic RunReported { payload: RunReportMsg; }
+
+/// The coordinator's answer to a run's report: its status (0 when it could
+/// not be reached), whether it still holds the run, the line it expects
+/// next.
+type RunAckMsg { id: String = ""; status: Int = 0; held: Bool = true; next_line: Int = 0; }
+
+topic RunAcked { payload: RunAckMsg; }
+
+/// The most progress lines a report carries.
+const RUN_LINES: Int = 200;
+
+/// How often a run reports while nothing changes, at most.
+const RUN_REPORT_NS: Int = 10000000000;
+
+/// A trainer that ended with no state of its stage is started again this
+/// many times in a row, after `TRAIN_WAIT_NS`, before the stage fails.
+const TRAIN_TRIES: Int = 3;
+const TRAIN_WAIT_NS: Int = 15000000000;
+
+/// Where the container sees what a run mounts.
+const TRAIN_BASE: String = "/train/base";
+const TRAIN_RUN: String = "/train/run";
+
+/// One run, as the trainer holds it.
+type TrainRun {
+    id: String = "";
+    seat: String = "";
+    // the stage it runs, ran or ended
+    stage: String = "";
+    // the wrapper of the launch running now (`launch_train`): its pid, 0
+    // when none runs, and its files' mark
+    pid: Int = 0;
+    mark: String = "";
+    // its launches again in a row, and when the next may be (monotonic ns)
+    tries: Int = 0;
+    due: Int = 0;
+    // what its report says: running, validated, done or failed, and what
+    // the stage made (`, "validation": ...` and the like)
+    state: String = "running";
+    outcome: String = "";
+    // the next line the coordinator holds, the state it last took, the
+    // state of the report on its way, when it was last sent one (monotonic
+    // ns) and whether that one left lines behind, and whether the
+    // coordinator still holds the run
+    acked: Int = 0;
+    taken: String = "";
+    sending: String = "";
+    sent: Int = 0;
+    full: Bool = false;
+    held: Bool = true;
+}
+
+type TrainRuns { items: bounded[TrainRun; 8]; }
+
+locus Trainer {
+    params {
+        id: String = "";
+        data: String = "node-data";
+        os: String = "linux";
+        // the trainer to run in place of its image, given the config by
+        // its path (tests); "" runs the image
+        program: String = "";
+        // the runs the assignment holds, as `TrainAssigned` said them, and
+        // whether it has
+        assigned: String = "";
+        heard: Bool = false;
+        // each training seat's verified inputs: `<seat>\t<key>` a line
+        ready: String = "";
+        runs: TrainRuns = TrainRuns { };
+        // the wait before a trainer that ended with no end of its stage is
+        // started again (`TRAIN_WAIT_NS`)
+        wait_ns: Int = TRAIN_WAIT_NS;
+    }
+
+    bus {
+        subscribe TrainAssigned as on_assigned;
+        subscribe TrainReady as on_ready;
+        subscribe RunAcked as on_acked;
+        publish RunReported;
+        publish BlobKept;
+    }
+
+    run() {
+        while !self.draining {
+            self.step();
+            std::time::sleep(500ms);
+        }
+    }
+
+    fn on_assigned(m: TrainRunsMsg) {
+        self.assigned = m.runs;
+        self.heard = true;
+    }
+
+    @unbounded
+    fn on_ready(r: TrainReadyMsg) {
+        self.ready = line_set(self.ready, r.seat, r.inputs);
+    }
+
+    /// The coordinator took a report: the line it expects next, and the
+    /// state it took; one it no longer holds has its trainer stopped.
+    @unbounded
+    fn on_acked(a: RunAckMsg) {
+        let mut i = 0;
+        while i < self.runs.items.count() {
+            let mut r = self.runs.items.at(i) or TrainRun { };
+            if r.id == a.id && a.status == 200 {
+                r.acked = a.next_line;
+                r.taken = r.sending;
+                r.held = a.held;
+                if !a.held && r.pid > 0 {
+                    self.stop(r);
+                    r.pid = 0;
+                }
+                self.runs.items.set(i, r) or discard;
+            }
+            i = i + 1;
+        }
+    }
+
+    /// One turn: each run the assignment holds started, looked at and
+    /// reported; each it no longer holds stopped and its directory removed.
+    @unbounded
+    fn step() {
+        if !self.heard { return; }
+        // the runs that left the assignment
+        let mut kept = TrainRuns { };
+        for r in self.runs.items {
+            if holds_text(self.assigned, r.seat + "\t")
+                && len(assigned_run(self.assigned, r.seat, r.id)) > 0
+            {
+                kept.items.push(r) or discard;
+            } else {
+                if r.pid > 0 { self.stop(r); }
+                run_out("rm\n-rf\n" + run_dir(self.data, r.id));
+                log_info(
+                    "a run left the assignment",
+                    fields2(std::log::kv("run", r.id), std::log::kv("seat", r.seat)),
+                );
+            }
+        }
+        self.runs = kept;
+        // the runs the assignment holds
+        let mut rest = self.assigned;
+        while len(rest) > 0 {
+            let nl = index_of(rest, "\n");
+            let line = rest[0..nl];
+            rest = rest[(nl + 1)..len(rest)];
+            let tab = index_of(line, "\t");
+            if tab < 0 { continue; }
+            let seat = line[0..tab];
+            let config = std::json::unescape_string(line[(tab + 1)..len(line)]);
+            self.tend(seat, config);
+        }
+    }
+
+    /// The run seat `seat`'s config (`config`) holds: started at its stage
+    /// once its inputs are verified, its trainer looked at, and reported.
+    @unbounded
+    fn tend(seat: String, config: String) {
+        let run = std::json::find_field_raw(config, "run");
+        let id = std::json::find_string_field(run, "id");
+        let stage = std::json::find_string_field(run, "stage");
+        if len(id) == 0 || (stage != "validate" && stage != "train") { return; }
+        let mut at = -1;
+        let mut i = 0;
+        while i < self.runs.items.count() {
+            if (self.runs.items.at(i) or TrainRun { }).id == id { at = i; }
+            i = i + 1;
+        }
+        if at < 0 {
+            self.runs.items.push(TrainRun { id: id, seat: seat }) or {
+                log_warn("more runs than the trainer holds", std::log::kv("run", id));
+                return;
+            };
+            at = self.runs.items.count() - 1;
+        }
+        let mut r = self.runs.items.at(at) or TrainRun { };
+        let now = std::time::monotonic_ns();
+        if r.pid > 0 {
+            r = self.looked(r, config);
+        } else if r.stage != stage || r.state == "running" {
+            // a stage to run: unless it ended already (kept in its
+            // directory), once its inputs are verified and its wait is over
+            r = self.begun(r, config, stage, now);
+        }
+        // reported once its stage has begun (a launch, or an end kept)
+        if r.held && (len(r.mark) > 0 || r.state != "running") && due_report(r, now) {
+            let body = self.report_body(r);
+            r.sent = now;
+            r.sending = r.state;
+            r.full = count_of(body, "\"line\": ") >= RUN_LINES;
+            RunReported <- RunReportMsg { id: r.id, body: body };
+        }
+        self.runs.items.set(at, r) or discard;
+    }
+
+    /// Run `r` at `stage` of `config`: the stage's end when its directory
+    /// kept one, else its trainer launched when the seat's inputs are
+    /// verified and its wait is over.
+    @unbounded
+    fn begun(r0: TrainRun, config: String, stage: String, now: Int) -> TrainRun {
+        let mut r = r0;
+        if r.stage != stage {
+            r.stage = stage;
+            r.state = "running";
+            r.outcome = "";
+            r.mark = "";
+            r.tries = 0;
+            r.due = 0;
+        }
+        let dir = run_dir(self.data, r.id);
+        let kept = std::io::fs::read_file(dir + "/voice-state.json") or "";
+        if std::json::find_string_field(kept, "stage") == stage {
+            r.state = std::json::find_string_field(kept, "state");
+            r.outcome = std::json::find_string_field(kept, "outcome");
+            return r;
+        }
+        if now < r.due { return r; }
+        if !has_line(self.ready, r.seat, input_key(config)) { return r; }
+        let refused = self.launched(r, config);
+        if begins_with(refused, "!") {
+            return self.ended_as(
+                r,
+                "failed",
+                ", \"error\": " + q(refused[1..len(refused)]) + ", \"exit_code\": -1",
+            );
+        }
+        r.mark = refused;
+        r.pid = number_of(read_trim(dir + "/pid." + r.mark));
+        log_info(
+            "a run's stage started",
+            fields2(std::log::kv("run", r.id), std::log::kv("stage", stage)),
+        );
+        return r;
+    }
+
+    /// Run `r`'s stage launched on `config`: its directory, the base laid
+    /// out, its datasets checked (`validate`), the trainer's config written,
+    /// the trainer started; its launch's mark, or `!` and why not.
+    @unbounded
+    fn launched(r: TrainRun, config: String) -> String {
+        let dir = run_dir(self.data, r.id);
+        run_out("mkdir\n-p\n" + dir);
+        let run = std::json::find_field_raw(config, "run");
+        let variant = std::json::find_field_raw(config, "variant");
+        let models = self.data + "/models/" + r.seat;
+        run_out("rm\n-rf\n" + models);
+        run_out("mkdir\n-p\n" + models);
+        let missing = link_files(self.data, models, variant_layout(variant));
+        if len(missing) > 0 {
+            return "!its base's " + missing + " could not be laid out under " + models;
+        }
+        let tokenizer = lay_out_tokenizer(models, variant);
+        if len(tokenizer) > 0 { return "!" + tokenizer; }
+        if r.stage == "validate" {
+            for key in ["training_file", "validation_file"] {
+                let f = std::json::find_field_raw(run, key);
+                if len(f) == 0 { continue; }
+                let bad = blob_problem(self.data, std::json::find_string_field(f, "sha256"));
+                if len(bad) > 0 { return "!its " + key + " " + bad; }
+            }
+        }
+        let host = len(self.program) > 0;
+        std::io::fs::unlink(dir + "/voice-config.json") or discard;
+        std::io::fs::write_file(
+            dir + "/voice-config.json",
+            train_config(
+                run,
+                variant,
+                if host { models } else { TRAIN_BASE },
+                if host { dir } else { TRAIN_RUN },
+                self.data + "/blobs",
+            ),
+        ) or { return "!its config could not be written to " + dir; };
+        let mark = to_string(std::time::monotonic_ns());
+        let argv = if host {
+            self.program + "\n--config\n" + dir + "/voice-config.json"
+                + (if r.stage == "validate" { "\n--validate" } else { "" })
+        } else {
+            let runtime = std::json::find_field_raw(config, "runtime");
+            let artifact = std::json::find_field_raw(runtime, "artifact");
+            train_argv(
+                self.id,
+                r.id,
+                dir,
+                mark,
+                models,
+                self.data + "/blobs",
+                std::json::find_string_field(artifact, "image") + "@"
+                    + std::json::find_string_field(artifact, "digest"),
+                if r.stage == "train" {
+                    gpu_args(std::json::find_string_field(runtime, "accelerator"))
+                } else {
+                    ""
+                },
+                std::str::trim(run_out("id\n-u")) + ":" + std::str::trim(run_out("id\n-g")),
+                r.stage == "validate",
+            )
+        };
+        if launch_train(dir, mark, argv) <= 0 { return "!its trainer could not be started"; }
+        return mark;
+    }
+
+    /// Running run `r`: ended once its launch's exit code is written, else
+    /// as it goes (its report says the progress lines).
+    @unbounded
+    fn looked(r0: TrainRun, config: String) -> TrainRun {
+        let mut r = r0;
+        let dir = run_dir(self.data, r.id);
+        let exit = read_trim(dir + "/exit." + r.mark);
+        if len(exit) == 0 {
+            if alive(r.pid) { return r; }
+            // its wrapper ended with no exit code: killed with the node
+            r.pid = 0;
+            return self.again(r, "its trainer was stopped before it ended");
+        }
+        r.pid = 0;
+        let code = number_of(exit);
+        let last = last_event(dir + "/progress.jsonl");
+        if code == 0 && r.stage == "validate" {
+            let v = std::io::fs::read_file(dir + "/validation.json") or "";
+            let t = std::json::find_field_raw(v, "training_file");
+            return self.ended_as(
+                r,
+                "validated",
+                ", \"validation\": {\"examples\": "
+                    + to_string(std::json::find_int_field(t, "examples"))
+                    + ", \"sequences\": " + to_string(std::json::find_int_field(t, "sequences"))
+                    + ", \"tokens\": " + to_string(std::json::find_int_field(t, "tokens"))
+                    + ", \"truncated\": " + to_string(std::json::find_int_field(t, "truncated"))
+                    + "}",
+            );
+        }
+        if code == 0 && r.stage == "train" {
+            let kept = self.adapter_kept(dir + "/adapter");
+            if begins_with(kept, "!") {
+                return self.ended_as(
+                    r,
+                    "failed",
+                    ", \"error\": " + q(kept[1..len(kept)]) + ", \"exit_code\": -1",
+                );
+            }
+            BlobKept <- KeptBlob { sha: "" };
+            return self.ended_as(r, "done", ", \"adapter\": " + kept);
+        }
+        if code >= 1 && code <= 4 {
+            let why = if std::json::find_string_field(last, "type") == "failed" {
+                std::json::find_string_field(last, "error")
+            } else {
+                "its trainer ended with " + exit
+            };
+            return self.ended_as(
+                r,
+                "failed",
+                ", \"error\": " + q(why) + ", \"exit_code\": " + exit,
+            );
+        }
+        return self.again(r, "its trainer ended with " + exit);
+    }
+
+    /// Run `r`'s trainer ended with no end of its stage: started again
+    /// after a wait, resuming from its last whole checkpoint, or, past
+    /// `TRAIN_TRIES` in a row, its stage failed saying why.
+    fn again(r0: TrainRun, why: String) -> TrainRun {
+        let mut r = r0;
+        r.tries = r.tries + 1;
+        if r.tries > TRAIN_TRIES {
+            return self.ended_as(
+                r,
+                "failed",
+                ", \"error\": " + q(why + ", " + to_string(TRAIN_TRIES) + " times")
+                    + ", \"exit_code\": -1",
+            );
+        }
+        r.due = std::time::monotonic_ns() + self.wait_ns;
+        log_warn(
+            "a run's trainer ended; it starts again",
+            fields2(std::log::kv("run", r.id), std::log::kv("why", why)),
+        );
+        return r;
+    }
+
+    /// Run `r`'s stage ended as `state` with `outcome`, kept in its
+    /// directory so a restart reports it rather than runs it again.
+    fn ended_as(r0: TrainRun, state: String, outcome: String) -> TrainRun {
+        let mut r = r0;
+        r.state = state;
+        r.outcome = outcome;
+        r.pid = 0;
+        let dir = run_dir(self.data, r.id);
+        run_out("mkdir\n-p\n" + dir);
+        let path = dir + "/voice-state.json";
+        std::io::fs::unlink(path + ".part") or discard;
+        std::io::fs::write_file(
+            path + ".part",
+            "{\"stage\": " + q(r.stage) + ", \"state\": " + q(state) + ", \"outcome\": "
+                + q(outcome) + "}",
+        ) or discard;
+        std::io::fs::rename(path + ".part", path) or discard;
+        log_info(
+            "a run's stage ended",
+            fields2(std::log::kv("run", r.id), std::log::kv("state", state)),
+        );
+        return r;
+    }
+
+    /// The adapter in `out` (its two files, as PEFT writes them) kept in the
+    /// store, each by its sha256, read-only: its `RunReport.adapter`, or `!`
+    /// and why it could not be.
+    @unbounded
+    fn adapter_kept(out: String) -> String {
+        let mut listed = "";
+        for name in ["adapter_model.safetensors", "adapter_config.json"] {
+            let path = out + "/" + name;
+            let size = std::io::fs::file_size(path) or - 1;
+            if size < 1 { return "!the trainer wrote no " + name; }
+            let digest = std::crypto::sha256_file(path) or {
+                return "!its " + name + " could not be read to hash it";
+            };
+            let sha = std::hex::encode(digest);
+            let kept = adopt_file(self.data, path, sha, self.os);
+            if begins_with(kept, "!") || kept == "changed" {
+                return "!its " + name + " could not be kept in the store (" + kept + ")";
+            }
+            listed = listed + (if len(listed) > 0 { ", " } else { "" }) + "{\"path\": " + q(name)
+                + ", \"bytes\": " + to_string(size) + ", \"sha256\": " + q(sha) + "}";
+        }
+        return "[" + listed + "]";
+    }
+
+    /// Run `r`'s trainer stopped: its container by the exact id its launch
+    /// wrote, asked to stop (SIGTERM; its latest checkpoint stands), then
+    /// removed; a program run in its place (tests) ended by its pid.
+    @unbounded
+    fn stop(r: TrainRun) {
+        let dir = run_dir(self.data, r.id);
+        let cid = read_trim(dir + "/cid." + r.mark);
+        if len(cid) > 0 {
+            run_out("docker\nstop\n-t\n30\n" + cid);
+            run_out("docker\nrm\n-f\n" + cid);
+        }
+        let child = number_of(read_trim(dir + "/child." + r.mark));
+        if child > 0 && alive(child) { end_process(child); }
+        if r.pid > 0 && alive(r.pid) { end_process(r.pid); }
+        log_info("a run's trainer was stopped", std::log::kv("run", r.id));
+    }
+
+    /// Run `r`'s report (`RunReport`): its seat, stage and state, the
+    /// progress lines from the first the coordinator does not hold (at most
+    /// `RUN_LINES`), and what its stage made once it ended.
+    @unbounded
+    fn report_body(r: TrainRun) -> String {
+        return "{\"seat\": " + q(r.seat) + ", \"stage\": " + q(r.stage) + ", \"state\": "
+            + q(if r.state == "running" || len(r.state) == 0 { "running" } else { r.state })
+            + ", \"lines\": "
+            + progress_lines(run_dir(self.data, r.id) + "/progress.jsonl", r.acked, RUN_LINES)
+            + (if r.state != "running" { r.outcome } else { "" }) + "}";
+    }
+}
+
+/// True when run `r` is due a report at `now`: a state the coordinator has
+/// not taken, or the lines a full report left behind, a second after the
+/// last; else `RUN_REPORT_NS` after it.
+fn due_report(r: TrainRun, now: Int) -> Bool {
+    if (r.state != "running" && r.taken != r.state) || r.full {
+        return now - r.sent >= 1000000000;
+    }
+    return r.sent == 0 || now - r.sent >= RUN_REPORT_NS;
+}
+
+/// How many times `part` is in `s`.
+@unbounded
+fn count_of(s: String, part: String) -> Int {
+    let mut n = 0;
+    let mut rest = s;
+    let mut at = index_of(rest, part);
+    while at >= 0 {
+        n = n + 1;
+        rest = rest[(at + len(part))..len(rest)];
+        at = index_of(rest, part);
+    }
+    return n;
+}
+
+/// A run's directory: `train/<id>` under the node's data.
+fn run_dir(data: String, id: String) -> String {
+    return data + "/train/" + id;
+}
+
+/// The run of seat `seat` in `assigned` (TrainAssigned's lines) when its
+/// id is `id`, else "".
+@unbounded
+fn assigned_run(assigned: String, seat: String, id: String) -> String {
+    let at = index_of("\n" + assigned, "\n" + seat + "\t");
+    if at < 0 { return ""; }
+    let rest = assigned[(at + len(seat) + 1)..len(assigned)];
+    let nl = index_of(rest, "\n");
+    let config = std::json::unescape_string(if nl < 0 { rest } else { rest[0..nl] });
+    return if std::json::find_string_field(std::json::find_field_raw(config, "run"), "id") == id {
+        id
+    } else {
+        ""
+    };
+}
+
+/// Why the store's blob `sha` is not the file it names: missing, or another
+/// digest; "" when it is.
+@unbounded
+fn blob_problem(data: String, sha: String) -> String {
+    let path = data + "/blobs/" + sha;
+    if !std::io::fs::file_exists(path) {
+        return sha[0..12] + "… is not in this node's store";
+    }
+    let digest = std::crypto::sha256_file(path) or { return sha[0..12] + "… could not be read"; };
+    let got = std::hex::encode(digest);
+    return if got == sha {
+        ""
+    } else {
+        sha[0..12] + "… hashes to " + got + " in this node's store"
+    };
+}
+
+/// The trainer's config (runtimes/README.md, `unsloth`): version 1, its
+/// method, the base's directory, its datasets in the store (`blobs`, which
+/// the container mounts where the node keeps it), the run's directory and
+/// the adapter's under it, the variant's sequence length, the job's
+/// hyperparameters and seed. Every path as the trainer sees it.
+fn train_config(run: String, variant: String, base: String, dir: String, blobs: String) -> String {
+    let validation = std::json::find_field_raw(run, "validation_file");
+    return "{\"version\": 1, \"method\": "
+        + q(std::json::find_string_field(run, "method")) + ", \"base\": " + q(base)
+        + ", \"training_file\": "
+        + q(
+            blobs + "/"
+                + std::json::find_string_field(
+                    std::json::find_field_raw(run, "training_file"),
+                    "sha256",
+                ),
+        )
+        + ", \"validation_file\": "
+        + (
+            if len(validation) > 0 {
+                q(blobs + "/" + std::json::find_string_field(validation, "sha256"))
+            } else {
+                "null"
+            }
+        ) + ", \"run_dir\": " + q(dir) + ", \"output_dir\": " + q(dir + "/adapter")
+        + ", \"max_seq_len\": "
+        + to_string(
+            std::json::find_int_field(
+                std::json::find_field_raw(variant, "training"),
+                "max_seq_len",
+            ),
+        )
+        + ", \"hyperparameters\": "
+        + std::str::trim(std::json::find_field_raw(run, "hyperparameters"))
+        + ", \"seed\": " + to_string(std::json::find_int_field(run, "seed")) + "}";
+}
+
+/// `docker run` for a run's stage, one argument a line: voice's trainer by
+/// digest, named for its node and run and labelled with its node (so a node
+/// that stopped has it stopped as it starts again, run.hl `stop_left`), its
+/// exact id written to the launch's `cid.<mark>`, with no network, as the
+/// node's own account (`user`, `uid:gid`), the base and the store read-only
+/// and the run's directory its one writable one, the GPUs for `train`
+/// (`gpu`), and the config by its path in the container.
+fn train_argv(
+    node: String,
+    run: String,
+    dir: String,
+    mark: String,
+    models: String,
+    blobs: String,
+    image: String,
+    gpu: String,
+    user: String,
+    validate: Bool
+) -> String {
+    return "docker\nrun\n--rm\n--init\n--name\nvoice." + node + ".train." + run + "\n--label\n"
+        + OWNER_LABEL + "=" + node + "\n--cidfile\n" + dir + "/cid." + mark
+        + "\n--network\nnone\n--user\n" + user
+        + "\n-e\nHOME=/tmp\n-e\nHF_HUB_OFFLINE=1\n-e\nTRANSFORMERS_OFFLINE=1\n--shm-size\n8g\n"
+        + gpu + "-v\n" + models + ":" + TRAIN_BASE + ":ro\n-v\n" + blobs + ":" + blobs + ":ro\n-v\n"
+        + dir + ":" + TRAIN_RUN + "\n" + image + "\n--config\n" + TRAIN_RUN + "/voice-config.json"
+        + (if validate { "\n--validate" } else { "" });
+}
+
+/// A stage's command (`argv`, one argument a line) started apart from the
+/// node, its output to `<dir>/trainer.log`: a shell in the background runs
+/// it, writes its exit code to `exit.<mark>` (written beside, then renamed)
+/// when it ends and its own pid to `pid.<mark>`, and the command's to
+/// `child.<mark>`. Its pid, 0 when it could not be started.
+@unbounded
+fn launch_train(dir: String, mark: String, argv: String) -> Int {
+    let started = std::process::run_with(
+        "sh\n-c\nd=\"$0\"; m=\"$1\"; shift; (\"$@\" >> \"$d/trainer.log\" 2>&1 & echo $! > \"$d/child.$m.part\"; mv \"$d/child.$m.part\" \"$d/child.$m\"; wait $!; echo $? > \"$d/exit.$m.part\"; mv \"$d/exit.$m.part\" \"$d/exit.$m\") > /dev/null 2>&1 & echo $! > \"$d/pid.$m\"; echo $!\n"
+            + dir + "\n" + mark + "\n" + argv,
+        std::process::SpawnOptions { cwd: dir, env: "" },
+    ) or std::process::ProcessOutput { code: 1, signal: 0, stdout: "", stderr: "" };
+    let pid = std::str::parse_int(std::str::trim(started.stdout)) or 0;
+    return if started.code == 0 { pid } else { 0 };
+}
+
+/// The progress lines of `path` (the trainer's `progress.jsonl`) from line
+/// `from` (from 0), at most `most`, whole lines alone (one a stop cut short
+/// is not one), as `RunReport.lines`.
+@unbounded
+fn progress_lines(path: String, from: Int, most: Int) -> String {
+    let text = std::io::fs::read_file(path) or "";
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let mut n = 0;
+    let mut sent = 0;
+    let mut start = 0;
+    while start < len(text) && sent < most {
+        let nl = index_of(text[start..len(text)], "\n");
+        if nl < 0 { break; }
+        let line = std::str::trim(text[start..(start + nl)]);
+        start = start + nl + 1;
+        if n >= from && std::json::valid_object(line) {
+            if sent > 0 { out.append_str(", "); }
+            out.append_str("{\"line\": " + to_string(n) + ", \"event\": " + line + "}");
+            sent = sent + 1;
+        }
+        n = n + 1;
+    }
+    return "[" + std::str::from_bytes(out.snapshot() or b"") + "]";
+}
+
+/// The last whole event of `path`, "" for none.
+@unbounded
+fn last_event(path: String) -> String {
+    let text = std::str::trim(std::io::fs::read_file(path) or "");
+    let mut i = len(text) - 1;
+    while i > 0 && text[i..(i + 1)] != "\n" {
+        i = i - 1;
+    }
+    let line = std::str::trim(if i > 0 { text[i..len(text)] } else { text });
+    return if std::json::valid_object(line) { line } else { "" };
+}
+
+/// `lines` (`<key>\t<value>` a line) with `key`'s value `value`.
+@unbounded
+fn line_set(lines: String, key: String, value: String) -> String {
+    let out = std::bytes::BytesBuilder { initial_cap: 256 };
+    let mut rest = lines;
+    while len(rest) > 0 {
+        let nl = index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        if !begins_with(line, key + "\t") {
+            out.append_str(line);
+            out.append_str("\n");
+        }
+    }
+    out.append_str(key + "\t" + value + "\n");
+    return std::str::from_bytes(out.snapshot() or b"");
+}
+
+/// True when `lines` holds `<key>\t<value>`.
+fn has_line(lines: String, key: String, value: String) -> Bool {
+    return holds_text("\n" + lines, "\n" + key + "\t" + value + "\n");
+}
+
+fn index_of(s: String, part: String) -> Int { return std::str::index_of(s, part); }
+
+fn holds_text(s: String, part: String) -> Bool { return std::str::contains(s, part); }
+
+fn begins_with(s: String, head: String) -> Bool { return std::str::starts_with(s, head); }
+
+fn number_of(s: String) -> Int { return std::str::parse_int(s) or 0; }
+
+/// A file's text, trimmed; "" when it cannot be read.
+fn read_trim(path: String) -> String {
+    return std::str::trim(std::io::fs::read_file(path) or "");
+}

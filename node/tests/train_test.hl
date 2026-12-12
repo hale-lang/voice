@@ -1,0 +1,437 @@
+// A training seat's run on the node (train.hl), the trainer a stand-in
+// that keeps its contract (runtimes/README.md, `unsloth`): the files it
+// writes, its progress lines, its exit codes. A run assigned at `validate`
+// starts once its seat's inputs are verified, its dataset's blob checked,
+// and reports its count; moved on to `train`, it reports its progress
+// lines, each once from the line the coordinator expects, and once done
+// its adapter's files kept in the store, read-only, by their digests, the
+// inventory told. A dataset refused ends the stage failed with the
+// trainer's exit code; a trainer that crashed is started again and resumes;
+// a stage that ended is reported again from its directory by a trainer that
+// starts afresh, never run again; a run that leaves the assignment has its
+// trainer stopped and its directory removed. And the trainer's config and
+// its container's command, as the node writes them.
+import ".." as node;
+
+const SEAT: String = "tune-1";
+
+/// The stand-in: `--config PATH [--validate]`, what it does by the plan the
+/// test wrote for its run (`<data>/plan.<run>`): `ok`, `refuse` (its
+/// dataset refused), `crash` (killed mid-run once), `hang` (runs until it
+/// is stopped).
+const STUB: String = "#!/bin/sh
+cfg=\"$2\"; dir=$(dirname \"$cfg\"); run=$(basename \"$dir\"); data=\"$dir/../..\"
+plan=$(cat \"$data/plan.$run\" 2>/dev/null || echo ok)
+echo \"$run $3\" >> \"$data/calls\"
+p=\"$dir/progress.jsonl\"
+if [ \"$3\" = \"--validate\" ]; then
+  if [ \"$plan\" = refuse ]; then
+    echo '{\"type\":\"failed\",\"error\":\"line 2: an example with no assistant message\"}' >> \"$p\"
+    exit 3
+  fi
+  echo '{\"ok\": true, \"training_file\": {\"examples\": 12, \"sequences\": 13, \"tokens\": 3400, \"truncated\": 1}, \"validation_file\": null}' > \"$dir/validation.json\"
+  echo '{\"type\":\"validated\",\"examples\":12,\"tokens\":3400}' >> \"$p\"
+  exit 0
+fi
+echo '{\"type\":\"validated\",\"examples\":12,\"tokens\":3400}' >> \"$p\"
+if [ \"$plan\" = hang ]; then
+  echo '{\"type\":\"step\",\"step\":1,\"total_steps\":9,\"loss\":2.5,\"trained_tokens\":100,\"epoch\":0.1}' >> \"$p\"
+  exec sleep 300
+fi
+if [ \"$plan\" = crash ] && [ ! -e \"$dir/crashed\" ]; then
+  touch \"$dir/crashed\"
+  echo '{\"type\":\"step\",\"step\":1,\"total_steps\":3,\"loss\":2.5,\"trained_tokens\":100,\"epoch\":0.3}' >> \"$p\"
+  kill -9 $$
+fi
+[ -e \"$dir/crashed\" ] && echo '{\"type\":\"resumed\",\"step\":1}' >> \"$p\"
+echo '{\"type\":\"step\",\"step\":1,\"total_steps\":3,\"loss\":2.5,\"trained_tokens\":100,\"epoch\":0.3}' >> \"$p\"
+echo '{\"type\":\"step\",\"step\":2,\"total_steps\":3,\"loss\":1.5,\"trained_tokens\":200,\"epoch\":0.6}' >> \"$p\"
+echo '{\"type\":\"checkpoint\",\"step\":2}' >> \"$p\"
+echo '{\"type\":\"step\",\"step\":3,\"total_steps\":3,\"loss\":0.9,\"trained_tokens\":300,\"epoch\":1}' >> \"$p\"
+mkdir -p \"$dir/adapter\"
+printf 'adapter weights of %s' \"$run\" > \"$dir/adapter/adapter_model.safetensors\"
+printf '{\"r\": 16, \"run\": \"%s\"}' \"$run\" > \"$dir/adapter/adapter_config.json\"
+echo '{\"type\":\"done\",\"adapter\":[\"adapter_model.safetensors\",\"adapter_config.json\"]}' >> \"$p\"
+exit 0
+";
+
+/// The store's blob of `text`, its sha256.
+fn blob(data: String, text: String) -> String {
+    let path = data + "/blob.tmp";
+    std::io::fs::write_file(path, text) or discard;
+    let sha = std::hex::encode(std::crypto::sha256_file(path) or b"");
+    node::run_out("mv\n" + path + "\n" + data + "/blobs/" + sha);
+    return sha;
+}
+
+/// A training seat's config with run `id` at `stage` over dataset `ds`.
+fn config(base: String, ds: String, id: String, stage: String) -> String {
+    return "{\"placement\": \"tune\", \"model\": \"base\", \"contract\": \"training\", \"variant\": {\"id\": \"bf16\", \"format\": \"safetensors\", \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 7, \"sha256\": \""
+        + base
+        + "\"}], \"memory_bytes\": 2000000000, \"training\": {\"memory_bytes\": 6000000000, \"max_seq_len\": 2048}}, \"runtime\": {\"id\": \"fixture-unsloth\", \"server\": \"unsloth\", \"accelerator\": \"cuda\", \"artifact\": {\"kind\": \"container\", \"image\": \"ghcr.io/hale-lang/voice-trainer\", \"digest\": \"sha256:"
+        + std::str::repeat("7a", 32)
+        + "\"}}, \"standby\": false, \"run\": {\"id\": \"" + id + "\", \"stage\": \"" + stage
+        + "\", \"method\": \"supervised\", \"hyperparameters\": {\"n_epochs\": \"auto\", \"batch_size\": 4, \"learning_rate_multiplier\": \"auto\"}, \"seed\": 7, \"training_file\": {\"sha256\": \""
+        + ds + "\", \"bytes\": 12}}}";
+}
+
+/// What stands for the session and the plane: it assigns runs, says a
+/// seat's inputs are verified, keeps each report (`<data>/reports`, a line
+/// each: the run, a tab, its body) and answers it as the coordinator would,
+/// holding each line once; and counts the inventories told.
+locus Coordinator {
+    params {
+        data: String = "";
+        // the next line each run is expected to send: `<run>\t<n>` a line
+        lines: String = "";
+        held: Bool = true;
+    }
+    bus {
+        subscribe node::RunReported as on_report;
+        subscribe node::BlobKept as on_kept;
+        publish node::TrainAssigned;
+        publish node::TrainReady;
+        publish node::RunAcked;
+    }
+    fn assign(runs: String) { node::TrainAssigned <- node::TrainRunsMsg { runs: runs }; }
+    fn ready(seat: String, inputs: String) {
+        node::TrainReady <- node::TrainReadyMsg { seat: seat, inputs: inputs };
+    }
+    @unbounded
+    fn on_report(r: node::RunReportMsg) {
+        let had = std::io::fs::read_file(self.data + "/reports") or "";
+        std::io::fs::write_file(
+            self.data + "/reports",
+            had + r.id + "\t" + r.body + "\n",
+        ) or discard;
+        let mut next = 0;
+        let mut it = std::json::array_first(std::json::find_field_raw(r.body, "lines"));
+        while !it.done {
+            next = std::json::find_int_field(it.element, "line") + 1;
+            it = std::json::array_next(it);
+        }
+        if next == 0 { next = expected(self.lines, r.id); }
+        self.lines = node::line_set(self.lines, r.id, to_string(next));
+        node::RunAcked <- node::RunAckMsg {
+            id: r.id,
+            status: 200,
+            held: self.held,
+            next_line: next,
+        };
+    }
+    @unbounded
+    fn on_kept(k: node::KeptBlob) {
+        let had = std::io::fs::read_file(self.data + "/kept") or "";
+        std::io::fs::write_file(self.data + "/kept", had + "kept\n") or discard;
+    }
+}
+
+fn expected(lines: String, id: String) -> Int {
+    let at = std::str::index_of("\n" + lines, "\n" + id + "\t");
+    if at < 0 { return 0; }
+    let rest = lines[(at + len(id) + 1)..len(lines)];
+    let nl = std::str::index_of(rest, "\n");
+    return std::str::parse_int(if nl < 0 { rest } else { rest[0..nl] }) or 0;
+}
+
+/// The reports of run `id`, the latest last.
+fn reports_of(data: String, id: String) -> String {
+    let all = std::io::fs::read_file(data + "/reports") or "";
+    let mut out = "";
+    let mut rest = all;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        if std::str::starts_with(line, id + "\t") {
+            out = out + line[(len(id) + 1)..len(line)] + "\n";
+        }
+    }
+    return out;
+}
+
+/// Run `id`'s latest report saying `state`, "" until one does, waiting at
+/// most `seconds`.
+fn waited(data: String, id: String, state: String, seconds: Int) -> String {
+    let mut i = 0;
+    while i < seconds * 10 {
+        let got = latest(reports_of(data, id), state);
+        if len(got) > 0 { return got; }
+        std::time::sleep(100ms);
+        i = i + 1;
+    }
+    return "";
+}
+
+fn latest(reports: String, state: String) -> String {
+    let mut out = "";
+    let mut rest = reports;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        if std::json::find_string_field(line, "state") == state { out = line; }
+    }
+    return out;
+}
+
+/// The calls the stand-in took, of run `id`.
+fn calls_of(data: String, id: String) -> Int {
+    let all = std::io::fs::read_file(data + "/calls") or "";
+    let mut n = 0;
+    let mut rest = all;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        if std::str::starts_with(rest[0..nl], id + " ") { n = n + 1; }
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return n;
+}
+
+main locus App {
+    params {
+        data: String = "";
+        base: String = "";
+        ds: String = "";
+        coordinator: Coordinator = Coordinator { };
+        trainer: node::Trainer = node::Trainer { };
+    }
+    placement {
+        trainer: pinned;
+    }
+    run() {
+        let c = self.coordinator;
+        let ok = config(self.base, self.ds, "ftjob-ok", "validate");
+        c.assign(SEAT + "\t" + std::json::escape_string(ok) + "\n");
+        std::time::sleep(1500ms);
+        std::test::assert_eq_str(
+            reports_of(self.data, "ftjob-ok"),
+            "",
+            "nothing before its inputs are verified",
+        );
+        c.ready(SEAT, node::input_key(ok));
+
+        // validate: its count
+        let validated = waited(self.data, "ftjob-ok", "validated", 20);
+        std::test::assert(len(validated) > 0, "validated: " + reports_of(self.data, "ftjob-ok"));
+        let v = std::json::find_field_raw(validated, "validation");
+        std::test::assert(
+            std::json::find_int_field(v, "examples") == 12
+                && std::json::find_int_field(v, "tokens") == 3400
+                && std::json::find_int_field(v, "sequences") == 13
+                && std::json::find_string_field(validated, "seat") == SEAT
+                && std::json::find_string_field(validated, "stage") == "validate",
+            "its count, of its seat and stage: " + validated,
+        );
+        std::test::assert(
+            std::str::contains(validated, "\"type\":\"validated\""),
+            "its progress line with it: " + validated,
+        );
+        let written = std::io::fs::read_file(self.data + "/train/ftjob-ok/voice-config.json") or "";
+        std::test::assert(
+            std::json::find_int_field(written, "version") == 1
+                && std::json::find_int_field(written, "max_seq_len") == 2048
+                && std::json::find_string_field(written, "training_file") == self.data + "/blobs/"
+                + self.ds
+                && std::json::find_string_field(written, "base") == self.data + "/models/" + SEAT
+                && std::json::find_string_field(written, "output_dir") == self.data
+                + "/train/ftjob-ok/adapter"
+                && std::json::find_int_field(
+                    std::json::find_field_raw(written, "hyperparameters"),
+                    "batch_size",
+                ) == 4
+                && std::json::find_int_field(written, "seed") == 7,
+            "the trainer's config: " + written,
+        );
+        std::test::assert(
+            std::io::fs::file_exists(self.data + "/models/" + SEAT + "/model.safetensors"),
+            "its base laid out",
+        );
+
+        // train: its progress, then its adapter in the store
+        let train = config(self.base, self.ds, "ftjob-ok", "train");
+        c.assign(SEAT + "\t" + std::json::escape_string(train) + "\n");
+        let done = waited(self.data, "ftjob-ok", "done", 20);
+        std::test::assert(len(done) > 0, "done: " + reports_of(self.data, "ftjob-ok"));
+        let all = reports_of(self.data, "ftjob-ok");
+        std::test::assert(
+            std::str::contains(all, "\"type\":\"checkpoint\",\"step\":2")
+                && std::str::contains(all, "\"loss\":0.9"),
+            "its steps and checkpoint reported: " + all,
+        );
+        let mut steps = 0;
+        let mut rest = all;
+        while std::str::index_of(rest, "\"loss\":1.5") >= 0 {
+            rest = rest[(std::str::index_of(rest, "\"loss\":1.5") + 1)..len(rest)];
+            steps = steps + 1;
+        }
+        std::test::assert_eq_int(steps, 1, "each line once");
+        let adapter = std::json::find_field_raw(done, "adapter");
+        let mut it = std::json::array_first(adapter);
+        let mut files = 0;
+        while !it.done {
+            let sha = std::json::find_string_field(it.element, "sha256");
+            let path = self.data + "/blobs/" + sha;
+            std::test::assert(
+                std::io::fs::file_exists(path)
+                    && (
+                        std::io::fs::file_size(path) or 0
+                    ) == std::json::find_int_field(it.element, "bytes"),
+                "its " + std::json::find_string_field(it.element, "path") + " kept by its digest",
+            );
+            std::test::assert(
+                std::str::contains(node::run_out("ls\n-l\n" + path), "r--r--r--"),
+                "read-only: " + node::run_out("ls\n-l\n" + path),
+            );
+            files = files + 1;
+            it = std::json::array_next(it);
+        }
+        std::test::assert_eq_int(files, 2, "its two files: " + adapter);
+        std::test::assert(
+            len(std::io::fs::read_file(self.data + "/kept") or "") > 0,
+            "the inventory told",
+        );
+
+        std::test::assert_eq_int(calls_of(self.data, "ftjob-ok"), 2, "validate once, train once");
+
+        // a dataset refused: failed, with the trainer's exit code
+        std::io::fs::write_file(self.data + "/plan.ftjob-no", "refuse") or discard;
+        let refused = config(self.base, self.ds, "ftjob-no", "validate");
+        c.assign(
+            SEAT + "\t" + std::json::escape_string(train) + "\n" + "tune-2\t"
+                + std::json::escape_string(refused) + "\n",
+        );
+        c.ready("tune-2", node::input_key(refused));
+        let failed = waited(self.data, "ftjob-no", "failed", 20);
+        std::test::assert(
+            std::json::find_int_field(failed, "exit_code") == 3
+                && std::str::contains(std::json::find_string_field(failed, "error"), "line 2"),
+            "refused, with its exit code and why: " + failed,
+        );
+
+        // a crash mid-run: started again, and resumed from its checkpoint
+        std::io::fs::write_file(self.data + "/plan.ftjob-crash", "crash") or discard;
+        let crash = config(self.base, self.ds, "ftjob-crash", "train");
+        c.assign("tune-3\t" + std::json::escape_string(crash) + "\n");
+        c.ready("tune-3", node::input_key(crash));
+        let resumed = waited(self.data, "ftjob-crash", "done", 30);
+        std::test::assert(
+            len(resumed) > 0,
+            "done after a crash: " + reports_of(self.data, "ftjob-crash"),
+        );
+        std::test::assert(
+            std::str::contains(reports_of(self.data, "ftjob-crash"), "\"type\":\"resumed\""),
+            "it resumed: " + reports_of(self.data, "ftjob-crash"),
+        );
+        std::test::assert_eq_int(calls_of(self.data, "ftjob-crash"), 2, "started twice");
+
+        // a stage its directory kept the end of, as a node that restarted
+        // finds it: reported again, never run again
+        node::run_out("mkdir\n-p\n" + self.data + "/train/ftjob-kept");
+        std::io::fs::write_file(
+            self.data + "/train/ftjob-kept/voice-state.json",
+            "{\"stage\": \"train\", \"state\": \"done\", \"outcome\": \", \\\"adapter\\\": []\"}",
+        ) or discard;
+        let kept = config(self.base, self.ds, "ftjob-kept", "train");
+        c.assign("tune-5\t" + std::json::escape_string(kept) + "\n");
+        c.ready("tune-5", node::input_key(kept));
+        let again = waited(self.data, "ftjob-kept", "done", 20);
+        std::test::assert(
+            len(again) > 0 && std::str::contains(again, "\"adapter\": []"),
+            "the end its directory kept, reported again: " + reports_of(self.data, "ftjob-kept"),
+        );
+        std::test::assert_eq_int(calls_of(self.data, "ftjob-kept"), 0, "and not run again");
+
+        // a run that leaves the assignment: its trainer stopped, its
+        // directory removed
+        std::io::fs::write_file(self.data + "/plan.ftjob-gone", "hang") or discard;
+        let hang = config(self.base, self.ds, "ftjob-gone", "train");
+        c.assign("tune-4\t" + std::json::escape_string(hang) + "\n");
+        c.ready("tune-4", node::input_key(hang));
+        let mut i = 0;
+        while i < 100 && calls_of(self.data, "ftjob-gone") == 0 {
+            std::time::sleep(100ms);
+            i = i + 1;
+        }
+        std::time::sleep(1000ms);
+        let child = std::str::trim(
+            node::run_out("sh\n-c\ncat " + self.data + "/train/ftjob-gone/child.*"),
+        );
+        let pid = std::str::parse_int(child) or 0;
+        std::test::assert(pid > 0 && node::alive(pid), "its trainer runs: " + child);
+        c.assign("");
+        i = 0;
+        while i < 100 && std::io::fs::file_exists(self.data + "/train/ftjob-gone") {
+            std::time::sleep(100ms);
+            i = i + 1;
+        }
+        std::test::assert(!node::alive(pid), "stopped as it left the assignment");
+        std::test::assert(
+            !std::io::fs::file_exists(self.data + "/train/ftjob-gone"),
+            "its directory removed",
+        );
+    }
+}
+
+fn main() {
+    let data = "/tmp/voice-train-test-" + to_string(std::time::monotonic_ns());
+    node::run_out("mkdir\n-p\n" + data + "/blobs");
+    let stub = data + "/stub-trainer";
+    std::io::fs::write_file(stub, STUB) or discard;
+    node::run_out("chmod\n+x\n" + stub);
+    let base = blob(data, "weights");
+    let ds = blob(data, "{\"messages\": []}");
+
+    // the trainer's container, as the node starts it: by digest, no
+    // network, as the node's account, the base and the store read-only,
+    // the run's directory its one writable one, its id kept
+    let argv = node::train_argv(
+        "node-a",
+        "ftjob-x",
+        "/d/train/ftjob-x",
+        "42",
+        "/d/models/tune-1",
+        "/d/blobs",
+        "ghcr.io/hale-lang/voice-trainer@sha256:" + std::str::repeat("7a", 32),
+        "--gpus\nall\n",
+        "1000:1000",
+        false,
+    );
+    for part in [
+        "--network\nnone\n",
+        "--user\n1000:1000\n",
+        "--cidfile\n/d/train/ftjob-x/cid.42\n",
+        "-v\n/d/models/tune-1:/train/base:ro\n",
+        "-v\n/d/blobs:/d/blobs:ro\n",
+        "-v\n/d/train/ftjob-x:/train/run\n",
+        "--gpus\nall\n",
+        "--label\nnet.hale-lang.voice.node=node-a\n",
+        "\nghcr.io/hale-lang/voice-trainer@sha256:",
+        "\n--config\n/train/run/voice-config.json",
+    ] {
+        std::test::assert(std::str::contains(argv, part), "the container's command: " + part);
+    }
+    std::test::assert(
+        !std::str::contains(
+            node::train_argv("n", "r", "/d", "1", "/m", "/b", "i@sha256:x", "", "1:1", true),
+            "--gpus",
+        ),
+        "validation runs with no GPU",
+    );
+
+    App {
+        data: data,
+        base: base,
+        ds: ds,
+        coordinator: Coordinator { data: data },
+        trainer: node::Trainer {
+            id: "node-a",
+            data: data,
+            os: node::os_of(node::run_out("uname\n-s")),
+            program: stub,
+            wait_ns: 1000000000,
+        },
+    };
+    node::run_out("chmod\n-R\nu+w\n" + data);
+    node::run_out("rm\n-rf\n" + data);
+}

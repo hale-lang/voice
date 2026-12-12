@@ -18,6 +18,8 @@ import { Projects } from './screens/Projects';
 import { Api } from './screens/Api';
 import { Recipes } from './screens/Recipes';
 import { Runtimes } from './screens/Runtimes';
+import { Datasets } from './screens/Datasets';
+import { FineTuning } from './screens/FineTuning';
 import { Placements } from './screens/Placements';
 import { Chat } from './screens/Chat';
 import { Tools } from './screens/Tools';
@@ -35,6 +37,8 @@ const SCREENS: Record<ScreenKey, (p: ScreenProps) => ReactNode> = {
   nodes: Nodes,
   recipes: Recipes,
   runtimes: Runtimes,
+  datasets: Datasets,
+  'fine-tuning': FineTuning,
   accounts: Accounts,
   queues: Queues,
   requests: Usage,

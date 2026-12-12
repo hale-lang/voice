@@ -9,6 +9,7 @@ import { NodeMemory } from '../FleetMemory';
 import { isDynamic, isTraining, placementSeatRefs, placementState, type SeatReport } from './placement-state';
 import { EMPTY_FORM, MODELS_MAX, TENURE_MINUTES, kindOf, notReady, pick, placementBody, placementRow, trainableModels, type PlaceForm } from './place-form';
 import { sinceExact } from '../seat-since';
+import { jobLine, jobTone, placementQueue } from './fine-tuning';
 
 type PlacementModel = Schemas['PlacementModel'];
 
@@ -148,6 +149,7 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
           { k: 'placed', v: when(p.created_at) },
         ]}
       />
+      {training && <TrainingQueue placement={p.id} models={models.map((m) => m.model)} />}
       {(p.fit ?? []).length > 0 && (
         <>
           <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Fit on {p.nodes.join(' and ')}</h3>
@@ -159,6 +161,30 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
       </p>
       {w.pending && <p className="c-wait">Proposed, pending review: {w.pending}</p>}
       {w.error && <p className="c-fail">{w.error}</p>}
+    </>
+  );
+}
+
+/**
+ * A training placement's jobs: the one it runs, and those waiting for one of
+ * its bases, the oldest first, each saying what it waits for.
+ */
+function TrainingQueue({ placement, models }: { placement: string; models: string[] }) {
+  const q = useGet('/admin/v1/fine-tuning/jobs', { params: { query: { limit: 100 } } });
+  if (!q.isSuccess) return null;
+  const { running, waiting } = placementQueue(q.data.data, placement, models);
+  const job = (id: string) => <a href={href('fine-tuning', id)}><Mono>{id}</Mono></a>;
+  return (
+    <>
+      <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Jobs</h3>
+      <Kv
+        rows={[
+          { k: 'running', v: running ? <>{job(running.id)} <Status tone={jobTone(running.status)} label={running.status} /> <span className="muted">· {jobLine(running)}</span></> : <span className="faint">none: its seats stand by</span> },
+          ...(waiting.length === 0
+            ? [{ k: 'waiting', v: <span className="faint">none</span> }]
+            : waiting.map((j, i) => ({ k: i === 0 ? 'waiting' : '', v: <>{job(j.id)} <Mono>{j.model}</Mono> <span className="muted">· {jobLine(j)}</span></> }))),
+        ]}
+      />
     </>
   );
 }

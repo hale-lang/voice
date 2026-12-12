@@ -560,6 +560,150 @@ TensorFold, or under vLLM when its variant names the parser vLLM reads the
 model's tool calls with, `tool_call_parser`, which the node starts vLLM
 with).
 
+### Datasets
+
+Fine-tuning trains on datasets ([`api/datasets.hl`](../api/datasets.hl);
+docs/design/fine-tuning.md, "Datasets"): one JSONL file a project's key
+declares on the caller plane (`POST /v1/datasets`) by its `format` (`chat`
+or `preference`), its sha256 and its size, at most 4 GiB, and its source's
+kind. A dataset is a record of a digest: the api never holds or reads the
+bytes, and a node uses a file only if it hashes to the digest. The one kind
+read now is `inbox`, which names no file, and a dataset is refused (`400`)
+while no registered node, not revoked, declares a source of its kind
+(`Capabilities.sources`). A project holds one dataset of a format and
+digest (`dataset`, migration 60, unique on the three): made again it is
+answered as the one there, `200` where a new one is `201`, and the same
+digest at another size is `409`. A project's key reads, lists and removes
+its project's alone (another's is `404`); the list is a page of at most 100
+in the order the datasets were made, a keyset over (`created_at`, `id`)
+whose `next_cursor` is `<unix seconds>.<id>`, as the open-interest list
+pages. The admin plane lists every project's the same way
+(`GET /admin/v1/datasets`). Neither is a row of the surface: the caller
+plane is the data plane's, and the admin list shares its shape.
+
+Where a dataset is, is never stored: each read asks the store for the
+nodes whose last inventory lists `<sha256> <bytes>` (`Store.dataset_places`,
+one statement for a whole page in Postgres, each file once however many of
+the page's datasets declare it, the line looked for with its newline in
+each report's text, so only at that size), in the store (`held_by`) or else
+among the inbox files (`inbox`), each node once, never a revoked one. Its
+`status` is `held` when a store holds it, `adopting` when only inboxes do,
+`waiting` when no node reports it.
+
+A node is named what to take in with its assignment (`Assignment.adopt`,
+fleet.hl `assignment_of`): the list last recorded as sent
+(`node_state.adopt_sent`, `Store.adopt_sent`), so an assignment changes only
+with its version. What it should be is `Store.adopt_wanted`: the files its
+inboxes last reported that a dataset declares at their size and its store
+does not list, by sha256, at most 64, joined in Postgres over
+`dataset_by_sha`. The two are reconciled (`Store.reconcile_adopt`, fleet.hl
+`reconciled`) after every write that may change the wanted list: a dataset
+made, made again or removed (every node's; a removal reconciles even when it
+finds nothing to remove), a node's inventory report and its registration
+(its own, before its answer's assignment is read). Where they differ, the
+wanted list is recorded as sent and the node's `assignment_version` moved on
+in one transaction, the nodes' state rows locked first so two api instances
+move a node on once and never record an older list over a newer one, and the
+node is sent its assignment again; no change is logged, since no
+configuration was written. Nothing depends on a write and its follow-up both
+happening: a request that stopped between them is healed by the next
+reconcile, its own retry included, and a report that repeats the last one
+still reconciles. Datasets are the callers', never in the change log;
+removing one leaves what a node adopted in its store. A dataset a
+fine-tuning job that has not ended names is not removed (`409`): its node
+takes the file in only while a dataset declares it.
+
+### Fine-tuning jobs
+
+A project's key asks for a fine-tuning job on the caller plane
+([`api/jobs.hl`](../api/jobs.hl); docs/design/fine-tuning.md, "Caller
+API"): OpenAI's `/v1/fine_tuning/jobs`, extended only by the `voice`
+object, and every project's for the operator
+(`/admin/v1/fine-tuning/jobs`, a job and its events). Like datasets, none
+is a row of the surface: the data plane parses their paths in one method
+(`DataPlane.fine_tuning`), as below. A job is admitted on what the api can
+judge without the bytes, each refusal naming its field: its base a catalog
+model the key sees, made from a published recipe whose safetensors variant
+carries a training figure, which a training placement lists; its datasets
+the project's and of the format its method trains on (`chat` for
+`supervised`; `dpo` is refused until a later release trains it); its
+hyperparameters in OpenAI's ranges; the account it names one the key and
+the project may spend, and some placement for the base spending one it may.
+Made, it is a row (`fine_tuning_job`, migration 61, its datasets kept by
+id, sha256 and size), `queued`, and answered at once as OpenAI's object.
+
+**Assignment** ([`api/training.hl`](../api/training.hl)) runs after any
+write that may let a placement take a job, once it has committed: a job
+made, a run ended (and a job cancelled), a training placement made, a node
+registered, a node's inventory report that changes its store or its inbox,
+and a training seat's report in which its `verified` newly matches the
+key of the config it was assigned, or whose node now applies an assignment
+it had not (fleet.hl `put_states`): a placement made where its base and the
+file were on disk already, which fetches nothing and reports no new
+inventory, takes its job on its seat's first verified report, and a seat
+whose run ended takes the next once its node applied the assignment that
+took the run out. Each free training placement (none of its seats carries
+a run) takes the oldest queued job it may take, by the order jobs were
+made (`seq`): its base among the placement's, that base's seat ready for a
+run as the UI judges it (its node registered `training`, and
+api/inference.hl `training_unready`: enabled, its account active, its node
+up and not draining, the assignment applied, no hold, `standby`, its
+config's inputs verified), an account the job may spend, and the node's
+last inventory holding the job's files at their sizes. A job no free placement can take
+never holds back one behind it. The job is claimed in one transaction
+(`Store.claim_job`, store.md migration 61): the placement's advisory lock,
+no seat of it carrying a run, `UPDATE ... WHERE status = 'queued'
+RETURNING`, the run written into the base's seat's config
+(`ManagedConfig.run`, stage `validate`, `standby: false`) with the node's
+assignment moved on, and the event; the node is told its assignment as any
+seat change tells it. Of two api instances that pick one job for two
+placements, one gets the row and the other nothing: it writes no run and
+takes the next (`scripts/race.sh` races two over Postgres; the memory store
+makes the same compare-and-set in one call). The jobs left queued, the
+oldest 200, are told what they wait for (`voice.waiting`, written only when
+it changes, each change an event): a placement that lists their base; the
+placements whose node holds their files, each saying why it is not free
+(running a job, its base seat not ready for a run, its node down); their file in a
+training node's inbox, being taken in; or which file to `scp` into the
+inbox of which training nodes.
+
+**A run's reports** (`PUT /node/v1/runs/{id}`, `RunReport`) carry the
+trainer's progress lines from the first the job does not hold, each kept
+once as an event (its `line`), a step as its training loss (`metrics`, as
+OpenAI's events say it), a validation as its loss on the validation file,
+a checkpoint as one (`/checkpoints`) with the losses measured at it, and
+the tokens trained so far as the latest step says. `validated`: the
+training file's count, its epochs resolved as the trainer resolves "auto",
+its budget reserved for its tokens times its epochs at its base's training
+price (`ModelPrice.training_per_mtok_micros`), checked against what its
+project's budget leaves in its window (the ledger's spend there and the
+other jobs' reservations), and its stage set to `train`, the node told; or
+the job failed (`budget_exhausted`). `done`: the adapter's two files, in
+the node's store; the trained recipe made (`origin: trained`, its id the
+job's, over the base's variant, the run and node that trained it; a
+trained variant keeps no training figure, so no trained recipe is a base)
+and a catalog model of it (`ft:<base>[:<suffix>]:<8 hex>`, priced to serve
+as its base), the job `succeeded`. `failed`: the trainer's exit code
+classed (`invalid_training_file`, `invalid_base_model`,
+`invalid_trainer_config`, `training_failed`, `run_failed`). A run the api
+no longer holds as that seat's is answered `held: false`. Each end
+(`end_job`) is one write at the status its writer read: the job, the run
+taken out of its seat (on standby again, its node told), the events; then
+its usage, recorded once (`usage.trained_tokens`, its id the job's): the
+tokens trained, charged at the training price when it succeeded or was
+cancelled, nothing when it failed; then the placement it leaves free is
+handed the next job. A cancel ends a job the same way; removing a training
+placement fails its job (`run_lost`); a dataset a job that has not ended
+names is not removed (`409`).
+
+The api is held to its constitution by a walk of everything its
+declarations reach (`hale check`, lib/law), which hale stops at 20,000
+steps, and each call of the standard library is a step of its own: with
+fine-tuning the api is within a few dozen steps of that ceiling, so the
+fine-tuning code calls the standard library through a few helpers of its
+own (training.hl), and parses its paths itself. Anything the api gains
+next needs hale's ceiling raised, or the api's reach cut.
+
 ## The node
 
 [`node/`](../node/) is voice's own node. It reads and checks its
@@ -708,6 +852,47 @@ say the class its tokenizer is loaded as (`tokenizer_class`), for a model
 whose tokenizer_config.json names one the runtime loads wrong: the node
 lays that file out as the pinned one with that member changed, a file of
 the seat's own in place of the link, the store's copy untouched.
+
+A trained recipe's seat ([`api/trained.hl`](../api/trained.hl)) serves a
+LoRA adapter over its base's weights. Its variant is the base's with the
+adapter's two files (`RecipeVariant.adapter`: `adapter_model.safetensors`
+and `adapter_config.json`), which have no source yet: the fetcher takes
+them from the node's own store alone, each checked there against its size
+and sha256 as a fetched file is (`fetch.hl` `adapter_problem`), before it
+fetches the base's files, and a seat whose node does not hold one is down
+saying so. So the api places a trained recipe only on nodes that
+registered they serve adapters (`Registration.features`: `adapters`;
+"node X predates adapters: upgrade its node" otherwise) and whose last
+inventory holds every adapter file at its pinned size, and refuses
+another naming the nodes that do, or that none does (`placements.hl`
+`adapter_refused`; the fit page says the same); the base's files are
+fetched as any. A node from before reads past the adapter and would serve
+the base weights alone under the trained model's name, so a trained seat
+is never put on one by hand either (nodes.hl `check_adapters`), and one
+already held is assigned disabled, with a problem said and never ready,
+to a node that last registered without `adapters` (fleet.hl
+`adapter_unknown`), until it registers it again. A trained recipe and the
+removal of its base are serialized across api instances on the base's
+row (`FOR UPDATE`), each checking again inside its transaction, so a
+trained recipe never names a withdrawn base. The runner lays
+the adapter out in `adapter/` beside the base's weights and starts vLLM
+(only a runtime that says `adapters: true` serves the variant, and only
+vLLM's may) with `--enable-lora --max-lora-rank 16 --lora-modules
+{"name": <model>, "path": <weights>/adapter, "base_model_name":
+<model>-base}`, the base weights served as `<model>-base`: the catalog
+model's name is the adapter's, so a request (and the smoke check) gets the
+adapter, and `/v1/models` lists the base first, whose context the node
+reads. vLLM v0.29.0 (NVIDIA's 26.09 image) takes `--lora-modules` as
+`name=path` or as JSON; the JSON form reads a name of any character as it
+is. Its `memory_bytes` is the base variant's and twice the adapter's
+files: vLLM reads the adapter into its CPU cache of adapters
+(`--max-cpu-loras` is `--max-loras`, 1) and copies it into the slot it
+keeps on the GPU for one adapter of rank up to 16, in the base's dtype,
+over every module it adapts; a rank-16 adapter over every projection
+fills that slot at its own size at 16 bits. vLLM allocates the slot when
+it loads the weights, before it sizes its KV cache, so a slot larger than
+the adapter is taken from the cache inside the seat's share of the GPU,
+never past it.
 
 A TensorFold seat ([`node/tensorfold.hl`](../node/tensorfold.hl)) is one
 rank of DeepSeek-V4.1-Flash across two DGX Sparks. Its variant fetches
@@ -1173,6 +1358,111 @@ the api, and a session waiting there could not pull, claim or relay the
 attempt that fails that request over to it. The static engine's `fail_after_ms` makes a
 seat fail every request after that long, for drills.
 
+Datasets reach a node through the sources its capabilities file names
+([`node/sources.hl`](../node/sources.hl); `node.yaml`, "The capabilities
+file"), each a name and a kind; the node declares the two with its
+capabilities (`Capabilities.sources`) and keeps the rest (a path, later a
+credential) to itself. The one kind read now is `inbox`, a directory
+(`<data>/inbox` unless the file names an absolute path, never inside
+`blobs/`, on any filesystem) that the node makes when it is missing,
+0700; `git` and `s3` are reserved and refused at start, as any other kind
+is.
+`Inbox` ([`node/inbox.hl`](../node/inbox.hl), a thread of its own) looks
+at each inbox every 10 s: the names ending `.jsonl` and not beginning with
+`.` (at most 4096 of an inbox, in name order), 64 a look, the next 64 each
+time and round to the start, so an inbox of more is seen whole across
+looks; what a look saw of a file is kept until the file is looked at again
+or is gone, so its stillness is judged, and a candidate reported, across
+the turns. One `stat` describes a look's files, never following a link
+(GNU's `-c` or BSD's `-f` spelling, by `uname`): a link, a directory and a
+file with another hard link are passed over, and a file is known by its
+inode, device, size, mtime and ctime. A file the same as the look before
+saw it is hashed (`std::crypto::sha256_file`, 1 MiB reads, never the whole
+file in memory), its digest kept with that identity so it is hashed once
+and any change, another file renamed over it at the same size and mtime
+among them, is hashed afresh; stat'd again and still the same, it is
+reported as a candidate: the inbox tells the plane its candidates
+(`InboxSeen`, `<sha256> <bytes>` a line, by digest, each once, at most
+512) whenever they change, and the plane sends them with the store
+(`Inventory.inbox`), which the api keeps beside it (`node_inventory.inbox`,
+migration 59). The file stays where it is: a plain scp that paused through
+a look holds still as a whole file does, so holding still never makes a
+file a dataset. The node takes a file only when its assignment names the
+digest (`Assignment.adopt`, the session hands the list to the inbox as
+`AdoptWanted`, and the inbox looks at once): the file is copied to
+`blobs/<sha256>.inbox`, a name the inventory never reports (`cp
+--reflink=auto` on Linux; `cp -c`, clonefile(2), on macOS, then a plain
+`cp` when the clone is refused; a clone shares the file's blocks, so an
+inbox on a cloning filesystem such as APFS, btrfs or XFS costs its bytes
+once, and one elsewhere twice while the original stays), the copy hashed,
+and renamed to `blobs/<sha256>` and made read-only (`chmod a-w`) only when
+it matches; then the inbox publishes `BlobKept`, the fetcher's own event,
+and the plane sends the inventory again, the copy one of its `blobs`. A
+copy that does not match is removed and the file hashed afresh. Copied,
+never moved or linked: a paused writer holds the file open, and a rename
+would carry its descriptor into the store (B is A's lines and one more: a
+plain scp of B paused after A's lines hashes as A, and once moved its last
+line would land in the blob named for A), as a hard link would let a
+second upload under the same name rewrite the blob. The node never removes
+a file from an inbox: it cannot know a sender is done, and a name it
+checked could be another file by the time it unlinked it. A file taken,
+or whose digest the store held already, is an original (`inbox.json`'s
+`originals`: name, digest, identity, when): its digest is in the store,
+and whether its sender has finished writing it is the sender's to know
+(the original of a paused upload of B is listed as taken for A while B is
+still being written). While it stays as it was taken it is no candidate;
+once it changes it is a new file, and once its sender removes it, it is
+forgotten. A file over 4 GiB, or one linked elsewhere, stays, and is
+logged once. `inbox.json`, written beside and renamed over, holds the
+files waiting, each with its digest, the originals, and the newest 16
+adoptions (source, name, digest, size, when, `kept`, `held` or
+`changed`), which `/node/v1/status` serves as `inbox`. A coordinator from
+before refuses an inventory with `inbox` (`400`): the plane reports the
+store alone to it until it registers again. The node never reads a
+dataset's lines here: they are judged before a run trains on them.
+
+A training seat's run ([`node/train.hl`](../node/train.hl); `Trainer`, a
+thread of its own) is a fine-tuning job's, in the seat's config
+(`ManagedConfig.run`), which the session hands the trainer with each
+assignment (`TrainAssigned`); the runner hands it a training seat once the
+fetcher has verified the seat's inputs (`TrainReady`, the inputs' key),
+and starts no server for it. A run's stage starts once its seat's inputs
+are verified: the base laid out in `models/<seat>` as links into the store
+(as a server's weights are), at `validate` each dataset's blob hashed
+against its digest, voice's config for the trainer written into the run's
+directory (`train/<id>/voice-config.json`: version 1, the base, the
+datasets in the store, the run's directory and its `adapter/`, the
+variant's sequence length, the job's hyperparameters and seed), and the
+trainer started: voice's image by digest, under `--network none`, as the
+node's own account, the base and the store read-only, the run's directory
+its one writable mount, the GPUs at `train` alone (`--validate` needs
+none), named for the node and run and labelled with the node, so a node
+that restarts stops it as it stops any server it left (`stop_left`). A
+shell in the background runs it and writes the container's exact id
+(`--cidfile`), its pid and its exit code into files of the launch's own
+(`cid.<mark>`, `child.<mark>`, `exit.<mark>`): a stop names that container
+alone (`docker stop`, then `docker rm -f`), and a launch from before is
+never read as this one's. Its exit code ends the stage: 0 at `validate`
+reports the count (`validation.json`), 0 at `train` keeps the adapter's two
+files in the store by their digests, read-only, as an adopted file is
+(inbox.hl `adopt_file`), tells the plane the store changed (`BlobKept`)
+and reports them; 1 to 4, the trainer's refusals, report `failed` with the
+error its last event said; any other (a crash, or the node killed as it
+stopped) starts it again after 15 s, resuming from its last whole
+checkpoint, up to three times in a row. Each stage's end is kept in the
+run's directory (`voice-state.json`, written beside and renamed), so a node
+that restarted reports it again rather than running it again, and one that
+restarted mid-stage runs it again on the same config, which the trainer
+resumes. The trainer reports each run through the plane
+(`PUT /node/v1/runs/{id}`, `RunReported`): at each change of state, at most
+every 10 s between, with the progress lines (`progress.jsonl`, whole lines
+alone) from the line the coordinator last said it expects
+(`RunAck.next_line`, `RunAcked`), at most 200 a report, and again a second
+after one that left lines behind. A run that leaves the assignment, or that
+the coordinator no longer holds, has its trainer stopped; one that left
+the assignment has its directory removed, the adapter it trained kept in
+the store.
+
 ```sh
 hale build node
 node/node --id laptop --api http://127.0.0.1:8080 --token-vault node-laptop-enrollment --data node-data --capabilities deploy/node/capabilities.json --port 8081
@@ -1239,6 +1529,12 @@ Each second the one that works:
   requests in flight are settled as `abandoned`, their reservations
   released, and the instance is marked reclaimed (spec/store.md,
   "Reclaim"); an instance whose reclaim fails is left for the next tick;
+- fails each fine-tuning job whose run no api instance saw end
+  ([`brain/runs.hl`](../brain/runs.hl)): a job with a run whose seat no
+  longer carries it, or whose node was revoked, fails (`run_lost`), with
+  its event and its usage (charged nothing), and a revoked node's seat
+  loses the run, its assignment moved on; one statement, so an api ending
+  the same job at once ends it or finds it ended;
 - in one transaction, writes each node's `up` or `down` from its heartbeat
   and the board (`board`, spec/store.md, "The board"; internal.yaml
   `Board`), its version from Postgres's clock and never below the one
@@ -1347,6 +1643,12 @@ Queue routing's board has a screen of its own in the Models layer, Queues
 waiting and their oldest's age, and each seat's plan beside how its node
 says it pulls (`SeatSummary.pull`) and its prefill rate; the live view
 draws each model's backlog as a badge on the model and marks a held seat.
+Fine-tuning has a screen of its own in the Models layer
+(`GET /admin/v1/fine-tuning/jobs`): every project's jobs, each saying what
+it is doing now (what it waits for, its tokens trained, what it trained or
+why it failed), and a job's inspector its events and its loss by step; a
+training placement's inspector lists its run and the jobs waiting for one of
+its bases, the oldest first.
 
 ## The contract
 
@@ -1794,6 +2096,8 @@ State lives in one of three places, and each piece has exactly one home.
   registration, heartbeats, declared capabilities and local controls, its
   seats' states, and each account's quota windows as an engine last
   reported them.
+- **Datasets.** Each a project's file, by its digest, size and format
+  (`api/datasets.hl`); where it is, is read from the nodes' inventories.
 - **The ledger.** One usage record per request: project, key, requested and
   served model, node, seat, account, tokens, price, timing, attempts and the
   caller's `metadata`. It is append-only. Usage summaries are queries over
@@ -1812,6 +2116,9 @@ The node's capabilities file, written by its operator, and its local
 controls. Everything else about what it runs comes from the coordinator, so
 it needs no database. Beside them, what the node fetched (`blobs/`, by
 sha256, with a `.part` and its `.ranges` for a file still being fetched), the
+default inbox (`inbox/`) and what the inboxes hold and took (`inbox.json`:
+the files waiting, by digest, the originals taken and still there, and the
+newest 16 adoptions), the
 archives it unpacked (`runtimes/<sha256>`), each running server's log and,
 for an archive's process, its pid file (`run/<seat>.log`, `run/<seat>.pid`),
 an sd-server seat's key file (`run/<seat>.key`, 0600, mounted read-only

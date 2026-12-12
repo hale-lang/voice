@@ -394,9 +394,93 @@ fn main() {
         "the queues of the seats configured to serve, whether up or not",
     );
     c2.close();
+    lost_runs(url);
     if std::env::var_exists("VOICE_TEST_NATS_URL") {
         controller(url, std::env::var("VOICE_TEST_NATS_URL"));
     }
+}
+
+/// Fine-tuning's runs no api instance saw end (runs.hl): a job whose seat no
+/// longer carries its run, and one whose node was revoked while it ran,
+/// fail (`run_lost`), each with its event and its usage, once; the revoked
+/// node's seat loses the run and its node's assignment moves on; a run its
+/// seat carries on a live node, a queued job and an ended one are left as
+/// they are.
+fn lost_runs(url: String) {
+    let c = connect(url);
+    std::test::assert(c.open().ok, "the test database answers");
+    run(c, "SET TIME ZONE 'UTC'");
+    run(
+        c,
+        "TRUNCATE fine_tuning_checkpoint, fine_tuning_event, fine_tuning_job, usage, seat_state, seat, node RESTART IDENTITY CASCADE",
+    );
+    run(
+        c,
+        "INSERT INTO account (id, name, billing, created_at) VALUES ('local', 'Local', 'none', now()) ON CONFLICT DO NOTHING",
+    );
+    run(
+        c,
+        "INSERT INTO node (id, name, token_digest, status, assignment_version, created_at) VALUES ('node-a', 'a', '\\x00', 'pending', 1, now()), ('node-b', 'b', '\\x01', 'revoked', 1, now())",
+    );
+    let seat = "INSERT INTO seat (node, id, engine, account, serves, config) VALUES ";
+    run(
+        c,
+        seat
+            + "('node-a', 'tune-1', 'managed', 'local', '[]', '{\"placement\": \"tune\", \"contract\": \"training\", \"run\": {\"id\": \"ftjob-kept\", \"stage\": \"train\"}}'), ('node-a', 'tune-2', 'managed', 'local', '[]', '{\"placement\": \"tune2\", \"contract\": \"training\"}'), ('node-b', 'tune-1', 'managed', 'local', '[]', '{\"placement\": \"tuneb\", \"contract\": \"training\", \"standby\": false, \"run\": {\"id\": \"ftjob-revoked\", \"stage\": \"train\"}}')",
+    );
+    let job = "INSERT INTO fine_tuning_job (id, project, key, model, training_file, training_sha256, training_bytes, method, seed, status, placement, node, seat, trained_tokens, created_at, started_at) VALUES ";
+    let sha = std::str::repeat("a", 64);
+    run(
+        c,
+        job + "('ftjob-kept', 'work', 'k', 'base', 'ds_1', '" + sha
+            + "', 10, '{}', 1, 'running', 'tune', 'node-a', 'tune-1', 100, now(), now()), ('ftjob-gone', 'work', 'k', 'base', 'ds_1', '"
+            + sha
+            + "', 10, '{}', 1, 'running', 'tune2', 'node-a', 'tune-2', 200, now(), now()), ('ftjob-revoked', 'work', 'k', 'base', 'ds_1', '"
+            + sha
+            + "', 10, '{}', 1, 'validating_files', 'tuneb', 'node-b', 'tune-1', NULL, now(), now()), ('ftjob-queued', 'work', 'k', 'base', 'ds_1', '"
+            + sha + "', 10, '{}', 1, 'queued', '', '', '', NULL, now(), NULL)",
+    );
+    std::test::assert_eq_int(brain::sweep_runs(c), 2, "the two lost runs' jobs fail");
+    std::test::assert_eq_str(
+        one(
+            c,
+            "SELECT string_agg(id || ' ' || status || ' ' || coalesce(error->>'code', '-'), ',' ORDER BY id) FROM fine_tuning_job",
+        ),
+        "ftjob-gone failed run_lost,ftjob-kept running -,ftjob-queued queued -,ftjob-revoked failed run_lost",
+        "each lost run's job failed, saying so; the rest as they were",
+    );
+    std::test::assert_eq_str(
+        one(
+            c,
+            "SELECT count(*) FROM fine_tuning_event WHERE level = 'error' AND message LIKE '%its run was lost%'",
+        ),
+        "2",
+        "an event each",
+    );
+    std::test::assert_eq_str(
+        one(
+            c,
+            "SELECT string_agg(id || ' ' || status || ' ' || trained_tokens || ' ' || price_micros || ' ' || (record->>'endpoint'), ',' ORDER BY id) FROM usage",
+        ),
+        "ftjob-gone failed 200 0 fine_tuning.jobs,ftjob-revoked failed 0 0 fine_tuning.jobs",
+        "its usage recorded, charged nothing",
+    );
+    std::test::assert_eq_str(
+        one(
+            c,
+            "SELECT (config ? 'run')::text || ' ' || (config->>'standby') FROM seat WHERE node = 'node-b'",
+        ),
+        "false true",
+        "the revoked node's seat loses the run",
+    );
+    std::test::assert_eq_str(
+        one(c, "SELECT assignment_version FROM node WHERE id = 'node-b'"),
+        "2",
+        "its assignment moved on",
+    );
+    std::test::assert_eq_int(brain::sweep_runs(c), 0, "once");
+    std::test::assert_eq_str(one(c, "SELECT count(*) FROM usage"), "2", "recorded once");
+    c.close();
 }
 
 /// What a tick leaves for the next: the keeper's readings and the board

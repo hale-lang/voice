@@ -1,0 +1,334 @@
+// Trained recipes: a LoRA adapter trained over a published recipe, served
+// by vLLM over its base's weights (`origin: trained`). A trained recipe
+// names its base (a published generative recipe and one of its safetensors
+// variants), its adapter (`adapter_model.safetensors` and
+// `adapter_config.json`, as PEFT writes them, each pinned by its size and
+// sha256) and what trained it (the node, and the run when one did). It
+// says nothing its base says: it takes the base's license (which governs
+// the adapter, a work made from the base's weights; the recipe records it),
+// context, KV cache figure, parameters and parsers, and is generative, as
+// its base is.
+//
+// Its one variant is derived from its base's, as the body keeps it: the
+// base variant's files and fields, its memory the base's and the
+// adapter's (`trained_memory`), and the adapter's files (`adapter`). A node
+// fetches the base's files from the hub as any variant's; the adapter's
+// have no source yet: a node takes them only from its own store (node/
+// fetch.hl), so a trained recipe is placed only on a node that holds every
+// one (placements.hl `adapter_refusal`), the node it was trained on.
+//
+// A trained recipe is never shipped: its adapter is held by the node that
+// trained it alone. The store keeps it as it keeps the operator's.
+
+/// The two files an adapter is, as PEFT writes them: its weights, and its
+/// settings (its rank, its alpha, the modules it adapts).
+const ADAPTER_WEIGHTS: String = "adapter_model.safetensors";
+const ADAPTER_CONFIG: String = "adapter_config.json";
+
+/// What a seat of a trained recipe holds beside its base's: the adapter
+/// twice. vLLM reads it into its CPU cache of adapters (one, as voice
+/// starts it: `--max-cpu-loras` is `--max-loras`, 1), then copies it into
+/// the slot it keeps on the GPU for one adapter of rank up to 16 (`--max-
+/// lora-rank 16`) in the base's dtype, over every module it adapts. An
+/// adapter of rank 16 over every projection, as voice's method trains one,
+/// fills that slot at its own size at 16 bits, half of it at 32; on a
+/// machine whose GPU shares its memory both copies are the machine's. A
+/// slot larger than the adapter (one that adapts fewer modules) is taken
+/// from the seat's KV cache, inside the share of the GPU vLLM is given,
+/// never past it.
+fn trained_memory(base: Int, adapter: Int) -> Int {
+    return base + 2 * adapter;
+}
+
+/// A trained recipe's `RecipeCreate` (`c`) checked against its base's body
+/// (`base`, "" for none), as the body to keep; or `!<param>\t<problem>`.
+@bounded_by(base)
+fn trained_body(c: RecipeCreate, base: String) -> String {
+    if !slug(c.id, ".-", true) {
+        return "!id\t`id` is lowercase letters, digits, dots and dashes, starting with a letter or digit, at most 63";
+    }
+    // what its base says, which it takes and is never given
+    if c.has_license { return "!license\t" + taken_from_base("license"); }
+    if given(c.variants) {
+        return "!variants\ta trained recipe's variant is its base's with its adapter, derived, never given";
+    }
+    if c.has_context_length { return "!context_length\t" + taken_from_base("context_length"); }
+    if c.has_kv_bytes_per_token {
+        return "!kv_bytes_per_token\t" + taken_from_base("kv_bytes_per_token");
+    }
+    if c.has_contract { return "!contract\t" + taken_from_base("contract"); }
+    if c.has_parameters { return "!parameters\t" + taken_from_base("parameters"); }
+    if c.has_active_parameters {
+        return "!active_parameters\t" + taken_from_base("active_parameters");
+    }
+    // its base: a published generative recipe's safetensors variant
+    if !c.has_base || len(c.base.recipe) == 0 || len(c.base.variant) == 0 {
+        return "!base\ta trained recipe names its base: the recipe and the safetensors variant its adapter was trained over";
+    }
+    let at = "recipe " + c.base.recipe;
+    if len(base) == 0 {
+        return "!base\tno " + at + ": voice ships none, nor has the operator allowed one";
+    }
+    if std::json::find_string_field(base, "origin") == "trained" {
+        return "!base\t" + at + " is trained itself; an adapter is trained over published weights";
+    }
+    let contract = contract_of(std::json::find_string_field(base, "contract"));
+    if contract != "generative" {
+        return "!base\t" + at + " answers " + contract
+            + "; an adapter is served over a generative model";
+    }
+    let bv = variant_body_of(std::json::find_field_raw(base, "variants"), c.base.variant);
+    if std::json::find_string_field(bv, "id") != c.base.variant {
+        return "!base\t" + at + " has no variant " + c.base.variant;
+    }
+    let format = std::json::find_string_field(bv, "format");
+    if format != "safetensors" {
+        return "!base\tvariant " + c.base.variant + " of " + at + " is " + format
+            + "; vLLM serves an adapter over safetensors weights";
+    }
+    // its base's variant as served, never as trained: a trained recipe is
+    // no base of a training placement (`training_variants`), an adapter
+    // being trained over published weights alone
+    let kept = variant_body(config_with(bv, ",training,", ""), 1, "generative");
+    if std::str::starts_with(kept, "!") {
+        return "!base\tvariant " + c.base.variant + " of " + at + " is not one voice takes: "
+            + refusal_message(kept);
+    }
+    if lists_under(std::json::find_field_raw(kept, "files"), ADAPTER_DIR + "/") {
+        return "!base\tvariant " + c.base.variant + " of " + at + " lists a file under "
+            + ADAPTER_DIR + "/, where a node lays a trained recipe's adapter out";
+    }
+    // its adapter: the two files, pinned
+    let files = adapter_files_body(c.adapter.text);
+    if std::str::starts_with(files, "!") { return files; }
+    // what trained it
+    if !c.has_trained {
+        return "!trained\ta trained recipe says what trained it: the node (`trained.node`), and the run when one did (`trained.run`)";
+    }
+    if !slug(c.trained.node, "_.-", false) {
+        return "!trained\t`trained.node` is 1 to 63 letters, digits, dots, dashes and underscores";
+    }
+    if c.trained.has_run && !slug(c.trained.run, "_.-", false) {
+        return "!trained\t`trained.run` is 1 to 63 letters, digits, dots, dashes and underscores";
+    }
+    let derived = with_adapter(
+        kept,
+        trained_memory(count_of(kept, "memory_bytes"), files_bytes("[" + files + "]")),
+        files,
+    );
+    if len(derived) > VARIANT_MAX {
+        return "!adapter\tits variant, its base's with its adapter, is at most 45 KiB ("
+            + to_string(len(derived)) + " bytes), which a placed seat's config carries whole";
+    }
+    let lic = std::json::find_field_raw(base, "license");
+    let context = std::json::find_int_field(base, "context_length");
+    let kv = std::json::find_int_field(base, "kv_bytes_per_token");
+    let body = "{\"id\": " + jq(c.id) + ", \"license\": {\"name\": "
+        + jq(std::json::find_string_field(lic, "name")) + ", \"url\": "
+        + jq(std::json::find_string_field(lic, "url")) + "}" + context_field(context > 0, context)
+        + kv_field(kv > 0, kv)
+        + parameters_fields(
+            std::json::find_int_field(base, "parameters"),
+            std::json::find_int_field(base, "active_parameters"),
+        )
+        + ", \"origin\": \"trained\", \"base\": " + base_json(c.base) + ", \"trained\": "
+        + trained_json(c.trained) + ", \"variants\": [" + derived + "]}";
+    if len(body) > RECIPE_MAX {
+        return "!adapter\ta recipe is at most 48 KiB (" + to_string(len(body)) + " bytes)";
+    }
+    return body;
+}
+
+/// Why field `name` is refused in a trained recipe: its base says it.
+fn taken_from_base(name: String) -> String {
+    return "`" + name + "` is its base's: a trained recipe takes it from its base, never given";
+}
+
+/// An adapter's `files`, checked, as the members the body keeps; or
+/// `!adapter\t<problem>`: exactly `adapter_model.safetensors` and
+/// `adapter_config.json`, each pinned by its size and sha256.
+@bounded_by(adapter)
+fn adapter_files_body(adapter: String) -> String {
+    let a = std::str::trim(adapter);
+    if len(a) == 0 || a == "null" {
+        return "!adapter\ta trained recipe names its adapter: its files, adapter_model.safetensors and adapter_config.json, each pinned by its size and sha256";
+    }
+    if !std::json::valid_object(a) { return "!adapter\t`adapter` is an object: its `files`"; }
+    let keys = only_keys(a, ",files,");
+    if len(keys) > 0 { return "!adapter\t`adapter` has no field " + keys; }
+    let raw = std::json::find_field_raw(a, "files");
+    if std::json::string_field("{\"v\": " + raw + "}", "v").kind != "array" {
+        return "!adapter\t`adapter.files` is a list";
+    }
+    let files = files_body(raw, "adapter.files", true);
+    if std::str::starts_with(files, "!") { return "!adapter\t" + refusal_message(files); }
+    let mut n = 0;
+    let mut it = std::json::array_first(raw);
+    while !it.done {
+        n = n + 1;
+        it = std::json::array_next(it);
+    }
+    if n != 2 || !lists_path(raw, ADAPTER_WEIGHTS) || !lists_path(raw, ADAPTER_CONFIG) {
+        return "!adapter\tan adapter is two files, adapter_model.safetensors and adapter_config.json, as PEFT writes them: its weights as safetensors and its settings as JSON, never a pickle";
+    }
+    return files;
+}
+
+/// Base variant `kept` (as `variant_body` keeps it) as a trained recipe's
+/// variant: its memory `memory`, and its adapter's files (`files`, the
+/// members `adapter_files_body` keeps).
+@bounded_by(kept)
+fn with_adapter(kept: String, memory: Int, files: String) -> String {
+    let old = count_of(kept, "memory_bytes");
+    let v = std::str::replace(
+        kept,
+        "\"memory_bytes\": " + to_string(old),
+        "\"memory_bytes\": " + to_string(memory),
+    );
+    return v[0..(len(v) - 1)] + ", \"adapter\": {\"files\": [" + files + "]}}";
+}
+
+/// The folder, among a seat's weights, its node lays a trained variant's
+/// adapter out in (node/run.hl `ADAPTER_DIR`).
+const ADAPTER_DIR: String = "adapter";
+
+/// True when a list of files (`files`) lists one under `prefix`.
+@bounded_by(files)
+fn lists_under(files: String, prefix: String) -> Bool {
+    let mut it = std::json::array_first(files);
+    while !it.done {
+        if std::str::starts_with(text_of(it.element, "path"), prefix) { return true; }
+        it = std::json::array_next(it);
+    }
+    return false;
+}
+
+/// The recipe a trained recipe's body names as its base, "" for a
+/// published one.
+@bounded_by(body)
+fn base_recipe_of(body: String) -> String {
+    return std::json::find_string_field(std::json::find_field_raw(body, "base"), "recipe");
+}
+
+/// A trained recipe's base, as its body says it.
+@bounded_by(body)
+fn base_of(body: String) -> RecipeBase {
+    let b = std::json::find_field_raw(body, "base");
+    return RecipeBase {
+        recipe: std::json::find_string_field(b, "recipe"),
+        variant: std::json::find_string_field(b, "variant"),
+    };
+}
+
+/// What trained a trained recipe, as its body says it.
+@bounded_by(body)
+fn trained_by_of(body: String) -> TrainedBy {
+    let t = std::json::find_field_raw(body, "trained");
+    let run = std::json::find_string_field(t, "run");
+    return TrainedBy {
+        has_run: len(run) > 0,
+        run: run,
+        node: std::json::find_string_field(t, "node"),
+    };
+}
+
+fn base_json(b: RecipeBase) -> String {
+    return "{\"recipe\": " + jq(b.recipe) + ", \"variant\": " + jq(b.variant) + "}";
+}
+
+fn trained_json(t: TrainedBy) -> String {
+    return "{" + (if t.has_run { "\"run\": " + jq(t.run) + ", " } else { "" }) + "\"node\": "
+        + jq(t.node) + "}";
+}
+
+/// True when variant `v` (as JSON) is a trained recipe's: it carries an
+/// adapter.
+@bounded_by(v)
+fn carries_adapter(v: String) -> Bool {
+    return len(std::json::find_field_raw(v, "adapter")) > 0;
+}
+
+/// The variant among a recipe's `variants` that carries an adapter (a
+/// trained recipe's one), as JSON; "" for none.
+@bounded_by(variants)
+fn adapted_variant(variants: String) -> String {
+    let mut it = std::json::array_first(variants);
+    while !it.done {
+        if carries_adapter(it.element) { return std::str::trim(it.element); }
+        it = std::json::array_next(it);
+    }
+    return "";
+}
+
+/// Lines (`a\nb\nc\n`) as a reason says them: "a, b and c".
+@bounded_by(lines)
+fn and_said(lines: String) -> String {
+    let mut out = "";
+    let mut rest = lines;
+    let mut n = 0;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        if nl < 0 { return out; }
+        let item = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        out = if n == 0 {
+            item
+        } else if len(rest) == 0 {
+            out + " and " + item
+        } else {
+            out + ", " + item
+        };
+        n = n + 1;
+    }
+    return out;
+}
+
+/// True when `h` holds every file of variant `v`'s adapter, each at the
+/// size its pin says: a node takes a file of its store only at its pinned
+/// size and sha256 (node/fetch.hl `adapter_problem`), so one its inventory
+/// reports at another size is not held.
+@bounded_by(v)
+fn holds_adapter(v: String, h: HeldBlobs) -> Bool {
+    let mut it = std::json::array_first(
+        std::json::find_field_raw(std::json::find_field_raw(v, "adapter"), "files"),
+    );
+    if it.done { return false; }
+    while !it.done {
+        let got = h.get(std::json::find_string_field(it.element, "sha256")) or HeldBlob { };
+        if len(got.sha) == 0 || got.bytes != std::json::find_int_field(it.element, "bytes") {
+            return false;
+        }
+        it = std::json::array_next(it);
+    }
+    return true;
+}
+
+/// Why nodes `nodes` (as `and_said` says them) take no trained recipe: they
+/// have not registered that they serve adapters (`Registration.features`,
+/// lib/work `FEATURES`), and would serve the base weights alone under the
+/// trained model's name.
+fn predates_adapters(nodes: String) -> String {
+    if std::str::contains(nodes, " and ") {
+        return "nodes " + nodes + " predate adapters: upgrade their nodes";
+    }
+    return "node " + nodes + " predates adapters: upgrade its node";
+}
+
+/// Why trained variant `v` of recipe `recipe` is not placed on `missing`
+/// (the nodes of a placement that do not hold its adapter, "a and b"),
+/// naming those that do (`holders`, the same way; "" for none).
+fn adapter_refusal(recipe: String, missing: String, holders: String) -> String {
+    return (if std::str::contains(missing, " and ") { "nodes " } else { "node " }) + missing
+        + (if std::str::contains(missing, " and ") { " do" } else { " does" })
+        + " not hold the adapter of trained recipe " + recipe
+        + ", which a node takes only from its own store: "
+        + (
+            if len(holders) == 0 {
+                "no node holds the adapter"
+            } else {
+                (if std::str::contains(holders, " and ") { "nodes " } else { "node " }) + holders
+                    + (if std::str::contains(holders, " and ") { " hold" } else { " holds" })
+                    + " it"
+            }
+        );
+}

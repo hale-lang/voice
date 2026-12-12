@@ -58,8 +58,8 @@ export function priceUnit(contract: Contract): 'tokens' | 'minutes' | 'images' {
   return contract === 'transcription' ? 'minutes' : contract === 'image' ? 'images' : 'tokens';
 }
 
-/** `ModelPrice`: a model is priced in its contract's unit, and the other units' fields are 0. */
-type Price = { input_per_mtok_micros: number; output_per_mtok_micros: number; audio_per_minute_micros: number; per_image_micros: number; currency: string };
+/** `ModelPrice`: a model is priced in its contract's unit, and the other units' fields are 0 (its training price too: the form prices serving). */
+type Price = { input_per_mtok_micros: number; output_per_mtok_micros: number; audio_per_minute_micros: number; per_image_micros: number; currency: string; training_per_mtok_micros: number };
 
 /** The two writes that add a model: the catalog model, then its seat on `node`. */
 export type AddWrites = {
@@ -83,10 +83,10 @@ export type AddWrites = {
  */
 export function priceOf(input: number | null, output: number | null, perMinute: number | null = null, perImage: number | null = null): Price | null {
   const micros = (n: number | null) => (n == null ? 0 : Math.round(n * 1e6));
-  if (perMinute != null) return { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: micros(perMinute), per_image_micros: 0, currency: 'USD' };
-  if (perImage != null) return { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: 0, per_image_micros: micros(perImage), currency: 'USD' };
+  if (perMinute != null) return { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: micros(perMinute), per_image_micros: 0, currency: 'USD', training_per_mtok_micros: 0 };
+  if (perImage != null) return { input_per_mtok_micros: 0, output_per_mtok_micros: 0, audio_per_minute_micros: 0, per_image_micros: micros(perImage), currency: 'USD', training_per_mtok_micros: 0 };
   return input != null && output != null
-    ? { input_per_mtok_micros: micros(input), output_per_mtok_micros: micros(output), audio_per_minute_micros: 0, per_image_micros: 0, currency: 'USD' }
+    ? { input_per_mtok_micros: micros(input), output_per_mtok_micros: micros(output), audio_per_minute_micros: 0, per_image_micros: 0, currency: 'USD', training_per_mtok_micros: 0 }
     : null;
 }
 

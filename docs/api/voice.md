@@ -204,6 +204,8 @@ client can pace itself instead of discovering the wall by failing.
 - [inference](#tag-inference) (4)
 - [catalog](#tag-catalog) (2)
 - [capabilities](#tag-capabilities) (1)
+- [datasets](#tag-datasets) (5)
+- [fine-tuning](#tag-fine-tuning) (9)
 - [projects](#tag-projects) (9)
 - [keys](#tag-keys) (5)
 - [usage](#tag-usage) (7)
@@ -218,7 +220,7 @@ client can pace itself instead of discovering the wall by failing.
 - [events](#tag-events) (2)
 - [queues](#tag-queues) (1)
 - [tools](#tag-tools) (2)
-- [node](#tag-node) (10)
+- [node](#tag-node) (11)
 - [health](#tag-health) (2)
 - [Schemas](#schemas)
 
@@ -701,6 +703,500 @@ Responses:
 | Status | Description | Body |
 |---|---|---|
 | 200 | Capabilities of the presented key. | `application/json` [Capabilities](#schema-capabilities) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+<a id="tag-datasets"></a>
+
+## datasets
+
+Caller plane. Files a project trains on, each declared by its sha256; and every project's, for the operator.
+
+### GET `/v1/datasets`
+
+**This project's datasets** · `listDatasets`
+
+Authentication: projectKey, or operatorToken
+
+The datasets of the presented key's project, in the order they
+were made (by `created_at`, then by `id`), each with where its file
+is now. A page holds at most 100. A `cursor` is a page's
+`next_cursor`, the page after it, which the last page has as
+`null`: following it reaches every dataset there all the while,
+each once, since a page begins past the last one listed and not at
+a count. A `cursor` that is no page's `next_cursor`, or a `limit`
+outside 1 to 100, is a `400`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `limit` | query | integer |  |  |
+| `cursor` | query | string |  |  |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of the project's datasets. | `application/json` [DatasetList](#schema-datasetlist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/v1/datasets`
+
+**Declare a dataset by its file's sha256** · `createDataset`
+
+Authentication: projectKey, or operatorToken
+
+A dataset is one JSONL file, the project's own, declared by its
+sha256 and size: a record of a digest, never its bytes, which voice
+never holds or reads. Its bytes reach a node through a source the
+node declares (`source`): first an `inbox`, a directory on the node
+its operator copies the file into, which names no file (the file's
+name on the node is never part of a dataset). A node takes the file
+into its store only once its digest is a dataset's, and only at the
+declared size; the dataset is then `held` there (`held_by`). The
+file and the dataset may come in either order. A dataset of the
+same `format` and `sha256` in the project is answered as the one
+already there (`200`), never made twice; the same digest at another
+size is `409 conflict`. Refused `400` for a source kind voice does
+not read, and while no registered node declares a source of the
+kind (the message names it): no node could hold the file.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Request body
+
+`application/json`
+
+Schema: [DatasetCreate](#schema-datasetcreate)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `format` | string, one of `chat`, `preference` | yes | `chat`: a `messages` array a line, for supervised fine-tuning. `preference`: a prompt with a chosen and a rejected answer a line, for preference tuning (DPO). |  |
+| `sha256` | string | yes | The file's sha256. A node uses a file only if its digest is this, whichever way it arrived. | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes | The file's size. A node takes in only a file of this size. | ≥ 1; ≤ 4294967296 |
+| `source` | [DatasetSource](#schema-datasetsource) | yes |  |  |
+| `name` | string \| null |  | The caller's own name for it. | length ≤ 256 |
+| `metadata` | object \| null |  | The caller's own, kept with the dataset untouched. |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The project's dataset of that format and sha256, already there. | `application/json` [Dataset](#schema-dataset) |
+| 201 | The dataset, made now. | `application/json` [Dataset](#schema-dataset) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 409 | The project's dataset of that format declares the sha256 at another size: one digest is one file. `code` is `conflict`. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/v1/datasets/{dataset}`
+
+**One of this project's datasets** · `getDataset`
+
+Authentication: projectKey, or operatorToken
+
+The dataset, with where its file is now. Another project's is `404
+not_found`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `dataset` | path | string | yes | A dataset's id (`Dataset.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The dataset. | `application/json` [Dataset](#schema-dataset) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### DELETE `/v1/datasets/{dataset}`
+
+**Remove one of this project's datasets** · `deleteDataset`
+
+Authentication: projectKey, or operatorToken
+
+The dataset is gone: no node is named its file to take in any more,
+unless another dataset declares it. A node keeps a file it took in,
+as it keeps weights a placement no longer uses. Another project's,
+or one removed, is `404 not_found`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `dataset` | path | string | yes | A dataset's id (`Dataset.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 204 | Removed. |  |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/admin/v1/datasets`
+
+**Every project's datasets** · `listAllDatasets`
+
+Authentication: operatorToken
+
+Every project's datasets, paged as a project's are (`listDatasets`):
+in the order they were made, at most 100 a page, followed by
+`next_cursor`. Each says where its file is: the nodes whose store
+holds it (`held_by`) and those whose inbox holds it, not yet taken
+in (`inbox`). Served beside the rows, as the caller plane's list is.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `limit` | query | integer |  |  |
+| `cursor` | query | string |  |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of every project's datasets. | `application/json` [DatasetList](#schema-datasetlist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+<a id="tag-fine-tuning"></a>
+
+## fine-tuning
+
+Caller plane. OpenAI's fine-tuning jobs, each a project's, which train on its datasets; and every project's, for the operator.
+
+### GET `/v1/fine_tuning/jobs`
+
+**This project's fine-tuning jobs** · `listPaginatedFineTuningJobs`
+
+Authentication: projectKey, or operatorToken
+
+The project's jobs, the newest first, a page at a time: `limit`
+(1 to 100, 20 unless it says) and `after`, the id of the last job
+of the page before; `has_more` when another follows. An `after`
+that names no job of the project is a `400`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `limit` | query | integer |  | The most a page holds, 1 to 100; 20 unless it says (10 for checkpoints). |
+| `after` | query | string |  | The id of the last of the page before; the first page when left out. |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of the project's jobs. | `application/json` [FineTuningJobList](#schema-finetuningjoblist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/v1/fine_tuning/jobs`
+
+**Fine-tune a base on a dataset** · `createFineTuningJob`
+
+Authentication: projectKey, or operatorToken
+
+OpenAI's fine-tuning job, a compatibility surface extended only by
+the `voice` object (docs/design/fine-tuning.md). The job trains a
+LoRA adapter over `model`, a base: a catalog model the key sees,
+made from a published recipe whose safetensors variant carries a
+training figure (`RecipeVariant.training`), which a training
+placement lists (`PlacementCreate.kind: training`). Its datasets
+(`training_file`, `validation_file`) are the project's, by id
+(`/v1/datasets`), of the format its method trains on: `chat` for
+`supervised`. `method.type: dpo` is refused until a later release
+trains it.
+
+Refused at once for what voice can judge without the bytes: a
+model that is not in the catalog or is no base, a dataset not of
+the project or of another format, a hyperparameter out of OpenAI's
+range (`400 invalid_request`, naming it); a model the key may not
+use, or an account it may not spend, or no training placement for
+the base that spends one it may (`403`); no training placement that
+lists the base (`400`).
+
+Made, it is `queued` and answered as it is (`200`): voice
+validates its files where their bytes are, once a training
+placement takes it, so its status goes `queued`, `validating_files`
+(its node checks each line and counts its tokens), `running` (the
+budget reserved for its tokens times its epochs), and one of
+`succeeded`, `failed` or `cancelled`. A client that waits for a
+final status sees no difference from OpenAI's order. A queued job
+says what it waits for (`voice.waiting`): a training placement, its
+file on a node (with the nodes to `scp` it into the inbox of), its
+file being taken in from an inbox, or the placement that holds its
+file to be free. Succeeded, `fine_tuned_model` names the catalog
+model voice made of its trained recipe (`ft:<base>[:<suffix>]:<id>`),
+which serves once the operator places it.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Request body
+
+`application/json`
+
+Schema: [FineTuningJobCreate](#schema-finetuningjobcreate)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists. |  |
+| `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job. |  |
+| `validation_file` | string \| null |  | A second dataset of the project, evaluated at each checkpoint and at the end. |  |
+| `method` | [FineTuningMethod](#schema-finetuningmethod) |  |  |  |
+| `hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) |  |  |  |
+| `suffix` | string \| null |  | Added to `fine_tuned_model`'s name. The whole name is at most 128 characters. | length ≤ 64; pattern `^[A-Za-z0-9._-]*$` |
+| `seed` | integer \| null |  | The trainer's seed; drawn when left out. | ≥ 0; ≤ 2147483647 |
+| `metadata` | [Metadata](#schema-metadata) \| null |  |  |  |
+| `integrations` | array \| null |  | Voice runs no integrations. | items ≤ 0 |
+| `voice` | object |  |  |  |
+| `voice.account` | string \| null |  | The account its run spends, which the key and the project may spend; left out, any of theirs that a training placement for the base spends. |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The job, made now. | `application/json` [FineTuningJob](#schema-finetuningjob) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/v1/fine_tuning/jobs/{job}`
+
+**One of this project's fine-tuning jobs** · `retrieveFineTuningJob`
+
+Authentication: projectKey, or operatorToken
+
+The job as it is now. Another project's is `404 not_found`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `job` | path | string | yes | A fine-tuning job's id (`FineTuningJob.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The job. | `application/json` [FineTuningJob](#schema-finetuningjob) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/v1/fine_tuning/jobs/{job}/events`
+
+**A fine-tuning job's events** · `listFineTuningEvents`
+
+Authentication: projectKey, or operatorToken
+
+The job's events, the newest first, a page at a time (`limit`, 20
+unless it says, and `after`, an event's id): voice's own messages
+(made, what it waits for each time that changes, taken, validated,
+started, ended) and its trainer's progress, each line once: a step
+as its training loss and a validation as its loss (`type:
+metrics`, with `data`), a checkpoint, a resume after its node
+restarted.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `job` | path | string | yes | A fine-tuning job's id (`FineTuningJob.id`). |
+| `limit` | query | integer |  | The most a page holds, 1 to 100; 20 unless it says (10 for checkpoints). |
+| `after` | query | string |  | The id of the last of the page before; the first page when left out. |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of the job's events. | `application/json` [FineTuningJobEventList](#schema-finetuningjobeventlist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/v1/fine_tuning/jobs/{job}/checkpoints`
+
+**The steps a fine-tuning job's trainer saved** · `listFineTuningJobCheckpoints`
+
+Authentication: projectKey, or operatorToken
+
+The steps the job's trainer checkpointed, the latest first, a page
+at a time (`limit`, 10 unless it says, and `after`, a checkpoint's
+id), each with what was measured there. A checkpoint holds the
+trainer's state, which never leaves its run's directory on its
+node, so none is a model: `fine_tuned_model_checkpoint` is null.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `job` | path | string | yes | A fine-tuning job's id (`FineTuningJob.id`). |
+| `limit` | query | integer |  | The most a page holds, 1 to 100; 20 unless it says (10 for checkpoints). |
+| `after` | query | string |  | The id of the last of the page before; the first page when left out. |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of the job's checkpoints. | `application/json` [FineTuningJobCheckpointList](#schema-finetuningjobcheckpointlist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/v1/fine_tuning/jobs/{job}/cancel`
+
+**Cancel a fine-tuning job** · `cancelFineTuningJob`
+
+Authentication: projectKey, or operatorToken
+
+The job ends `cancelled`. One with a run has it taken out of its
+seat's assignment, so its node stops the trainer, and its usage
+recorded: the tokens it trained so far, charged as OpenAI charges
+a cancelled job's. A job that has ended is a `400`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `job` | path | string | yes | A fine-tuning job's id (`FineTuningJob.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The job, cancelled. | `application/json` [FineTuningJob](#schema-finetuningjob) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 409 | The job changed three times while it was cancelled; ask again. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/admin/v1/fine-tuning/jobs`
+
+**Every project's fine-tuning jobs** · `listAllFineTuningJobs`
+
+Authentication: operatorToken
+
+Every project's jobs, paged as a project's are
+(`listPaginatedFineTuningJobs`), the newest first, served beside the
+caller plane's, whose shapes they share. A training placement's
+inspector reads its run and the jobs waiting for it here.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `limit` | query | integer |  | The most a page holds, 1 to 100; 20 unless it says (10 for checkpoints). |
+| `after` | query | string |  | The id of the last of the page before; the first page when left out. |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of every project's jobs. | `application/json` [FineTuningJobList](#schema-finetuningjoblist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/admin/v1/fine-tuning/jobs/{job}`
+
+**Any project's fine-tuning job** · `getAnyFineTuningJob`
+
+Authentication: operatorToken
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `job` | path | string | yes | A fine-tuning job's id (`FineTuningJob.id`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The job. | `application/json` [FineTuningJob](#schema-finetuningjob) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/admin/v1/fine-tuning/jobs/{job}/events`
+
+**Any project's fine-tuning job's events** · `listAnyFineTuningEvents`
+
+Authentication: operatorToken
+
+Its events, paged as `listFineTuningEvents` pages them.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `job` | path | string | yes | A fine-tuning job's id (`FineTuningJob.id`). |
+| `limit` | query | integer |  | The most a page holds, 1 to 100; 20 unless it says (10 for checkpoints). |
+| `after` | query | string |  | The id of the last of the page before; the first page when left out. |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of the job's events. | `application/json` [FineTuningJobEventList](#schema-finetuningjobeventlist) |
 | 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
@@ -1656,7 +2152,10 @@ Authentication: operatorToken
 The operator allows a model's weights: from one revision of one
 source, every file pinned by its digest, in a format that holds only
 tensors. A recipe never changes; other weights are another recipe.
-An id voice ships is taken.
+An id voice ships is taken. A trained recipe (`origin: trained`) is
+an adapter over a published recipe's safetensors variant: it is
+refused when its base is not one, and when its adapter is not
+exactly `adapter_model.safetensors` and `adapter_config.json`.
 
 Request body
 
@@ -1666,16 +2165,15 @@ Schema: [RecipeCreate](#schema-recipecreate)
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `id` | string | yes | Stable; never reused for other weights. A shipped recipe's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
-| `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). A generative recipe's: a `transcription` or `image` recipe has no context and names none. | ≥ 1; ≤ 16777216 |
-| `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). A generative recipe's, as the variant's KV, parser and tokenizer fields are a generative variant's: a `transcription` or `image` recipe keeps no KV cache and names none. | ≥ 1; ≤ 16777216 |
-| `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
-| `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
-| `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
+| … | all of [RecipeFields](#schema-recipefields) |  |  |  |
+| `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
+| `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
+| `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
+| `adapter.files[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter.files[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter.files[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 
 Responses:
 
@@ -1719,8 +2217,9 @@ Responses:
 
 Authentication: operatorToken
 
-Refused for a recipe voice ships, and for one a model in the catalog
-names. Its id is never reused.
+Refused for a recipe voice ships, for one a model in the catalog
+names, and for one a trained recipe is trained over (its `base`).
+Its id is never reused.
 
 Parameters:
 
@@ -1823,23 +2322,6 @@ Request body
 `application/json`
 
 Schema: [RuntimeCreate](#schema-runtimecreate)
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `id` | string | yes | Stable; never reused for another build. A shipped runtime's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
-| `server` | string, one of `vllm`, `llama-server`, `decision`, `tensorfold`, `sd-server`, `unsloth` | yes | The server program, which the node knows how to start and stop. `tensorfold`: TensorFold's native engine with its DeepSeek-V4.1 family, which serves `exl3` weights on `cuda` across two nodes (`multi_node: lanes`), from an image and the engine's archive (`artifact.archive`). `decision`: voice's decision server, `voice-decide`, which answers a decision model's requests (`CatalogModel.contract: decision`, asked as `/v1/systemone`): its MLX build, an archive that reads `mlx` on `metal`, or its native build, which reads `gguf` on any accelerator (an archive on macOS, a container on Linux). A decision recipe is placed only with a `decision` runtime, and a generative one never. `sd-server`: stable-diffusion.cpp's server, voice's own image (`runtimes/sd-server`), which serves an `image` recipe's components (`RecipeVariant.components`) on one node, as a container alone (no `archive`, no `multi_node`), reading `safetensors` or `gguf`. An image recipe is placed only with an `sd-server` runtime, and no other recipe ever is. `unsloth`: voice's trainer (`runtimes/unsloth`, docs/design/fine-tuning.md), which serves no requests: it runs a training seat's runs (`ManagedConfig.contract: training`), QLoRA on a base's `safetensors` weights, on one node, as a container alone (no `archive`, no `multi_node`). Only a training placement's seats run it, and a training placement's seats run nothing else. |  |
-| `formats` | array of string, one of `safetensors`, `gguf`, `mlx`, `exl3` | yes | The weight formats it reads. | items ≥ 1; items ≤ 3 |
-| `accelerator` | string, one of `cuda`, `rocm`, `vulkan`, `metal`, `cpu` | yes | What it runs on. `cuda`: an NVIDIA GPU. `rocm`: an AMD GPU through ROCm. `vulkan`: an AMD or Intel GPU (or any with a Vulkan driver). `metal`: Apple silicon. `cpu` runs on any machine. A machine's GPU is placed on through its native API first (CUDA, ROCm, Metal), then Vulkan, then the processors. |  |
-| `platforms` | array of object | yes |  | items ≥ 1; items ≤ 4 |
-| `platforms[].os` | string, one of `linux`, `darwin` | yes |  |  |
-| `platforms[].arch` | string, one of `arm64`, `x86_64` | yes |  |  |
-| `artifact` | any | yes | Where it comes from. `container`: an image, pulled by its digest, never a tag; for several platforms, a manifest list's digest. `archive`: a tarball, fetched from `url` and used only when its sha256 matches. A `tensorfold` container runs an engine built apart from its image (`archive`): a tarball fetched and checked as an archive runtime is, unpacked once and mounted read-only. |  |
-| `multi_node` | string, one of `mp`, `lanes` |  | How its server spans two nodes, when it can; left out, a model it serves is placed on one node. `mp`: vLLM's own multi-node executor (`--nnodes`, `--node-rank`, `--master-addr`, the follower `--headless`), with no Ray cluster, as NVIDIA's guide to serving vLLM across two DGX Sparks runs it. `lanes`: TensorFold's two ranks, the leader serving (`tensorfold-native serve`) and the follower running its lanes (`tf-dsv41-lanes`), meeting at the leader's address on the link; a `lanes` runtime runs only across two nodes, and a placement on one never chooses it. |  |
-| `compute_capabilities` | array of string |  | The NVIDIA GPUs its kernels are built for, by compute capability, when it runs on no other: a binary built for one does not load on another major one. A placement chooses it only for nodes each of whose GPU declares one of them (`Accelerator.compute_capability`), and a node whose GPU does not refuses to start it. Left out, a runtime runs on any GPU of its accelerator. Only a `cuda` runtime's; a `tensorfold` runtime names them (its archive is built for the DGX Spark's GB10, `12.1`). | items ≥ 1; items ≤ 8 |
-| `load_format` | string, one of `fastsafetensors` |  | How its server reads a model's weights, when its image ships a loader faster than the server's default; left out, the server's default. A fact of the image, not a setting: the node starts every seat of the runtime with it, on one node and on each rank across two. `fastsafetensors`: vLLM's `--load-format fastsafetensors`, which the image must ship (the package `fastsafetensors`); it reads the files straight to the GPU rather than through lazily mapped pages, 6.8 s for gpt-oss-120b's 65 GB on a DGX Spark where the default took 376 s, with the same output and memory. Only `vllm`'s. |  |
 
 Responses:
 
@@ -3261,7 +3743,7 @@ Schema: [Registration](#schema-registration)
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
-| `features` | array of string, one of `standby`, `training` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it; the coordinator assigns one to a node that did not say so disabled. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
+| `features` | array of string, one of `standby`, `training`, `adapters` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it, and runs the run its config carries (`ManagedConfig.run`); the coordinator assigns one to a node that did not say so disabled. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 
@@ -3370,6 +3852,7 @@ Schema: [schemas-Capabilities](#schema-schemas-capabilities)
 | `hardware` | [Hardware](#schema-hardware) |  |  |  |
 | `links` | array of [Link](#schema-link) |  | The direct links to other nodes its operator declared on the machine, in the node's capabilities file beside its engines (each machine's own interfaces and addresses): for each peer, the local ports cabled to it. A link declared here wins over the one the coordinator finds from `ports` for the same peer. A model is placed across two nodes only when each has a link to the other, declared or found, and their link passed its check (openapi.yaml `checkNodeLink`). | items ≤ 4 |
 | `ports` | array of [CabledPort](#schema-cabledport) |  | The machine's cabled ports, as the node finds them: each network interface with an RDMA (RoCE) device and a carrier. The node looks at start and again whenever a carrier comes or goes, and reports its capabilities again when what it found changed (`reportCapabilities`). The coordinator pairs two nodes' ports by what each sees on its link (`neighbors`), and uses the link it finds as a declared one (`Link`): its first port the pair of ports that share an address family (and an IPv4 subnet), each port at the address it already has, IPv4 before IPv6 link-local, and the RoCE v2 GID that carries that address as its `gid_index`. Voice configures no host networking: a port with neither address is cabled but not addressed. | items ≤ 8 |
+| `sources` | array of [Source](#schema-source) |  | Where datasets reach the node from, as its operator configured them in its capabilities file (node.yaml, "The capabilities file"): each source's name and kind, never what it holds or needs on the machine (a path, a credential), which stays there. A dataset is pinned by its sha256 alone, and a node that took a file from a source holds it in its store like any other (`reportInventory`), so the coordinator learns which nodes hold a digest from their inventories, never from here (docs/design/fine-tuning.md). Absent when it declares none, and from a node from before. | items ≤ 8 |
 
 Responses:
 
@@ -3381,15 +3864,69 @@ Responses:
 | 403 | The node is revoked: its token is known but no longer admits it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
+### PUT `/node/v1/runs/{run}`
+
+**How a training seat's run is going** · `reportRun`
+
+Authentication: enrollmentToken
+
+A run's report (docs/design/fine-tuning.md, "A run on the node"):
+the run is a fine-tuning job's, in a training seat's config
+(`ManagedConfig.run`), `{run}` its id. Its stage, its state, its
+trainer's progress lines from the first the coordinator does not
+hold yet, and, as the stage ends, the training file's count, the
+adapter's files or why it failed. Sent at each change of state and
+at most every 10 s between. The answer says whether the coordinator
+still holds the run as this seat's (`held`; a cancelled job's run
+is not, and the node lets it go) and the progress line it expects
+next.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `run` | path | string | yes | The run's id, its job's (`FineTuningJob.id`). |
+
+Request body
+
+`application/json`
+
+Schema: [RunReport](#schema-runreport)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `seat` | string | yes |  |  |
+| `stage` | string, one of `validate`, `train` | yes |  |  |
+| `state` | string, one of `running`, `validated`, `done`, `failed` | yes |  |  |
+| `lines` | array of [RunLine](#schema-runline) |  | The trainer's progress lines (its `progress.jsonl`), in order, from the first the coordinator does not hold (`RunAck.next_line`); each counted from 0, the run's first. A line sent again is taken once. | items ≤ 200 |
+| `validation` | [RunValidation](#schema-runvalidation) |  |  |  |
+| `adapter` | array of object |  | The adapter's two files, as PEFT writes them, each as its node's store holds it. | items ≥ 2; items ≤ 2 |
+| `adapter[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
+| `error` | string |  |  |  |
+| `exit_code` | integer |  |  |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | Received. | `application/json` [RunAck](#schema-runack) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The node is revoked: its token is known but no longer admits it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
 ### PUT `/node/v1/inventory`
 
 **What the node's store holds** · `reportInventory`
 
 Authentication: enrollmentToken
 
-The files the node holds whole, replacing what it reported before.
-Sent once it registers and whenever what it holds changes. Refused
-when a file is listed twice or out of order.
+The files the node holds whole, and those its inboxes hold hashed
+and not yet taken (`inbox`), replacing what it reported before.
+Sent once it registers and whenever either changes. Refused when a
+file is listed twice or out of order.
 
 Request body
 
@@ -3400,6 +3937,7 @@ Schema: [Inventory](#schema-inventory)
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `blobs` | array of [InventoryBlob](#schema-inventoryblob) | yes | Sorted by `sha256`, each file once. | items ≤ 4096 |
+| `inbox` | array of [InventoryBlob](#schema-inventoryblob) |  | The files the node's inbox sources hold (`Capabilities.sources`), each hashed once it stayed the same (inode, device, size, mtime, ctime) from one look at it to the next, and left where it is: sorted by `sha256`, each digest once, each at least a byte. Holding still does not make a file whole (a plain scp that paused holds still too), so a file listed here is a candidate, never a dataset: the node takes one into its store only once the coordinator names its digest (`Assignment.adopt`), and it is one of `blobs` from then on. A file that changes is listed by its new digest once it holds still again. Absent from a node from before, and when its inboxes hold nothing; a coordinator from before refuses it, and the node then reports `blobs` alone. | items ≤ 512 |
 
 Responses:
 
@@ -4100,6 +4638,7 @@ Type: object
 | `audio_per_minute_micros` | integer |  | Per minute of audio transcribed, for a transcription model. | default `0`; ≥ 0 |
 | `per_image_micros` | integer |  | Per image made, for an image model. | default `0`; ≥ 0 |
 | `currency` | string | yes |  | default `"USD"` |
+| `training_per_mtok_micros` | integer |  | Per million tokens trained, for a generative model a fine-tuning job trains (`FineTuningJob`), beside its own unit: a job's tokens times its epochs are reserved at it, and the tokens it trained charged. No other model is trained, so no other says it. | default `0`; ≥ 0 |
 
 <a id="schema-model"></a>
 
@@ -4135,6 +4674,299 @@ Type: object
 |---|---|---|---|---|
 | `object` | `"list"` | yes |  |  |
 | `data` | array of [Model](#schema-model) | yes |  |  |
+
+<a id="schema-datasetcreate"></a>
+
+### DatasetCreate
+
+One JSONL file, declared by its sha256 and size. JSONL alone: never
+code, a pickle or a remote reference. Its lines are judged where
+its bytes are, on the node, before a run trains on them.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `format` | string, one of `chat`, `preference` | yes | `chat`: a `messages` array a line, for supervised fine-tuning. `preference`: a prompt with a chosen and a rejected answer a line, for preference tuning (DPO). |  |
+| `sha256` | string | yes | The file's sha256. A node uses a file only if its digest is this, whichever way it arrived. | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes | The file's size. A node takes in only a file of this size. | ≥ 1; ≤ 4294967296 |
+| `source` | [DatasetSource](#schema-datasetsource) | yes |  |  |
+| `name` | string \| null |  | The caller's own name for it. | length ≤ 256 |
+| `metadata` | object \| null |  | The caller's own, kept with the dataset untouched. |  |
+
+<a id="schema-datasetsource"></a>
+
+### DatasetSource
+
+Where a dataset's bytes reach a node from: a source the node
+declares (`Capabilities.sources`, protocol.yaml), its credentials,
+if any, kept on the node. `inbox`, the one kind voice reads now, is
+a directory on the node its operator copies the file into, and
+names nothing else: the node finds the file by its sha256.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `kind` | string, one of `inbox` | yes |  |  |
+
+<a id="schema-dataset"></a>
+
+### Dataset
+
+A project's dataset: a file declared by its digest, and where that
+file is now, read from the nodes' last reports of what they hold.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `id` | string | yes | Voice's id for it, `ds_` and 24 hex digits. |  |
+| `object` | `"dataset"` | yes |  |  |
+| `project` | string | yes |  |  |
+| `format` | string, one of `chat`, `preference` | yes |  |  |
+| `sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes |  | ≥ 1; ≤ 4294967296 |
+| `source` | [DatasetSource](#schema-datasetsource) | yes |  |  |
+| `name` | string \| null | yes |  |  |
+| `metadata` | object | yes | The caller's `metadata`, untouched; `{}` for none. |  |
+| `created_at` | string (date-time) | yes |  |  |
+| `status` | string, one of `waiting`, `adopting`, `held` | yes | `held`: a node's store holds the file (`held_by`). `adopting`: only nodes' inboxes hold it (`inbox`), and each is named it to take into its store. `waiting`: no node reports it; copy it into the inbox of a node that declares one. |  |
+| `held_by` | array of string | yes | The nodes whose store holds the file at its size, by their last report, in the order of their ids. A revoked node is never listed. | items ≤ 64 |
+| `inbox` | array of string | yes | The nodes whose inboxes hold the file at its size, hashed and not yet taken into their store, in the order of their ids; a node that holds it is listed in `held_by` alone. | items ≤ 64 |
+
+<a id="schema-datasetlist"></a>
+
+### DatasetList
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"list"` | yes |  |  |
+| `data` | array of [Dataset](#schema-dataset) | yes |  | items ≤ 100 |
+| `next_cursor` | string \| null | yes | The `cursor` of the page after this one; `null` when this is the last. |  |
+
+<a id="schema-finetuninghyperparameters"></a>
+
+### FineTuningHyperparameters
+
+OpenAI's, each `"auto"` (the default) or a number in its range.
+Voice's method is fixed (QLoRA, a rank-16 adapter), so these are the
+only knobs: `"auto"` resolves as the trainer resolves it against
+the training file's examples *n*: three epochs, unless that trains
+on fewer than 100 or more than 25,000 examples in all (then
+⌈100/*n*⌉, at most 25, or ⌊25,000/*n*⌋, at least 1), a batch of 0.2%
+of *n* (1 to 256), a multiplier of 1. A job answers them resolved
+once its node has counted its file.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `n_epochs` | `"auto"` \| integer |  |  |  |
+| `batch_size` | `"auto"` \| integer |  |  |  |
+| `learning_rate_multiplier` | `"auto"` \| number |  |  |  |
+
+<a id="schema-finetuningmethod"></a>
+
+### FineTuningMethod
+
+How the base is trained: `supervised` (SFT, on a `chat` dataset), a
+LoRA adapter. `dpo` is reserved, refused until a later release
+trains it.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `type` | string, one of `supervised`, `dpo` | yes |  |  |
+| `supervised` | object |  |  |  |
+| `supervised.hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) |  |  |  |
+| `dpo` | object |  | Reserved. |  |
+
+<a id="schema-finetuningjobcreate"></a>
+
+### FineTuningJobCreate
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists. |  |
+| `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job. |  |
+| `validation_file` | string \| null |  | A second dataset of the project, evaluated at each checkpoint and at the end. |  |
+| `method` | [FineTuningMethod](#schema-finetuningmethod) |  |  |  |
+| `hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) |  |  |  |
+| `suffix` | string \| null |  | Added to `fine_tuned_model`'s name. The whole name is at most 128 characters. | length ≤ 64; pattern `^[A-Za-z0-9._-]*$` |
+| `seed` | integer \| null |  | The trainer's seed; drawn when left out. | ≥ 0; ≤ 2147483647 |
+| `metadata` | [Metadata](#schema-metadata) \| null |  |  |  |
+| `integrations` | array \| null |  | Voice runs no integrations. | items ≤ 0 |
+| `voice` | object |  |  |  |
+| `voice.account` | string \| null |  | The account its run spends, which the key and the project may spend; left out, any of theirs that a training placement for the base spends. |  |
+
+<a id="schema-finetuningjoberror"></a>
+
+### FineTuningJobError
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `code` | string | yes | Why it failed: `invalid_training_file` (its node refused the dataset: a line it named), `invalid_base_model`, `invalid_trainer_config`, `training_failed`, `run_failed` (the trainer ended otherwise), `budget_exhausted` (its project's budget does not cover its tokens times its epochs), `run_lost` (its training placement was removed, or its node revoked, while it ran), `trained_recipe_refused`. |  |
+| `message` | string | yes |  |  |
+| `param` | string \| null | yes |  |  |
+
+<a id="schema-finetuningjobwaiting"></a>
+
+### FineTuningJobWaiting
+
+What a queued job waits for: `placement`, a training placement that
+lists its base and spends an account it may; `busy`, the placements
+whose node holds its files to be free, each saying why it is not
+(running another job, its base being fetched, its node down);
+`adopting`, its file in a node's inbox, which the node is taking
+into its store; `dataset`, its file on a training node, which none
+holds (`held_by` the nodes that do, `scp_to` the training nodes to
+copy it into the inbox of). Each change of it is an event.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `reason` | string, one of `placement`, `busy`, `adopting`, `dataset` | yes |  |  |
+| `message` | string | yes |  |  |
+| `file` | string \| null | yes | The dataset it waits for, its training or validation file. |  |
+| `sha256` | string \| null | yes |  |  |
+| `held_by` | array of string | yes |  |  |
+| `inbox` | array of string | yes |  |  |
+| `scp_to` | array of string | yes |  |  |
+
+<a id="schema-finetuningjobvoice"></a>
+
+### FineTuningJobVoice
+
+Voice's own, beside OpenAI's fields.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `account` | string \| null | yes | The account it named. |  |
+| `waiting` | [FineTuningJobWaiting](#schema-finetuningjobwaiting) \| null | yes |  |  |
+| `placement` | string \| null | yes | The training placement that took it. |  |
+| `node` | string \| null | yes |  |  |
+| `seat` | string \| null | yes | `<node>/<seat>`, its base's seat there. |  |
+| `examples` | integer \| null | yes | The training file's lines, as its node counted them. |  |
+| `tokens` | integer \| null | yes | Their tokens, an epoch's. |  |
+| `epochs` | integer \| null | yes |  |  |
+| `reserved_micros` | integer | yes | The budget reserved for its tokens times its epochs, at its base's training price. |  |
+| `result` | object \| null | yes | Once it succeeded, its trained recipe (`Recipe.origin` `trained`) and its adapter's files, each pinned. |  |
+
+<a id="schema-finetuningjob"></a>
+
+### FineTuningJob
+
+OpenAI's fine-tuning job, and voice's `voice` object.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"fine_tuning.job"` | yes |  |  |
+| `id` | string | yes |  | pattern `^ftjob-[0-9a-f]{24}$` |
+| `model` | string | yes | The base. |  |
+| `created_at` | integer | yes | Unix seconds. |  |
+| `finished_at` | integer \| null | yes |  |  |
+| `fine_tuned_model` | string \| null | yes | The catalog model voice made of its trained recipe once it succeeded, `ft:<base>[:<suffix>]:<the first 8 hex digits of its id>`, served once the operator places it. |  |
+| `organization_id` | string | yes | Its project. |  |
+| `result_files` | array | yes | None; its adapter is a recipe's (`voice.result`). | items ≤ 0 |
+| `status` | string, one of `validating_files`, `queued`, `running`, `succeeded`, `failed`, `cancelled` | yes | `queued`, then `validating_files` (a placement took it; its node validates its files), `running`, and one of `succeeded`, `failed`, `cancelled`. |  |
+| `validation_file` | string \| null | yes |  |  |
+| `training_file` | string | yes |  |  |
+| `hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) | yes |  |  |
+| `trained_tokens` | integer \| null | yes | The tokens trained so far, across epochs, as its last report said. |  |
+| `error` | [FineTuningJobError](#schema-finetuningjoberror) \| null | yes |  |  |
+| `seed` | integer | yes |  |  |
+| `estimated_finish` | null |  |  |  |
+| `integrations` | array |  |  | items ≤ 0 |
+| `metadata` | [Metadata](#schema-metadata) \| null |  |  |  |
+| `method` | [FineTuningMethod](#schema-finetuningmethod) | yes |  |  |
+| `user_provided_suffix` | string \| null |  |  |  |
+| `voice` | [FineTuningJobVoice](#schema-finetuningjobvoice) | yes |  |  |
+
+<a id="schema-finetuningjoblist"></a>
+
+### FineTuningJobList
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"list"` | yes |  |  |
+| `data` | array of [FineTuningJob](#schema-finetuningjob) | yes |  | items ≤ 100 |
+| `has_more` | boolean | yes |  |  |
+
+<a id="schema-finetuningjobevent"></a>
+
+### FineTuningJobEvent
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"fine_tuning.job.event"` | yes |  |  |
+| `id` | string | yes |  |  |
+| `created_at` | integer | yes |  |  |
+| `level` | string, one of `info`, `warn`, `error` | yes |  |  |
+| `message` | string | yes |  |  |
+| `data` | object \| null | yes | A `metrics` event's measures: a step's `step`, `total_steps`, `train_loss` and `trained_tokens`; a validation's `step` and `valid_loss`. |  |
+| `type` | string, one of `message`, `metrics` | yes |  |  |
+
+<a id="schema-finetuningjobeventlist"></a>
+
+### FineTuningJobEventList
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"list"` | yes |  |  |
+| `data` | array of [FineTuningJobEvent](#schema-finetuningjobevent) | yes |  | items ≤ 100 |
+| `has_more` | boolean | yes |  |  |
+
+<a id="schema-finetuningjobcheckpoint"></a>
+
+### FineTuningJobCheckpoint
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"fine_tuning.job.checkpoint"` | yes |  |  |
+| `id` | string | yes |  |  |
+| `created_at` | integer | yes |  |  |
+| `fine_tuned_model_checkpoint` | null | yes | None is a model. |  |
+| `fine_tuning_job_id` | string | yes |  |  |
+| `metrics` | object | yes | What was measured at the step, `train_loss` and `valid_loss` where it was. |  |
+| `metrics.step` | integer | yes |  |  |
+| `metrics.train_loss` | number |  |  |  |
+| `metrics.valid_loss` | number |  |  |  |
+| `step_number` | integer | yes |  |  |
+
+<a id="schema-finetuningjobcheckpointlist"></a>
+
+### FineTuningJobCheckpointList
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"list"` | yes |  |  |
+| `data` | array of [FineTuningJobCheckpoint](#schema-finetuningjobcheckpoint) | yes |  | items ≤ 100 |
+| `has_more` | boolean | yes |  |  |
+| `first_id` | string \| null | yes |  |  |
+| `last_id` | string \| null | yes |  |  |
 
 <a id="schema-capabilities"></a>
 
@@ -4422,7 +5254,7 @@ Type: object
 | `requested_model` | string | yes | The model the caller named: a catalog model's id, or a name its project gives one (`ModelAlias`). |  |
 | `resolved_model` | string |  | The catalog model the request was routed and served as: `requested_model` itself when the caller named a model, the model it named when it is a name the project gives one, read when the request was admitted. Absent from a record written before it was kept, and from an abandoned one (its instance stopped before it settled). |  |
 | `requested_account` | string \| null |  | The account the request named in `voice.account`, if any. |  |
-| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `attempt` | yes | `audio.transcriptions` and `images.generations`: a transcription model's and an image model's requests, once those endpoints are served (a later release). `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
+| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `fine_tuning.jobs`, `attempt` | yes | `audio.transcriptions` and `images.generations`: a transcription model's and an image model's requests, once those endpoints are served (a later release). `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
 | `status` | string, one of `served`, `incomplete`, `failed`, `rate_limited`, `budget_exhausted`, `no_capacity`, `deadline_exceeded`, `cancelled`, `abandoned` | yes | Every request admitted and queued for a seat has a record, however it ended. `failed`: a seat failed it after output, or every seat granted it failed it (the `502`), its `attempts` each seat's error, `served` the last seat tried; `no_capacity` and `deadline_exceeded`: it waited in its queue and no seat took it in time (`429`, `504`); `cancelled`: its caller went away. Such a record's tokens are voice's estimate (`input_tokens_estimated`, and `output_tokens_estimated` once output had come) unless its engine reported usage first, and it is charged nothing. A request refused before it was queued (its key, its model, its limits, its body, every provider account it may spend exhausted) has none. `abandoned`: the api instance serving it stopped before it settled. The brain records it when the instance's heartbeat stops, with the reservation released and tokens as far as they were known. |  |
 | `served` | [Served](#schema-served) \| null | yes |  |  |
 | `data_class` | [DataClass](#schema-dataclass) |  |  |  |
@@ -4433,6 +5265,7 @@ Type: object
 | `reasoning_tokens` | integer |  | Of `output_tokens`, the model's thinking, as its engine reported it, or, when `output_tokens_estimated`, voice's count of it. |  |
 | `audio_ms` | integer |  | Milliseconds of audio transcribed, as the engine measured it (or, when `audio_ms_estimated`, as voice did); 0 for any other request. |  |
 | `images` | integer |  | Images made; 0 for any other request. |  |
+| `trained_tokens` | integer |  | A fine-tuning job's tokens trained, across its epochs, as its node's last report gave them; 0 for any other record. A job's record is written once, as it ends (`endpoint` `fine_tuning.jobs`, its id the job's): `served` once it trained its adapter, else as it ended, and charged at its base's training price when it succeeded or was cancelled, nothing when it failed. |  |
 | `price_micros` | integer | yes |  |  |
 | `currency` | string | yes |  |  |
 | `timing` | [Timing](#schema-timing) | yes |  |  |
@@ -4469,7 +5302,7 @@ Type: object
 | `requested_model` | string | yes |  |  |
 | `resolved_model` | string |  | As `UsageRecord.resolved_model`. |  |
 | `requested_account` | string \| null |  |  |  |
-| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `attempt` | yes | As `UsageRecord.endpoint`. |  |
+| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `fine_tuning.jobs`, `attempt` | yes | As `UsageRecord.endpoint`. |  |
 | `status` | string, one of `served`, `incomplete`, `failed`, `rate_limited`, `budget_exhausted`, `no_capacity`, `deadline_exceeded`, `cancelled`, `abandoned` | yes |  |  |
 | `served` | [Served](#schema-served) \| null | yes |  |  |
 | `data_class` | [DataClass](#schema-dataclass) |  |  |  |
@@ -4543,6 +5376,7 @@ Type: object
 | `data[].first_at` | string (date-time) | yes | When the group's earliest request was made. |  |
 | `data[].last_at` | string (date-time) | yes | When its latest was. |  |
 | `data[].last_request` | string | yes | The latest request's id, as `getUsage` reads it. |  |
+| `data[].trained_tokens` | integer |  | Tokens its fine-tuning jobs trained. |  |
 
 <a id="schema-usagetotals"></a>
 
@@ -4580,6 +5414,7 @@ Type: object
 | `audio_ms` | integer |  | Milliseconds of audio the transcriptions' engines measured; an estimate adds none. |  |
 | `images` | integer |  | Images the image requests made. |  |
 | `price_micros` | integer | yes |  |  |
+| `trained_tokens` | integer |  | Tokens the fine-tuning jobs trained. |  |
 
 <a id="schema-catalogmodelcreate"></a>
 
@@ -4640,31 +5475,85 @@ allows (`createRecipe`), and the form of a file voice ships in
 `recipes/<id>.json`. A recipe says only what the weights are; what
 callers name, the price and the limits are the catalog's.
 
+Published weights give their `license` and `variants`. A trained
+recipe (`origin: trained`) is a LoRA adapter trained over a
+published recipe: it gives its `base`, its `adapter` and what
+trained it (`trained`), and nothing its base says (`license`,
+`context_length`, `kv_bytes_per_token`, `contract`, `variants`,
+`parameters`, `active_parameters`), which it takes from its base.
+Voice ships no trained recipe: its adapter is held by the node that
+trained it alone.
+
+Type: [RecipeFields](#schema-recipefields) & object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| … | all of [RecipeFields](#schema-recipefields) |  |  |  |
+| `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
+| `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
+| `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
+| `adapter.files[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter.files[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter.files[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
+
+<a id="schema-recipelicense"></a>
+
+### RecipeLicense
+
+A recipe's license. A trained recipe's is its base's, which governs
+the adapter, a work made from the base's weights.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `name` | string | yes |  | length ≥ 1; length ≤ 64 |
+| `url` | string (uri) | yes |  | length ≤ 512 |
+
+<a id="schema-recipefields"></a>
+
+### RecipeFields
+
+What a recipe says, given (`RecipeCreate`) and answered (`Recipe`),
+beside its `license` and `variants`.
+
 Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `id` | string | yes | Stable; never reused for other weights. A shipped recipe's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
 | `context_length` | integer |  | The longest context, in tokens, the model is made for (its config's `max_position_embeddings`). A catalog model made from the recipe takes it as its `context_length` unless one is given, and a seat is never started with more. What a seat actually serves can be less; each seat reports its own (`SeatState.context`). A generative recipe's: a `transcription` or `image` recipe has no context and names none. | ≥ 1; ≤ 16777216 |
 | `kv_bytes_per_token` | integer |  | What one more token of context costs in KV cache, in bytes at 16 bits: the layers that keep every token (full attention, or MLA's latent), not the linear, recurrent or sliding-window ones. A placement sizes its seat's prompt cache by it, unless its variant gives its own (`RecipeVariant.kv_bytes_per_token`). A generative recipe's, as the variant's KV, parser and tokenizer fields are a generative variant's: a `transcription` or `image` recipe keeps no KV cache and names none. | ≥ 1; ≤ 16777216 |
 | `contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What a catalog model made from it answers (`CatalogModel.contract`): text, decisions, a transcription of audio or images, unless the model says otherwise. Left out, `generative`. |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
 | `parameters` | integer |  | The model's parameters, as its publisher's card says them. With `active_parameters` where a token is computed with fewer, it is what a variant's speed is estimated from (`TargetFit.speed`): a recipe without it has no estimate. Left out when not known. | ≥ 1; ≤ 100000000000000 |
 | `active_parameters` | integer |  | Of `parameters`, those one token is computed with, where fewer (a mixture of experts: its active experts and shared layers), as the card says them; fewer than `parameters`, and only with it. A token reads that share of a variant's weights. Left out for a dense model. | ≥ 1 |
+| `base` | object |  | A trained recipe's base: the published recipe, and the variant of it, its adapter was trained over. A generative recipe's `safetensors` variant, which vLLM serves an adapter over; never a trained recipe's. While a trained recipe names it, the base is not removed. The base's license governs the adapter, a work made from its weights: the trained recipe takes it, and says it as its own `license`, with the base's context, KV cache figure, parameters and parsers. |  |
+| `base.recipe` | string | yes |  |  |
+| `base.variant` | string | yes |  |  |
+| `trained` | object |  | What trained a trained recipe's adapter: the node it was trained on (`node`), and the run that trained it (`run`), which an adapter made by hand has none of. Opaque ids, recorded. |  |
+| `trained.node` | string | yes |  | pattern `^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$` |
+| `trained.run` | string |  |  | pattern `^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$` |
 
 <a id="schema-recipe"></a>
 
 ### Recipe
 
-Type: [RecipeCreate](#schema-recipecreate) & object
+A recipe as voice keeps it. A trained recipe's says what it takes
+from its base (its `license`, `context_length`, `kv_bytes_per_token`,
+`parameters`), and its one variant is derived: its base variant's
+files and fields, the adapter's files (`RecipeVariant.adapter`), and
+the memory of both (`RecipeVariant.memory_bytes`).
+
+Type: [RecipeFields](#schema-recipefields) & object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| … | all of [RecipeCreate](#schema-recipecreate) |  |  |  |
-| `origin` | string, one of `shipped`, `operator` | yes | `shipped`: in voice's `recipes/`, read-only. `operator`: allowed through `createRecipe`. |  |
+| … | all of [RecipeFields](#schema-recipefields) |  |  |  |
+| `license` | [RecipeLicense](#schema-recipelicense) | yes |  |  |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes |  | items ≥ 1; items ≤ 8 |
+| `origin` | string, one of `shipped`, `operator`, `trained` | yes | `shipped`: in voice's `recipes/`, read-only. `operator`: published weights allowed through `createRecipe`. `trained`: a LoRA adapter over its `base`, kept as the operator's are. |  |
 | `created_at` | string (date-time) |  | When the operator allowed it; left out for a shipped recipe. |  |
 
 <a id="schema-recipesummary"></a>
@@ -4685,7 +5574,10 @@ Type: object
 | `context_length` | integer |  |  | ≥ 1 |
 | `kv_bytes_per_token` | integer |  |  | ≥ 1 |
 | `contract` | string, one of `generative`, `decision`, `transcription`, `image` | yes |  |  |
-| `origin` | string, one of `shipped`, `operator` | yes |  |  |
+| `origin` | string, one of `shipped`, `operator`, `trained` | yes |  |  |
+| `base` | object |  | A trained recipe's base (`Recipe.base`). |  |
+| `base.recipe` | string | yes |  |  |
+| `base.variant` | string | yes |  |  |
 | `created_at` | string (date-time) |  | When the operator allowed it; left out for a shipped recipe. |  |
 | `variants` | array of [RecipeVariantSummary](#schema-recipevariantsummary) | yes |  | items ≤ 8 |
 
@@ -4763,6 +5655,11 @@ Type: object
 | `prepared[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 | `prepared[].rank` | integer |  |  | ≥ 0; ≤ 1 |
 | `training` | [RecipeVariantTraining](#schema-recipevarianttraining) |  |  |  |
+| `adapter` | object |  | A trained recipe's variant's LoRA adapter (`RecipeCreate.adapter`), which voice derives: never given in a published recipe's variant. Its node takes the files only from its own store, checked against their size and sha256 there (a seat whose node does not hold them is down, saying so), lays them out in an `adapter` folder beside the base's weights, and starts vLLM with `--enable-lora --max-lora-rank 16` and the adapter as the catalog model (`--lora-modules`), the base weights served under a name of their own (the model's, `-base` added), so a request names the adapter alone. Only a runtime that loads adapters (`RuntimeCreate.adapters`) serves the variant. Its `memory_bytes` is its base variant's and twice the adapter's files: vLLM holds the adapter once in its CPU cache of adapters and once in the slot it keeps on the GPU for one adapter of rank up to 16 in the base's dtype, which a rank-16 adapter over every projection fills at its own size at 16 bits (half of it at 32). A slot larger than the adapter (one that adapts fewer modules) is taken from the seat's KV cache, inside the share of the GPU vLLM is given, never past it. |  |
+| `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
+| `adapter.files[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter.files[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter.files[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 
 <a id="schema-recipevarianttraining"></a>
 
@@ -4793,24 +5690,7 @@ allows (`createRuntime`), and the form of a file voice ships in
 `runtimes/<id>.json`. A node starts only a `server` it knows, from
 this artifact and nothing else, so a runtime names no command.
 
-Type: object
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `id` | string | yes | Stable; never reused for another build. A shipped runtime's is its file's name without `.json`. | pattern `^[a-z0-9][a-z0-9.-]{0,62}$` |
-| `license` | object | yes |  |  |
-| `license.name` | string | yes |  | length ≥ 1; length ≤ 64 |
-| `license.url` | string (uri) | yes |  | length ≤ 512 |
-| `server` | string, one of `vllm`, `llama-server`, `decision`, `tensorfold`, `sd-server`, `unsloth` | yes | The server program, which the node knows how to start and stop. `tensorfold`: TensorFold's native engine with its DeepSeek-V4.1 family, which serves `exl3` weights on `cuda` across two nodes (`multi_node: lanes`), from an image and the engine's archive (`artifact.archive`). `decision`: voice's decision server, `voice-decide`, which answers a decision model's requests (`CatalogModel.contract: decision`, asked as `/v1/systemone`): its MLX build, an archive that reads `mlx` on `metal`, or its native build, which reads `gguf` on any accelerator (an archive on macOS, a container on Linux). A decision recipe is placed only with a `decision` runtime, and a generative one never. `sd-server`: stable-diffusion.cpp's server, voice's own image (`runtimes/sd-server`), which serves an `image` recipe's components (`RecipeVariant.components`) on one node, as a container alone (no `archive`, no `multi_node`), reading `safetensors` or `gguf`. An image recipe is placed only with an `sd-server` runtime, and no other recipe ever is. `unsloth`: voice's trainer (`runtimes/unsloth`, docs/design/fine-tuning.md), which serves no requests: it runs a training seat's runs (`ManagedConfig.contract: training`), QLoRA on a base's `safetensors` weights, on one node, as a container alone (no `archive`, no `multi_node`). Only a training placement's seats run it, and a training placement's seats run nothing else. |  |
-| `formats` | array of string, one of `safetensors`, `gguf`, `mlx`, `exl3` | yes | The weight formats it reads. | items ≥ 1; items ≤ 3 |
-| `accelerator` | string, one of `cuda`, `rocm`, `vulkan`, `metal`, `cpu` | yes | What it runs on. `cuda`: an NVIDIA GPU. `rocm`: an AMD GPU through ROCm. `vulkan`: an AMD or Intel GPU (or any with a Vulkan driver). `metal`: Apple silicon. `cpu` runs on any machine. A machine's GPU is placed on through its native API first (CUDA, ROCm, Metal), then Vulkan, then the processors. |  |
-| `platforms` | array of object | yes |  | items ≥ 1; items ≤ 4 |
-| `platforms[].os` | string, one of `linux`, `darwin` | yes |  |  |
-| `platforms[].arch` | string, one of `arm64`, `x86_64` | yes |  |  |
-| `artifact` | any | yes | Where it comes from. `container`: an image, pulled by its digest, never a tag; for several platforms, a manifest list's digest. `archive`: a tarball, fetched from `url` and used only when its sha256 matches. A `tensorfold` container runs an engine built apart from its image (`archive`): a tarball fetched and checked as an archive runtime is, unpacked once and mounted read-only. |  |
-| `multi_node` | string, one of `mp`, `lanes` |  | How its server spans two nodes, when it can; left out, a model it serves is placed on one node. `mp`: vLLM's own multi-node executor (`--nnodes`, `--node-rank`, `--master-addr`, the follower `--headless`), with no Ray cluster, as NVIDIA's guide to serving vLLM across two DGX Sparks runs it. `lanes`: TensorFold's two ranks, the leader serving (`tensorfold-native serve`) and the follower running its lanes (`tf-dsv41-lanes`), meeting at the leader's address on the link; a `lanes` runtime runs only across two nodes, and a placement on one never chooses it. |  |
-| `compute_capabilities` | array of string |  | The NVIDIA GPUs its kernels are built for, by compute capability, when it runs on no other: a binary built for one does not load on another major one. A placement chooses it only for nodes each of whose GPU declares one of them (`Accelerator.compute_capability`), and a node whose GPU does not refuses to start it. Left out, a runtime runs on any GPU of its accelerator. Only a `cuda` runtime's; a `tensorfold` runtime names them (its archive is built for the DGX Spark's GB10, `12.1`). | items ≥ 1; items ≤ 8 |
-| `load_format` | string, one of `fastsafetensors` |  | How its server reads a model's weights, when its image ships a loader faster than the server's default; left out, the server's default. A fact of the image, not a setting: the node starts every seat of the runtime with it, on one node and on each rank across two. `fastsafetensors`: vLLM's `--load-format fastsafetensors`, which the image must ship (the package `fastsafetensors`); it reads the files straight to the GPU rather than through lazily mapped pages, 6.8 s for gpt-oss-120b's 65 GB on a DGX Spark where the default took 376 s, with the same output and memory. Only `vllm`'s. |  |
+Type: any
 
 <a id="schema-runtime"></a>
 
@@ -7526,6 +8406,19 @@ Type: object
 | `gids[].address` | string | yes | The GID as an address, an IPv4-mapped GID as its IPv4 address. |  |
 | `neighbors` | array of string |  | The hardware addresses the node sees on the link: its neighbour tables' (IPv6 neighbour discovery after a ping to all nodes on the link, `ff02::1`, and ARP after a ping to the other end of a /30 or /31) and LLDP's, where the machine runs it. | items ≤ 16 |
 
+<a id="schema-source"></a>
+
+### Source
+
+One source of datasets a node declares.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `name` | string | yes | Its name on the node, distinct among its sources. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `kind` | string | yes | `inbox`, the one kind voice's node reads now: a directory on the node the operator copies JSONL files into; the node moves each into its store once it holds still. `git` and `s3` are reserved for kinds to come. No enum: the coordinator keeps a kind it does not know as the node declared it, so a node upgraded before its coordinator still registers. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+
 <a id="schema-schemas-capabilities"></a>
 
 ### schemas-Capabilities
@@ -7543,6 +8436,7 @@ Type: object
 | `hardware` | [Hardware](#schema-hardware) |  |  |  |
 | `links` | array of [Link](#schema-link) |  | The direct links to other nodes its operator declared on the machine, in the node's capabilities file beside its engines (each machine's own interfaces and addresses): for each peer, the local ports cabled to it. A link declared here wins over the one the coordinator finds from `ports` for the same peer. A model is placed across two nodes only when each has a link to the other, declared or found, and their link passed its check (openapi.yaml `checkNodeLink`). | items ≤ 4 |
 | `ports` | array of [CabledPort](#schema-cabledport) |  | The machine's cabled ports, as the node finds them: each network interface with an RDMA (RoCE) device and a carrier. The node looks at start and again whenever a carrier comes or goes, and reports its capabilities again when what it found changed (`reportCapabilities`). The coordinator pairs two nodes' ports by what each sees on its link (`neighbors`), and uses the link it finds as a declared one (`Link`): its first port the pair of ports that share an address family (and an IPv4 subnet), each port at the address it already has, IPv4 before IPv6 link-local, and the RoCE v2 GID that carries that address as its `gid_index`. Voice configures no host networking: a port with neither address is cabled but not addressed. | items ≤ 8 |
+| `sources` | array of [Source](#schema-source) |  | Where datasets reach the node from, as its operator configured them in its capabilities file (node.yaml, "The capabilities file"): each source's name and kind, never what it holds or needs on the machine (a path, a credential), which stays there. A dataset is pinned by its sha256 alone, and a node that took a file from a source holds it in its store like any other (`reportInventory`), so the coordinator learns which nodes hold a digest from their inventories, never from here (docs/design/fine-tuning.md). Absent when it declares none, and from a node from before. | items ≤ 8 |
 
 <a id="schema-seat"></a>
 
@@ -7664,7 +8558,7 @@ Type: object
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
-| `features` | array of string, one of `standby`, `training` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it; the coordinator assigns one to a node that did not say so disabled. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
+| `features` | array of string, one of `standby`, `training`, `adapters` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it, and runs the run its config carries (`ManagedConfig.run`); the coordinator assigns one to a node that did not say so disabled. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 
@@ -7704,6 +8598,7 @@ Type: object
 | `max_in_flight` | integer | yes | The sum of its seats' `concurrency` (at least 1), for a node from before, which reads it as its cap. A node now reads past it: it has no cap of its own. | ≥ 1; deprecated |
 | `seats` | array of [Seat](#schema-seat) | yes | A seat the node is running and this list leaves out is stopped once its in-flight requests finish. | items ≤ 16 |
 | `link_checks` | array of [LinkCheckJob](#schema-linkcheckjob) |  | The link checks the node is to run, one rank of each. A node runs each once and reports it; a check it has reported, or one thirty minutes old, is left out. | items ≤ 4 |
+| `adopt` | array of string |  | The digests of inbox files the node is to take into its store (`Inventory.inbox`): of the files its inboxes last reported, each one a dataset is pinned to at that size and its store does not hold (`blobs`), by sha256, at most 64. The list changes only with the assignment's version: the coordinator moves the version on and sends the assignment again whenever the list it should name differs from the one it last sent (a dataset made or removed, a report of the node's). For each, a file in an inbox the node last hashed to it is copied into the store, never moved (a paused writer may hold it open), the copy hashed and kept as `blobs/<sha256>` only when it matches; a copy that does not is dropped and the file hashed afresh, reported by its new digest. A digest the store holds already is taken as held. The node never removes the file from its inbox: its sender does. A digest no inbox file has is passed over. Absent when it names none; a node from before reads past it. | items ≤ 64 |
 
 <a id="schema-registered"></a>
 
@@ -7802,6 +8697,74 @@ Type: object
 | `assignment_version` | integer | yes | The assignment these states answer. |  |
 | `seats` | array of [SeatState](#schema-seatstate) | yes |  | items ≤ 16 |
 
+<a id="schema-runline"></a>
+
+### RunLine
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `line` | integer | yes |  | ≥ 0 |
+| `event` | object | yes | The trainer's event as it wrote it: `validated`, `resumed`, `step` (its loss and trained tokens), `eval`, `checkpoint`, `done` or `failed`. |  |
+| `event.type` | string | yes |  |  |
+
+<a id="schema-runvalidation"></a>
+
+### RunValidation
+
+The training file as the `validate` stage counted it (the trainer's `validation.json`).
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `examples` | integer | yes |  | ≥ 1 |
+| `sequences` | integer |  |  |  |
+| `tokens` | integer | yes |  | ≥ 1 |
+| `truncated` | integer |  |  |  |
+
+<a id="schema-runreport"></a>
+
+### RunReport
+
+How a run is going (`PUT /node/v1/runs/{id}`): the seat that runs
+it, its stage, its state, the trainer's progress lines the
+coordinator does not hold yet, and what the stage made of it.
+`validated` (stage `validate` done): `validation`, the training
+file's count; `done` (stage `train` done): `adapter`, its files in
+the node's store; `failed`: `error` and the trainer's `exit_code`
+(2 its config refused, 3 the dataset refused, 4 the base refused,
+1 training failed; runtimes/README.md, `unsloth`). `running`:
+progress alone.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `seat` | string | yes |  |  |
+| `stage` | string, one of `validate`, `train` | yes |  |  |
+| `state` | string, one of `running`, `validated`, `done`, `failed` | yes |  |  |
+| `lines` | array of [RunLine](#schema-runline) |  | The trainer's progress lines (its `progress.jsonl`), in order, from the first the coordinator does not hold (`RunAck.next_line`); each counted from 0, the run's first. A line sent again is taken once. | items ≤ 200 |
+| `validation` | [RunValidation](#schema-runvalidation) |  |  |  |
+| `adapter` | array of object |  | The adapter's two files, as PEFT writes them, each as its node's store holds it. | items ≥ 2; items ≤ 2 |
+| `adapter[].path` | string, one of `adapter_model.safetensors`, `adapter_config.json` | yes |  |  |
+| `adapter[].bytes` | integer | yes |  | ≥ 1 |
+| `adapter[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
+| `error` | string |  |  |  |
+| `exit_code` | integer |  |  |  |
+
+<a id="schema-runack"></a>
+
+### RunAck
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `held` | boolean | yes | Whether the coordinator still holds the run as this seat's. A run it does not (its job cancelled, or ended) is let go: its trainer stopped, its directory removed when it leaves the assignment. |  |
+| `next_line` | integer | yes | The progress line the coordinator expects next. |  |
+
 <a id="schema-inventoryblob"></a>
 
 ### InventoryBlob
@@ -7829,6 +8792,7 @@ Type: object
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `blobs` | array of [InventoryBlob](#schema-inventoryblob) | yes | Sorted by `sha256`, each file once. | items ≤ 4096 |
+| `inbox` | array of [InventoryBlob](#schema-inventoryblob) |  | The files the node's inbox sources hold (`Capabilities.sources`), each hashed once it stayed the same (inode, device, size, mtime, ctime) from one look at it to the next, and left where it is: sorted by `sha256`, each digest once, each at least a byte. Holding still does not make a file whole (a plain scp that paused holds still too), so a file listed here is a candidate, never a dataset: the node takes one into its store only once the coordinator names its digest (`Assignment.adopt`), and it is one of `blobs` from then on. A file that changes is listed by its new digest once it holds still again. Absent from a node from before, and when its inboxes hold nothing; a coordinator from before refuses it, and the node then reports `blobs` alone. | items ≤ 512 |
 
 <a id="schema-quotareport"></a>
 

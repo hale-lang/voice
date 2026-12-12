@@ -352,17 +352,65 @@ type FleetRow {
 
 /// A `node_inventory` row: the files a node's store holds whole, as it
 /// last reported them (api/downloads.hl), `<sha256> <bytes>` a line in the
-/// order of their sha256, and how many and their size together;
-/// `present` false until it reports. `inventory_summary` leaves `blobs`
-/// out.
+/// order of their sha256, and how many and their size together; the files
+/// its inboxes hold, hashed and not taken into its store yet (`inbox`,
+/// protocol.yaml `Inventory.inbox`), in the same form; `present` false
+/// until it reports. `inventory_summary` leaves `blobs` and `inbox` out.
 type InventoryRow {
     node: String = "";
     blobs: String = "";
+    inbox: String = "";
     files: Int = 0;
     bytes: Int = 0;
     reported_at: Time = `1970-01-01T00:00:00Z`;
     present: Bool = false;
 }
+
+/// A `dataset` row (migration 60; docs/design/fine-tuning.md, "Datasets"):
+/// one JSONL file a project's key declared by its digest, never its bytes.
+/// `format` is `chat` or `preference`; `sha256` (64 lowercase hex digits)
+/// and `bytes` are what the file is; `source` the JSON of where its bytes
+/// come from (`{"kind": "inbox"}`); `name` "" for none; `metadata` the
+/// caller's object. A project holds one dataset of a format and sha256.
+type DatasetRow {
+    id: String = "";
+    project: String = "";
+    format: String = "chat";
+    sha256: String = "";
+    bytes: Int = 0;
+    source: String = "{}";
+    name: String = "";
+    metadata: String = "{}";
+    created_at: Time = `1970-01-01T00:00:00Z`;
+    present: Bool = false;
+}
+
+/// The most datasets one page holds (`Store.dataset_page`).
+const DATASET_PAGE: Int = 100;
+
+/// A page of datasets, in the order of `created_at` and then `id`: at most
+/// `DATASET_PAGE`, `more` when another follows.
+type DatasetPage { rows: bounded[DatasetRow; 100]; more: Bool = false; }
+
+/// Where a page of datasets begins: past the dataset made at `created_at`
+/// (Unix seconds) with id `id`, in the order of the two; `id` "" for the
+/// first page.
+type DatasetAfter { created_at: Int = 0; id: String = ""; }
+
+/// True when dataset `r` comes after `a` in the order of `created_at` and
+/// then `id`.
+fn dataset_after(r: DatasetRow, a: DatasetAfter) -> Bool {
+    if len(a.id) == 0 { return true; }
+    let at = std::time::unix(r.created_at);
+    return at > a.created_at || (at == a.created_at && r.id > a.id);
+}
+
+/// The most datasets the memory store holds, as Postgres holds any number.
+const DATASET_HELD: Int = 4096;
+
+/// The most digests a node's assignment names to adopt (protocol.yaml
+/// `Assignment.adopt`).
+const ADOPT_MAX: Int = 64;
 
 /// A `link_check` row: a check of the link between two nodes, rank 0
 /// (`node_a`) and rank 1 (`node_b`), and what each reported of it, its
@@ -566,6 +614,8 @@ type UsageRow {
     audio_ms: Int = 0;
     // an image request's images made; 0 for any other request
     images: Int = 0;
+    // a fine-tuning job's tokens trained; 0 for any other row
+    trained_tokens: Int = 0;
     price_micros: Int = 0;
     currency: String = "USD";
     // `Served` as JSON, `null` when none
@@ -619,6 +669,7 @@ type UsageGroup {
     output_tokens: Int = 0;
     audio_ms: Int = 0;
     images: Int = 0;
+    trained_tokens: Int = 0;
     price_micros: Int = 0;
     currency: String = "USD";
     // the group's earliest and latest request, and the latest's id
@@ -662,6 +713,7 @@ type UsageTotal {
     reasoning_tokens: Int = 0;
     audio_ms: Int = 0;
     images: Int = 0;
+    trained_tokens: Int = 0;
     price_micros: Int = 0;
 }
 
@@ -844,6 +896,7 @@ type HourlyRow {
     reasoning_tokens: Int = 0;
     audio_ms: Int = 0;
     images: Int = 0;
+    trained_tokens: Int = 0;
     price_micros: Int = 0;
     present: Bool = false;
 }
@@ -922,6 +975,7 @@ fn total_added(s: TotalsSorted, h: HourlyRow, by: Names) -> TotalsSorted {
         reasoning_tokens: had.reasoning_tokens + h.reasoning_tokens,
         audio_ms: had.audio_ms + h.audio_ms,
         images: had.images + h.images,
+        trained_tokens: had.trained_tokens + h.trained_tokens,
         price_micros: had.price_micros + h.price_micros,
     };
     // the group summed in its place, those after a new one a place further
@@ -1118,8 +1172,22 @@ interface Store {
     fn recipes() -> RecipeRows fallible(StoreError);
     /// Add a row; false, and nothing written, when its id is taken.
     fn insert_recipe(row: RecipeRow, change: ChangeRow) -> Bool fallible(StoreError);
-    /// Mark the row with `row.id` removed, at `row.removed_at`.
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) fallible(StoreError);
+    /// Add a trained recipe's row over its base, recipe `base`, holding the
+    /// base's row while it does (Postgres: `FOR UPDATE`), so a removal of
+    /// the base on any api instance is serialized with it: "base", and
+    /// nothing written, when the base's row is withdrawn; "taken" when its
+    /// id is; "" when added. A base voice ships has no row, and is never
+    /// withdrawn.
+    fn insert_recipe_over(
+        row: RecipeRow,
+        base: String,
+        change: ChangeRow
+    ) -> String fallible(StoreError);
+    /// Mark the row with `row.id` removed, at `row.removed_at`, holding it
+    /// as `insert_recipe_over` does: the id of a live recipe trained over it
+    /// (its body's `base.recipe`), and nothing written, when there is one;
+    /// "" when removed.
+    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError);
 
     /// The arrangement row for `id`; `present` is false when there is none.
     fn arrangement(id: String) -> ArrangementRow fallible(StoreError);
@@ -1349,6 +1417,25 @@ interface Store {
     fn inventory_summary(node: String) -> InventoryRow fallible(StoreError);
     /// Replace it with what the node reported now.
     fn put_inventory(row: InventoryRow) fallible(StoreError);
+    /// The digests node `node` is to take from its inboxes into its store
+    /// (protocol.yaml `Assignment.adopt`): of the files its inboxes last
+    /// reported, each one a dataset declares at its size and that its store
+    /// does not hold, by sha256, at most `ADOPT_MAX`, one a line; "" for
+    /// none.
+    fn adopt_wanted(node: String) -> String fallible(StoreError);
+    /// The digests node `node`'s assignment names to adopt
+    /// (`Assignment.adopt`): the list `reconcile_adopt` last recorded as
+    /// sent, one a line; "" for none.
+    fn adopt_sent(node: String) -> String fallible(StoreError);
+    /// Each registered node's adopt list (`node` alone, or every one when
+    /// ""), not revoked, made what it should be: where `adopt_wanted`
+    /// differs from `adopt_sent`, the wanted list is recorded as sent and
+    /// the node's `assignment_version` moved on, in one transaction, so its
+    /// assignment changes only with its version. Two at once move a node on
+    /// once. The nodes moved on, one a line, by id; "" for none. Called
+    /// after every write that may change a list, it heals one a crash left
+    /// unmoved.
+    fn reconcile_adopt(node: String) -> String fallible(StoreError);
     /// The newest link checks, newest first, at most 64.
     fn link_checks() -> LinkCheckRows fallible(StoreError);
     /// Add a check; both its nodes' `assignment_version`s move on with it,
@@ -1371,6 +1458,97 @@ interface Store {
 
     fn windows(account: String) -> String fallible(StoreError);
     fn put_windows(account: String, json: String) fallible(StoreError);
+
+    // ---- datasets (the callers'; no change log)
+
+    /// Add `row`, or answer the dataset of its project, format and sha256
+    /// already there, writing nothing: the row kept, `present`, whose id
+    /// says which.
+    fn insert_dataset(row: DatasetRow) -> DatasetRow fallible(StoreError);
+    /// Dataset `id`; `present` false when there is none.
+    fn dataset(id: String) -> DatasetRow fallible(StoreError);
+    /// A page of the datasets of `project` (every project's when ""),
+    /// those after `after` in the order of `created_at` and then `id`, at
+    /// most `limit` (1 to `DATASET_PAGE`), `more` when another follows.
+    fn dataset_page(
+        project: String,
+        after: DatasetAfter,
+        limit: Int
+    ) -> DatasetPage fallible(StoreError);
+    /// Remove dataset `id` of `project`; false when it has none.
+    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError);
+    /// Where the files `lines` names are (`<sha256> <bytes>` a line): for
+    /// each, every node not revoked whose last report lists it at that
+    /// size, in its store (`held`) or else among its inboxes' files
+    /// (`inbox`), as `<sha256> <bytes> <node> held|inbox` a line, in an
+    /// order of the store's; "" for none.
+    fn dataset_places(lines: String) -> String fallible(StoreError);
+
+    // ---- fine-tuning jobs (jobs.hl; the callers', no change log)
+
+    /// Add `row`, `queued`, with its first event; false, and nothing
+    /// written, when its id is taken.
+    fn insert_job(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError);
+    /// Job `id`; `present` false when there is none.
+    fn job(id: String) -> JobRow fallible(StoreError);
+    /// A page of the jobs of `project` (every project's when ""), the newest
+    /// first: those made before job `before` ("" from the newest), at most
+    /// `limit` (1 to `JOB_PAGE`), `more` when another follows.
+    fn job_page(project: String, before: String, limit: Int) -> JobPage fallible(StoreError);
+    /// The `queued` jobs, the oldest first: those made after job `after`
+    /// ("" from the oldest), at most `limit`.
+    fn queued_jobs(after: String, limit: Int) -> JobPage fallible(StoreError);
+    /// The jobs with a run (`validating_files`, `running`) on placement
+    /// `placement`, every placement's when "": at most `JOB_PAGE`.
+    fn active_jobs(placement: String) -> JobPage fallible(StoreError);
+    /// Claim job `row.id` for placement `row.placement`, in one write: the
+    /// job, only while it is still `queued` and no seat of the placement
+    /// carries a run (the placement's lock held, `placements/<id>`), takes
+    /// `row`'s status, placement, node, seat and start; its seat, only
+    /// while it is still the placement's, takes `seat.config` (the run),
+    /// its node's assignment moved on; and `event` is added. False, and
+    /// nothing written, when another took the job or the placement first,
+    /// on any api instance.
+    fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError);
+    /// Write job `row.id`'s changing fields from `row`, only while its
+    /// status is `expect` ("" for any), and with it `events`; and, when
+    /// `seat.present`, that seat's config, only while it carries the job's
+    /// run, its node's assignment moved on. False, and nothing written, when
+    /// the job is not at `expect`.
+    fn write_job(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents
+    ) -> Bool fallible(StoreError);
+    /// What queued job `id` waits for (`waiting`, JSON), with `event` when
+    /// it is not ""'s message; false, and nothing written, when the job is
+    /// no longer queued or already says it.
+    fn put_job_waiting(
+        id: String,
+        waiting: String,
+        event: JobEventRow
+    ) -> Bool fallible(StoreError);
+    /// The trainer's progress lines of job `job` (`events`, each with its
+    /// `line`), each added once, and the checkpoints it saved, each kept by
+    /// its step; the next line the job expects.
+    fn add_job_progress(
+        job: String,
+        events: JobEvents,
+        checkpoints: JobCheckpoints
+    ) -> Int fallible(StoreError);
+    /// The next progress line job `job` expects: one past the last added.
+    fn job_line(job: String) -> Int fallible(StoreError);
+    /// Job `job`'s events, the newest first: those before the one numbered
+    /// `before` (0 from the newest), at most `limit`.
+    fn job_events(job: String, before: Int, limit: Int) -> JobEventPage fallible(StoreError);
+    /// Job `job`'s checkpoints, the latest step first: those before step
+    /// `before` (-1 from the latest), at most `limit`.
+    fn job_checkpoints(
+        job: String,
+        before: Int,
+        limit: Int
+    ) -> JobCheckpointPage fallible(StoreError);
 }
 
 // ---- in memory -------------------------------------------------------
@@ -1450,6 +1628,30 @@ locus AccountTable { capacity { pool rows of AccountRow indexed_by id; } }
 
 @form(hashmap)
 locus NodeTable { capacity { pool rows of NodeRow indexed_by id; } }
+
+/// What a node's assignment last named to adopt (`Store.adopt_sent`).
+type AdoptSentRow { node: String = ""; sent: String = ""; }
+
+@form(hashmap)
+locus AdoptSentTable { capacity { pool rows of AdoptSentRow indexed_by node; } }
+
+/// The memory store's datasets, by id (`MemoryStore.dataset_order` has
+/// their ids, made first first).
+@form(hashmap)
+locus DatasetTable { capacity { pool rows of DatasetRow indexed_by id; } }
+
+/// The memory store's jobs, by id (`MemoryStore.job_order` has their ids,
+/// made first first).
+@form(hashmap)
+locus JobTable { capacity { pool rows of JobRow indexed_by id; } }
+
+/// Every job's events, in the order they were added.
+@form(vec)
+locus JobEventLog { capacity { heap rows of JobEventRow; } }
+
+/// Every job's checkpoints, in the order they were first added.
+@form(vec)
+locus JobCheckpointLog { capacity { heap rows of JobCheckpointRow; } }
 
 @form(hashmap)
 locus SeatTable { capacity { pool rows of SeatRow indexed_by ref; } }
@@ -1540,6 +1742,19 @@ locus MemoryStore {
         board_at: Time = `1970-01-01T00:00:00Z`;
         // each conversation's seat, oldest first
         conversation_rows: SeatConversationRows = SeatConversationRows { };
+        // datasets, by id, and their ids made first first (by id within a
+        // second), as Postgres pages them
+        dataset_rows: DatasetTable = DatasetTable { };
+        dataset_order: IdOrder = IdOrder { };
+        // each node's adopt list as its assignment last named it
+        adopt_sent_rows: AdoptSentTable = AdoptSentTable { };
+        // fine-tuning jobs, by id, their ids made first first (the last
+        // `seq` given one), and their events and checkpoints
+        job_rows: JobTable = JobTable { };
+        job_order: IdOrder = IdOrder { };
+        job_seq: Int = 0;
+        job_event_log: JobEventLog = JobEventLog { };
+        job_checkpoint_log: JobCheckpointLog = JobCheckpointLog { };
     }
 
     fn kind() -> String { return "memory"; }
@@ -1625,13 +1840,40 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) fallible(StoreError) {
+    fn insert_recipe_over(
+        row: RecipeRow,
+        base: String,
+        change: ChangeRow
+    ) -> String fallible(StoreError) {
+        let b = self.recipe_rows.get(base) or RecipeRow { };
+        if b.present && b.removed { return "base"; }
+        let added = self.insert_recipe(row, change) or raise;
+        return if added { "" } else { "taken" };
+    }
+
+    @unbounded
+    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError) {
         let mut r = self.recipe_rows.get(row.id) or RecipeRow { };
-        if !r.present { return; }
+        if !r.present { return ""; }
+        let mut i = 0;
+        while i < self.recipe_order.len() {
+            let other = self.recipe_rows.get(self.recipe_order.get(i) or "") or RecipeRow { };
+            i = i + 1;
+            if other.present && !other.removed && other.id != row.id
+                && std::json::find_string_field(
+                    std::json::find_field_raw(other.body, "base"),
+                    "recipe",
+                )
+                == row.id
+            {
+                return other.id;
+            }
+        }
         r.removed = true;
         r.removed_at = row.removed_at;
         self.recipe_rows.set(r);
         self.append(change);
+        return "";
     }
 
     // ---- runtimes
@@ -2091,6 +2333,7 @@ locus MemoryStore {
                 reasoning_tokens: cur.reasoning_tokens + r.reasoning_tokens,
                 audio_ms: cur.audio_ms + r.audio_ms,
                 images: cur.images + r.images,
+                trained_tokens: cur.trained_tokens + r.trained_tokens,
                 price_micros: cur.price_micros + r.price_micros,
                 present: true,
             },
@@ -2280,6 +2523,7 @@ locus MemoryStore {
                 output_tokens: u.output_tokens + r.output_tokens,
                 audio_ms: u.audio_ms + r.audio_ms,
                 images: u.images + r.images,
+                trained_tokens: u.trained_tokens + r.trained_tokens,
                 price_micros: u.price_micros + r.price_micros,
                 currency: u.currency,
                 first_at: r.created_at,
@@ -2568,6 +2812,7 @@ locus MemoryStore {
     fn inventory_summary(node: String) -> InventoryRow fallible(StoreError) {
         let mut r = self.inventory_rows.get(node) or InventoryRow { };
         r.blobs = "";
+        r.inbox = "";
         return r;
     }
 
@@ -2994,6 +3239,483 @@ locus MemoryStore {
         let cur = self.window_rows.get(account) or WindowRow { };
         if cur.present && cur.json == json { return; }
         self.window_rows.set(WindowRow { account: account, json: json, present: true });
+    }
+
+    // ---- datasets
+    //
+    // Each row in a table by its id, and its id in `dataset_order`: no
+    // method holds the rows in a list of its own past a page.
+
+    @unbounded
+    fn insert_dataset(row: DatasetRow) -> DatasetRow fallible(StoreError) {
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let held = self.dataset_rows.get(self.dataset_order.get(i) or "") or DatasetRow { };
+            if held.project == row.project && held.format == row.format
+                && held.sha256 == row.sha256
+            {
+                return held;
+            }
+            i = i + 1;
+        }
+        if self.dataset_order.len() >= DATASET_HELD {
+            fail StoreError {
+                kind: "full",
+                message: "the memory store holds at most 4096 datasets",
+            };
+        }
+        let mut out = row;
+        out.present = true;
+        self.dataset_rows.set(out);
+        // made first first, by id within a second, as Postgres reads them:
+        // its id moved back past those made after it
+        self.dataset_order.push(out.id);
+        let at = std::time::unix(out.created_at);
+        let mut j = self.dataset_order.len() - 1;
+        while j > 0 {
+            let before = self.dataset_order.get(j - 1) or "";
+            let b = self.dataset_rows.get(before) or DatasetRow { };
+            let b_at = std::time::unix(b.created_at);
+            if b_at < at || (b_at == at && b.id < out.id) { break; }
+            self.dataset_order.set(j, before) or discard;
+            j = j - 1;
+        }
+        self.dataset_order.set(j, out.id) or discard;
+        return out;
+    }
+
+    fn dataset(id: String) -> DatasetRow fallible(StoreError) {
+        return self.dataset_rows.get(id) or DatasetRow { };
+    }
+
+    @bounded_by(self.dataset_rows)
+    fn dataset_page(
+        project: String,
+        after: DatasetAfter,
+        limit: Int
+    ) -> DatasetPage fallible(StoreError) {
+        let most = if limit < 1 || limit > DATASET_PAGE { DATASET_PAGE } else { limit };
+        let mut out = DatasetPage { };
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let id = self.dataset_order.get(i) or "";
+            i = i + 1;
+            let r = self.dataset_rows.get(id) or DatasetRow { };
+            if (len(project) == 0 || r.project == project) && dataset_after(r, after) {
+                if out.rows.count() >= most {
+                    out.more = true;
+                    return out;
+                }
+                out.rows.push(r) or discard;
+            }
+        }
+        return out;
+    }
+
+    @unbounded
+    fn delete_dataset(id: String, project: String) -> Bool fallible(StoreError) {
+        let held = self.dataset_rows.get(id) or DatasetRow { };
+        if !held.present || held.project != project { return false; }
+        self.dataset_rows.remove(id) or discard;
+        let mut kept = 0;
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let other = self.dataset_order.get(i) or "";
+            i = i + 1;
+            if other != id {
+                self.dataset_order.set(kept, other) or discard;
+                kept = kept + 1;
+            }
+        }
+        while self.dataset_order.len() > kept {
+            self.dataset_order.pop() or discard;
+        }
+        return true;
+    }
+
+    /// True when a dataset declares the file `line` (`<sha256> <bytes>`).
+    @bounded_by(self.dataset_rows)
+    fn declares(line: String) -> Bool {
+        let mut i = 0;
+        while i < self.dataset_order.len() {
+            let r = self.dataset_rows.get(self.dataset_order.get(i) or "") or DatasetRow { };
+            i = i + 1;
+            if r.sha256 + " " + to_string(r.bytes) == line { return true; }
+        }
+        return false;
+    }
+
+    @unbounded
+    fn adopt_wanted(node: String) -> String fallible(StoreError) {
+        let inv = self.inventory_rows.get(node) or InventoryRow { };
+        let held = "\n" + inv.blobs;
+        let mut out = "";
+        let mut n = 0;
+        let v = std::str::bytes_view(inv.inbox);
+        let mut start = 0;
+        while start < v.n && n < ADOPT_MAX {
+            let nl = line_end(v, start);
+            let line = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(line) < 66 || std::str::contains(held, "\n" + line + "\n") { continue; }
+            if self.declares(line) {
+                out = out + line[0..64] + "\n";
+                n = n + 1;
+            }
+        }
+        return out;
+    }
+
+    fn adopt_sent(node: String) -> String fallible(StoreError) {
+        return (self.adopt_sent_rows.get(node) or AdoptSentRow { }).sent;
+    }
+
+    @unbounded
+    fn reconcile_adopt(node: String) -> String fallible(StoreError) {
+        let mut out = "";
+        let mut i = 0;
+        while i < self.node_order.len() {
+            let id = self.node_order.get(i) or "";
+            i = i + 1;
+            if len(node) > 0 && id != node { continue; }
+            let n = self.node_rows.get(id) or NodeRow { };
+            let f = self.fleet_rows.get(id) or FleetRow { };
+            if !n.present || n.revoked || !f.present { continue; }
+            let want = self.adopt_wanted(id) or raise;
+            if want == (self.adopt_sent_rows.get(id) or AdoptSentRow { }).sent { continue; }
+            self.adopt_sent_rows.set(AdoptSentRow { node: id, sent: want });
+            self.bump(id);
+            out = out + id + "\n";
+        }
+        return out;
+    }
+
+    @unbounded
+    fn dataset_places(lines: String) -> String fallible(StoreError) {
+        let mut out = "";
+        let v = std::str::bytes_view(lines);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let line = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(line) == 0 { continue; }
+            let mut i = 0;
+            while i < self.node_order.len() {
+                let id = self.node_order.get(i) or "";
+                i = i + 1;
+                let n = self.node_rows.get(id) or NodeRow { };
+                let inv = self.inventory_rows.get(id) or InventoryRow { };
+                if !n.present || n.revoked || !inv.present { continue; }
+                if std::str::contains("\n" + inv.blobs, "\n" + line + "\n") {
+                    out = out + line + " " + id + " held\n";
+                } else if std::str::contains("\n" + inv.inbox, "\n" + line + "\n") {
+                    out = out + line + " " + id + " inbox\n";
+                }
+            }
+        }
+        return out;
+    }
+
+    // ---- fine-tuning jobs
+    //
+    // Each in a table by its id and its id in `job_order`, in the order
+    // they were made (`seq`), as Postgres orders them. Every write is one
+    // call, so of two api instances over one memory store one claims a job
+    // and the other finds it taken.
+
+    @unbounded
+    fn insert_job(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError) {
+        let cur = self.job_rows.get(row.id) or JobRow { };
+        if cur.present { return false; }
+        if self.job_order.len() >= JOB_HELD {
+            fail StoreError { kind: "full", message: "the memory store holds at most 4096 jobs" };
+        }
+        self.job_seq = self.job_seq + 1;
+        let mut r = row;
+        r.seq = self.job_seq;
+        r.present = true;
+        self.job_rows.set(r);
+        self.job_order.push(r.id);
+        self.add_job_event(r.id, event);
+        return true;
+    }
+
+    fn job(id: String) -> JobRow fallible(StoreError) {
+        return self.job_rows.get(id) or JobRow { };
+    }
+
+    @bounded_by(self.job_rows)
+    fn job_page(project: String, before: String, limit: Int) -> JobPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        let mark = self.job_rows.get(before) or JobRow { };
+        let mut out = JobPage { };
+        let mut i = self.job_order.len() - 1;
+        while i >= 0 {
+            let r = self.job_rows.get(self.job_order.get(i) or "") or JobRow { };
+            i = i - 1;
+            if len(project) > 0 && r.project != project { continue; }
+            if len(before) > 0 && (!mark.present || !job_before(r, mark)) { continue; }
+            if out.rows.count() >= most {
+                out.more = true;
+                return out;
+            }
+            out.rows.push(r) or discard;
+        }
+        return out;
+    }
+
+    @bounded_by(self.job_rows)
+    fn queued_jobs(after: String, limit: Int) -> JobPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        let mark = self.job_rows.get(after) or JobRow { };
+        let mut out = JobPage { };
+        let mut i = 0;
+        while i < self.job_order.len() {
+            let r = self.job_rows.get(self.job_order.get(i) or "") or JobRow { };
+            i = i + 1;
+            if r.status != JOB_QUEUED { continue; }
+            if len(after) > 0 && mark.present && !job_before(mark, r) { continue; }
+            if out.rows.count() >= most {
+                out.more = true;
+                return out;
+            }
+            out.rows.push(r) or discard;
+        }
+        return out;
+    }
+
+    @bounded_by(self.job_rows)
+    fn active_jobs(placement: String) -> JobPage fallible(StoreError) {
+        let mut out = JobPage { };
+        let mut i = 0;
+        while i < self.job_order.len() {
+            let r = self.job_rows.get(self.job_order.get(i) or "") or JobRow { };
+            i = i + 1;
+            if !job_active(r.status) { continue; }
+            if len(placement) > 0 && r.placement != placement { continue; }
+            if out.rows.count() >= JOB_PAGE {
+                out.more = true;
+                return out;
+            }
+            out.rows.push(r) or discard;
+        }
+        return out;
+    }
+
+    /// True when a seat of placement `placement` on node `node` carries a
+    /// run.
+    @bounded_by(self.seat_rows)
+    fn placement_busy(node: String, placement: String) -> Bool {
+        let mut i = 0;
+        while i < self.seat_order.len() {
+            let s = self.seat_rows.get(self.seat_order.get(i) or "") or SeatRow { };
+            i = i + 1;
+            if s.present && s.node == node
+                && std::json::find_string_field(s.config, "placement") == placement
+                && carries_run(s.config)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @unbounded
+    fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError) {
+        let cur = self.job_rows.get(row.id) or JobRow { };
+        if !cur.present || cur.status != JOB_QUEUED { return false; }
+        if self.placement_busy(row.node, row.placement) { return false; }
+        let held = self.seat_rows.get(seat.node + "/" + seat.id) or SeatRow { };
+        if !held.present
+            || std::json::find_string_field(held.config, "placement") != row.placement
+        {
+            return false;
+        }
+        let mut next = held;
+        next.config = seat.config;
+        self.seat_rows.set(next);
+        self.bump(seat.node);
+        let mut r = cur;
+        r.status = row.status;
+        r.placement = row.placement;
+        r.node = row.node;
+        r.seat = row.seat;
+        r.waiting = "";
+        r.has_started = row.has_started;
+        r.started_at = row.started_at;
+        self.job_rows.set(r);
+        self.add_job_event(r.id, event);
+        return true;
+    }
+
+    @unbounded
+    fn write_job(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents
+    ) -> Bool fallible(StoreError) {
+        let cur = self.job_rows.get(row.id) or JobRow { };
+        if !cur.present || (len(expect) > 0 && cur.status != expect) { return false; }
+        let mut r = cur;
+        r.status = row.status;
+        r.placement = row.placement;
+        r.node = row.node;
+        r.seat = row.seat;
+        r.waiting = row.waiting;
+        r.examples = row.examples;
+        r.tokens = row.tokens;
+        r.epochs = row.epochs;
+        r.reserved_micros = row.reserved_micros;
+        r.has_trained_tokens = row.has_trained_tokens;
+        r.trained_tokens = row.trained_tokens;
+        r.fine_tuned_model = row.fine_tuned_model;
+        r.result = row.result;
+        r.error = row.error;
+        r.has_started = row.has_started;
+        r.started_at = row.started_at;
+        r.has_finished = row.has_finished;
+        r.finished_at = row.finished_at;
+        self.job_rows.set(r);
+        if seat.present {
+            let held = self.seat_rows.get(seat.node + "/" + seat.id) or SeatRow { };
+            if held.present && run_of(held.config) == row.id {
+                let mut next = held;
+                next.config = seat.config;
+                self.seat_rows.set(next);
+                self.bump(seat.node);
+            }
+        }
+        for e in events.rows {
+            self.add_job_event(row.id, e);
+        }
+        return true;
+    }
+
+    @unbounded
+    fn put_job_waiting(
+        id: String,
+        waiting: String,
+        event: JobEventRow
+    ) -> Bool fallible(StoreError) {
+        let cur = self.job_rows.get(id) or JobRow { };
+        if !cur.present || cur.status != JOB_QUEUED || cur.waiting == waiting { return false; }
+        let mut r = cur;
+        r.waiting = waiting;
+        self.job_rows.set(r);
+        if len(event.message) > 0 { self.add_job_event(id, event); }
+        return true;
+    }
+
+    @unbounded
+    fn add_job_progress(
+        job: String,
+        events: JobEvents,
+        checkpoints: JobCheckpoints
+    ) -> Int fallible(StoreError) {
+        let next = self.job_line(job) or 0;
+        for e in events.rows {
+            if e.line >= next { self.add_job_event(job, e); }
+        }
+        for c in checkpoints.rows {
+            let mut found = -1;
+            let mut i = 0;
+            while i < self.job_checkpoint_log.len() {
+                let had = self.job_checkpoint_log.get(i) or JobCheckpointRow { };
+                if had.job == job && had.step == c.step { found = i; }
+                i = i + 1;
+            }
+            let mut kept = c;
+            kept.job = job;
+            if found >= 0 {
+                let had = self.job_checkpoint_log.get(found) or JobCheckpointRow { };
+                kept.created_at = had.created_at;
+                self.job_checkpoint_log.set(found, kept) or discard;
+            } else {
+                self.job_checkpoint_log.push(kept);
+            }
+        }
+        return self.job_line(job) or 0;
+    }
+
+    @bounded_by(self.job_event_log)
+    fn job_line(job: String) -> Int fallible(StoreError) {
+        let mut next = 0;
+        let mut i = 0;
+        while i < self.job_event_log.len() {
+            let e = self.job_event_log.get(i) or JobEventRow { };
+            i = i + 1;
+            if e.job == job && e.line >= next { next = e.line + 1; }
+        }
+        return next;
+    }
+
+    @bounded_by(self.job_event_log)
+    fn job_events(job: String, before: Int, limit: Int) -> JobEventPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        let mut out = JobEventPage { };
+        let mut i = self.job_event_log.len() - 1;
+        while i >= 0 {
+            let e = self.job_event_log.get(i) or JobEventRow { };
+            i = i - 1;
+            if e.job != job || (before > 0 && e.n >= before) { continue; }
+            if out.rows.count() >= most {
+                out.more = true;
+                return out;
+            }
+            out.rows.push(e) or discard;
+        }
+        return out;
+    }
+
+    @bounded_by(self.job_checkpoint_log)
+    fn job_checkpoints(
+        job: String,
+        before: Int,
+        limit: Int
+    ) -> JobCheckpointPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        let mut out = JobCheckpointPage { };
+        // the latest step first: each time the largest left under the mark
+        let mut under = before;
+        let mut looking = true;
+        while looking {
+            let mut best = JobCheckpointRow { step: -1 };
+            let mut i = 0;
+            while i < self.job_checkpoint_log.len() {
+                let c = self.job_checkpoint_log.get(i) or JobCheckpointRow { };
+                i = i + 1;
+                if c.job != job || (under >= 0 && c.step >= under) { continue; }
+                if c.step > best.step { best = c; }
+            }
+            if best.step < 0 {
+                looking = false;
+            } else if out.rows.count() >= most {
+                out.more = true;
+                looking = false;
+            } else {
+                out.rows.push(best) or discard;
+                under = best.step;
+            }
+        }
+        return out;
+    }
+
+    /// Event `e` added to job `job`'s, numbered after its last.
+    @unbounded
+    fn add_job_event(job: String, e: JobEventRow) {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.job_event_log.len() {
+            let had = self.job_event_log.get(i) or JobEventRow { };
+            i = i + 1;
+            if had.job == job && had.n > n { n = had.n; }
+        }
+        let mut kept = e;
+        kept.job = job;
+        kept.n = n + 1;
+        self.job_event_log.push(kept);
     }
 }
 

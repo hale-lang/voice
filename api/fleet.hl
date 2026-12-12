@@ -35,6 +35,9 @@ type AssignmentRead {
     seats: bounded[AssignedRead; 16];
     // the ranks of link checks the node is to run (links.hl)
     link_checks: LinkJobs = LinkJobs { };
+    // the inbox files' digests the node is to take into its store
+    // (`Assignment.adopt`), one a line; "" for none
+    adopt: String = "";
 }
 
 /// `Engine` (protocol.yaml): one engine a node offers. Its `config_schema` is a JSON
@@ -111,9 +114,14 @@ type NodeCabledPort {
     neighbors: bounded[String; 16];
 }
 
+/// `Source` (protocol.yaml): one source of datasets a node declares, its
+/// name and kind; what it holds or needs on the machine stays there.
+type NodeSource { name: String; kind: String; }
+
 /// `Capabilities` (protocol.yaml): what the node can run, the machine it
 /// runs on when the node measured it, the nodes it is cabled to as its
-/// operator declared them, and its cabled ports as it found them.
+/// operator declared them, its cabled ports as it found them, and the
+/// sources datasets reach it from.
 /// A node from before still declares `max_in_flight`, its own cap: it is
 /// read past, as no cap of a node's stands (its capacity is its seats').
 type NodeCapabilities {
@@ -126,6 +134,9 @@ type NodeCapabilities {
     // left out when it found none
     has_ports: Bool = false;
     ports: bounded[NodeCabledPort; 8];
+    // left out when it declares none, and by a node from before
+    has_sources: Bool = false;
+    sources: bounded[NodeSource; 8];
 }
 
 /// No capabilities: what a node that has not declared any holds.
@@ -348,7 +359,14 @@ locus NodePlane {
             },
         ) or fail store_failed(err);
         self.store.put_beat(n.id, now, 0) or fail store_failed(err);
-        let a = assignment_of(self.store, n) or fail store_failed(err);
+        // a node with a training placement, registered: a run may be handed
+        // to it (training.hl)
+        self.assign_runs_after("its registration");
+        // what it is to adopt, made current before its assignment is read:
+        // the answer carries it, at the version it moved on to
+        self.store.reconcile_adopt(n.id) or fail store_failed(err);
+        let current = self.own(ctx) or raise;
+        let a = assignment_of(self.store, current) or fail store_failed(err);
         return RegisteredRead {
             protocol: r.protocol,
             heartbeat_interval_ms: HEARTBEAT_MS,
@@ -440,19 +458,45 @@ locus NodePlane {
         self.store.put_fleet(f) or fail store_failed(err);
     }
 
-    /// `reportInventory`: the files the node's store holds whole,
-    /// replacing what it reported before (downloads.hl).
+    /// `reportInventory`: the files the node's store holds whole, and
+    /// those its inboxes hold, replacing what it reported before
+    /// (downloads.hl). What the node is to adopt is reconciled after it
+    /// (datasets.hl): a file a dataset declares come into an inbox, or one
+    /// taken into its store, moves its assignment on and sends it again,
+    /// and so does a list a crash left unsent, whatever this report changed.
     fn inventory(i: InventoryText, ctx: std::api::Context) fallible(ApiError) {
         let n = self.registered(ctx) or raise;
+        let was = self.store.inventory(n.id) or fail store_failed(err);
         self.store.put_inventory(
             st::InventoryRow {
                 node: n.id,
                 blobs: i.blobs,
+                inbox: i.inbox,
                 files: i.files,
                 bytes: i.bytes,
                 reported_at: now_seconds(),
             },
         ) or fail store_failed(err);
+        reconciled(self.store, self.link, n.id) or fail store_failed(err);
+        // its store holds what it did not (a dataset adopted, an adapter
+        // trained): a job waiting for a digest there may be handed to it;
+        // or its inbox does: what a job waits for changes
+        if i.blobs != was.blobs || i.inbox != was.inbox {
+            self.assign_runs_after("its store's report");
+        }
+    }
+
+    /// Hand out training runs (training.hl `assign_runs`) after a node's
+    /// report committed (`what` it was); a store that fails it is logged,
+    /// and the report stands.
+    fn assign_runs_after(what: String) {
+        assign_runs(self.store, self.link) or {
+            log_warn(
+                "handing out training runs after " + what + " failed",
+                std::log::kv("detail", err.message),
+            );
+            0
+        };
     }
 
     /// `reportQuota`: the windows of the account the seat spends.
@@ -520,10 +564,30 @@ locus NodePlane {
         version: Int
     ) -> Bool fallible(ApiError) {
         let at = now_seconds();
+        // the inputs each seat's node said it verified, and the assignment
+        // it had applied, before this report: what may let a training
+        // placement take a job (training.hl)
+        let before = self.store.seat_states(node) or fail store_failed(err);
+        let applied = (self.store.fleet(node) or fail store_failed(err)).applied_version;
+        let mut training = false;
+        let mut newly = false;
         let mut rows = st::SeatStateRows { };
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
             if !configured.present { continue; }
+            // a training seat whose node now says it verified the inputs of
+            // the config it is assigned, which it did not say before: a
+            // placement made where its base and the dataset were on disk
+            // already fetches nothing, and this is the report that makes it
+            // eligible for a run
+            if work::seat_trains(configured.config) {
+                training = true;
+                if work::inputs_verified(st.verified, configured.config)
+                    && verified_before(before, st.id) != st.verified
+                {
+                    newly = true;
+                }
+            }
             rows.rows.push(st::SeatStateRow {
                 ref: node + "/" + st.id,
                 node: node,
@@ -561,6 +625,12 @@ locus NodePlane {
                 ) or fail store_failed(err);
             }
         }
+        // a training seat's inputs newly verified, or its node now applying
+        // an assignment it had not (a claim, a stage, a run's end): a seat
+        // is ready for a run only on the assignment its node applied
+        if taken && training && (newly || version > applied) {
+            self.assign_runs_after("a training seat's report");
+        }
         return taken;
     }
 
@@ -583,6 +653,16 @@ locus NodePlane {
     }
 }
 
+/// The inputs seat `seat`'s state in `rows` says its node verified, "" for
+/// none or no state.
+@bounded_by(rows)
+fn verified_before(rows: st::SeatStateRows, seat: String) -> String {
+    for r in rows.rows {
+        if r.seat == seat { return r.verified; }
+    }
+    return "";
+}
+
 fn is_seat_status(s: String) -> Bool {
     return s == "starting"
         || s == "fetching"
@@ -602,7 +682,9 @@ fn is_seat_status(s: String) -> Bool {
 /// standby (`seat_stands_by`) is assigned disabled to a node that has not
 /// registered `standby` (`standby_unknown`), which would start it, and a
 /// training seat to one that has not registered `training`
-/// (`training_unknown`).
+/// (`training_unknown`), and a seat that serves a trained recipe's
+/// adapter to a node that has not registered `adapters`
+/// (`adapter_unknown`).
 fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st::StoreError) {
     let f = store.fleet(n.id) or raise;
     let mut out = AssignmentRead { version: n.assignment_version };
@@ -621,7 +703,8 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
                 engine: s.engine,
                 account: s.account,
                 concurrency: seat_concurrency(s),
-                enabled: s.enabled && !standby_unknown(f, s) && !training_unknown(f, s),
+                enabled: s.enabled && !standby_unknown(f, s) && !training_unknown(f, s)
+                    && !adapter_unknown(f, s),
                 config: s.config,
             };
             a.serves = s.serves.items;
@@ -630,6 +713,10 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
         }
     }
     out.max_in_flight = capacity_of(out.seats);
+    // the inbox files it is to take into its store: those a dataset
+    // declares, as last reconciled, so they change only with the version
+    // (datasets.hl)
+    out.adopt = store.adopt_sent(n.id) or raise;
     return out;
 }
 
@@ -658,6 +745,16 @@ fn training_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
 /// has declared no engine by its id.
 fn seat_stands_by(f: st::FleetRow, s: st::SeatRow) -> Bool {
     return work::seat_standby(s.config) && engine_kind_of(f.capabilities, s.engine) == "managed";
+}
+
+/// True when seat `s` serves a trained recipe's variant (lib/work
+/// `seat_adapted`) and its node, as it last registered (`f`), did not say
+/// it serves adapters (`Registration.features`): a node from before reads
+/// past the variant's adapter and would serve the base weights alone under
+/// the trained model's name. Such a seat is assigned disabled until the
+/// node registers `adapters`, whatever release it last registered from.
+fn adapter_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
+    return work::seat_adapted(s.config) && !work::has_feature(f.features, "adapters");
 }
 
 /// `pending` until it first registers, `up` while its last sign of life
@@ -1085,10 +1182,46 @@ fn node_capabilities(json: String) -> NodeCapabilities fallible(ApiError) {
         it = std::json::array_next(it);
         i = i + 1;
     }
+    sources_checked(json) or raise;
     return NodeCapabilities::api_decode(json) or fail invalid(
         "the node's capabilities: `" + err.field + "` is " + capabilities_problem_of(err.kind),
         "capabilities"
     );
+}
+
+/// `Capabilities.sources`, when the node declares them: at most 8, each
+/// named `^[a-z0-9][a-z0-9-]{0,62}$`, no name twice, and a kind of the
+/// same shape. A kind this coordinator does not know is kept as the node
+/// declared it, so a node upgraded before its coordinator still registers.
+fn sources_checked(json: String) fallible(ApiError) {
+    let kind = kind_of(json, "sources");
+    if kind == "missing" || kind == "null" { return; }
+    if kind != "array" { fail invalid("`capabilities.sources` is a list", "capabilities"); }
+    let mut seen = "\n";
+    let mut n = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(json, "sources"));
+    while !it.done {
+        n = n + 1;
+        if n > 8 { fail invalid("`capabilities.sources` names at most 8 sources", "capabilities"); }
+        let s = std::str::trim(it.element);
+        let name = std::json::find_string_field(s, "name");
+        if !std::json::valid_object(s) || !is_slug(name)
+            || !is_slug(std::json::find_string_field(s, "kind"))
+        {
+            fail invalid(
+                "every source in `capabilities.sources` has a name and a kind, each matching ^[a-z0-9][a-z0-9-]{0,62}$",
+                "capabilities"
+            );
+        }
+        if std::str::contains(seen, "\n" + name + "\n") {
+            fail invalid(
+                "`capabilities.sources` names the source " + name + " twice",
+                "capabilities"
+            );
+        }
+        seen = seen + name + "\n";
+        it = std::json::array_next(it);
+    }
 }
 
 /// A codec refusal in plain words.
@@ -1280,7 +1413,23 @@ fn assignment_json(a: AssignmentRead) -> String {
     let seats = seats_list.text();
     return "{\"version\": " + to_string(a.version) + ", \"max_in_flight\": "
         + to_string(a.max_in_flight) + ", \"seats\": [" + seats + "], \"link_checks\": ["
-        + link_jobs_json(a.link_checks) + "]}";
+        + link_jobs_json(a.link_checks) + "]" + adopt_json(a.adopt) + "}";
+}
+
+/// `Assignment.adopt`, from digests one a line, as the member that ends
+/// the assignment: `, "adopt": [...]`, "" when it names none, so a node
+/// from before reads what it always read.
+fn adopt_json(adopt: String) -> String {
+    if len(adopt) == 0 { return ""; }
+    let out = st::JsonList { };
+    let mut rest = adopt;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        if nl < 0 { break; }
+        out.add(jq(rest[0..nl]));
+        rest = rest[(nl + 1)..len(rest)];
+    }
+    return ", \"adopt\": [" + out.text() + "]";
 }
 
 fn registered_json(r: RegisteredRead) -> String {
@@ -1297,6 +1446,19 @@ fn registered_head(r: RegisteredRead) -> String {
 /// What the coordinator publishes on `voice.node.<id>.assign`.
 fn assign_message(a: AssignmentRead) -> String {
     return "{\"type\": \"assign\", \"assignment\": " + assignment_json(a) + "}";
+}
+
+/// Node `node`'s adopt list reconciled (`Store.reconcile_adopt`; every
+/// node's when ""), and each node it moved on sent its assignment.
+fn reconciled(store: st::Store, link: Link, node: String) fallible(st::StoreError) {
+    let moved = store.reconcile_adopt(node) or raise;
+    let mut rest = moved;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        if nl < 0 { break; }
+        tell_assignment(store, link, rest[0..nl]) or raise;
+        rest = rest[(nl + 1)..len(rest)];
+    }
 }
 
 /// The node's new assignment, to it over the link, once it has

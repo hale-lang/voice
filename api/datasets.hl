@@ -1,0 +1,409 @@
+// Datasets (docs/design/fine-tuning.md, "Datasets", "The inbox"): one JSONL
+// file a project's key declares by its sha256 and size, on the caller plane
+// (`/v1/datasets`). A dataset is a record of a digest, never the bytes: the
+// api never holds or reads a dataset's content. How its bytes reach a node
+// is the node's business, by a source the node declares
+// (`Capabilities.sources`); the first kind is `inbox`, a directory the
+// operator copies files into, and a dataset names only that kind, never a
+// node or a file's name there.
+//
+// Where a dataset is, is read from the nodes' inventories when it is read
+// (`Store.dataset_places`): `held_by`, the nodes whose store holds its
+// digest at its size; `inbox`, those whose inboxes hold it hashed and not
+// yet taken. A node takes a file from its inbox into its store only when
+// its assignment names the digest (`Assignment.adopt`, fleet.hl
+// `assignment_of`), and the api names only what a dataset declares
+// (`Store.adopt_wanted`). What an assignment names is the list last
+// recorded as sent (`Store.adopt_sent`), and it is reconciled after every
+// write that may change it (`Store.reconcile_adopt`, fleet.hl
+// `reconciled`): a dataset made, made again or removed (every node's), a
+// node's report or registration (its own). Where the list a node should be
+// named differs from the one sent, the new one is recorded and its
+// assignment version moved on in one transaction, and it is sent again. So
+// nothing depends on a write and its follow-up both happening: a crash
+// between them is healed by the next reconcile, a retry of the request
+// included. Once the node adopts the file, it reports it in its store, and
+// the dataset is `held`.
+
+/// The most bytes a dataset declares: 4 GiB, the most a node's inbox takes
+/// (node/inbox.hl).
+const DATASET_BYTES_MOST: Int = 4294967296;
+
+/// The most characters a dataset's name holds.
+const DATASET_NAME_MOST: Int = 256;
+
+/// `DatasetCreate`, read: its format, the file's sha256 and size, its
+/// source's kind, its name ("" for none) and the caller's metadata.
+type DatasetAsk {
+    format: String = "chat";
+    sha256: String = "";
+    bytes: Int = 0;
+    source: String = "inbox";
+    name: String = "";
+    metadata: String = "{}";
+}
+
+/// `DatasetCreate` from `raw`, or a 400.
+fn read_dataset_ask(raw: String) -> DatasetAsk fallible(ApiError) {
+    let body = std::str::trim(raw);
+    object_body(body) or raise;
+    let extra = only_keys(body, ",format,sha256,bytes,source,name,metadata,");
+    if len(extra) > 0 { fail invalid("a dataset has no field `" + extra + "`", extra); }
+    let format = required_string(body, "format") or raise;
+    if format != "chat" && format != "preference" {
+        fail invalid(
+            "`format` is chat (a `messages` array a line, for supervised fine-tuning) or preference (a prompt with a chosen and a rejected answer a line)",
+            "format",
+        );
+    }
+    let sha = required_string(body, "sha256") or raise;
+    if !hex(sha, 64) {
+        fail invalid("`sha256` is the file's sha256, 64 lowercase hex digits", "sha256");
+    }
+    let bytes = size_of(body, "bytes");
+    if bytes < 1 || bytes > DATASET_BYTES_MOST {
+        fail invalid(
+            "`bytes` is the file's size, a whole number from 1 to 4294967296 (4 GiB)",
+            "bytes",
+        );
+    }
+    let source = read_dataset_source(body) or raise;
+    let name = nullable_string(body, "name") or raise;
+    if len(name) > DATASET_NAME_MOST {
+        fail invalid("`name` is at most 256 characters", "name");
+    }
+    return DatasetAsk {
+        format: format,
+        sha256: sha,
+        bytes: bytes,
+        source: source,
+        name: name,
+        metadata: read_dataset_metadata(body) or raise,
+    };
+}
+
+/// `DatasetCreate.source`'s kind: `inbox`, the one kind voice reads now,
+/// which names no locator (the file's name on the node is never part of a
+/// dataset).
+fn read_dataset_source(body: String) -> String fallible(ApiError) {
+    if kind_of(body, "source") != "object" {
+        fail invalid("`source` is a required object: {\"kind\": \"inbox\"}", "source");
+    }
+    let source = std::str::trim(std::json::find_field_raw(body, "source"));
+    let f = std::json::string_field(source, "kind");
+    if f.kind != "string" || !is_slug(f.text) {
+        fail invalid("`source.kind` is a required string: inbox", "source");
+    }
+    if f.text != "inbox" {
+        fail invalid(
+            "source kind " + f.text
+                + " is not one voice reads: a dataset reaches a node through an `inbox` source, a directory on the node its operator copies the file into",
+            "source",
+        );
+    }
+    let extra = only_keys(source, ",kind,");
+    if len(extra) > 0 {
+        fail invalid(
+            "an inbox source has no `" + extra
+                + "`: it names nothing but its kind, and the node finds the file by its sha256",
+            "source",
+        );
+    }
+    return f.text;
+}
+
+/// `DatasetCreate.metadata`: the caller's object, kept untouched, as a job's
+/// is: at most 16 members, each key at most 64 characters and each value a
+/// string of at most 512; `{}` when it names none.
+fn read_dataset_metadata(body: String) -> String fallible(ApiError) {
+    let kind = kind_of(body, "metadata");
+    if kind == "missing" || kind == "null" { return "{}"; }
+    let meta = std::str::trim(std::json::find_field_raw(body, "metadata"));
+    if kind != "object" { fail invalid("`metadata` is an object", "metadata"); }
+    let mut n = 0;
+    let mut it = std::json::object_first(meta);
+    while !it.done {
+        let k = std::json::obj_key_string(it, meta);
+        let v = std::json::string_field(meta, k);
+        n = n + 1;
+        if n > 16 || len(k) > 64 || v.kind != "string" || len(v.text) > 512 {
+            fail invalid(
+                "`metadata` holds at most 16 members, each key at most 64 characters and each value a string of at most 512",
+                "metadata",
+            );
+        }
+        it = std::json::object_next(it, meta);
+    }
+    return meta;
+}
+
+/// A dataset's file as the nodes' reports list it: `<sha256> <bytes>`.
+fn dataset_line(r: st::DatasetRow) -> String {
+    return r.sha256 + " " + to_string(r.bytes);
+}
+
+/// Node ids, in order.
+type DatasetNodes { items: bounded[String; 64]; }
+
+/// The nodes `places` (`Store.dataset_places`) puts the file `line` at
+/// `place` (`held` or `inbox`), in the order of their ids.
+@bounded_by(places)
+fn nodes_at(places: String, line: String, place: String) -> DatasetNodes {
+    let mut out = DatasetNodes { };
+    let head = line + " ";
+    let tail = " " + place;
+    let v = std::str::bytes_view(places);
+    let mut start = 0;
+    while start < v.n {
+        let nl = st::line_end(v, start);
+        let row = std::str::slice(v, start, nl);
+        start = nl + 1;
+        if !std::str::starts_with(row, head) || !std::str::ends_with(row, tail) { continue; }
+        let id = row[len(head)..(len(row) - len(tail))];
+        let mut next = DatasetNodes { };
+        let mut placed = false;
+        for n in out.items {
+            // a node listed once, however many lines name it
+            if n == id { placed = true; }
+            if !placed && id < n {
+                next.items.push(id) or discard;
+                placed = true;
+            }
+            next.items.push(n) or discard;
+        }
+        if !placed { next.items.push(id) or discard; }
+        out = next;
+    }
+    return out;
+}
+
+/// `ids` as a JSON list.
+@bounded_by(ids)
+fn dataset_nodes_json(ids: DatasetNodes) -> String {
+    let out = st::JsonList { };
+    for id in ids.items {
+        out.add(jq(id));
+    }
+    return "[" + out.text() + "]";
+}
+
+/// `Dataset`: row `r`, and where its file is by `places`: `held_by`, the
+/// nodes whose store holds it; `inbox`, those whose inboxes hold it, not
+/// yet taken; `status` `held` when a node holds it, `adopting` when only
+/// inboxes do (the api names it to each, and each takes it in), `waiting`
+/// when no node reports it (it is to be copied into a node's inbox).
+fn dataset_json(r: st::DatasetRow, places: String) -> String {
+    let line = dataset_line(r);
+    let held = nodes_at(places, line, "held");
+    let inbox = nodes_at(places, line, "inbox");
+    let status = if held.items.count() > 0 {
+        "held"
+    } else if inbox.items.count() > 0 {
+        "adopting"
+    } else {
+        "waiting"
+    };
+    return "{\"id\": " + jq(r.id) + ", \"object\": \"dataset\", \"project\": " + jq(r.project)
+        + ", \"format\": " + jq(r.format) + ", \"sha256\": " + jq(r.sha256) + ", \"bytes\": "
+        + to_string(r.bytes) + ", \"source\": " + r.source + ", \"name\": "
+        + (if len(r.name) > 0 { jq(r.name) } else { "null" }) + ", \"metadata\": " + r.metadata
+        + ", \"created_at\": " + jtime(r.created_at) + ", \"status\": " + jq(status)
+        + ", \"held_by\": " + dataset_nodes_json(held) + ", \"inbox\": "
+        + dataset_nodes_json(inbox) + "}";
+}
+
+/// A page's `limit` in `path`'s query: 1 to 100, 100 when it names none.
+fn dataset_limit(path: String) -> Int fallible(ApiError) {
+    let said = query_all(path, "limit");
+    if said.items.count() == 0 { return st::DATASET_PAGE; }
+    let raw = said.items.at(0) or "";
+    let n = std::str::parse_int(raw) or fail invalid("`limit` is 1 to 100", "limit");
+    if !is_integer(raw) || n < 1 || n > st::DATASET_PAGE {
+        fail invalid("`limit` is 1 to 100", "limit");
+    }
+    return n;
+}
+
+/// Where a page begins, from `path`'s `cursor`: a page's `next_cursor`,
+/// `<created_at in Unix seconds>.<id>` of the last dataset it listed; the
+/// first page when there is none.
+fn dataset_cursor(path: String) -> st::DatasetAfter fallible(ApiError) {
+    let said = query_all(path, "cursor");
+    if said.items.count() == 0 { return st::DatasetAfter { }; }
+    let raw = said.items.at(0) or "";
+    let dot = std::str::index_of(raw, ".");
+    if dot < 1 || dot == len(raw) - 1 || !is_integer(raw[0..dot]) {
+        fail invalid("`cursor` is a page's `next_cursor`", "cursor");
+    }
+    return st::DatasetAfter {
+        created_at: std::str::parse_int(raw[0..dot]) or 0,
+        id: raw[(dot + 1)..len(raw)],
+    };
+}
+
+/// A dataset made or found: its `Dataset`, and whether it was made now
+/// (`201`) or was the project's already (`200`).
+type DatasetMade { created: Bool = false; body: String = ""; }
+
+/// The datasets of the caller plane (`/v1/datasets`, each a project's, seen
+/// and removed by its keys alone) and the admin plane's view of them all
+/// (`GET /admin/v1/datasets`).
+locus Datasets {
+    params {
+        store: st::Store;
+        link: Link;
+    }
+
+    /// The project of the key `ctx` names.
+    fn project_of(ctx: std::api::Context) -> String fallible(ApiError) {
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { fail invalid_key(); }
+        return k.project;
+    }
+
+    /// Refused unless a registered node, not revoked, declares a source of
+    /// kind `kind` (`Capabilities.sources`): a dataset no node could reach
+    /// would never be held.
+    fn declared_source(kind: String) fallible(ApiError) {
+        let nodes = self.store.nodes() or fail metering_failed(err);
+        for n in nodes.rows {
+            if n.revoked { continue; }
+            let f = self.store.fleet(n.id) or fail metering_failed(err);
+            if f.present && declares_source(f.capabilities, kind) { return; }
+        }
+        fail invalid(
+            "no registered node declares a source of kind " + kind
+                + ": a node takes datasets from an inbox its capabilities file names (`sources`), and the file is copied there",
+            "source",
+        );
+    }
+
+    /// `createDataset`: the dataset `a` declares in the caller's project,
+    /// or the project's of the same format and sha256 already there. Either
+    /// way every node's adopt list is reconciled after: one whose inbox
+    /// holds the file is named it and sent its assignment again, also when
+    /// the request that made the dataset stopped before it could.
+    fn create(a: DatasetAsk, ctx: std::api::Context) -> DatasetMade fallible(ApiError) {
+        let project = self.project_of(ctx) or raise;
+        self.declared_source(a.source) or raise;
+        let row = st::DatasetRow {
+            id: "ds_" + (random_hex(12) or fail entropy_failed(err.message)),
+            project: project,
+            format: a.format,
+            sha256: a.sha256,
+            bytes: a.bytes,
+            source: "{\"kind\": " + jq(a.source) + "}",
+            name: a.name,
+            metadata: a.metadata,
+            created_at: now_seconds(),
+        };
+        let kept = self.store.insert_dataset(row) or fail metering_failed(err);
+        let line = dataset_line(kept);
+        if kept.id != row.id && kept.bytes != row.bytes {
+            fail conflict(
+                "dataset " + kept.id + " of this project is this " + kept.format
+                    + " file's sha256 at " + to_string(kept.bytes) + " bytes, not "
+                    + to_string(row.bytes) + ": one digest is one file",
+            );
+        }
+        reconciled(self.store, self.link, "") or fail metering_failed(err);
+        let places = self.store.dataset_places(line + "\n") or fail metering_failed(err);
+        return DatasetMade { created: kept.id == row.id, body: dataset_json(kept, places) };
+    }
+
+    /// `getDataset`: dataset `id`, the caller's project's; another
+    /// project's is not found.
+    fn get(id: String, ctx: std::api::Context) -> String fallible(ApiError) {
+        let project = self.project_of(ctx) or raise;
+        let r = self.store.dataset(id) or fail metering_failed(err);
+        if !r.present || r.project != project { fail not_found("no dataset " + id); }
+        let places = self.store.dataset_places(dataset_line(r) + "\n") or fail metering_failed(err);
+        return dataset_json(r, places);
+    }
+
+    /// `deleteDataset`: dataset `id`, the caller's project's, gone, unless a
+    /// fine-tuning job that has not ended names it (`409`): its node takes
+    /// the file in only while a dataset declares it. A node keeps what it
+    /// adopted. Every node's adopt list is reconciled after, found or not: a
+    /// node whose inbox holds the file is sent an assignment that no longer
+    /// names it unless another dataset declares it, also when the request
+    /// that removed it stopped before it could, and its retry finds nothing
+    /// to remove.
+    fn delete(id: String, ctx: std::api::Context) fallible(ApiError) {
+        let project = self.project_of(ctx) or raise;
+        let r = self.store.dataset(id) or fail metering_failed(err);
+        if r.present && r.project == project {
+            let job = job_naming(self.store, id) or fail metering_failed(err);
+            if len(job) > 0 {
+                fail conflict(
+                    "fine-tuning job " + job + " names dataset " + id
+                        + " and has not ended: cancel it, or wait for it to end",
+                );
+            }
+        }
+        let gone = self.store.delete_dataset(id, project) or fail metering_failed(err);
+        reconciled(self.store, self.link, "") or fail metering_failed(err);
+        if !gone { fail not_found("no dataset " + id); }
+    }
+
+    /// `listDatasets`: the caller's project's datasets, a page at a time
+    /// (`limit`, 1 to 100, and the `cursor` of the page before), in the
+    /// order they were made, then by `id`.
+    fn list(ctx: std::api::Context, path: String) -> String fallible(ApiError) {
+        let project = self.project_of(ctx) or raise;
+        return self.page(project, path) or raise;
+    }
+
+    /// `listAllDatasets`: every project's datasets, paged as a project's
+    /// are.
+    fn list_all(path: String) -> String fallible(ApiError) {
+        return self.page("", path) or raise;
+    }
+
+    /// A page of `project`'s datasets (every project's when ""), as `path`'s
+    /// query asks: where each is read for the whole page at once.
+    fn page(project: String, path: String) -> String fallible(ApiError) {
+        let limit = dataset_limit(path) or raise;
+        let after = dataset_cursor(path) or raise;
+        let page = self.store.dataset_page(project, after, limit) or fail metering_failed(err);
+        // each file once, however many of the page's datasets declare it
+        let mut lines = "";
+        for r in page.rows {
+            let line = dataset_line(r);
+            if !std::str::contains("\n" + lines, "\n" + line + "\n") {
+                lines = lines + line + "\n";
+            }
+        }
+        let places = if len(lines) > 0 {
+            self.store.dataset_places(lines) or fail metering_failed(err)
+        } else {
+            ""
+        };
+        let out = st::JsonList { };
+        let mut last = st::DatasetRow { };
+        for r in page.rows {
+            out.add(dataset_json(r, places));
+            last = r;
+        }
+        return "{\"object\": \"list\", \"data\": [" + out.text() + "], \"next_cursor\": "
+            + (
+                if page.more {
+                    jq(to_string(std::time::unix(last.created_at)) + "." + last.id)
+                } else {
+                    "null"
+                }
+            ) + "}";
+    }
+}
+
+/// True when `capabilities` (a node's, as stored) declares a source of
+/// kind `kind`.
+@bounded_by(capabilities)
+fn declares_source(capabilities: String, kind: String) -> Bool {
+    let mut it = std::json::array_first(std::json::find_field_raw(capabilities, "sources"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "kind") == kind { return true; }
+        it = std::json::array_next(it);
+    }
+    return false;
+}

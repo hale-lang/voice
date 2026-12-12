@@ -63,15 +63,22 @@ type HeldBlob { sha: String = ""; bytes: Int = 0; }
 locus HeldBlobs { capacity { pool rows of HeldBlob indexed_by sha; } }
 
 /// A report as the store keeps it: one file a line, `<sha256> <bytes>`, in
-/// the order of their sha256, how many and their size together.
-type InventoryText { blobs: String = ""; files: Int = 0; bytes: Int = 0; }
+/// the order of their sha256, how many and their size together; and the
+/// files the node's inboxes hold, hashed and not taken yet, in the same
+/// form (`Inventory.inbox`).
+type InventoryText { blobs: String = ""; files: Int = 0; bytes: Int = 0; inbox: String = ""; }
+
+/// The most inbox files a node reports (protocol.yaml `Inventory.inbox`).
+const INBOX_MAX: Int = 512;
 
 /// `Inventory`, checked: each file a 64-hex-digit sha256 and a size, in
-/// the order of their sha256, none twice, at most `INVENTORY_MAX`.
+/// the order of their sha256, none twice, at most `INVENTORY_MAX`; and its
+/// `inbox`, when it has one, the same way, at most `INBOX_MAX`, each at
+/// least a byte.
 @unbounded
 fn read_inventory(body: String) -> InventoryText fallible(ApiError) {
     object_body(body) or raise;
-    let extra = only_keys(body, ",blobs,");
+    let extra = only_keys(body, ",blobs,inbox,");
     if len(extra) > 0 { fail invalid("the inventory has no field " + extra, extra); }
     if kind_of(body, "blobs") != "array" { fail invalid("`blobs` is a required list", "blobs"); }
     let lines = std::bytes::BytesBuilder { initial_cap: 4096 };
@@ -105,7 +112,51 @@ fn read_inventory(body: String) -> InventoryText fallible(ApiError) {
         it = std::json::array_next(it);
     }
     let text = lines.snapshot() or b"";
-    return InventoryText { blobs: std::str::from_bytes(text), files: files, bytes: bytes };
+    return InventoryText {
+        blobs: std::str::from_bytes(text),
+        files: files,
+        bytes: bytes,
+        inbox: read_inbox(body) or raise
+    };
+}
+
+/// `Inventory.inbox`, as the store keeps it: `<sha256> <bytes>` a line, in
+/// the order of their sha256, each once, at most `INBOX_MAX`, each at least
+/// a byte; "" for none.
+@unbounded
+fn read_inbox(body: String) -> String fallible(ApiError) {
+    let kind = kind_of(body, "inbox");
+    if kind == "missing" || kind == "null" { return ""; }
+    if kind != "array" { fail invalid("`inbox` is a list", "inbox"); }
+    let lines = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let mut n = 0;
+    let mut last = "";
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "inbox"));
+    while !it.done {
+        let b = std::str::trim(it.element);
+        let at = "inbox[" + to_string(n) + "]";
+        n = n + 1;
+        if n > INBOX_MAX {
+            fail invalid("at most " + to_string(INBOX_MAX) + " inbox files", "inbox");
+        }
+        if !std::json::valid_object(b) || len(only_keys(b, ",sha256,bytes,")) > 0 {
+            fail invalid(at + " is {\"sha256\", \"bytes\"}", "inbox");
+        }
+        let sha = text_of(b, "sha256");
+        if !hex(sha, 64) { fail invalid(at + ".sha256 is 64 lowercase hex digits", "inbox"); }
+        let size = size_of(b, "bytes");
+        if size < 1 { fail invalid(at + ".bytes is a whole number of bytes, 1 or more", "inbox"); }
+        if len(last) > 0 && !(last < sha) {
+            fail invalid(
+                at + " is out of order or listed twice: the files go by sha256, each once",
+                "inbox",
+            );
+        }
+        last = sha;
+        lines.append_str(sha + " " + to_string(size) + "\n");
+        it = std::json::array_next(it);
+    }
+    return std::str::from_bytes(lines.snapshot() or b"");
 }
 
 /// A whole number, 0 or more, member `name` of `obj`; -1 when it is
@@ -154,8 +205,9 @@ type VariantHeld {
 /// The files `variant` (a recipe's variant, as JSON) pins, as a JSON list:
 /// its own files, and each of its file sets' (a set pinned by a manifest
 /// counts the manifest; the files the manifest lists are not named in the
-/// recipe, so they are not told apart from what no variant lists). What
-/// its prepare step makes is kept apart from the store, and is not one.
+/// recipe, so they are not told apart from what no variant lists), and a
+/// trained recipe's variant its adapter's. What its prepare step makes is
+/// kept apart from the store, and is not one.
 @unbounded
 fn pinned_files(variant: String) -> String {
     let out = std::bytes::BytesBuilder { };
@@ -184,6 +236,16 @@ fn pinned_files(variant: String) -> String {
             n = n + 1;
         }
         set = std::json::array_next(set);
+    }
+    // a trained recipe's adapter, which the node holds as it holds the rest
+    let mut a = std::json::array_first(
+        std::json::find_field_raw(std::json::find_field_raw(variant, "adapter"), "files"),
+    );
+    while !a.done {
+        if n > 0 { out.append_str(","); }
+        out.append_str(a.element);
+        n = n + 1;
+        a = std::json::array_next(a);
     }
     out.append_str("]");
     return std::str::from_bytes(out.snapshot() or b"[]");

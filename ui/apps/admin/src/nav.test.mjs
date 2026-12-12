@@ -17,6 +17,8 @@ test('every screen has a route of its own, which opens it with its item', () => 
     nodes: '#/models/nodes',
     recipes: '#/models/recipes',
     runtimes: '#/models/runtimes',
+    datasets: '#/models/datasets',
+    'fine-tuning': '#/models/fine-tuning',
     accounts: '#/models/accounts',
     queues: '#/models/queues',
     requests: '#/models/requests',
@@ -125,7 +127,7 @@ test('the rail: Overview, the Models layer, Projects, Conversations, and the sys
     rail.map((g) => [g.label ?? null, !!g.apart, g.items.map((it) => it.label)]),
     [
       [null, false, ['Overview']],
-      ['Models', false, ['Catalogue', 'Placements', 'Nodes', 'Recipes', 'Runtimes', 'Accounts', 'Queues', 'Requests', 'Live']],
+      ['Models', false, ['Catalogue', 'Placements', 'Nodes', 'Recipes', 'Runtimes', 'Datasets', 'Fine-tuning', 'Accounts', 'Queues', 'Requests', 'Live']],
       [null, false, ['Projects']],
       ['Conversations', false, ['Chat', 'Conversations', 'Tools']],
       [null, true, ['Changes', 'API']],

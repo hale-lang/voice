@@ -79,8 +79,9 @@ type PlaneState { state: String = "connecting"; detail: String = ""; }
 /// as it pulls its work (pull.hl); this release; the `Serve.endpoint`s it
 /// serves (lib/work `ENDPOINTS_SERVED`, never one it only reads), so the api
 /// queues a request of an endpoint only to nodes that dispatch it; what it
-/// does beyond them (lib/work `FEATURES`: it keeps standby seats), so the
-/// api asks it for nothing it would not do; its `capabilities` (with its
+/// does beyond them (lib/work `FEATURES`: it keeps standby seats, and serves
+/// a trained recipe's adapter), so the api asks it for nothing it would not
+/// do; its `capabilities` (with its
 /// cabled ports) and `local` controls, each already JSON.
 fn registration_body(capabilities: String, local: String) -> String {
     return "{\"protocol\": " + to_string(work::PROTOCOL_PULL) + ", \"version\": " + q(NODE_VERSION)
@@ -125,6 +126,13 @@ locus Plane {
         inventory: String = "";
         inventory_due: Bool = false;
         inventory_retry: Bool = false;
+        // the inboxes' candidates (inbox.hl), reported with the store;
+        // whether the coordinator refused them, as one from before does
+        candidates: String = "";
+        candidates_refused: Bool = false;
+        // runs' reports to send (train.hl), the latest of each run: its id,
+        // a tab, its body escaped, a line each
+        run_reports: String = "";
         // work the session asked for
         report_due: Bool = false;
         read_due: Bool = false;
@@ -139,11 +147,14 @@ locus Plane {
         subscribe LoadChanged as on_load;
         subscribe LinkCheckDone as on_checked;
         subscribe BlobKept as on_kept;
+        subscribe InboxSeen as on_inbox;
         subscribe PortsFound as on_ports;
+        subscribe RunReported as on_run;
         publish PlaneJoined;
         publish AssignmentRead;
         publish LocalApplied;
         publish PlaneReport;
+        publish RunAcked;
     }
 
     run() {
@@ -196,6 +207,7 @@ locus Plane {
         if self.ports_due { self.report_capabilities(); }
         self.check_local();
         if len(self.checked) > 0 { self.report_checked(); }
+        if len(self.run_reports) > 0 { self.report_run(); }
         if std::time::monotonic_ns() >= self.next_beat { self.heartbeat(); }
         std::time::sleep(100ms);
     }
@@ -222,6 +234,38 @@ locus Plane {
         if resp.status == 0 || resp.status >= 500 { return; }
         if resp.status == 401 || resp.status == 403 { self.registered = false; }
         self.checked = self.checked[(nl + 1)..len(self.checked)];
+    }
+
+    /// A run's report to send: it replaces one of the run's not sent yet.
+    @unbounded
+    fn on_run(r: RunReportMsg) {
+        self.run_reports = line_set(self.run_reports, r.id, std::json::escape_string(r.body));
+    }
+
+    /// `PUT /node/v1/runs/{id}`, the first run's report waiting; the
+    /// coordinator's answer to the trainer (`RunAcked`). One the api could
+    /// not take waits for the trainer's next.
+    @unbounded
+    fn report_run() {
+        let nl = std::str::index_of(self.run_reports, "\n");
+        let line = self.run_reports[0..nl];
+        self.run_reports = self.run_reports[(nl + 1)..len(self.run_reports)];
+        let tab = std::str::index_of(line, "\t");
+        if tab < 1 { return; }
+        let id = line[0..tab];
+        let resp = self.call(
+            "PUT",
+            "/node/v1/runs/" + id,
+            std::json::unescape_string(line[(tab + 1)..len(line)]),
+        );
+        if resp.status == 401 || resp.status == 403 { self.registered = false; }
+        let answer = std::str::from_bytes(resp.body);
+        RunAcked <- RunAckMsg {
+            id: id,
+            status: resp.status,
+            held: resp.status != 200 || std::json::find_bool_field(answer, "held"),
+            next_line: std::json::find_int_field(answer, "next_line"),
+        };
     }
 
     /// The cabled ports changed: the capabilities are reported again next
@@ -254,14 +298,37 @@ locus Plane {
         self.inventory_due = true;
     }
 
-    /// `PUT /node/v1/inventory`: what the store holds, when the coordinator
-    /// was not told it yet; told again with the next heartbeat when the
-    /// api could not be reached or failed.
+    /// The inboxes' candidates changed: what the store holds is told next
+    /// turn, with them.
+    fn on_inbox(c: InboxCandidates) {
+        self.candidates = c.lines;
+        self.inventory_due = true;
+    }
+
+    /// `PUT /node/v1/inventory`: what the store holds, and the inboxes'
+    /// candidates, when the coordinator was not told it yet; told again
+    /// with the next heartbeat when the api could not be reached or failed.
+    /// A coordinator from before refuses the candidates (`400`, a field it
+    /// does not know): it is told the store alone until the node registers
+    /// again, and the log says so.
     @unbounded
     fn report_inventory() {
-        let body = inventory_body(self.data + "/blobs", INVENTORY_MAX);
+        let store = inventory_body(self.data + "/blobs", INVENTORY_MAX);
+        let body = if self.candidates_refused { store } else { with_inbox(store, self.candidates) };
         if body == self.inventory { return; }
-        let resp = self.call("PUT", "/node/v1/inventory", body);
+        let mut resp = self.call("PUT", "/node/v1/inventory", body);
+        if resp.status == 400 && body != store {
+            self.candidates_refused = true;
+            log_warn(
+                "the coordinator does not take the inboxes' files, as one from before: it is told the store alone",
+                "",
+            );
+            resp = self.call("PUT", "/node/v1/inventory", store);
+            if resp.status >= 200 && resp.status < 300 {
+                self.inventory = store;
+                return;
+            }
+        }
         if resp.status == 401 || resp.status == 403 {
             self.registered = false;
             return;
@@ -314,8 +381,10 @@ locus Plane {
         // the ports went with the registration
         self.ports_due = false;
         self.ports_retry = false;
-        // a coordinator registered with is told what the store holds
+        // a coordinator registered with is told what the store holds, and
+        // asked again whether it takes the inboxes' files
         self.inventory = "";
+        self.candidates_refused = false;
         self.inventory_due = true;
         self.next_beat = std::time::monotonic_ns() + self.interval_ms * 1000000;
         PlaneReport <- PlaneState { state: "registered", detail: "" };

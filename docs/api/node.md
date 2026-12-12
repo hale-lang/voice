@@ -102,6 +102,52 @@ the hub is and the vault entry its token is in, both optional:
 The token is sent only to the hub's own origin, never to the host a
 download redirects to.
 
+The file may name where datasets reach the node from (`sources`, at
+most 8), each with a name (`^[a-z0-9][a-z0-9-]{0,62}$`) and a kind. This
+build reads one kind, `inbox`: a directory the operator copies JSONL
+files into, `inbox` in the data directory unless its `path` names
+another (absolute, with no `.` or `..` part, never in the node's store,
+`blobs/`), on any filesystem. The node makes a missing one, readable by
+the node's user alone (0700):
+
+```json
+"sources": [{ "name": "inbox", "kind": "inbox" },
+            { "name": "drop", "kind": "inbox", "path": "/srv/datasets" }]
+```
+
+Every 10 s the node looks at each inbox, at most 64 files a look, the
+next in name order each time, so an inbox of more is seen whole across
+looks: a regular file at its top whose name ends `.jsonl` and does not
+begin with `.`, never a link or a directory, and none another name
+links to. A file is known by its inode, device, size, mtime and ctime;
+once one stayed the same from one look at it to the next, the node
+hashes it, once, reports it with its store (protocol `Inventory.inbox`),
+and leaves it where it is: a plain scp that paused holds still too.
+Any change, another file renamed over it among them, is hashed afresh.
+The node takes a file into its store only once the coordinator names
+its digest (protocol `Assignment.adopt`), which it does for a dataset
+pinned to it, and takes it by copy, never by moving the file, which a
+paused writer may still hold open: the copy (a clone of the file's
+blocks where the filesystem makes one) is hashed and kept as
+`blobs/<sha256>`, read-only, only when it matches; a copy that does not
+is dropped and the file hashed afresh. A file over 4 GiB stays,
+unhashed, and the log says why. Sending to a name that begins with `.`
+and renaming it once whole (`rsync` does) keeps a half-sent file from
+being reported.
+
+The node never removes a file from an inbox: its sender, or the
+operator, does. A file taken (or whose digest the store held already)
+is listed in `/node/v1/status` (`inbox.originals`) with its digest and
+when; its digest is in the store; whether its sender has finished writing it is the sender's to know (the original of a paused upload of B, A's lines
+and more, is listed as taken for A while B is still being written).
+Remove one once its sender is done and the dataset shows its digest
+held. While it stays as it was taken it is no candidate; once it
+changes it is a new file. What each inbox holds, with each file's
+digest, and what it took lately are in `/node/v1/status` too. `git` and
+`s3` are reserved for kinds to come; the node refuses them at start, as
+it does any other kind. The node declares each source's name and kind
+with its capabilities (protocol `Capabilities.sources`), never its path.
+
 The file may also hold back memory from models, which the node
 otherwise offers whole: `"hardware": {"model_memory_bytes": N}`. The node
 measures the rest of `hardware` itself (the platform, memory, its
@@ -272,6 +318,60 @@ Type: object
 | `in_flight` | integer | yes | The requests it serves now, across its seats, each at most its seat's concurrency. |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 | `seats` | array of [Seat](#schema-seat) & [SeatState](#schema-seatstate) | yes | The assigned seats, each with its state on this node and how it pulls its work (`pull`: its plan's version, the queues it consumes in order, and whether it sweeps them, waits on each with a standing pull, is full, held or off). |  |
+| `inbox` | object |  | What the node's inboxes hold and took lately (the capabilities file's `sources`), each file with its digest, so the operator who sent it can name it. Both empty until an inbox held one. |  |
+| `inbox.waiting` | array of [InboxFile](#schema-inboxfile) | yes | The files the inboxes hold, hashed and reported as candidates, not yet taken into the store. | items ≤ 512 |
+| `inbox.originals` | array of [InboxOriginal](#schema-inboxoriginal) | yes | The files taken into the store (or whose digest the store held already) and still in their inbox, as they were taken. For each, its digest is in the store; whether its sender has finished writing it is the sender's to know. The node never removes one: its sender or the operator does. One that changes leaves this list, a new file. | items ≤ 512 |
+| `inbox.adopted` | array of [InboxAdoption](#schema-inboxadoption) | yes | What the inboxes took lately, the newest first. | items ≤ 16 |
+
+<a id="schema-inboxfile"></a>
+
+### InboxFile
+
+One file an inbox source holds, hashed.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `source` | string | yes | The inbox's name, as the capabilities file gives it. |  |
+| `name` | string | yes | The file's name in the inbox. |  |
+| `sha256` | string | yes | Its digest when it was hashed, as the file was then. | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes |  | ≥ 1 |
+
+<a id="schema-inboxoriginal"></a>
+
+### InboxOriginal
+
+One file an inbox source holds whose digest the store took (or held
+already): its digest is in the store; whether its sender has finished writing it is the sender's to know.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `source` | string | yes | The inbox's name, as the capabilities file gives it. |  |
+| `name` | string | yes | The file's name in the inbox. |  |
+| `sha256` | string | yes | The digest the store took it as. | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes |  | ≥ 1 |
+| `taken_at` | string (date-time) | yes |  |  |
+| `identity` | string | yes | The file as it was taken: its size, mtime, inode, device and ctime, as `stat` gave them. Another identity is another file. |  |
+
+<a id="schema-inboxadoption"></a>
+
+### InboxAdoption
+
+One inbox file whose digest the coordinator named, and what became of it.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `source` | string | yes | The inbox's name, as the capabilities file gives it. |  |
+| `name` | string | yes | The file's name in the inbox. |  |
+| `sha256` | string | yes | Its digest, the name it has in the store (`blobs/<sha256>`). | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes |  | ≥ 1 |
+| `adopted_at` | string (date-time) | yes |  |  |
+| `outcome` | string, one of `kept`, `held`, `changed` | yes | `kept`: copied into the store. `held`: the store held its digest already. Either way the file stays in the inbox (`originals`). `changed`: its copy did not hash to the digest named, so nothing was kept, and the file is hashed afresh. |  |
 
 <a id="schema-health"></a>
 
@@ -639,6 +739,19 @@ Type: object
 | `gids[].address` | string | yes | The GID as an address, an IPv4-mapped GID as its IPv4 address. |  |
 | `neighbors` | array of string |  | The hardware addresses the node sees on the link: its neighbour tables' (IPv6 neighbour discovery after a ping to all nodes on the link, `ff02::1`, and ARP after a ping to the other end of a /30 or /31) and LLDP's, where the machine runs it. | items ≤ 16 |
 
+<a id="schema-source"></a>
+
+### Source
+
+One source of datasets a node declares.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `name` | string | yes | Its name on the node, distinct among its sources. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `kind` | string | yes | `inbox`, the one kind voice's node reads now: a directory on the node the operator copies JSONL files into; the node moves each into its store once it holds still. `git` and `s3` are reserved for kinds to come. No enum: the coordinator keeps a kind it does not know as the node declared it, so a node upgraded before its coordinator still registers. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+
 <a id="schema-capabilities"></a>
 
 ### Capabilities
@@ -656,3 +769,4 @@ Type: object
 | `hardware` | [Hardware](#schema-hardware) |  |  |  |
 | `links` | array of [Link](#schema-link) |  | The direct links to other nodes its operator declared on the machine, in the node's capabilities file beside its engines (each machine's own interfaces and addresses): for each peer, the local ports cabled to it. A link declared here wins over the one the coordinator finds from `ports` for the same peer. A model is placed across two nodes only when each has a link to the other, declared or found, and their link passed its check (openapi.yaml `checkNodeLink`). | items ≤ 4 |
 | `ports` | array of [CabledPort](#schema-cabledport) |  | The machine's cabled ports, as the node finds them: each network interface with an RDMA (RoCE) device and a carrier. The node looks at start and again whenever a carrier comes or goes, and reports its capabilities again when what it found changed (`reportCapabilities`). The coordinator pairs two nodes' ports by what each sees on its link (`neighbors`), and uses the link it finds as a declared one (`Link`): its first port the pair of ports that share an address family (and an IPv4 subnet), each port at the address it already has, IPv4 before IPv6 link-local, and the RoCE v2 GID that carries that address as its `gid_index`. Voice configures no host networking: a port with neither address is cabled but not addressed. | items ≤ 8 |
+| `sources` | array of [Source](#schema-source) |  | Where datasets reach the node from, as its operator configured them in its capabilities file (node.yaml, "The capabilities file"): each source's name and kind, never what it holds or needs on the machine (a path, a credential), which stays there. A dataset is pinned by its sha256 alone, and a node that took a file from a source holds it in its store like any other (`reportInventory`), so the coordinator learns which nodes hold a digest from their inventories, never from here (docs/design/fine-tuning.md). Absent when it declares none, and from a node from before. | items ≤ 8 |

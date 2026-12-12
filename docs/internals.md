@@ -1978,9 +1978,10 @@ are generated from `openapi.yaml`, and it follows changes through the admin even
 (`GET /admin/v1/events`). The Datasets screen, in the Models layer, lists
 every project's datasets (`GET /admin/v1/datasets`): name, project,
 format, digest, size, status, the nodes that hold each and the nodes whose
-inbox has it. A training placement's inspector lists its bases, each
-with its training seat, and the placement reads ready to train only when
-every base's seat is on standby with its inputs verified.
+inbox has it. A training placement's inspector lists its bases (or any
+trainable base) and its trainer, and the placement reads ready while its
+one seat stands by, idle or keeping its last run's base, and starting
+while its node fetches the trainer or a job's base, how far.
 Queue routing's board has a screen of its own in the Models layer, Queues
 (`GET /admin/v1/queues`): each model's partitions with their tickets
 waiting and their oldest's age, and each seat's plan beside how its node

@@ -134,8 +134,9 @@ the overview, its Tools under Conversations.
   its node says it pulls and the plan it follows.
 - **Requests** and **Conversations:** the ledger, each a live table filtered and paged in the URL; a row opens the request or the conversation.
 - **Placements:** what is placed where and its seats' state, pinned,
-  dynamic or training (a training one ready to train once every base's
-  seat stands by with its weights verified); a dynamic
+  dynamic or training (a training one ready while its one seat stands
+  by, idle or keeping its last run's base, and saying how far its node
+  has fetched a job's base); a dynamic
   placement's row says the model it runs (or idle) and how many callers
   wait, and opened, its tenure counting down, the scheduler's next
   choice, each model's queue, the interests waiting and the scheduler's

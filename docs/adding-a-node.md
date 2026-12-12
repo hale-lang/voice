@@ -146,7 +146,8 @@ wrote.
 A node tells the api what it does beyond its engines when it registers
 (`Registration.features`): it keeps `standby` seats (a dynamic
 placement's, fetched and verified and not started), `training` seats (a
-training placement's, one per base) and serves `adapters` (a trained
+training placement's one seat, idle until a job's base is given it) and
+serves `adapters` (a trained
 recipe's LoRA adapter over its base). Every node of this release says all
 three; one installed from before is refused a seat that needs one, naming
 it, and a seat it already has is sent to it disabled. Install it again at
@@ -156,11 +157,12 @@ A training placement needs a Linux node with an NVIDIA GPU of a compute
 capability the trainer's runtime names, on a host driver of R580 or later
 ([`runtimes/README.md`](../runtimes/README.md), `unsloth`), and bases whose
 recipe carries a training figure
-([`recipes/README.md`](../recipes/README.md)). Its seats fetch each base
-and the trainer's image and stand by until a run is assigned. Keep room in
-Docker's storage for that image, about 7 GB unpacked (the runtimes'
-README has the figures): the placement counts the bases' weights against
-the node's disk, not the image.
+([`recipes/README.md`](../recipes/README.md)). Its one seat pulls the
+trainer's image and stands by; a job assigned it brings its base, which
+the node fetches then, unless its store holds it. Keep room in Docker's
+storage for that image, about 7 GB unpacked (the runtimes' README has the
+figures): a job is assigned only where the node's disk holds its base's
+weights and its run's output, never counting the image.
 
 A trained recipe is placed only on a node whose store holds both its
 adapter files, `~/.voice/node-data/blobs/<sha256>` at their pinned sizes,

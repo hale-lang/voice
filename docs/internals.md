@@ -1062,7 +1062,14 @@ training seat on standby whatever its config's `standby` says (lib/work
 `seat_trains`, `seat_standby`): it fetches and verifies the base's weights
 and pulls the trainer's image as any seat's, starts no server, and says
 `standby`, "a training placement's base", once verified, its `verified`
-the inputs' key (node/run.hl `standby_reason`). It registers `training`
+the inputs' key (node/run.hl `standby_reason`). A seat's read says whether
+that key is the one of its config now (`SeatView.verified`, lib/work
+`inputs_verified`, the one judgment `readied_on` makes too), whatever its
+status: a report on standby may name no inputs, or those of a config it
+had before. A training seat is ready for a run only on `standby` and
+verified, its node up and on its assignment (api/inference.hl
+`training_unready`), and the UI says a training placement ready only when
+each of its bases is. It registers `training`
 (lib/work `FEATURES`); a training seat is refused `409` on a node that has
 not (api/nodes.hl `check_training`, after `check_standby`, so the first is
 refused before any is made) and assigned disabled to one that went back to

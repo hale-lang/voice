@@ -10,6 +10,8 @@ export type SeatReport = {
   progress?: { done_bytes: number; total_bytes: number } | null;
   // when its state (status and reason) began
   since?: string | null;
+  // its node has verified every input of its config now (`SeatSummary.verified`)
+  verified?: boolean;
 };
 
 /** A dynamic placement's model, as far as its state reads it. */
@@ -120,8 +122,10 @@ function dynamicState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | u
 
 /**
  * A training placement's state: `ready` once every base's seat stands by on
- * its node, its weights and the trainer fetched and verified; `starting`
- * while one is fetched; `stopped` when one is not coming. It serves none.
+ * its node and the node has verified the inputs of its config now (its
+ * weights and the trainer: `verified`, which a seat's status alone never
+ * says); `starting` while one is fetched or not yet verified; `stopped` when
+ * one is not coming. It serves none.
  */
 function trainingState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | undefined, now: number): PlacementState {
   const seats = (p.models ?? []).map((m) => ({ ref: m.seat, s: seatAt(m.seat) }));
@@ -129,9 +133,11 @@ function trainingState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | 
   if (stopped.length > 0) {
     return { state: 'stopped', label: 'not ready', detail: stopped.map((x) => whyStopped(x.ref, x.s, now)).join('; ') };
   }
-  const coming = seats.filter((x) => x.s!.status !== 'standby');
+  const ready = (s: SeatReport) => s.status === 'standby' && s.verified === true;
+  const coming = seats.filter((x) => !ready(x.s!));
   if (coming.length > 0) {
-    return { state: 'starting', label: 'starting', detail: `${seats.length - coming.length} of ${seats.length} bases ready · ${coming.map((x) => comingUp(x.s!, now)).join(', ')}` };
+    const words = (s: SeatReport) => (s.status === 'standby' ? held(`${s.node} verifying its inputs`, s, now) : comingUp(s, now));
+    return { state: 'starting', label: 'starting', detail: `${seats.length - coming.length} of ${seats.length} bases ready · ${coming.map((x) => words(x.s!)).join(', ')}` };
   }
   return { state: 'standby', label: 'ready', detail: `${seats.length} ${seats.length === 1 ? 'base' : 'bases'} ready to train` };
 }

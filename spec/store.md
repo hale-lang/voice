@@ -631,8 +631,9 @@ A local model put on nodes (`createPlacement`): the `Placement` the api
 decided, with the variant it chose and each variant's fit, as of the
 hardware the nodes declared when it was made. `model` is kept beside the
 body so a model's placements are found without reading every body; a
-dynamic placement's is empty, its models each in its body (`models`). A
-removed placement keeps its row, so its id is never reused.
+dynamic placement's is empty, its models each in its body (`models`), and
+so is a training placement's, its bases in its body (`models`, `kind:
+training`). A removed placement keeps its row, so its id is never reused.
 
 ```sql
 create table placement (
@@ -1875,7 +1876,9 @@ one's each of its models on its node. The api checks it before it places,
 and two api instances placing at once both pass that check, so the store
 holds it: a placement's row claims each of its node's models in the
 transaction that inserts it, the claim's primary key refuses a second, and
-its removal gives them back. Of two transactions claiming one, the second
+its removal gives them back. A training placement (its body's `kind`)
+claims none: it serves none of its bases, so it stands beside a placement
+that serves one, and that one beside it. Of two transactions claiming one, the second
 waits on the first and finds it taken once it commits.
 
 The live placements migrated claim what they place. Two of them that

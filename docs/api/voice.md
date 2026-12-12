@@ -1983,6 +1983,29 @@ started until the scheduler runs it. Refused `409` on a node that
 has not registered that it keeps standby seats
 (`Registration.features`), with nothing made.
 
+A training placement (`kind: training`) hands one node to the jobs
+voice trains (docs/design/fine-tuning.md): it names the base models
+they may train there (`models`), one run at a time, and no tenure.
+Each base is a generative model whose recipe has a safetensors
+variant that carries a training figure (`RecipeVariant.training`),
+fitted to the node by that figure under voice's trainer (a runtime
+whose server is `unsloth`), beside what the node's other placements
+hold; a base with no such variant, one named by a variant that
+carries none, and one that does not fit are refused, naming it.
+What it holds of the node's memory for models is its largest base's
+figure, one run at a time, and its bases' files fit the node's disk
+together, as a dynamic placement's models' do. Each base gets a
+training seat, `<leader>/<id>-<n>` (protocol.yaml
+`ManagedConfig.contract: training`), on standby: its node fetches
+and verifies the base's weights and the trainer's image, and starts
+nothing. A training seat serves no model, so no request reaches it
+and no queue is made for it; nor does the placement keep a model
+off the node: a placement that serves one of its bases there is
+placed beside it, and it beside that one. Refused `409` on a node
+that has not registered that it keeps training seats
+(`Registration.features`), with nothing made. Withdrawing it
+removes its seats.
+
 Request body
 
 `application/json`
@@ -1991,15 +2014,15 @@ Schema: [PlacementCreate](#schema-placementcreate)
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic placement's is at most 61 long: its seats are `<id>-<n>`. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic or training placement's is at most 61 long: its seats are `<id>-<n>`. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `kind` | [PlacementKind](#schema-placementkind) |  |  |  |
-| `account` | string | yes | The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it. |  |
-| `model` | string |  | A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic one names `models` instead. |  |
-| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names it always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. | items ≥ 1; items ≤ 8 |
-| `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned placement names none. | ≥ 900; ≤ 86400 |
-| `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic placement names one node. | items ≥ 1; items ≤ 2 |
-| `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. |  |
-| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. |  |
+| `account` | string | yes | The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it; a training placement's runs do. |  |
+| `model` | string |  | A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic or training one names `models` instead. |  |
+| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names it always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. A training placement's too: the base models its jobs may train there, one run at a time, each a generative model whose recipe has a variant that carries a training figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned or a training placement names none. | ≥ 900; ≤ 86400 |
+| `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic or training placement names one node. | items ≥ 1; items ≤ 2 |
+| `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
+| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
 
 Responses:
 
@@ -2695,7 +2718,7 @@ Schema: [Seat](#schema-seat)
 | `id` | [Slug](#schema-slug) | yes | Unique on the node. Its full name is `<node>/<seat>`. |  |
 | `engine` | string | yes | The id of one of the node's declared engines. |  |
 | `account` | string | yes | The coordinator account this seat spends. Several seats, on one node or many, may name the same account and share its limits. |  |
-| `serves` | array of [SeatModel](#schema-seatmodel) | yes |  | items ≥ 1 |
+| `serves` | array of [SeatModel](#schema-seatmodel) | yes | The models it serves, at least one; a training seat's (`ManagedConfig.contract: training`) none, since its runs are no requests: it consumes no queue. |  |
 | `data_classes` | array of string |  | Data classes this seat may carry. Defaults to `[internal]`. |  |
 | `concurrency` | integer |  | Requests this seat serves at once. A placement's seat's is what its runtime is started with (TensorFold's `--parallel`, 32; llama-server's slots, as many requests of the context its placement promises as its prompt cache holds, one to four; vLLM's `--max-num-seqs`, 32; the decision server's 1), derived from its config, and the node holds it to that whatever this says. Any other seat's is what its operator set. | default `1`; ≥ 1 |
 | `enabled` | boolean |  |  | default `true` |
@@ -4809,15 +4832,15 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic placement's is at most 61 long: its seats are `<id>-<n>`. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic or training placement's is at most 61 long: its seats are `<id>-<n>`. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `kind` | [PlacementKind](#schema-placementkind) |  |  |  |
-| `account` | string | yes | The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it. |  |
-| `model` | string |  | A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic one names `models` instead. |  |
-| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names it always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. | items ≥ 1; items ≤ 8 |
-| `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned placement names none. | ≥ 900; ≤ 86400 |
-| `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic placement names one node. | items ≥ 1; items ≤ 2 |
-| `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. |  |
-| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. |  |
+| `account` | string | yes | The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it; a training placement's runs do. |  |
+| `model` | string |  | A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic or training one names `models` instead. |  |
+| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names it always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. A training placement's too: the base models its jobs may train there, one run at a time, each a generative model whose recipe has a variant that carries a training figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned or a training placement names none. | ≥ 900; ≤ 86400 |
+| `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic or training placement names one node. | items ≥ 1; items ≤ 2 |
+| `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
+| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
 
 <a id="schema-placementkind"></a>
 
@@ -4827,9 +4850,13 @@ Who decides what a placement runs. `pinned`: the one model it names,
 always, its seat started as it is placed. `dynamic`: voice's
 scheduler, one of the models it names at a time, from what callers
 ask for (docs/design/dynamic-placement.md); its seats wait on
-standby until the scheduler runs one. Left out, `pinned`.
+standby until the scheduler runs one. `training`: the jobs it is
+given, one run at a time, each on one of the base models it names
+(docs/design/fine-tuning.md); it serves none of them, and its
+seats, a training seat a base, wait on standby. Left out,
+`pinned`.
 
-Type: string, one of `pinned`, `dynamic`
+Type: string, one of `pinned`, `dynamic`, `training`
 
 Notes: default `"pinned"`
 
@@ -4837,9 +4864,10 @@ Notes: default `"pinned"`
 
 ### PlacementModelCreate
 
-One model of a dynamic placement: a catalog model and, as a pinned
-placement names them for its own, the operator's choice of its
-form and runtime. One list of these rather than parallel lists, so
+One model of a dynamic placement, or one base of a training
+placement: a catalog model and, as a pinned placement names them
+for its own, the operator's choice of its form and runtime; a
+base's form one that carries a training figure. One list of these rather than parallel lists, so
 each model's choice is said with it.
 
 Type: object
@@ -4856,7 +4884,11 @@ Type: object
 
 One model of a dynamic placement, as it was placed: its fit, its
 seat, and what that seat holds of the node's memory for models once
-it runs.
+it runs. A training placement's base alike: its variant one that
+carries a training figure, its runtime voice's trainer, each
+variant's fit judged by that figure (one that carries none said
+not to fit), and its seat a training seat, which reserves the
+figure and keeps no cache.
 
 Type: object
 
@@ -4867,10 +4899,10 @@ Type: object
 | `variant` | string | yes | The form chosen. |  |
 | `runtime` | string | yes | The runtime chosen to serve it. |  |
 | `chosen_by` | string, one of `coordinator`, `operator` | yes |  |  |
-| `seat` | string | yes | The seat that serves it, `<leader>/<id>-<n>`, `n` its place in `models` from 1: on standby (protocol.yaml `ManagedConfig.standby`) until the scheduler runs it. |  |
+| `seat` | string | yes | The seat that serves it, `<leader>/<id>-<n>`, `n` its place in `models` from 1: on standby (protocol.yaml `ManagedConfig.standby`) until the scheduler runs it. A training placement's base's training seat, which serves no model and stands by, its base's weights and the trainer fetched, for the runs it is given. |  |
 | `fit` | array of [VariantFit](#schema-variantfit) | yes | Each variant of its recipe, judged against the node as it declared its hardware when the placement was made. |  |
-| `cache_tokens` | integer | yes | The prompt cache its seat keeps, in tokens, as a pinned placement's `cache_tokens`. | ≥ 1 |
-| `reserved_bytes` | integer | yes | What is reserved for its seat of the node's memory for models, as a pinned placement's `reserved_bytes`. | ≥ 1 |
+| `cache_tokens` | integer | yes | The prompt cache its seat keeps, in tokens, as a pinned placement's `cache_tokens`; 0 for one that keeps none (a model that answers no text, a training placement's base). | ≥ 0 |
+| `reserved_bytes` | integer | yes | What is reserved for its seat of the node's memory for models, as a pinned placement's `reserved_bytes`; a training placement's base's, its training figure (`RecipeVariantTraining.memory_bytes`). | ≥ 1 |
 | `held_bytes` | integer | yes | What its seat holds of the node's memory for models once it runs, as a pinned placement's `held_bytes`. | ≥ 1 |
 
 <a id="schema-placementactive"></a>
@@ -5400,11 +5432,11 @@ Type: [PlacementCreate](#schema-placementcreate) & object
 | `seat` | string |  | The seat it created, `<leader>/<id>`. A pinned placement's. |  |
 | `follower_seat` | string |  | Across two nodes, the seat it created on its follower, `<follower>/<id>`, which serves nothing itself; left out on one node. |  |
 | `fit` | array of [VariantFit](#schema-variantfit) |  | Each variant of the recipe, judged against the nodes as they declared their hardware when the placement was made. A pinned placement's. |  |
-| `models` | array of [PlacementModel](#schema-placementmodel) |  | A dynamic placement's models, each as it was placed, in the order it named them. |  |
+| `models` | array of [PlacementModel](#schema-placementmodel) |  | A dynamic or training placement's models, each as it was placed, in the order it named them. |  |
 | `active` | [PlacementActive](#schema-placementactive) \| null |  | A dynamic placement's: the model its scheduler runs now, the one of its seats off standby; left out until it starts one. |  |
 | `revision` | integer |  | 1 as it is made, raised on every change to the placement (a dynamic placement's scheduler's), so a change decided from an older one is refused. | ≥ 1 |
 | `cache_tokens` | integer |  | The prompt cache its seat keeps, in tokens, shared by the conversations it holds: room for four of the model's context (at most 128k each) from at most half the memory its variant leaves on the node, and no larger than the variant itself; never less than the 32k its variant's memory provides. Left out of a placement made before voice sized it. A llama-server seat is started with as many slots as it holds requests of that context (32k, or the model's own when it is made for less), one to four, and divides it among them: its concurrency. A pinned placement's; a dynamic one's models each have theirs. | ≥ 1 |
-| `reserved_bytes` | integer |  | What is reserved for it of its node's memory for models: its variant's need and its cache, all of it from when it is placed; across two nodes, what is reserved on each. Its seat holds that and its server's own, 2 GiB (the process, its GPU context and compute buffers; vLLM is given that sum as its share of the GPU). A later placement on the node fits in what the others leave. A dynamic placement's is its largest model's, one running at a time. | ≥ 1 |
+| `reserved_bytes` | integer |  | What is reserved for it of its node's memory for models: its variant's need and its cache, all of it from when it is placed; across two nodes, what is reserved on each. Its seat holds that and its server's own, 2 GiB (the process, its GPU context and compute buffers; vLLM is given that sum as its share of the GPU). A later placement on the node fits in what the others leave. A dynamic placement's is its largest model's, one running at a time; a training placement's its largest base's training figure, one run at a time, and its trainer's process takes the same 2 GiB. | ≥ 1 |
 | `held_bytes` | integer |  | What its seat holds of each of its nodes' memory for models once it runs: `reserved_bytes` and its server's own. A node's `model_memory_bytes` less what its placements hold is what a later placement fits in; on a GPU with memory of its own (not `unified`), no more than that GPU's `memory_bytes` less what they hold. Left out with `reserved_bytes`. | ≥ 1 |
 | `created_at` | string (date-time) | yes |  |  |
 
@@ -5680,7 +5712,7 @@ Type: object
 | `id` | [Slug](#schema-slug) | yes |  |  |
 | `engine` | string | yes |  |  |
 | `account` | string | yes |  |  |
-| `serves` | array of [SeatModel](#schema-seatmodel) | yes |  | items ≥ 1 |
+| `serves` | array of [SeatModel](#schema-seatmodel) | yes | The models it serves; none for a training placement's seat. |  |
 | `data_classes` | array of string |  |  |  |
 | `concurrency` | integer |  | The requests it serves at once. A placement's seat's is what its runtime is started with (`Seat.concurrency` in the node protocol). | ≥ 1 |
 | `enabled` | boolean |  |  |  |
@@ -7507,7 +7539,7 @@ Type: object
 | `id` | [Slug](#schema-slug) | yes | Unique on the node. Its full name is `<node>/<seat>`. |  |
 | `engine` | string | yes | The id of one of the node's declared engines. |  |
 | `account` | string | yes | The coordinator account this seat spends. Several seats, on one node or many, may name the same account and share its limits. |  |
-| `serves` | array of [SeatModel](#schema-seatmodel) | yes |  | items ≥ 1 |
+| `serves` | array of [SeatModel](#schema-seatmodel) | yes | The models it serves, at least one; a training seat's (`ManagedConfig.contract: training`) none, since its runs are no requests: it consumes no queue. |  |
 | `data_classes` | array of string |  | Data classes this seat may carry. Defaults to `[internal]`. |  |
 | `concurrency` | integer |  | Requests this seat serves at once. A placement's seat's is what its runtime is started with (TensorFold's `--parallel`, 32; llama-server's slots, as many requests of the context its placement promises as its prompt cache holds, one to four; vLLM's `--max-num-seqs`, 32; the decision server's 1), derived from its config, and the node holds it to that whatever this says. Any other seat's is what its operator set. | default `1`; ≥ 1 |
 | `enabled` | boolean |  |  | default `true` |

@@ -437,7 +437,7 @@ Type: object
 | `id` | [Slug](#schema-slug) | yes | Unique on the node. Its full name is `<node>/<seat>`. |  |
 | `engine` | string | yes | The id of one of the node's declared engines. |  |
 | `account` | string | yes | The coordinator account this seat spends. Several seats, on one node or many, may name the same account and share its limits. |  |
-| `serves` | array of [SeatModel](#schema-seatmodel) | yes |  | items ≥ 1 |
+| `serves` | array of [SeatModel](#schema-seatmodel) | yes | The models it serves, at least one; a training seat's (`ManagedConfig.contract: training`) none, since its runs are no requests: it consumes no queue. |  |
 | `data_classes` | array of string |  | Data classes this seat may carry. Defaults to `[internal]`. |  |
 | `concurrency` | integer |  | Requests this seat serves at once. A placement's seat's is what its runtime is started with (TensorFold's `--parallel`, 32; llama-server's slots, as many requests of the context its placement promises as its prompt cache holds, one to four; vLLM's `--max-num-seqs`, 32; the decision server's 1), derived from its config, and the node holds it to that whatever this says. Any other seat's is what its operator set. | default `1`; ≥ 1 |
 | `enabled` | boolean |  |  | default `true` |

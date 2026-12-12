@@ -879,6 +879,7 @@ locus Seats {
         self.check(row) or raise;
         check_placed(row) or raise;
         check_standby(self.store, row) or raise;
+        check_training(self.store, row) or raise;
         if c.has_concurrency { placed_concurrency(row) or raise; }
         let held = self.store.seats() or fail store_down(err);
         let mut on_node = 0;
@@ -929,7 +930,10 @@ locus Seats {
         if u.has_config { row.config = config_text(u.config, false) or raise; }
         self.check(row) or raise;
         if u.has_serves || u.has_config { check_placed(row) or raise; }
-        if u.has_config { check_standby(self.store, row) or raise; }
+        if u.has_config {
+            check_standby(self.store, row) or raise;
+            check_training(self.store, row) or raise;
+        }
         if u.has_concurrency { placed_concurrency(row) or raise; }
         let after = seat_view(self.store, row, n) or raise;
         self.store.update_seat(
@@ -994,12 +998,21 @@ locus Seats {
     }
 
     /// A seat names an engine and an account that exists, serves at least
-    /// one model, and serves at least one request at once.
+    /// one model, and serves at least one request at once; a training seat
+    /// (lib/work `seat_trains`) serves none, its runs being no requests.
     fn check(s: st::SeatRow) -> Bool fallible(CtlError) {
         if len(s.engine) == 0 {
             fail bad("`engine` names one of the node's engines", "engine");
         }
-        if s.serves.items.count() == 0 {
+        if work::seat_trains(s.config) {
+            if s.serves.items.count() > 0 {
+                fail bad(
+                    "seat " + s.id
+                        + " is a training seat, which serves no model: `serves` is empty",
+                    "serves",
+                );
+            }
+        } else if s.serves.items.count() == 0 {
             fail bad("`serves` names at least one model", "serves");
         }
         if s.concurrency < 1 { fail bad("`concurrency` is at least 1", "concurrency"); }
@@ -1024,10 +1037,11 @@ locus Seats {
 /// A seat a placement made runs that model's weights and serves that model
 /// alone (placements.hl); another model is served by a placement of its
 /// own. Held when a seat is made and when its models or config change, so a
-/// seat kept from before can still be disabled or repaired.
+/// seat kept from before can still be disabled or repaired. A training
+/// placement's seat serves none (`check`).
 fn check_placed(s: st::SeatRow) -> Bool fallible(CtlError) {
     let placed = std::json::find_string_field(s.config, "placement");
-    if len(placed) > 0 {
+    if len(placed) > 0 && !work::seat_trains(s.config) {
         let model = std::json::find_string_field(s.config, "model");
         let one = s.serves.items.at(0) or st::SeatModel { };
         if s.serves.items.count() != 1 || one.model != model {
@@ -1065,6 +1079,32 @@ fn check_standby(store: st::Store, s: st::SeatRow) -> Bool fallible(CtlError) {
                         " registered without standby seats, so it would start it: upgrade the node"
                     } else {
                         " has not registered, so it has not said it keeps standby seats"
+                    }
+                ),
+        );
+    }
+    return true;
+}
+
+/// A training seat (lib/work `seat_trains`) is put only on a node that
+/// registered it keeps them (`Registration.features` `training`): a node
+/// from before would take the trainer for a server to start. Refused
+/// otherwise, naming the node; held as `check_standby` is, and such a seat
+/// is assigned disabled meanwhile (fleet.hl `training_unknown`). Only a
+/// managed engine's seat trains; on a node that has not registered, whose
+/// engines are not known, a training config is refused.
+fn check_training(store: st::Store, s: st::SeatRow) -> Bool fallible(CtlError) {
+    if !work::seat_trains(s.config) { return true; }
+    let f = store.fleet(s.node) or fail store_down(err);
+    if f.present && engine_kind_of(f.capabilities, s.engine) != "managed" { return true; }
+    if !work::has_feature(f.features, "training") {
+        fail clash(
+            "seat " + s.id + " is a training seat, and node " + s.node
+                + (
+                    if f.present {
+                        " registered without training seats, so it would start its trainer as a server: upgrade the node"
+                    } else {
+                        " has not registered, so it has not said it keeps training seats"
                     }
                 ),
         );

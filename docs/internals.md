@@ -1023,6 +1023,62 @@ marks it `dynamic`, a plan always keeps it (its memory taken, its models
 beside every add on its node) and never keeps it for a want, removes it or
 reuses its seats.
 
+A training placement (`PlacementCreate.kind: training`,
+[`design/fine-tuning.md`](./design/fine-tuning.md)) is made by the same
+gate as a dynamic one, the kind telling them apart: its one node, its
+`models` (the bases its jobs may train, 1 to 8, each at most once) and no
+`tenure` (`422` when it names one). A base is a catalog model whose own
+contract is `generative` (one that answers anything else is refused, its
+recipe's contract notwithstanding), whose recipe has a variant that
+carries a training figure (`RecipeVariant.training`: `memory_bytes` and
+`max_seq_len`, measured by hand for voice's one method, QLoRA at rank 16;
+api/recipes.hl `training_body` takes it only on a safetensors variant of a
+generative recipe, both fields whole numbers at least 1). It is fitted by
+that figure: `trainable` hands `choose_fit` the recipe with only its
+variants that carry one, each with `memory_bytes` the figure's
+(`training_variants`), and the contract `training`, so the one runtime
+picked is one whose server serves it (lib/work `serves_contract`: voice's
+trainer, `unsloth`, alone), `reserve` reserves the figure and no cache, and
+`footprint` adds the trainer process's 2 GiB as any seat's server's. A base
+whose recipe has no such variant, one named by a variant that carries none
+(`422`, naming the model and the variant), and one whose figure does not fit
+are refused, naming the model; a variant that carries none is listed in its
+fit as not fitting (`with_untrained`). It holds its largest base's figure,
+as a dynamic placement its largest model's, and its bases' files are held to
+the node's disk together (`disk_together`), the seat's variant fetched
+whole as the recipe has it. Each base gets a training seat, `<id>-<n>`,
+config `contract: training`, its base's variant and the trainer, the figure
+as `reserved_bytes`, `standby: true`, and no `serves`: a training seat
+serves no model (api/nodes.hl `check` refuses one that names any, and asks
+any other seat for at least one), so no queue is made for it, eligibility,
+`/v1/models` and a catalog model's `seats` never count it, the brain holds
+it ("a training seat: it serves no requests", brain/plan.hl `hold_of`, so it
+consumes no queue, its own neither), and its concurrency is the trainer's,
+one (lib/concurrency). `training` is a seat's contract alone (lib/work
+`contract_known`, `TRAINING`): `ModelContract` keeps the four a catalog
+model and a recipe may say, and api/enums.hl `contract_of` reads anything
+else as `generative`, so no model is served as training. A node keeps a
+training seat on standby whatever its config's `standby` says (lib/work
+`seat_trains`, `seat_standby`): it fetches and verifies the base's weights
+and pulls the trainer's image as any seat's, starts no server, and says
+`standby`, "a training placement's base", once verified, its `verified`
+the inputs' key (node/run.hl `standby_reason`). It registers `training`
+(lib/work `FEATURES`); a training seat is refused `409` on a node that has
+not (api/nodes.hl `check_training`, after `check_standby`, so the first is
+refused before any is made) and assigned disabled to one that went back to
+a release from before (api/fleet.hl `training_unknown`). A training
+placement claims no model (store `placement_claims` reads its body's
+`kind`): it serves none of its bases, so `beside_row` finds no clash with
+it, either way, and a placement that serves one of its bases on its node is
+placed beside it, its memory counted as any placement's (`held_by`). Its
+body keeps its models as a dynamic one's, with no tenure or active model,
+and its `revision`; the suggestions read no model it serves
+(`serving_lines`); the downloads list its bases' variants as its own
+(`placed_models`), and a runtime or a catalog model it uses is not removed
+under it. The arranger marks it `dynamic` and `training`: a plan keeps it,
+its memory taken, and places beside it a model it trains (arranger.hl
+`beside_placed`). Removing it removes its seats as a dynamic one's.
+
 An image request (a grant with `endpoint: image`, its body an `ImageBody`:
 a prompt, `n` images, `WxH`, a seed, PNG) is served by an
 openai-compatible seat whose upstream draws images, or a managed seat

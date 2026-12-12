@@ -2105,15 +2105,21 @@ are recorded (`seq`): a scheduler's decision names the last it read
 (`asked_through`) and claims those through it, so a decision whose
 demand went never takes an interest recorded since in its place, however
 close in time. A `seq` is given in commit order, not in the order writes
-begin: a write that records a new interest takes the next from the one
-counter row (`interest_seq`, `update ... set n = n + 1 returning n`) in
-its own transaction and holds that row's lock to its commit, so no
-interest commits with a `seq` below one already visible, and a scheduler
-that read `through` never claims one it could not see (a Postgres
-sequence gives its number at the write, and an earlier write that
-commits later would land below it). The lock serialises only the writes
-that record a new interest; interests are written at the rate callers
-are refused a model, low, and a live renewal takes no lock. A renewal keeps the row's `seq` (it is the same
+begin: the database gives it (`interest_seq_given`, a trigger before
+every insert and every update of `interest`), from the one counter row
+(`interest_seq`, `update ... set n = n + 1 returning n`), whose lock the
+write's transaction holds to its commit, so no interest commits with a
+`seq` below one already visible, and a scheduler that read `through`
+never claims one it could not see (a Postgres sequence gives its number
+at the write, and an earlier write that commits later would land below
+it). The trigger gives one to every insert and to an update that
+replaces a row lapsed at the asking (its lease not past the new
+`last_at`), whatever the writer supplied: an api from before this
+migration, which names no `seq`, takes one in commit order too during a
+rolling upgrade. An update of a live row, a renewal, keeps its `seq` and
+takes no lock. The lock serialises only the writes that record a new
+interest; interests are written at the rate callers are refused a model,
+low. A renewal keeps the row's `seq` (it is the same
 want, which a decision that read it must still answer: a caller retrying
 on its `Retry-After` renews it while the scheduler decides); a row lapsed
 and asked again takes the next, as it takes a new id.
@@ -2130,4 +2136,20 @@ create table interest_seq (
   n  bigint not null                -- the last `interest.seq` given: taken with its row lock held to the commit, so seqs are given in commit order
 );
 insert into interest_seq (n) values (0);
+-- every write that records an interest takes its seq here, whatever it
+-- supplies, whichever release of voice made it: an insert, and an update
+-- that replaces a row lapsed at the asking (its lease past the new
+-- `last_at`); an update of a live row (a renewal) keeps its seq and takes
+-- no lock
+create function interest_seq_given() returns trigger language plpgsql as '
+begin
+  if tg_op = ''INSERT'' or old.lease_until <= new.last_at then
+    update interest_seq set n = n + 1 returning n into new.seq;
+  else
+    new.seq := old.seq;
+  end if;
+  return new;
+end';
+create trigger interest_seq_given before insert or update on interest
+  for each row execute function interest_seq_given();
 ```

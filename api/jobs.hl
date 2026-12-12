@@ -18,17 +18,19 @@
 // as it ends (training.hl `record_job_usage`).
 
 /// `FineTuningJobCreate`, read: its base, its datasets (`validation_file`
-/// "" for none), its method's hyperparameters as JSON values (`"auto"` or a
-/// number's text), its suffix, its seed (-1 when it names none), its
-/// metadata ("" for none) and the account it names ("" for none). Its
-/// method is `supervised`: `dpo` is refused until a release trains it.
+/// "" for none), its method (`supervised` or `dpo`) and its hyperparameters
+/// as JSON values (`"auto"` or a number's text; `beta` dpo's alone), its
+/// suffix, its seed (-1 when it names none), its metadata ("" for none) and
+/// the account it names ("" for none).
 type JobAsk {
     model: String = "";
     training_file: String = "";
     validation_file: String = "";
+    method: String = "supervised";
     n_epochs: String = "\"auto\"";
     batch_size: String = "\"auto\"";
     learning_rate_multiplier: String = "\"auto\"";
+    beta: String = "\"auto\"";
     suffix: String = "";
     seed: Int = -1;
     metadata: String = "";
@@ -57,57 +59,55 @@ fn read_job_ask(raw: String) -> JobAsk fallible(ApiError) {
     let mut hp = top;
     let mut at = "hyperparameters";
     if len(method) > 0 && method != "null" {
-        if len(top) > 0 && top != "null" {
-            fail invalid(
-                "`hyperparameters` goes in `method`: name it once, in `method.supervised.hyperparameters`",
-                "hyperparameters",
-            );
-        }
         if len(only_keys(method, ",type,supervised,dpo,")) > 0
             || kind_of(body, "method") != "object"
         {
-            fail invalid("`method` is an object of `type` and `supervised`", "method");
+            fail invalid("`method` is an object of `type` and `supervised` or `dpo`", "method");
         }
         let kind = jtext(method, "type");
-        if kind == "dpo" {
+        if kind != "supervised" && kind != "dpo" {
+            fail invalid("`method.type` is supervised or dpo", "method");
+        }
+        at = "method." + kind + ".hyperparameters";
+        let other = jmember(method, if kind == "dpo" { "supervised" } else { "dpo" });
+        let s = jmember(method, kind);
+        if (len(other) > 0 && other != "null")
+            || (len(s) > 0 && s != "null" && len(only_keys(s, ",hyperparameters,")) > 0)
+        {
+            fail invalid("`method` names its `type` and `" + at + "` alone", "method");
+        }
+        if len(top) > 0 && top != "null" {
             fail invalid(
-                "method dpo is not trained yet: this release trains `supervised` alone",
-                "method",
+                "`hyperparameters` goes in `method`: name it once, in `" + at + "`",
+                "hyperparameters",
             );
         }
-        if kind != "supervised" {
-            fail invalid("`method.type` is supervised (dpo comes with a later release)", "method");
-        }
-        let s = jmember(method, "supervised");
-        if len(s) > 0 && s != "null" && len(only_keys(s, ",hyperparameters,")) > 0 {
-            fail invalid("`method.supervised` names its `hyperparameters` alone", "method");
-        }
         hp = jmember(s, "hyperparameters");
-        at = "method.supervised.hyperparameters";
+        a.method = kind;
     }
+    let dpo = a.method == "dpo";
     if len(hp) > 0 && hp != "null" {
-        if len(only_keys(hp, ",n_epochs,batch_size,learning_rate_multiplier,")) > 0
-            || !begins(hp, "{")
-        {
+        let names = ",n_epochs,batch_size,learning_rate_multiplier,"
+            + (if dpo { "beta," } else { "" });
+        if len(only_keys(hp, names)) > 0 || !begins(hp, "{") {
             fail invalid(
-                "`" + at + "` is an object of n_epochs, batch_size and learning_rate_multiplier",
+                "`" + at + "` is an object of n_epochs, batch_size"
+                    + (
+                        if dpo {
+                            ", learning_rate_multiplier and beta"
+                        } else {
+                            " and learning_rate_multiplier"
+                        }
+                    ),
                 at,
             );
         }
         a.n_epochs = count_or_auto(hp, "n_epochs", 50, at) or raise;
         a.batch_size = count_or_auto(hp, "batch_size", 256, at) or raise;
-        let lr = jmember(hp, "learning_rate_multiplier");
-        if len(lr) > 0 && lr != "null" && lr != "\"auto\"" {
-            let x = std::str::parse_float(lr) or - 1.0;
-            if begins(lr, "\"") || x <= 0.0 || x > 10.0 {
-                fail invalid(
-                    "`" + at
-                        + ".learning_rate_multiplier` is \"auto\" or a number above 0, at most 10",
-                    at,
-                );
-            }
-            a.learning_rate_multiplier = lr;
-        }
+        a.learning_rate_multiplier = above_zero_or_auto(hp, "learning_rate_multiplier", 10.0, at)
+        or raise;
+        // DPO's beta, as OpenAI takes it
+        if dpo { a.beta = above_zero_or_auto(hp, "beta", 2.0, at) or raise; }
     }
     if len(a.suffix) > 64 || !suffix_ok(a.suffix) {
         fail invalid(
@@ -153,6 +153,26 @@ fn count_or_auto(obj: String, name: String, most: Int, at: String) -> String fal
     return to_string(n);
 }
 
+/// `obj`'s `name` as a JSON value: `"auto"`, absent or null included, or a
+/// number above 0, at most `most`.
+fn above_zero_or_auto(
+    obj: String,
+    name: String,
+    most: Float,
+    at: String
+) -> String fallible(ApiError) {
+    let raw = jmember(obj, name);
+    if len(raw) == 0 || raw == "null" || raw == "\"auto\"" { return "\"auto\""; }
+    let x = std::str::parse_float(raw) or - 1.0;
+    if begins(raw, "\"") || x <= 0.0 || x > most {
+        fail invalid(
+            "`" + at + "." + name + "` is \"auto\" or a number above 0, at most " + to_string(most),
+            at,
+        );
+    }
+    return raw;
+}
+
 /// True when `s` is letters, digits, dots, dashes and underscores alone.
 fn suffix_ok(s: String) -> Bool {
     let mut i = 0;
@@ -174,15 +194,32 @@ fn hyperparameters_of(method: String) -> String {
 
 /// A job's hyperparameters as it runs them: once its node counted its
 /// training file, "auto" resolved as the trainer resolves it; before, as
-/// it asked them.
-fn resolved_hyperparameters(j: st::JobRow) -> String {
+/// it asked them. OpenAI's three, and with `beta` a dpo job's beta too
+/// ("auto" resolved as the trainer's 0.1), as its `method` says them.
+fn resolved_hyperparameters(j: st::JobRow, beta: Bool) -> String {
     let hp = hyperparameters_of(j.method);
-    if j.examples <= 0 || j.epochs <= 0 { return hp; }
+    let counted = j.examples > 0 && j.epochs > 0;
     let lr = jmember(hp, "learning_rate_multiplier");
-    return "{\"n_epochs\": " + to_string(j.epochs) + ", \"batch_size\": "
-        + to_string(resolved_batch(jmember(hp, "batch_size"), j.examples))
-        + ", \"learning_rate_multiplier\": "
-        + (if len(lr) == 0 || lr == "\"auto\"" { "1" } else { lr }) + "}";
+    let b = jmember(hp, "beta");
+    return "{\"n_epochs\": " + (if counted { to_string(j.epochs) } else { jmember(hp, "n_epochs") })
+        + ", \"batch_size\": "
+        + (
+            if counted {
+                to_string(resolved_batch(jmember(hp, "batch_size"), j.examples))
+            } else {
+                jmember(hp, "batch_size")
+            }
+        ) + ", \"learning_rate_multiplier\": "
+        + (if counted && lr == "\"auto\"" { "1" } else { lr })
+        + (
+            if !beta || jtext(j.method, "type") != "dpo" {
+                ""
+            } else if counted && b == "\"auto\"" {
+                ", \"beta\": 0.1"
+            } else {
+                ", \"beta\": " + b
+            }
+        ) + "}";
 }
 
 /// The hex of job id `id` (`ftjob-<hex>`).
@@ -220,7 +257,7 @@ fn page_ask(path: String, default: Int) -> JobPageAsk fallible(ApiError) {
 /// and seat that took it, its validated count, its epochs, the budget
 /// reserved for it, and its trained recipe and adapter once it has them.
 fn job_json(j: st::JobRow) -> String {
-    let hp = resolved_hyperparameters(j);
+    let hp = resolved_hyperparameters(j, false);
     let kind = jtext(j.method, "type");
     let ran = len(j.node) > 0;
     let counted = j.examples > 0;
@@ -238,7 +275,8 @@ fn job_json(j: st::JobRow) -> String {
         + ", \"error\": " + (if len(j.error) > 0 { j.error } else { "null" }) + ", \"seed\": "
         + to_string(j.seed) + ", \"estimated_finish\": null, \"integrations\": [], \"metadata\": "
         + (if len(j.metadata) > 0 { j.metadata } else { "null" }) + ", \"method\": {\"type\": "
-        + jq(kind) + ", " + jq(kind) + ": {\"hyperparameters\": " + hp + "}}"
+        + jq(kind) + ", " + jq(kind) + ": {\"hyperparameters\": "
+        + resolved_hyperparameters(j, true) + "}}"
         + ", \"user_provided_suffix\": " + jstring_or_null(len(j.suffix) > 0, j.suffix)
         + ", \"voice\": {\"account\": " + jstring_or_null(len(j.account) > 0, j.account)
         + ", \"waiting\": " + (if len(j.waiting) > 0 { j.waiting } else { "null" })
@@ -321,7 +359,18 @@ locus Jobs {
         } else {
             Recipe { }
         };
-        if training_variants(recipe.variants.text) == "[]" || recipe.has_base {
+        // a fine-tuned model is no base: a job trains a fresh adapter over a
+        // published recipe, and never trains on from an earlier one (as an
+        // SFT job's model, then DPO, would)
+        if recipe.has_base {
+            fail invalid(
+                "model " + a.model + " is fine-tuned (recipe " + m.recipe + " over "
+                    + recipe.base.recipe
+                    + "): a job starts from a base model, never from a fine-tuned one",
+                "model",
+            );
+        }
+        if training_variants(recipe.variants.text) == "[]" {
             fail invalid(
                 "model " + a.model
                     + " is no base: its recipe carries no training figure (`RecipeVariant.training`)",
@@ -329,9 +378,10 @@ locus Jobs {
             );
         }
         // its datasets: the project's, of the format its method takes
-        let train = self.dataset_of(a.training_file, k.project, "training_file") or raise;
+        let train = self.dataset_of(a.training_file, k.project, "training_file", a.method)
+        or raise;
         let validation = if len(a.validation_file) > 0 {
-            self.dataset_of(a.validation_file, k.project, "validation_file") or raise
+            self.dataset_of(a.validation_file, k.project, "validation_file", a.method) or raise
         } else {
             st::DatasetRow { }
         };
@@ -388,9 +438,10 @@ locus Jobs {
             validation_file: validation.id,
             validation_sha256: validation.sha256,
             validation_bytes: validation.bytes,
-            method: "{\"type\": \"supervised\", \"supervised\": {\"hyperparameters\": {\"n_epochs\": "
-                + a.n_epochs + ", \"batch_size\": " + a.batch_size
-                + ", \"learning_rate_multiplier\": " + a.learning_rate_multiplier + "}}}",
+            method: "{\"type\": " + jq(a.method) + ", " + jq(a.method)
+                + ": {\"hyperparameters\": {\"n_epochs\": " + a.n_epochs + ", \"batch_size\": "
+                + a.batch_size + ", \"learning_rate_multiplier\": " + a.learning_rate_multiplier
+                + (if a.method == "dpo" { ", \"beta\": " + a.beta } else { "" }) + "}}}",
             suffix: a.suffix,
             seed: if a.seed >= 0 { a.seed } else { number_or(id[6..12], 0) % 2147483648 },
             metadata: a.metadata,
@@ -411,17 +462,30 @@ locus Jobs {
         return job_json(self.job_of(id, "") or raise);
     }
 
-    /// Dataset `id` of `project`, of the chat format a supervised job
-    /// trains on, for field `param`; or a 400 naming it.
-    fn dataset_of(id: String, project: String, param: String) -> st::DatasetRow fallible(ApiError) {
+    /// Dataset `id` of `project`, for field `param`, of the format a job of
+    /// `method` trains on: `chat` for supervised, `preference` for dpo; or
+    /// a 400 naming it and its format.
+    fn dataset_of(
+        id: String,
+        project: String,
+        param: String,
+        method: String
+    ) -> st::DatasetRow fallible(ApiError) {
         let d = self.store.dataset(id) or fail metering_failed(err);
         if !d.present || d.project != project {
             fail invalid("no dataset " + id + " in this project", param);
         }
-        if d.format != "chat" {
+        let dpo = method == "dpo";
+        if d.format != (if dpo { "preference" } else { "chat" }) {
             fail invalid(
-                "dataset " + id + " is " + d.format
-                    + ": a supervised job trains on chat (a `messages` array a line)",
+                "dataset " + id + " is " + d.format + ": a " + method + " job trains on "
+                    + (
+                        if dpo {
+                            "preference (an `input`, a `preferred_output` and a `non_preferred_output` a line)"
+                        } else {
+                            "chat (a `messages` array a line)"
+                        }
+                    ),
                 param,
             );
         }
@@ -851,6 +915,8 @@ fn read_run_lines(lines: String) -> RunLines fallible(ApiError) {
                         ": validation loss=" + x
                     }
                 );
+            // a dpo step's rewards, as the trainer measured them
+            let rewards = jmember(e, "rewards");
             ev.data = "{\"step\": " + step + ", \"" + field + "\": " + x
                 + (
                     if t == "step" {
@@ -859,7 +925,15 @@ fn read_run_lines(lines: String) -> RunLines fallible(ApiError) {
                     } else {
                         ""
                     }
-                ) + "}";
+                )
+                + (
+                    if t == "step" && begins(rewards, "{") {
+                        ", \"rewards\": " + rewards
+                    } else {
+                        ""
+                    }
+                )
+                + "}";
             if t == "step" {
                 loss = x;
                 loss_step = step;

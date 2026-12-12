@@ -170,6 +170,15 @@ fn base_seat(r: st::PlacementRow, model: String) -> String {
     return "";
 }
 
+/// True when the trainer of training seat config `config` trains `method`
+/// (its runtime's `methods`); a runtime that names none, placed before
+/// runtimes named them, trains `supervised` alone, as every trainer then
+/// did.
+fn trains_method(config: String, method: String) -> Bool {
+    let methods = jmember(jmember(config, "runtime"), "methods");
+    return if len(methods) == 0 { method == "supervised" } else { has_text(methods, jq(method)) };
+}
+
 /// The job a seat of training placement row `r` runs now, "" for none.
 fn place_run(store: st::Store, r: st::PlacementRow) -> String fallible(st::StoreError) {
     let leader = jtext(r.body, "leader");
@@ -259,8 +268,11 @@ fn assign_place(
             let seat = base_seat(r, j.model);
             if len(seat) == 0 || len(missing_of(blobs, files_of(j))) > 0 { continue; }
             if !(may_spend(store, j, account) or raise) { continue; }
-            if len(base_unready(store, r, seat) or raise) > 0 { continue; }
+            // a seat whose trainer does not train the job's method is
+            // passed over, so another placement's may take the job
             let s = store.seat(node, seat) or raise;
+            if !trains_method(s.config, jtext(j.method, "type")) { continue; }
+            if len(base_unready(store, r, seat) or raise) > 0 { continue; }
             let mut next = s;
             next.config = config_of(s.config, j, "validate");
             let now = now_seconds();
@@ -339,7 +351,9 @@ fn note_waiting(store: st::Store) fallible(st::StoreError) {
     }
 }
 
-/// What queued job `j` waits for (`voice.waiting`): `reason` `placement`
+/// What queued job `j` waits for (`voice.waiting`): `reason` `method` while
+/// every training placement that lists its base runs a trainer that does
+/// not train its method; `placement`
 /// while no training placement that may take it lists its base; `busy`
 /// while those whose node holds its files are not free (each says why);
 /// `adopting` while the file it waits for is in such a node's inbox, which
@@ -356,10 +370,17 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
     let mut why = "";
     let mut wanted = "";
     let mut other_account = false;
+    let mut other_method = false;
+    let kind = jtext(j.method, "type");
     for r in rows.rows {
         if r.removed || !training_kind(r.body) { continue; }
         let seat = base_seat(r, j.model);
         if len(seat) == 0 { continue; }
+        let s = store.seat(jtext(r.body, "leader"), seat) or raise;
+        if !trains_method(s.config, kind) {
+            other_method = true;
+            continue;
+        }
         if !(may_spend(store, j, jtext(r.body, "account")) or raise) {
             other_account = true;
             continue;
@@ -387,6 +408,24 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
         };
         why = why + (if len(why) > 0 { "; " } else { "" })
             + (if len(unready) > 0 { unready } else { r.id + " takes it next" });
+    }
+    if listing == 0 && other_method {
+        return waiting_json(
+            "method",
+            "no training placement's trainer runs " + kind
+                + (
+                    if kind == "dpo" {
+                        ": place one on unsloth-0.2.0 or later"
+                    } else {
+                        ": place one on a runtime whose methods name it"
+                    }
+                ),
+            j,
+            "",
+            "",
+            "",
+            "",
+        );
     }
     if listing == 0 {
         let none = if other_account {

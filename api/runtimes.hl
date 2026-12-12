@@ -92,6 +92,17 @@ fn load_format_name(v: LoadFormat) -> String {
     };
 }
 
+/// A fine-tuning method a trainer runtime trains (`RuntimeCreate.methods`,
+/// a job's `method.type`).
+type TrainingMethod = enum { supervised, dpo };
+
+fn training_method_name(v: TrainingMethod) -> String {
+    return match v {
+        TrainingMethod::supervised -> "supervised",
+        TrainingMethod::dpo -> "dpo"
+    };
+}
+
 /// `RuntimeCreate`. `server` is one the node knows how to start (`SERVERS`).
 type RuntimeCreate {
     id: String;
@@ -110,6 +121,10 @@ type RuntimeCreate {
     // whether its server loads a LoRA adapter over the weights it serves
     // (a trained recipe's variant, trained.hl): vLLM's `--enable-lora`
     adapters: Bool = false;
+    // the methods a trainer (`unsloth`) trains, which a job's must be among
+    // for its seat to take the job (training.hl); a trainer's alone
+    has_methods: Bool = false;
+    methods: bounded[TrainingMethod; 2];
 }
 
 /// `Runtime`. A shipped runtime has no `created_at`.
@@ -131,6 +146,9 @@ type Runtime {
     origin: Origin = Origin::operator;
     has_created_at: Bool = false;
     created_at: Time = `1970-01-01T00:00:00Z`;
+    // a field that joins goes last, so the others keep their numbers
+    has_methods: Bool = false;
+    methods: bounded[TrainingMethod; 2];
 }
 
 /// Voice's own (at most `SHIPPED_MAX`) and the operator's (the store's 64).
@@ -311,7 +329,7 @@ fn runtime_view(body: String, origin: Origin, dated: Bool, at: Time) -> Runtime 
             message: "a runtime's stored body is not a runtime (`" + err.field + "`)",
         },
     );
-    return Runtime {
+    let mut v = Runtime {
         id: c.id,
         license: c.license,
         server: c.server,
@@ -329,7 +347,16 @@ fn runtime_view(body: String, origin: Origin, dated: Bool, at: Time) -> Runtime 
         has_compute_capabilities: c.has_compute_capabilities,
         compute_capabilities: c.compute_capabilities,
         adapters: c.adapters,
+        has_methods: c.has_methods,
+        methods: c.methods,
     };
+    // a trainer kept before runtimes named their methods trained
+    // supervised alone, as every trainer then did
+    if c.server == "unsloth" && !c.has_methods {
+        v.has_methods = true;
+        v.methods.push(TrainingMethod::supervised) or discard;
+    }
+    return v;
 }
 
 /// `RuntimeCreate` checked, as the body to keep; or `!<param>\t<problem>`.
@@ -389,6 +416,23 @@ fn runtime_body(c: RuntimeCreate) -> String {
                 return "!formats\tan unsloth runtime reads safetensors alone";
             }
         }
+        // the methods its trainer trains, each once: a job is handed only to
+        // a seat whose trainer trains its method
+        if !c.has_methods || c.methods.count() == 0 {
+            return "!methods\tan unsloth runtime names the methods its trainer trains: supervised, dpo or both";
+        }
+        let mut supervised = 0;
+        let mut dpo = 0;
+        for m in c.methods {
+            if m == TrainingMethod::supervised {
+                supervised = supervised + 1;
+            } else {
+                dpo = dpo + 1;
+            }
+        }
+        if supervised > 1 || dpo > 1 { return "!methods\t`methods` names each method once"; }
+    } else if c.has_methods {
+        return "!methods\t`methods` is a trainer's: an unsloth runtime's alone";
     }
     if a.kind == ArtifactKind::container {
         if !a.has_image || !image_name(a.image) {
@@ -507,9 +551,13 @@ fn runtime_body(c: RuntimeCreate) -> String {
         load_format: c.load_format,
         has_compute_capabilities: c.has_compute_capabilities,
         adapters: c.adapters,
+        has_methods: c.has_methods,
     };
     for cc in c.compute_capabilities {
         r.compute_capabilities.push(cc) or discard;
+    }
+    for m in c.methods {
+        r.methods.push(m) or discard;
     }
     return runtime_create_json(r, c.formats, c.platforms);
 }
@@ -589,7 +637,18 @@ fn runtime_create_json(
                 ""
             }
         ) + compute_capabilities_field(r) + (if r.adapters { ", \"adapters\": true" } else { "" })
-        + "}";
+        + methods_field(r) + "}";
+}
+
+/// `, "methods": [...]` for a trainer, "" for any other runtime.
+@bounded_by(r)
+fn methods_field(r: Runtime) -> String {
+    if !r.has_methods { return ""; }
+    let out = st::JsonList { };
+    for m in r.methods {
+        out.add(jq(training_method_name(m)));
+    }
+    return ", \"methods\": [" + out.text() + "]";
 }
 
 /// `, "compute_capabilities": [...]` when the runtime names them, "" when not.

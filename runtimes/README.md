@@ -213,22 +213,161 @@ check, and its time is the model's load.
 
 ## `unsloth`
 
-Fine-tuning: voice's trainer image, `ghcr.io/hale-lang/voice-trainer`
-([`unsloth/`](unsloth)), Unsloth 2026.12.7 on PyTorch's CUDA 13.0 build
-and voice's own entrypoint. It serves no requests: only a training
-placement's seats run it (`ManagedConfig.contract: training`), and the
-api picks it for them as the one runtime whose server serves that contract
-(`unsloth`). `unsloth-0.1.0-cuda` pins `cuda-0.1.0` by its manifest list's
-digest, one tag over linux arm64 and x86_64. Its license is Unsloth's,
+Fine-tuning: voice's trainer image, `ghcr.io/hale-lang/voice-trainer`,
+built by the [`runtime: unsloth`](../.github/workflows/runtime-unsloth.yml)
+workflow from [`unsloth/`](unsloth) for linux arm64 and x86_64 and
+published once per version as `cuda-<version>`, one tag over both
+architectures. It holds [Unsloth](https://github.com/unslothai/unsloth)
+2026.12.7 on PyTorch 2.14.1's CUDA 13.0 build, bitsandbytes 0.50.2 and the
+Hugging Face stack (Transformers 5.18.0, PEFT 0.22.0), every package pinned
+by hash ([`unsloth/requirements.lock`](unsloth/requirements.lock), written
+by [`unsloth/lock.sh`](unsloth/lock.sh)), and voice's own entrypoint,
+[`unsloth/train.py`](unsloth/train.py). It is built on NVIDIA's CUDA 13.0
+base image rather than NVIDIA's PyTorch image, whose license does not allow
+an image built on it to be published; it runs on a host driver of R580 or
+later. PyTorch's build carries machine code for sm_80 to sm_120 and
+compute_120 PTX: the DGX Spark's GB10 (sm_121) runs its sm_120 code, and
+bitsandbytes' CUDA 13.0 library carries sm_121 code of its own, so the
+runtime names compute capabilities 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 and 12.1
+and a placement chooses it on no other GPU. Its license is Unsloth's,
 Apache 2.0, at the commit that made 2026.12.7 (`339a5c8`, upstream's
 `v0.1.933-beta`); every other package in the image runs under its own.
-It runs on a host driver of R580 or later (CUDA 13.0). PyTorch's build
-carries machine code for sm_80 to sm_120 and compute_120 PTX, and
-bitsandbytes' CUDA 13.0 library its own sm_121 code, so the runtime names
-compute capabilities 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 and 12.1 (the DGX
-Spark's GB10 among them) and a placement chooses it on no other GPU. The
-node runs it by digest, with no network, the base and the dataset
-read-only and one writable run directory.
+
+It serves no requests: only a training placement's seats run it
+(`ManagedConfig.contract: training`), and the api picks it for them as the
+one runtime whose server serves that contract (`unsloth`).
+`unsloth-0.1.0-cuda` pins `cuda-0.1.0` by its manifest list's digest.
+A trainer runtime names the methods its image trains (`methods`, required
+of an `unsloth` runtime and of no other): `unsloth-0.1.0-cuda` trains
+`supervised` alone, and image 0.2.0 adds `dpo`. A job is handed only to a
+training seat whose runtime trains its method; a dpo job that only
+supervised trainers could take waits, saying to place one on
+unsloth-0.2.0 or later.
+
+The node runs it as it runs every image: by digest, as its own account
+(`--user`, `HOME=/tmp`), with `--gpus all` and **no network**
+(`--network none`), the base model's directory and the dataset read-only,
+and one writable run directory. Voice writes one config, and the image's
+entrypoint takes it:
+
+    train.py --config CONFIG            train (resuming the run's latest checkpoint)
+    train.py --config CONFIG --validate validate the dataset and count its tokens; no GPU
+    train.py --self-test                the entrypoint's own checks: no GPU, weights or config
+
+**The config** is a JSON object, every key checked and an unknown one
+refused:
+
+| Key | Value |
+|---|---|
+| `version` | `1` |
+| `method` | `supervised` (SFT, on chat examples) or `dpo` (direct preference optimization, on preference examples); image 0.2.0 and later. Image 0.1.0 trains `supervised` alone and refuses `dpo` (exit 2) |
+| `base` | The base model's directory: `config.json`, the tokenizer (with its chat template, and `tokenizer.json`) and `*.safetensors`. A file a loader could unpickle or run (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`, `.py`, …) refuses the run, and the model loads with `trust_remote_code=False` |
+| `training_file` | The dataset, a JSONL file |
+| `validation_file` | Optional: a second JSONL file, evaluated at each checkpoint and at the end |
+| `run_dir` | The run's directory, writable: the trainer's files below |
+| `output_dir` | Where the adapter is written; not the `run_dir` itself |
+| `max_seq_len` | Tokens a micro-batch, 64 to 1,048,576: the recipe's training figure. A supervised sequence is at most this; each of a dpo pair's two sequences at most half of it |
+| `hyperparameters` | OpenAI's, each `"auto"` (the default) or a number: `n_epochs` (1–50), `learning_rate_multiplier` (above 0, at most 10), `batch_size` (1–256); and, for `dpo` alone, `beta` (above 0, at most 2) |
+| `seed` | 0 to 2³¹−1 |
+
+Paths are absolute, as the container sees them. The method is fixed, so a
+recipe's one training memory figure (`max_seq_len` at one sequence a
+micro-batch) holds for any run: the base in 4 bits (QLoRA), a rank-16
+adapter (alpha 16, no dropout) on Unsloth's default projections, one
+sequence a micro-batch, the batch reached by accumulating gradients,
+8-bit AdamW, a linear schedule with 3% warmup, bf16 where the GPU has it.
+`"auto"` resolves against the training file's examples *n*: three epochs,
+unless that trains on fewer than 100 or more than 25,000 examples in all
+(then ⌈100/*n*⌉, at most 25, or ⌊25,000/*n*⌋, at least 1); a batch of
+about 0.2% of *n*, from 1 to 256; and a multiplier of 1, on a learning rate
+of 2×10⁻⁴ (`supervised`) or 5×10⁻⁶ (`dpo`); and, for `dpo`, a beta of 0.1.
+A step is a batch of sequences (below), which can outnumber the examples;
+for `dpo`, a batch of pairs.
+
+**The dataset** is OpenAI's chat fine-tuning format: one JSON object a line,
+`{"messages": [...]}`, with `tools` (function tools) and
+`parallel_tool_calls` allowed beside it. A message has a `role` (`system`,
+`developer`, `user`, `assistant`, `tool`) and its `content`, a string or
+an array of text parts; an assistant message may carry `tool_calls` (each
+`arguments` a JSON object, as a string) and `weight` (0 or 1), and a tool
+message its `tool_call_id`. Images, audio and files are refused. Each
+example trains on its assistant messages of weight 1 and on nothing else; an
+example with none is refused. A trained message's tokens are what the base
+model's own chat template adds for it as the conversation's last message,
+the end of its turn included: what the model is asked to produce when it
+answers. Where the template renders every earlier message the same once
+later ones follow, an example is one sequence with each of its trained
+messages in it; where it does not (Qwen3's writes an empty reasoning block
+into the last assistant turn alone, for one), each trained message is a
+sequence of its own, the conversation up to it. So on such a template a
+message with no reasoning trains the empty block too: the model learns to
+answer as the data does. A sequence longer than `max_seq_len` is cut to
+it, and the example refused if nothing it trains on is left. Validation
+reads the whole file before any training, and a file with any invalid line
+is refused.
+
+**A `dpo` dataset** is OpenAI's preference format: one JSON object a line,
+`{"input": {"messages": [...]}, "preferred_output": [...],
+"non_preferred_output": [...]}`. `input` holds the conversation so far, its
+messages as a chat example's (with `tools` and `parallel_tool_calls` beside
+them, and no `weight`: nothing in it is trained on), and ends with the
+user's or a tool's message, which the outputs answer. `preferred_output` and
+`non_preferred_output` are each one assistant message (its `content`, or
+`tool_calls`), the answer to prefer and the one not to; the same message
+twice is refused, as is a chat line, and a preference line in a
+`supervised` run. A pair is two sequences that share a prompt: the input as
+the base model's chat template renders it with its generation prompt, then
+each output's tokens as the template adds it as the conversation's last
+message, the end of its turn included (cut where the two renderings part
+from the prompt's tokens, as TRL's DPOTrainer cuts them). The two are one
+micro-batch, so each is cut at half `max_seq_len` and the recipe's training
+figure holds; an input that fills that half is refused. A pair's `tokens`
+are its prompt's once and each output's, after cutting: what is counted as
+trained, so a job's trained tokens are those of its pairs times its epochs.
+Training is TRL's DPOTrainer, as Unsloth patches it, with the sigmoid loss
+of the DPO paper at the run's `beta`, on the same QLoRA rank-16 adapter; the
+reference is the base itself (the adapter off), so a `dpo` run starts from
+the base, never from an earlier adapter.
+
+**The run directory** holds what the trainer writes:
+
+| File | |
+|---|---|
+| `run.json` | The config's sha256, written on the first start: a restart on another config is refused, since its checkpoints are not that run's |
+| `validation.json` | This start's validation alone: any earlier report is removed as validation begins, and every outcome writes one. `ok`; on a refusal, `error`; each file's `examples` (lines), `sequences` (what is trained; a `dpo` pair is one), `tokens`, `truncated` (sequences cut; for `dpo`, pairs with an output cut) and up to 20 `errors` (`{"line", "error"}`), or, for a file that cannot be read or has no lines, its own `error` |
+| `progress.jsonl` | The events, one JSON object a line, each one append and synced to disk as it happens. A line a stop cut short is cut off when the trainer next starts, so every whole line is an event |
+| `checkpoints/` | The trainer's own state, every tenth of the run, the last two kept. It includes PyTorch's pickles (optimizer, random state), so it never leaves the run directory and never becomes a recipe's file. A checkpoint is whole once voice's marker, `voice-complete.json` (its step, and each file with its size), is in it; see below |
+| `cache/` | Compiled kernels (Triton, TorchInductor, Unsloth) and the libraries' other caches, set here so the image's own file system need not be writable |
+
+**The events** in `progress.jsonl`:
+
+| Event | When |
+|---|---|
+| `{"type":"validated","examples":N,"tokens":T}` | The training file is valid: its examples (lines) and the tokens of its sequences (for `dpo`, of its pairs, each prompt once), after cutting; at each start, and with `--validate` |
+| `{"type":"resumed","step":s}` | Training goes on from the checkpoint at step `s`; the steps after it are reported again |
+| `{"type":"step","step":s,"total_steps":n,"loss":x,"trained_tokens":t,"epoch":e}` | Each optimizer step: its loss, and the tokens trained so far across epochs, counted as `validated` counts them. A `dpo` step also carries `"rewards":{"chosen":x,"rejected":x,"accuracy":x,"margin":x}`, TRL's measures of the batch: the mean of beta times each output's log-ratio to the reference, how often the preferred one's is the higher, and their mean margin |
+| `{"type":"eval","step":s,"eval_loss":x}` | Each evaluation of the validation file |
+| `{"type":"checkpoint","step":s}` | A checkpoint is written |
+| `{"type":"done","adapter":["adapter_model.safetensors","adapter_config.json"]}` | The adapter is in `output_dir`: those two files, and nothing else |
+| `{"type":"failed","error":"..."}` | The run ended without an adapter |
+
+**Exit codes:** 0 done (with `--validate`, the dataset is valid); 1 training
+failed; 2 the config was refused; 3 the dataset was refused; 4 the base
+model was refused; 143 stopped (SIGTERM, as `docker stop` sends it). Every
+exit but 0 and 143 writes a `failed` event when the run directory could be
+read. A stopped run writes nothing more, and started again on the same
+config it validates again and resumes from its latest whole checkpoint.
+
+**Checkpoints are whole or passed over.** Once the trainer has saved a
+checkpoint, every file in it synced to disk, `train.py` writes
+`voice-complete.json` beside them, whole (written beside, synced, renamed),
+and only then reports the `checkpoint` event. On a start, it resumes from
+the newest checkpoint whose marker is whole, names that step, and lists
+files that are there at the sizes it names, and whose `trainer_state.json`
+parses at that step; a checkpoint a stop cut short (no marker, an empty or
+partial state, a file of another size) is passed over for the one before
+it, and every checkpoint directory past the one resumed from is removed
+before training goes on. Without a whole checkpoint the run starts afresh.
 
 ## `decision-0.3.0-mlx`
 

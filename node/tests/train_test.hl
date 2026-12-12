@@ -64,15 +64,28 @@ fn blob(data: String, text: String) -> String {
     return sha;
 }
 
-/// A training seat's config with run `id` at `stage` over dataset `ds`.
+/// A training seat's config with run `id` at `stage` over dataset `ds`,
+/// supervised.
 fn config(base: String, ds: String, id: String, stage: String) -> String {
+    return method_config(
+        base,
+        ds,
+        id,
+        stage,
+        "\"method\": \"supervised\", \"hyperparameters\": {\"n_epochs\": \"auto\", \"batch_size\": 4, \"learning_rate_multiplier\": \"auto\"}",
+    );
+}
+
+/// The same, of the method and hyperparameters `method` says (`"method":
+/// ..., "hyperparameters": ...`).
+fn method_config(base: String, ds: String, id: String, stage: String, method: String) -> String {
     return "{\"placement\": \"tune\", \"model\": \"base\", \"contract\": \"training\", \"variant\": {\"id\": \"bf16\", \"format\": \"safetensors\", \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 7, \"sha256\": \""
         + base
         + "\"}], \"memory_bytes\": 2000000000, \"training\": {\"memory_bytes\": 6000000000, \"max_seq_len\": 2048}}, \"runtime\": {\"id\": \"fixture-unsloth\", \"server\": \"unsloth\", \"accelerator\": \"cuda\", \"artifact\": {\"kind\": \"container\", \"image\": \"ghcr.io/hale-lang/voice-trainer\", \"digest\": \"sha256:"
         + std::str::repeat("7a", 32)
         + "\"}}, \"standby\": false, \"run\": {\"id\": \"" + id + "\", \"stage\": \"" + stage
-        + "\", \"method\": \"supervised\", \"hyperparameters\": {\"n_epochs\": \"auto\", \"batch_size\": 4, \"learning_rate_multiplier\": \"auto\"}, \"seed\": 7, \"training_file\": {\"sha256\": \""
-        + ds + "\", \"bytes\": 12}}}";
+        + "\", " + method + ", \"seed\": 7, \"training_file\": {\"sha256\": \"" + ds
+        + "\", \"bytes\": 12}}}";
 }
 
 /// What stands for the session and the plane: it assigns runs, says a
@@ -341,6 +354,34 @@ main locus App {
             "the end its directory kept, reported again: " + reports_of(self.data, "ftjob-kept"),
         );
         std::test::assert_eq_int(calls_of(self.data, "ftjob-kept"), 0, "and not run again");
+
+        // a dpo run: its method and its hyperparameters, beta among them,
+        // passed to the trainer as the coordinator wrote them
+        let dpo = method_config(
+            self.base,
+            self.ds,
+            "ftjob-dpo",
+            "validate",
+            "\"method\": \"dpo\", \"hyperparameters\": {\"n_epochs\": 2, \"batch_size\": \"auto\", \"learning_rate_multiplier\": \"auto\", \"beta\": 0.25}",
+        );
+        c.assign("tune-6\t" + std::json::escape_string(dpo) + "\n");
+        c.ready("tune-6", node::input_key(dpo));
+        let dpo_validated = waited(self.data, "ftjob-dpo", "validated", 20);
+        std::test::assert(
+            len(dpo_validated) > 0,
+            "a dpo run validated: " + reports_of(self.data, "ftjob-dpo"),
+        );
+        let dpo_written = std::io::fs::read_file(
+            self.data + "/train/ftjob-dpo/voice-config.json",
+        ) or "";
+        let dpo_hp = std::json::find_field_raw(dpo_written, "hyperparameters");
+        std::test::assert(
+            std::json::find_string_field(dpo_written, "method") == "dpo"
+                && std::str::contains(dpo_hp, "\"beta\": 0.25")
+                && std::json::find_int_field(dpo_hp, "n_epochs") == 2
+                && std::json::find_string_field(dpo_hp, "batch_size") == "auto",
+            "the trainer's config, of its method and beta: " + dpo_written,
+        );
 
         // a run that leaves the assignment: its trainer stopped, its
         // directory removed

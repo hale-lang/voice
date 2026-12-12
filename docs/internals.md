@@ -624,13 +624,23 @@ is a row of the surface: the data plane parses their paths in one method
 (`DataPlane.fine_tuning`), as below. A job is admitted on what the api can
 judge without the bytes, each refusal naming its field: its base a catalog
 model the key sees, made from a published recipe whose safetensors variant
-carries a training figure, which a training placement lists; its datasets
-the project's and of the format its method trains on (`chat` for
-`supervised`; `dpo` is refused until a later release trains it); its
-hyperparameters in OpenAI's ranges; the account it names one the key and
-the project may spend, and some placement for the base spending one it may.
+carries a training figure, which a training placement lists (never a
+fine-tuned model: a job trains a fresh adapter over a base, so DPO never
+trains on from an earlier job's model); its method `supervised` or `dpo`,
+named once (`method.type` and that method's object alone, or OpenAI's
+older top-level `hyperparameters`, supervised); its datasets the
+project's and of the format its method trains on (`chat` for
+`supervised`, `preference` for `dpo`); its hyperparameters in OpenAI's
+ranges (`dpo`'s `beta` above 0, at most 2); the account it names one the
+key and the project may spend, and some placement for the base spending
+one it may.
 Made, it is a row (`fine_tuning_job`, migration 61, its datasets kept by
-id, sha256 and size), `queued`, and answered at once as OpenAI's object.
+id, sha256 and size, its method as OpenAI's object), `queued`, and
+answered at once as OpenAI's object: its method with its hyperparameters
+in it (`beta` a `dpo` job's alone, "auto" resolved as the trainer's 0.1
+once counted), and OpenAI's three at its top. The run carries the method
+and the hyperparameters as asked, and the node passes both to the trainer
+as they are (runtimes/README.md, `unsloth`).
 
 **Assignment** ([`api/training.hl`](../api/training.hl)) runs after any
 write that may let a placement take a job, once it has committed: a job
@@ -644,7 +654,11 @@ inventory, takes its job on its seat's first verified report, and a seat
 whose run ended takes the next once its node applied the assignment that
 took the run out. Each free training placement (none of its seats carries
 a run) takes the oldest queued job it may take, by the order jobs were
-made (`seq`): its base among the placement's, that base's seat ready for a
+made (`seq`): its base among the placement's, that base's seat's trainer
+training the job's method (the runtime's `methods`, carried in the seat's
+config; a runtime placed before runtimes named them trains `supervised`
+alone), so a dpo job passes over a free supervised-only trainer for one
+that runs dpo, that base's seat ready for a
 run as the UI judges it (its node registered `training`, and
 api/inference.hl `training_unready`: enabled, its account active, its node
 up and not draining, the assignment applied, no hold, `standby`, its
@@ -661,7 +675,9 @@ placements, one gets the row and the other nothing: it writes no run and
 takes the next (`scripts/race.sh` races two over Postgres; the memory store
 makes the same compare-and-set in one call). The jobs left queued, the
 oldest 200, are told what they wait for (`voice.waiting`, written only when
-it changes, each change an event): a placement that lists their base; the
+it changes, each change an event): a placement whose trainer runs their
+method, when every one that lists their base runs a trainer that does not
+(`method`: for dpo, one on unsloth-0.2.0 or later); a placement that lists their base; the
 placements whose node holds their files, each saying why it is not free
 (running a job, its base seat not ready for a run, its node down); their file in a
 training node's inbox, being taken in; or which file to `scp` into the
@@ -672,7 +688,13 @@ trainer's progress lines from the first the job does not hold, each kept
 once as an event (its `line`), a step as its training loss (`metrics`, as
 OpenAI's events say it), a validation as its loss on the validation file,
 a checkpoint as one (`/checkpoints`) with the losses measured at it, and
-the tokens trained so far as the latest step says. `validated`: the
+the tokens trained so far as the latest step says; a `dpo` step's rewards
+(`chosen`, `rejected`, `accuracy`, `margin`) go into its metrics as the
+trainer wrote them. The tokens are the trainer's count, which validation
+counts the same way: a supervised sequence's every token, a `dpo` pair's
+prompt once and each output once (two sequences that share the prompt, so
+the prompt is trained against twice but counted, and charged, once).
+`validated`: the
 training file's count, its epochs resolved as the trainer resolves "auto",
 its budget reserved for its tokens times its epochs at its base's training
 price (`ModelPrice.training_per_mtok_micros`), checked against what its
@@ -700,8 +722,9 @@ The api is held to its constitution by a walk of everything its
 declarations reach (`hale check`, lib/law), which hale stops at 20,000
 steps, and each call of the standard library is a step of its own: with
 fine-tuning the api is within a few dozen steps of that ceiling, so the
-fine-tuning code calls the standard library through a few helpers of its
-own (training.hl), and parses its paths itself. Anything the api gains
+fine-tuning code (jobs.hl, training.hl, trained.hl) calls the standard
+library through a few helpers of its own (training.hl), and parses its
+paths itself; a field of a surface type costs steps of its own (its codec). Anything the api gains
 next needs hale's ceiling raised, or the api's reach cut.
 
 ## The node

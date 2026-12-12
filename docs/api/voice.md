@@ -937,25 +937,28 @@ the `voice` object (docs/design/fine-tuning.md). The job trains a
 LoRA adapter over `model`, a base: a catalog model the key sees,
 made from a published recipe whose safetensors variant carries a
 training figure (`RecipeVariant.training`), which a training
-placement lists (`PlacementCreate.kind: training`). Its datasets
-(`training_file`, `validation_file`) are the project's, by id
-(`/v1/datasets`), of the format its method trains on: `chat` for
-`supervised`. `method.type: dpo` is refused until a later release
-trains it.
+placement lists (`PlacementCreate.kind: training`); never a
+fine-tuned model (a job starts from a base, so DPO does not train
+on from an earlier job's model). Its method is `supervised` (SFT)
+or `dpo` (direct preference optimization, the base itself its
+reference). Its datasets (`training_file`, `validation_file`) are
+the project's, by id (`/v1/datasets`), of the format its method
+trains on: `chat` for `supervised`, `preference` for `dpo`.
 
 Refused at once for what voice can judge without the bytes: a
 model that is not in the catalog or is no base, a dataset not of
-the project or of another format, a hyperparameter out of OpenAI's
-range (`400 invalid_request`, naming it); a model the key may not
-use, or an account it may not spend, or no training placement for
-the base that spends one it may (`403`); no training placement that
-lists the base (`400`).
+the project or of another format than its method's, a
+hyperparameter out of OpenAI's range (`400 invalid_request`,
+naming it); a model the key may not use, or an account it may not
+spend, or no training placement for the base that spends one it
+may (`403`); no training placement that lists the base (`400`).
 
 Made, it is `queued` and answered as it is (`200`): voice
 validates its files where their bytes are, once a training
 placement takes it, so its status goes `queued`, `validating_files`
-(its node checks each line and counts its tokens), `running` (the
-budget reserved for its tokens times its epochs), and one of
+(its node checks each line and counts its tokens: a `dpo` pair's
+its prompt's once and each output's), `running` (the budget
+reserved for its tokens times its epochs), and one of
 `succeeded`, `failed` or `cancelled`. A client that waits for a
 final status sees no difference from OpenAI's order. A queued job
 says what it waits for (`voice.waiting`): a training placement, its
@@ -979,9 +982,9 @@ Schema: [FineTuningJobCreate](#schema-finetuningjobcreate)
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists. |  |
-| `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job. |  |
-| `validation_file` | string \| null |  | A second dataset of the project, evaluated at each checkpoint and at the end. |  |
+| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists; never a fine-tuned model. |  |
+| `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job, `preference` for a dpo one. |  |
+| `validation_file` | string \| null |  | A second dataset of the project, of the same format, evaluated at each checkpoint and at the end. |  |
 | `method` | [FineTuningMethod](#schema-finetuningmethod) |  |  |  |
 | `hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) |  |  |  |
 | `suffix` | string \| null |  | Added to `fine_tuned_model`'s name. The whole name is at most 128 characters. | length ≤ 64; pattern `^[A-Za-z0-9._-]*$` |
@@ -4757,8 +4760,12 @@ only knobs: `"auto"` resolves as the trainer resolves it against
 the training file's examples *n*: three epochs, unless that trains
 on fewer than 100 or more than 25,000 examples in all (then
 ⌈100/*n*⌉, at most 25, or ⌊25,000/*n*⌋, at least 1), a batch of 0.2%
-of *n* (1 to 256), a multiplier of 1. A job answers them resolved
-once its node has counted its file.
+of *n* (1 to 256), a multiplier of 1 (on a learning rate of 2×10⁻⁴
+for `supervised`, 5×10⁻⁶ for `dpo`). A job answers them resolved
+once its node has counted its file. At a job's top level they are
+OpenAI's older form, a supervised job's alone (refused beside
+`method`), and its answer's, a `dpo` job's `beta` in its `method`
+alone.
 
 Type: object
 
@@ -4768,13 +4775,36 @@ Type: object
 | `batch_size` | `"auto"` \| integer |  |  |  |
 | `learning_rate_multiplier` | `"auto"` \| number |  |  |  |
 
+<a id="schema-finetuningdpohyperparameters"></a>
+
+### FineTuningDpoHyperparameters
+
+A `dpo` job's: OpenAI's three, as `FineTuningHyperparameters`
+resolves them (a batch is of pairs), and `beta`, how far the trained
+model may move from the base, its reference: higher keeps it
+closer. `"auto"` is 0.1, the DPO paper's, as a job answers it once
+its node has counted its file.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `n_epochs` | `"auto"` \| integer |  |  |  |
+| `batch_size` | `"auto"` \| integer |  |  |  |
+| `learning_rate_multiplier` | `"auto"` \| number |  |  |  |
+| `beta` | `"auto"` \| number |  |  |  |
+
 <a id="schema-finetuningmethod"></a>
 
 ### FineTuningMethod
 
-How the base is trained: `supervised` (SFT, on a `chat` dataset), a
-LoRA adapter. `dpo` is reserved, refused until a later release
-trains it.
+How the base is trained, a LoRA adapter (QLoRA, rank 16) either way:
+`supervised` (SFT, on a `chat` dataset: a `messages` array a line)
+or `dpo` (direct preference optimization, on a `preference`
+dataset: an `input`, a `preferred_output` and a
+`non_preferred_output` a line, OpenAI's format), the base itself
+the reference. A body names its `type` and that method's object
+alone. A job answers it as OpenAI does, its hyperparameters in it.
 
 Type: object
 
@@ -4783,7 +4813,8 @@ Type: object
 | `type` | string, one of `supervised`, `dpo` | yes |  |  |
 | `supervised` | object |  |  |  |
 | `supervised.hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) |  |  |  |
-| `dpo` | object |  | Reserved. |  |
+| `dpo` | object |  |  |  |
+| `dpo.hyperparameters` | [FineTuningDpoHyperparameters](#schema-finetuningdpohyperparameters) |  |  |  |
 
 <a id="schema-finetuningjobcreate"></a>
 
@@ -4793,9 +4824,9 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists. |  |
-| `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job. |  |
-| `validation_file` | string \| null |  | A second dataset of the project, evaluated at each checkpoint and at the end. |  |
+| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists; never a fine-tuned model. |  |
+| `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job, `preference` for a dpo one. |  |
+| `validation_file` | string \| null |  | A second dataset of the project, of the same format, evaluated at each checkpoint and at the end. |  |
 | `method` | [FineTuningMethod](#schema-finetuningmethod) |  |  |  |
 | `hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) |  |  |  |
 | `suffix` | string \| null |  | Added to `fine_tuned_model`'s name. The whole name is at most 128 characters. | length ≤ 64; pattern `^[A-Za-z0-9._-]*$` |
@@ -4821,8 +4852,11 @@ Type: object
 
 ### FineTuningJobWaiting
 
-What a queued job waits for: `placement`, a training placement that
-lists its base and spends an account it may; `busy`, the placements
+What a queued job waits for: `method`, a training placement for its
+base whose trainer trains its method (every one that lists the base
+runs a trainer that does not: `RuntimeCreate.methods`; for `dpo`,
+place one on unsloth-0.2.0 or later); `placement`, a training
+placement that lists its base and spends an account it may; `busy`, the placements
 whose node holds its files to be free, each saying why it is not
 (running another job, its base being fetched, its node down);
 `adopting`, its file in a node's inbox, which the node is taking
@@ -4834,7 +4868,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `reason` | string, one of `placement`, `busy`, `adopting`, `dataset` | yes |  |  |
+| `reason` | string, one of `method`, `placement`, `busy`, `adopting`, `dataset` | yes |  |  |
 | `message` | string | yes |  |  |
 | `file` | string \| null | yes | The dataset it waits for, its training or validation file. |  |
 | `sha256` | string \| null | yes |  |  |
@@ -4858,7 +4892,7 @@ Type: object
 | `node` | string \| null | yes |  |  |
 | `seat` | string \| null | yes | `<node>/<seat>`, its base's seat there. |  |
 | `examples` | integer \| null | yes | The training file's lines, as its node counted them. |  |
-| `tokens` | integer \| null | yes | Their tokens, an epoch's. |  |
+| `tokens` | integer \| null | yes | Their tokens, an epoch's; a `dpo` pair's its prompt's once and each output's. |  |
 | `epochs` | integer \| null | yes |  |  |
 | `reserved_micros` | integer | yes | The budget reserved for its tokens times its epochs, at its base's training price. |  |
 | `result` | object \| null | yes | Once it succeeded, its trained recipe (`Recipe.origin` `trained`) and its adapter's files, each pinned. |  |
@@ -4885,7 +4919,7 @@ Type: object
 | `validation_file` | string \| null | yes |  |  |
 | `training_file` | string | yes |  |  |
 | `hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) | yes |  |  |
-| `trained_tokens` | integer \| null | yes | The tokens trained so far, across epochs, as its last report said. |  |
+| `trained_tokens` | integer \| null | yes | The tokens trained so far, across epochs, as its last report said, and what it is charged for: an epoch is the training file's tokens (`voice.tokens`), a `dpo` pair's its prompt's once and each output's. |  |
 | `error` | [FineTuningJobError](#schema-finetuningjoberror) \| null | yes |  |  |
 | `seed` | integer | yes |  |  |
 | `estimated_finish` | null |  |  |  |
@@ -4920,7 +4954,7 @@ Type: object
 | `created_at` | integer | yes |  |  |
 | `level` | string, one of `info`, `warn`, `error` | yes |  |  |
 | `message` | string | yes |  |  |
-| `data` | object \| null | yes | A `metrics` event's measures: a step's `step`, `total_steps`, `train_loss` and `trained_tokens`; a validation's `step` and `valid_loss`. |  |
+| `data` | object \| null | yes | A `metrics` event's measures: a step's `step`, `total_steps`, `train_loss` and `trained_tokens`, and a `dpo` step's `rewards` (`chosen`, `rejected`: the mean of beta times each output's log-ratio to the base; `accuracy`, how often the preferred output's is the higher; `margin`, their mean difference); a validation's `step` and `valid_loss`. |  |
 | `type` | string, one of `message`, `metrics` | yes |  |  |
 
 <a id="schema-finetuningjobeventlist"></a>
@@ -8706,14 +8740,17 @@ Type: object
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
 | `line` | integer | yes |  | ≥ 0 |
-| `event` | object | yes | The trainer's event as it wrote it: `validated`, `resumed`, `step` (its loss and trained tokens), `eval`, `checkpoint`, `done` or `failed`. |  |
+| `event` | object | yes | The trainer's event as it wrote it: `validated`, `resumed`, `step` (its loss and trained tokens; a `dpo` step its `rewards` too), `eval`, `checkpoint`, `done` or `failed`. |  |
 | `event.type` | string | yes |  |  |
 
 <a id="schema-runvalidation"></a>
 
 ### RunValidation
 
-The training file as the `validate` stage counted it (the trainer's `validation.json`).
+The training file as the `validate` stage counted it (the trainer's
+`validation.json`): its examples (lines), the sequences trained (a
+`dpo` pair is one), and their tokens, a `dpo` pair's its prompt's
+once and each output's.
 
 Type: object
 

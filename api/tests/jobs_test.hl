@@ -310,9 +310,59 @@ fn exercise(store: st::Store, label: String) {
         ask("none", chat, "") + "|400|no model none in the catalog",
         ask("plain", chat, "") + "|400|carries no training figure",
         ask("small", theirs, "") + "|400|no dataset " + theirs + " in this project",
-        ask("small", pairs, "") + "|400|a supervised job trains on chat",
+        ask("small", pairs, "") + "|400|is preference: a supervised job trains on chat",
         ask("small", chat, ", \"method\": {\"type\": \"dpo\"}")
-            + "|400|method dpo is not trained yet",
+            + "|400|is chat: a dpo job trains on preference",
+        ask(
+            "small",
+            pairs,
+            ", \"validation_file\": " + api::jq(chat) + ", \"method\": {\"type\": \"dpo\"}",
+        )
+            + "|400|is chat: a dpo job trains on preference",
+        ask("small", pairs, ", \"method\": {\"type\": \"rl\"}")
+            + "|400|`method.type` is supervised or dpo",
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\", \"supervised\": {\"hyperparameters\": {}}}",
+        )
+            + "|400|names its `type` and `method.dpo.hyperparameters` alone",
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\", \"dpo\": {\"hyperparameters\": {\"beta\": 0}}}",
+        )
+            + "|400|`method.dpo.hyperparameters.beta` is ",
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\", \"dpo\": {\"hyperparameters\": {\"beta\": 2.5}}}",
+        )
+            + "|400|or a number above 0, at most 2",
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\", \"dpo\": {\"hyperparameters\": {\"beta\": \"0.5\"}}}",
+        )
+            + "|400|or a number above 0, at most 2",
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\", \"dpo\": {\"hyperparameters\": {\"l2_multiplier\": 0.1}}}",
+        )
+            + "|400|learning_rate_multiplier and beta",
+        ask(
+            "small",
+            chat,
+            ", \"method\": {\"type\": \"supervised\", \"supervised\": {\"hyperparameters\": {\"beta\": 0.1}}}",
+        )
+            + "|400|n_epochs, batch_size and learning_rate_multiplier",
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\"}, \"hyperparameters\": {\"n_epochs\": 2}",
+        )
+            + "|400|name it once, in `method.dpo.hyperparameters`",
         ask(
             "small",
             chat,
@@ -630,6 +680,21 @@ fn exercise(store: st::Store, label: String) {
         ),
         "a done report again is not held",
     );
+    // a job starts from a base, never from a fine-tuned model (SFT, then
+    // DPO on it, is not one job's)
+    let onward = call(
+        e,
+        "POST",
+        "/v1/fine_tuning/jobs",
+        work,
+        ask(name, pairs, ", \"method\": {\"type\": \"dpo\"}"),
+    );
+    expect(onward, 400, "a fine-tuned model as a job's base");
+    std::test::assert(
+        std::str::contains(onward.body, "is fine-tuned")
+            && std::str::contains(onward.body, "never from a fine-tuned one"),
+        "refused, saying why: " + onward.body,
+    );
     // its node applies the assignment the run's end moved on, and says so:
     // a seat is ready for a run only on the assignment its node applied
     verified(e, token, "tune-1");
@@ -875,5 +940,244 @@ fn exercise(store: st::Store, label: String) {
     std::test::assert(
         refused_admin.status == 401 || refused_admin.status == 403,
         "the operator's alone: " + to_string(refused_admin.status),
+    );
+
+    // ---- dpo: a job of OpenAI's dpo method on a preference dataset, its
+    // method and beta as OpenAI says them, its run carrying both, its
+    // rewards in its step events
+    report(e, token, on_disk, "again-1", "validate", "failed", ", \"exit_code\": 1");
+    let pair_file = std::str::repeat("2", 64) + " 100";
+    expect(
+        call(e, "PUT", "/node/v1/inventory", token, inventory(file + "\n" + pair_file + "\n", "")),
+        204,
+        "the store holds the preference file",
+    );
+    verified(e, token, "again-1");
+    let dpo_made = call(
+        e,
+        "POST",
+        "/v1/fine_tuning/jobs",
+        work,
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\", \"dpo\": {\"hyperparameters\": {\"n_epochs\": 2, \"batch_size\": 4}}}",
+        ),
+    );
+    expect(dpo_made, 200, "a dpo job is made: " + dpo_made.body);
+    let dpo = std::json::find_string_field(dpo_made.body, "id");
+    let dpo_method = std::json::find_field_raw(dpo_made.body, "method");
+    std::test::assert(
+        std::json::find_string_field(dpo_method, "type") == "dpo"
+            && std::str::trim(
+                std::json::find_field_raw(
+                    std::json::find_field_raw(dpo_method, "dpo"),
+                    "hyperparameters",
+                ),
+            )
+            == "{\"n_epochs\": 2, \"batch_size\": 4, \"learning_rate_multiplier\": \"auto\", \"beta\": \"auto\"}"
+            && std::str::trim(std::json::find_field_raw(dpo_made.body, "hyperparameters"))
+            == "{\"n_epochs\": 2, \"batch_size\": 4, \"learning_rate_multiplier\": \"auto\"}",
+        "its method as OpenAI says it, beta in it alone: " + dpo_made.body,
+    );
+    // the one placement free, its trainer supervised's alone (the shipped
+    // fixture's methods): the dpo job waits, saying for what
+    let held = job_of(store, dpo);
+    std::test::assert(
+        held.status == "queued" && std::json::find_string_field(held.waiting, "reason") == "method"
+            && std::str::contains(
+                std::json::find_string_field(held.waiting, "message"),
+                "no training placement's trainer runs dpo: place one on unsloth-0.2.0 or later",
+            ),
+        "a dpo job no trainer runs waits for one: " + held.waiting,
+    );
+    std::test::assert(
+        std::str::contains(
+            call(e, "GET", "/v1/fine_tuning/jobs/" + dpo + "/events", work, "").body,
+            "no training placement's trainer runs dpo",
+        ),
+        "and says so in its events",
+    );
+    // a supervised job behind it takes that placement
+    let behind = std::json::find_string_field(
+        call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
+        "id",
+    );
+    std::test::assert(
+        job_of(store, behind).status == "validating_files"
+            && job_of(store, behind).placement == "again"
+            && job_of(store, dpo).status == "queued",
+        "a supervised job takes the trainer the dpo job cannot: " + job_of(store, behind).status,
+    );
+    expect(
+        call(e, "POST", "/v1/fine_tuning/jobs/" + behind + "/cancel", work, ""),
+        200,
+        "cancelled, its placement free again",
+    );
+    verified(e, token, "again-1");
+    std::test::assert_eq_str(
+        job_of(store, dpo).status,
+        "queued",
+        "a free trainer of the wrong method still takes no dpo job",
+    );
+    // a trainer that runs dpo, placed beside it: the job is its, though the
+    // supervised trainer was free first
+    let mut dpo_trainer = api::RuntimeCreate {
+        id: "trainer-dpo",
+        license: api::License {
+            name: "apache-2.0",
+            url: "https://www.apache.org/licenses/LICENSE-2.0",
+        },
+        server: "unsloth",
+        accelerator: api::RuntimeAccelerator::cuda,
+        artifact: api::RuntimeArtifact {
+            kind: api::ArtifactKind::container,
+            has_image: true,
+            image: "ghcr.io/hale-lang/voice-trainer",
+            has_digest: true,
+            digest: "sha256:" + std::str::repeat("7b", 32),
+        },
+        has_methods: true,
+    };
+    dpo_trainer.formats.push(api::ModelFormat::safetensors) or discard;
+    dpo_trainer.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    dpo_trainer.methods.push(api::TrainingMethod::supervised) or discard;
+    dpo_trainer.methods.push(api::TrainingMethod::dpo) or discard;
+    runtimes.create(dpo_trainer) or {
+        std::test::assert(false, "the dpo trainer: " + api::ctl_problem(err).message);
+        api::Runtime { }
+    };
+    let mut beside = api::PlacementCreate {
+        id: "dpo-tune",
+        kind: api::PlacementKind::training,
+        account: "local",
+    };
+    beside.nodes.push("node-a") or discard;
+    beside.models.push(
+        api::PlacementModelCreate { model: "small", has_runtime: true, runtime: "trainer-dpo" },
+    ) or discard;
+    placements.create(beside) or {
+        std::test::assert(false, "the dpo placement: " + api::ctl_problem(err).message);
+        api::Placement { }
+    };
+    verified(e, token, "dpo-tune-1");
+    let took = job_of(store, dpo);
+    std::test::assert(
+        took.status == "validating_files"
+            && took.placement == "dpo-tune"
+            && took.seat == "dpo-tune-1",
+        "the dpo job taken by the trainer that runs it: " + took.status + " " + took.placement
+            + " " + took.waiting,
+    );
+    let dpo_run = std::json::find_field_raw(
+        (store.seat("node-a", "dpo-tune-1") or st::SeatRow { }).config,
+        "run",
+    );
+    std::test::assert(
+        std::json::find_string_field(dpo_run, "method") == "dpo"
+            && std::json::find_string_field(
+                std::json::find_field_raw(dpo_run, "hyperparameters"),
+                "beta",
+            )
+            == "auto"
+            && std::json::find_string_field(
+                std::json::find_field_raw(dpo_run, "training_file"),
+                "sha256",
+            )
+            == std::str::repeat("2", 64),
+        "its run carries its method and beta to the trainer: " + dpo_run,
+    );
+    // another, its beta given, waits for the placement
+    let given = call(
+        e,
+        "POST",
+        "/v1/fine_tuning/jobs",
+        work,
+        ask(
+            "small",
+            pairs,
+            ", \"method\": {\"type\": \"dpo\", \"dpo\": {\"hyperparameters\": {\"beta\": 0.5}}}",
+        ),
+    );
+    std::test::assert(
+        std::str::contains(std::json::find_field_raw(given.body, "method"), "\"beta\": 0.5")
+            && std::json::find_string_field(given.body, "status") == "queued",
+        "its beta as given: " + given.body,
+    );
+    expect(
+        call(
+            e,
+            "POST",
+            "/v1/fine_tuning/jobs/" + std::json::find_string_field(given.body, "id") + "/cancel",
+            work,
+            "",
+        ),
+        200,
+        "cancelled",
+    );
+    // counted: a pair's tokens (its prompt once, each output once) times
+    // its epochs reserved, beta resolved
+    report(
+        e,
+        token,
+        dpo,
+        "dpo-tune-1",
+        "validate",
+        "validated",
+        ", \"validation\": {\"examples\": 10, \"sequences\": 10, \"tokens\": 6000, \"truncated\": 0}",
+    );
+    let dpo_running = job_of(store, dpo);
+    std::test::assert(
+        dpo_running.status == "running" && dpo_running.epochs == 2 && dpo_running.tokens == 6000
+            && dpo_running.reserved_micros == 24000,
+        "running, its pairs' tokens times its epochs reserved: "
+            + to_string(dpo_running.reserved_micros),
+    );
+    let dpo_read = call(e, "GET", "/v1/fine_tuning/jobs/" + dpo, work, "");
+    std::test::assert_eq_str(
+        std::str::trim(
+            std::json::find_field_raw(
+                std::json::find_field_raw(
+                    std::json::find_field_raw(dpo_read.body, "method"),
+                    "dpo",
+                ),
+                "hyperparameters",
+            ),
+        ),
+        "{\"n_epochs\": 2, \"batch_size\": 4, \"learning_rate_multiplier\": 1, \"beta\": 0.1}",
+        "its hyperparameters as it runs them",
+    );
+    report(
+        e,
+        token,
+        dpo,
+        "dpo-tune-1",
+        "train",
+        "running",
+        ", \"lines\": [{\"line\": 1, \"event\": {\"type\": \"step\", \"step\": 1, \"total_steps\": 6, \"loss\": 0.69, \"trained_tokens\": 2000, \"epoch\": 0.3333, \"rewards\": {\"chosen\": 0.1, \"rejected\": -0.2, \"accuracy\": 0.75, \"margin\": 0.3}}}]",
+    );
+    // the store keeps an event's data as JSON, its members in any order
+    let dpo_events = call(e, "GET", "/v1/fine_tuning/jobs/" + dpo + "/events", work, "");
+    let rewards_at = std::str::index_of(dpo_events.body, "\"rewards\": {");
+    let rewards = if rewards_at < 0 {
+        ""
+    } else {
+        dpo_events.body[rewards_at..(rewards_at + 90)]
+    };
+    std::test::assert(
+        std::str::contains(rewards, "\"chosen\": 0.1")
+            && std::str::contains(rewards, "\"rejected\": -0.2")
+            && std::str::contains(rewards, "\"accuracy\": 0.75")
+            && std::str::contains(rewards, "\"margin\": 0.3")
+            && std::str::contains(dpo_events.body, "\"trained_tokens\": 2000"),
+        "a step's rewards in its metrics: " + dpo_events.body,
+    );
+    expect(report(e, token, dpo, "dpo-tune-1", "train", "done", adapter), 200, "the done report");
+    std::test::assert(
+        job_of(store, dpo).status == "succeeded"
+            && std::str::starts_with(job_of(store, dpo).fine_tuned_model, "ft:small:"),
+        "a dpo job trains a model too: " + job_of(store, dpo).error,
     );
 }

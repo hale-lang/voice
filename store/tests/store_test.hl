@@ -2635,6 +2635,9 @@ fn main() {
     let shared = st::MemoryStore { };
     claims(shared, shared, "memory");
     trains(shared, shared, "memory");
+    let tuning = st::MemoryStore { };
+    jobs_exercise(tuning, tuning, "memory");
+    trained_rollup(tuning, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2700,6 +2703,11 @@ fn main() {
         "postgres: a training placement holds no claim: " + claims_said(pg),
     );
     shared_before(pg);
+    pg.conn.exec(
+        "TRUNCATE fine_tuning_checkpoint, fine_tuning_event, fine_tuning_job, usage, usage_hourly, seat_state, seat, node, account RESTART IDENTITY CASCADE",
+    );
+    jobs_exercise(pg, st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") }, "postgres");
+    trained_rollup(pg, "postgres");
 }
 
 /// Migration 56 over placements two api instances placed at once before
@@ -3607,4 +3615,459 @@ fn ledger_unlike_rollup(pg: st::PgStore) -> Int {
 /// `h` hours after `base` (Unix seconds).
 fn hours_after(base: Int, h: Int) -> Time {
     return std::time::time_from_unix(base + h * 3600);
+}
+
+// ---- fine-tuning jobs (store/jobs.hl, migration 61) ---------------------
+//
+// A job is added once, read, paged the newest first and its queue the
+// oldest first, in the order jobs were made; it is claimed only while
+// queued, and only by a placement none of whose seats carries a run, in the
+// write that gives the seat its run, so of two api instances that both pick
+// it one claims it and the other gets nothing; its changes are written only
+// at the status their writer read; what it waits for is written once; the
+// trainer's progress lines are each added once, numbered on from its own
+// events, and its checkpoints kept by step; and the ledger counts its
+// trained tokens.
+
+/// Job `id` of project `project`, made at `at`, queued.
+fn job_row(id: String, project: String, at: String) -> st::JobRow {
+    return st::JobRow {
+        id: id,
+        project: project,
+        key: "k",
+        model: "base",
+        training_file: "ds_1",
+        training_sha256: std::str::repeat("a", 64),
+        training_bytes: 100,
+        method: "{\"type\": \"supervised\", \"supervised\": {\"hyperparameters\": {\"n_epochs\": \"auto\", \"batch_size\": \"auto\", \"learning_rate_multiplier\": \"auto\"}}}",
+        seed: 7,
+        status: "queued",
+        created_at: t(at),
+    };
+}
+
+fn job_said(message: String) -> st::JobEventRow {
+    return st::JobEventRow { created_at: t("2026-12-12T09:00:00Z"), message: message };
+}
+
+/// A training seat `id` of placement `placement` on node `node`.
+fn job_seat(s: st::Store, node: String, id: String, placement: String) {
+    s.insert_seat(
+        st::SeatRow {
+            node: node,
+            id: id,
+            engine: "managed",
+            account: "local",
+            config: "{\"placement\": \"" + placement
+                + "\", \"model\": \"base\", \"contract\": \"training\", \"standby\": true}",
+        },
+        ch("create", "nodes/" + node + "/seats/" + id),
+    ) or discard;
+}
+
+/// The seat's config with job `job`'s run.
+fn run_config(placement: String, job: String) -> String {
+    return "{\"placement\": \"" + placement
+        + "\", \"model\": \"base\", \"contract\": \"training\", \"standby\": false, \"run\": {\"id\": \""
+        + job + "\", \"stage\": \"validate\"}}";
+}
+
+/// Job `id` as placement `placement`'s seat `seat` on `node` claims it.
+fn job_claimed(id: String, placement: String, node: String, seat: String) -> st::JobRow {
+    return st::JobRow {
+        id: id,
+        status: "validating_files",
+        placement: placement,
+        node: node,
+        seat: seat,
+        has_started: true,
+        started_at: t("2026-12-12T09:05:00Z"),
+    };
+}
+
+fn job_claim(s: st::Store, id: String, placement: String, node: String, seat_id: String) -> Bool {
+    return s.claim_job(
+        job_claimed(id, placement, node, seat_id),
+        st::SeatRow { node: node, id: seat_id, config: run_config(placement, id), present: true },
+        job_said("taken by " + placement),
+    ) or false;
+}
+
+fn job_ids(p: st::JobPage) -> String {
+    let mut out = "";
+    for r in p.rows {
+        out = out + r.id + " ";
+    }
+    return out;
+}
+
+fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
+    s.insert_account(
+        st::AccountRow { id: "local", name: "Local", created_at: t("2026-12-12T08:00:00Z") },
+        ch("create", "accounts/local"),
+    ) or discard;
+    s.insert_node(
+        st::NodeRow { id: "node-a", name: "node-a", created_at: t("2026-12-12T08:00:00Z") },
+        ch("create", "nodes/node-a"),
+    ) or discard;
+    s.insert_node(
+        st::NodeRow { id: "node-b", name: "node-b", created_at: t("2026-12-12T08:00:00Z") },
+        ch("create", "nodes/node-b"),
+    ) or discard;
+    job_seat(s, "node-a", "tune-1", "tune");
+    job_seat(s, "node-a", "tune-2", "tune");
+    job_seat(s, "node-b", "other-1", "other");
+
+    // added once, read whole
+    std::test::assert(
+        s.insert_job(
+            job_row("ftjob-1", "work", "2026-12-12T09:00:01Z"),
+            job_said("created"),
+        ) or false,
+        label + ": a job is added",
+    );
+    std::test::assert(
+        !(
+            s.insert_job(
+                job_row("ftjob-1", "work", "2026-12-12T09:00:01Z"),
+                job_said("again"),
+            ) or true
+        ),
+        label + ": its id is never taken twice",
+    );
+    let mut meta = job_row("ftjob-2", "work", "2026-12-12T09:00:01Z");
+    meta.metadata = "{\"team\": \"x\"}";
+    meta.validation_file = "ds_2";
+    meta.validation_sha256 = std::str::repeat("b", 64);
+    meta.validation_bytes = 50;
+    s.insert_job(meta, job_said("created")) or discard;
+    s.insert_job(
+        job_row("ftjob-3", "play", "2026-12-12T09:00:02Z"),
+        job_said("created"),
+    ) or discard;
+    s.insert_job(
+        job_row("ftjob-4", "work", "2026-12-12T09:00:03Z"),
+        job_said("created"),
+    ) or discard;
+    let read = s.job("ftjob-2") or st::JobRow { };
+    std::test::assert(
+        read.present && read.status == "queued" && read.project == "work" && read.seed == 7
+            && read.metadata == "{\"team\": \"x\"}" && read.validation_bytes == 50
+            && read.training_sha256 == std::str::repeat("a", 64)
+            && std::json::find_string_field(read.method, "type") == "supervised"
+            && !read.has_trained_tokens && !read.has_started,
+        label + ": read as written: " + read.metadata + " " + read.method,
+    );
+    std::test::assert(
+        !(s.job("ftjob-none") or st::JobRow { present: true }).present,
+        label + ": none",
+    );
+
+    // paged the newest first, a project's or all
+    let first = s.job_page("work", "", 2) or st::JobPage { };
+    std::test::assert_eq_str(job_ids(first), "ftjob-4 ftjob-2 ", label + ": the newest first");
+    std::test::assert(first.more, label + ": more follow");
+    let next = s.job_page("work", "ftjob-2", 2) or st::JobPage { };
+    std::test::assert_eq_str(job_ids(next), "ftjob-1 ", label + ": then those before it");
+    std::test::assert(!next.more, label + ": and none past them");
+    std::test::assert_eq_str(
+        job_ids(s.job_page("", "", 10) or st::JobPage { }),
+        "ftjob-4 ftjob-3 ftjob-2 ftjob-1 ",
+        label + ": every project's",
+    );
+
+    // the queue, the oldest first
+    std::test::assert_eq_str(
+        job_ids(s.queued_jobs("", 10) or st::JobPage { }),
+        "ftjob-1 ftjob-2 ftjob-3 ftjob-4 ",
+        label + ": the queue, the oldest first",
+    );
+    std::test::assert_eq_str(
+        job_ids(s.queued_jobs("ftjob-2", 1) or st::JobPage { }),
+        "ftjob-3 ",
+        label + ": past one, a page at a time",
+    );
+
+    // two instances both pick ftjob-1 for two placements: one claims it
+    std::test::assert(job_claim(s, "ftjob-1", "tune", "node-a", "tune-1"), label + ": claimed");
+    std::test::assert(
+        !job_claim(other, "ftjob-1", "other", "node-b", "other-1"),
+        label + ": the other instance finds it taken",
+    );
+    let other_seat = other.seat("node-b", "other-1") or st::SeatRow { };
+    std::test::assert(
+        !st::carries_run(other_seat.config),
+        label + ": and writes no run: " + other_seat.config,
+    );
+    std::test::assert(
+        job_claim(other, "ftjob-2", "other", "node-b", "other-1"),
+        label + ": it takes the next",
+    );
+    // a placement with a run takes no other, on any of its seats
+    std::test::assert(
+        !job_claim(s, "ftjob-3", "tune", "node-a", "tune-2"),
+        label + ": a placement runs one at a time",
+    );
+    let taken = s.job("ftjob-1") or st::JobRow { };
+    std::test::assert(
+        taken.status == "validating_files" && taken.placement == "tune" && taken.node == "node-a"
+            && taken.seat == "tune-1" && taken.has_started && taken.waiting == "",
+        label + ": the job is the placement's: " + taken.status,
+    );
+    let tune1 = s.seat("node-a", "tune-1") or st::SeatRow { };
+    std::test::assert_eq_str(st::run_of(tune1.config), "ftjob-1", label + ": its seat's run");
+    std::test::assert_eq_str(
+        job_ids(s.active_jobs("tune") or st::JobPage { }),
+        "ftjob-1 ",
+        label + ": active on its placement",
+    );
+    std::test::assert_eq_str(
+        job_ids(s.active_jobs("") or st::JobPage { }),
+        "ftjob-1 ftjob-2 ",
+        label + ": and every placement's",
+    );
+    std::test::assert_eq_str(
+        job_ids(s.queued_jobs("", 10) or st::JobPage { }),
+        "ftjob-3 ftjob-4 ",
+        label + ": out of the queue",
+    );
+    // a claim by a placement whose seat is gone writes nothing
+    std::test::assert(
+        !job_claim(s, "ftjob-3", "gone", "node-a", "gone-1"),
+        label + ": no seat, no claim",
+    );
+    std::test::assert_eq_str(
+        (s.job("ftjob-3") or st::JobRow { }).status,
+        "queued",
+        label + ": still queued",
+    );
+
+    // written only at the status its writer read
+    let mut running = taken;
+    running.status = "running";
+    running.examples = 10;
+    running.tokens = 1000;
+    running.epochs = 3;
+    running.reserved_micros = 600;
+    let mut events = st::JobEvents { };
+    events.rows.push(job_said("validated")) or discard;
+    let train_config = std::str::replace(run_config("tune", "ftjob-1"), "validate", "train");
+    std::test::assert(
+        s.write_job(
+            running,
+            "validating_files",
+            st::SeatRow { node: "node-a", id: "tune-1", config: train_config, present: true },
+            events,
+        ) or false,
+        label + ": validated, it runs",
+    );
+    std::test::assert(
+        !(s.write_job(running, "validating_files", st::SeatRow { }, st::JobEvents { }) or true),
+        label + ": a writer of a stale status writes nothing",
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(
+            std::json::find_field_raw(
+                (s.seat("node-a", "tune-1") or st::SeatRow { }).config,
+                "run",
+            ),
+            "stage",
+        ),
+        "train",
+        label + ": its seat's run moved on",
+    );
+
+    // progress: each line once, numbered on
+    let mut lines = st::JobEvents { };
+    let mut k = 0;
+    while k < 3 {
+        lines.rows.push(st::JobEventRow {
+            line: k,
+            created_at: t("2026-12-12T09:10:00Z"),
+            kind: "metrics",
+            message: "step " + to_string(k + 1),
+            data: "{\"step\": " + to_string(k + 1) + "}",
+        }) or discard;
+        k = k + 1;
+    }
+    let mut cps = st::JobCheckpoints { };
+    cps.rows.push(st::JobCheckpointRow {
+        step: 2,
+        created_at: t("2026-12-12T09:10:00Z"),
+        metrics: "{\"step\": 2, \"train_loss\": 1.5}",
+    }) or discard;
+    std::test::assert_eq_int(
+        s.add_job_progress("ftjob-1", lines, cps) or - 1,
+        3,
+        label + ": three lines, the next expected",
+    );
+    // a report sent again, and one more line
+    lines.rows.push(st::JobEventRow {
+        line: 3,
+        created_at: t("2026-12-12T09:11:00Z"),
+        kind: "metrics",
+        message: "step 4",
+        data: "{\"step\": 4}",
+    }) or discard;
+    let mut more = st::JobCheckpoints { };
+    more.rows.push(st::JobCheckpointRow {
+        step: 4,
+        created_at: t("2026-12-12T09:11:00Z"),
+        metrics: "{\"step\": 4, \"train_loss\": 1.1}",
+    }) or discard;
+    more.rows.push(st::JobCheckpointRow {
+        step: 2,
+        created_at: t("2026-12-12T09:11:00Z"),
+        metrics: "{\"step\": 2, \"train_loss\": 1.4}",
+    }) or discard;
+    std::test::assert_eq_int(
+        s.add_job_progress("ftjob-1", lines, more) or - 1,
+        4,
+        label + ": each line once",
+    );
+    std::test::assert_eq_int(s.job_line("ftjob-1") or - 1, 4, label + ": the line expected");
+    std::test::assert_eq_int(s.job_line("ftjob-4") or - 1, 0, label + ": none yet");
+    let page = s.job_events("ftjob-1", 0, 3) or st::JobEventPage { };
+    let newest = page.rows.at(0) or st::JobEventRow { };
+    std::test::assert(
+        page.more && page.rows.count() == 3 && newest.message == "step 4" && newest.line == 3
+            && newest.kind == "metrics" && newest.data == "{\"step\": 4}",
+        label + ": the newest first: " + newest.message + " " + newest.data,
+    );
+    let rest = s.job_events("ftjob-1", (page.rows.at(2) or st::JobEventRow { }).n, 10)
+    or st::JobEventPage { };
+    let mut said_all = "";
+    for e in rest.rows {
+        said_all = said_all + e.message + ";";
+    }
+    std::test::assert_eq_str(
+        said_all,
+        "step 1;validated;taken by tune;created;",
+        label + ": then the older, voice's own among them",
+    );
+    std::test::assert(!rest.more, label + ": to the first");
+    let checkpoints = s.job_checkpoints("ftjob-1", -1, 10) or st::JobCheckpointPage { };
+    let latest = checkpoints.rows.at(0) or st::JobCheckpointRow { };
+    let earlier = checkpoints.rows.at(1) or st::JobCheckpointRow { };
+    std::test::assert(
+        checkpoints.rows.count() == 2 && latest.step == 4 && earlier.step == 2
+            && std::str::contains(earlier.metrics, "1.4"),
+        label + ": checkpoints by step, the latest first, kept as last said: " + earlier.metrics,
+    );
+    std::test::assert_eq_int(
+        (s.job_checkpoints("ftjob-1", 4, 10) or st::JobCheckpointPage { }).rows.count(),
+        1,
+        label + ": paged by step",
+    );
+
+    // what a queued job waits for, once
+    std::test::assert(
+        s.put_job_waiting("ftjob-3", "{\"reason\": \"dataset\"}", job_said("waits for its file"))
+        or false,
+        label + ": a queued job says what it waits for",
+    );
+    std::test::assert(
+        !(s.put_job_waiting("ftjob-3", "{\"reason\": \"dataset\"}", job_said("again")) or true),
+        label + ": once",
+    );
+    std::test::assert(
+        !(s.put_job_waiting("ftjob-1", "{\"reason\": \"x\"}", job_said("no")) or true),
+        label + ": a job with a run waits for nothing",
+    );
+    std::test::assert_eq_str(
+        (s.job("ftjob-3") or st::JobRow { }).waiting,
+        "{\"reason\": \"dataset\"}",
+        label + ": kept",
+    );
+
+    // it ends: the run leaves its seat
+    let mut done = running;
+    done.status = "succeeded";
+    done.has_trained_tokens = true;
+    done.trained_tokens = 3000;
+    done.fine_tuned_model = "ft:base:ftjob-1";
+    done.result = "{\"adapter\": []}";
+    done.has_finished = true;
+    done.finished_at = t("2026-12-12T10:00:00Z");
+    let freed = "{\"placement\": \"tune\", \"model\": \"base\", \"contract\": \"training\", \"standby\": true}";
+    std::test::assert(
+        s.write_job(
+            done,
+            "running",
+            st::SeatRow { node: "node-a", id: "tune-1", config: freed, present: true },
+            st::JobEvents { },
+        ) or false,
+        label + ": it ends",
+    );
+    let ended = s.job("ftjob-1") or st::JobRow { };
+    std::test::assert(
+        ended.status == "succeeded" && ended.has_trained_tokens && ended.trained_tokens == 3000
+            && ended.fine_tuned_model == "ft:base:ftjob-1" && ended.has_finished
+            && ended.epochs == 3 && ended.reserved_micros == 600,
+        label + ": as written",
+    );
+    std::test::assert(
+        !st::carries_run((s.seat("node-a", "tune-1") or st::SeatRow { }).config),
+        label + ": its seat carries no run",
+    );
+    std::test::assert(
+        job_claim(s, "ftjob-3", "tune", "node-a", "tune-2"),
+        label + ": and its placement takes the next",
+    );
+    // a seat whose run is another job's is never written by this one
+    let mut late = ended;
+    late.status = "failed";
+    std::test::assert(
+        s.write_job(
+            late,
+            "",
+            st::SeatRow { node: "node-a", id: "tune-2", config: freed, present: true },
+            st::JobEvents { },
+        ) or false,
+        label + ": a write of the job itself lands",
+    );
+    std::test::assert_eq_str(
+        st::run_of((s.seat("node-a", "tune-2") or st::SeatRow { }).config),
+        "ftjob-3",
+        label + ": and leaves another job's run where it is",
+    );
+}
+
+/// A job's usage row: its trained tokens counted in the ledger, summed
+/// into its hour and a summary as any unit is, once though written twice.
+fn trained_rollup(s: st::Store, label: String) {
+    let row = st::UsageRow {
+        id: "ftjob-ledger",
+        created_at: t("2026-12-12T11:20:00Z"),
+        project: "tuning",
+        key: "k",
+        requested_model: "base",
+        served_model: "base",
+        status: "served",
+        trained_tokens: 30000,
+        price_micros: 90,
+        currency: "USD",
+        served: "{\"model\": \"base\", \"node\": \"node-a\", \"seat\": \"tune-1\", \"account\": \"local\"}",
+        record: "{\"id\": \"ftjob-ledger\", \"trained_tokens\": 30000}",
+    };
+    s.insert_usage(row) or discard;
+    s.insert_usage(row) or discard;
+    let mut by = st::Names { };
+    by.items.push("project") or discard;
+    let totals = s.usage_totals(st::UsageTotalsQuery { by: by, project: "tuning" })
+    or st::UsageTotals { };
+    let total = totals.rows.at(0) or st::UsageTotal { };
+    std::test::assert(
+        totals.rows.count() == 1 && total.trained_tokens == 30000 && total.requests == 1
+            && total.price_micros == 90,
+        label + ": the hour counts its trained tokens once: " + to_string(total.trained_tokens),
+    );
+    let summary = s.usage_summary(
+        st::UsageSummaryQuery { by: by, q: st::UsageQuery { project: "tuning" } },
+    ) or st::UsageGroups { };
+    std::test::assert_eq_int(
+        (summary.rows.at(0) or st::UsageGroup { }).trained_tokens,
+        30000,
+        label + ": and so does a summary",
+    );
 }

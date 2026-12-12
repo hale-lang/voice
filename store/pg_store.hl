@@ -1817,8 +1817,9 @@ locus PgStore {
         a.add(to_string(row.reasoning_tokens));
         a.add(to_string(row.audio_ms));
         a.add(to_string(row.images));
+        a.add(to_string(row.trained_tokens));
         self.write(
-            "INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens, audio_ms, images) VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8::jsonb, $9::bigint, $10::bigint, $11::bigint, $12, $13::jsonb, $14::bigint, $15::bigint, $16::bigint, $17::bigint) ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens, audio_ms, images, trained_tokens) VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8::jsonb, $9::bigint, $10::bigint, $11::bigint, $12, $13::jsonb, $14::bigint, $15::bigint, $16::bigint, $17::bigint, $18::bigint) ON CONFLICT (id) DO NOTHING",
             a,
         ) or raise;
     }
@@ -1934,7 +1935,7 @@ locus PgStore {
         let cond = usage_where(s.q, a);
         let all = self.rows(
             "SELECT row_to_json(t) FROM (SELECT jsonb_build_object(" + exprs
-                + ")::text AS grp, count(*) AS requests, coalesce(sum(input_tokens), 0)::bigint AS input_tokens, coalesce(sum(output_tokens), 0)::bigint AS output_tokens, coalesce(sum(audio_ms), 0)::bigint AS audio_ms, coalesce(sum(images), 0)::bigint AS images, coalesce(sum(price_micros), 0)::bigint AS price_micros, currency, min(created_at) AS first_at, max(created_at) AS last_at, (array_agg(id ORDER BY seq DESC))[1] AS last_request FROM usage WHERE "
+                + ")::text AS grp, count(*) AS requests, coalesce(sum(input_tokens), 0)::bigint AS input_tokens, coalesce(sum(output_tokens), 0)::bigint AS output_tokens, coalesce(sum(audio_ms), 0)::bigint AS audio_ms, coalesce(sum(images), 0)::bigint AS images, coalesce(sum(trained_tokens), 0)::bigint AS trained_tokens, coalesce(sum(price_micros), 0)::bigint AS price_micros, currency, min(created_at) AS first_at, max(created_at) AS last_at, (array_agg(id ORDER BY seq DESC))[1] AS last_request FROM usage WHERE "
                 + cond + " GROUP BY 1, currency ORDER BY max(seq) DESC LIMIT "
                 + to_string(SUMMARY_GROUPS) + ") t",
             a,
@@ -1954,6 +1955,7 @@ locus PgStore {
                 output_tokens: std::json::find_int_field(line, "output_tokens"),
                 audio_ms: std::json::find_int_field(line, "audio_ms"),
                 images: std::json::find_int_field(line, "images"),
+                trained_tokens: std::json::find_int_field(line, "trained_tokens"),
                 price_micros: std::json::find_int_field(line, "price_micros"),
                 currency: pg_text(line, "currency"),
                 first_at: pg_time(pg_text(line, "first_at")),
@@ -1998,7 +2000,7 @@ locus PgStore {
         a.add(if q.include_internal { "true" } else { "false" });
         let all = self.rows(
             "SELECT row_to_json(t) FROM (SELECT jsonb_build_object(" + exprs
-                + ")::text AS grp, currency, sum(requests)::bigint AS requests, sum(failed_requests)::bigint AS failed, sum(input_tokens)::bigint AS input_tokens, sum(cached_input_tokens)::bigint AS cached_input_tokens, sum(output_tokens)::bigint AS output_tokens, sum(reasoning_tokens)::bigint AS reasoning_tokens, sum(audio_ms)::bigint AS audio_ms, sum(images)::bigint AS images, sum(price_micros)::bigint AS price_micros FROM usage_hourly WHERE ($1 = '' OR project = $1) AND ($2 = '' OR key = $2) AND ($3 = '' OR model = $3) AND ($4::timestamptz IS NULL OR hour >= date_trunc('hour', $4::timestamptz, 'UTC')) AND ($5::timestamptz IS NULL OR hour <= $5::timestamptz)"
+                + ")::text AS grp, currency, sum(requests)::bigint AS requests, sum(failed_requests)::bigint AS failed, sum(input_tokens)::bigint AS input_tokens, sum(cached_input_tokens)::bigint AS cached_input_tokens, sum(output_tokens)::bigint AS output_tokens, sum(reasoning_tokens)::bigint AS reasoning_tokens, sum(audio_ms)::bigint AS audio_ms, sum(images)::bigint AS images, sum(trained_tokens)::bigint AS trained_tokens, sum(price_micros)::bigint AS price_micros FROM usage_hourly WHERE ($1 = '' OR project = $1) AND ($2 = '' OR key = $2) AND ($3 = '' OR model = $3) AND ($4::timestamptz IS NULL OR hour >= date_trunc('hour', $4::timestamptz, 'UTC')) AND ($5::timestamptz IS NULL OR hour <= $5::timestamptz)"
             // a project's system key's hours, voice's own requests for
             // it: left out unless asked for, or unless the key asked for
             // is one
@@ -2026,6 +2028,7 @@ locus PgStore {
                 reasoning_tokens: std::json::find_int_field(line, "reasoning_tokens"),
                 audio_ms: std::json::find_int_field(line, "audio_ms"),
                 images: std::json::find_int_field(line, "images"),
+                trained_tokens: std::json::find_int_field(line, "trained_tokens"),
                 price_micros: std::json::find_int_field(line, "price_micros")
             }) or discard;
         }
@@ -3268,6 +3271,481 @@ locus PgStore {
         return std::str::from_bytes(out.snapshot() or b"");
     }
 
+    // ---- fine-tuning jobs
+
+    fn insert_job(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.insert_job_locked(row, event) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    fn insert_job_locked(row: JobRow, event: JobEventRow) -> Bool fallible(StoreError) {
+        self.begin() or raise;
+        let a = db::Args { };
+        a.add(row.id);
+        a.add(row.project);
+        a.add(row.key);
+        a.add(row.model);
+        a.add(row.account);
+        a.add(row.training_file);
+        a.add(row.training_sha256);
+        a.add(to_string(row.training_bytes));
+        a.add(row.validation_file);
+        a.add(row.validation_sha256);
+        a.add(to_string(row.validation_bytes));
+        a.add(row.method);
+        a.add(row.suffix);
+        a.add(to_string(row.seed));
+        add_json(a, row.metadata);
+        a.add(row.status);
+        add_json(a, row.waiting);
+        a.add(std::time::iso8601(row.created_at));
+        let n = self.step(
+            "INSERT INTO fine_tuning_job (id, project, key, model, account, training_file, training_sha256, training_bytes, validation_file, validation_sha256, validation_bytes, method, suffix, seed, metadata, status, waiting, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint, $9, $10, $11::bigint, $12::jsonb, $13, $14::bigint, $15::jsonb, $16, $17::jsonb, $18::timestamptz) ON CONFLICT (id) DO NOTHING",
+            a,
+        ) or raise;
+        if n == 0 {
+            self.rollback();
+            return false;
+        }
+        self.insert_job_events(row.id, "[" + job_event_json(event) + "]") or raise;
+        self.commit_plain() or raise;
+        return true;
+    }
+
+    fn job(id: String) -> JobRow fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(id);
+        let line = self.row(
+            "SELECT row_to_json(t) FROM (SELECT " + JOB_COLUMNS
+                + " FROM fine_tuning_job WHERE id = $1) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        if len(line) == 0 { return JobRow { }; }
+        return job_row(line);
+    }
+
+    /// A keyset over the order the jobs were made in (`seq`), newest first.
+    fn job_page(project: String, before: String, limit: Int) -> JobPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(project);
+        a.add(before);
+        a.add(to_string(most + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT " + JOB_COLUMNS
+                + " FROM fine_tuning_job j WHERE ($1 = '' OR project = $1) AND ($2 = '' OR seq < (SELECT seq FROM fine_tuning_job WHERE id = $2)) ORDER BY seq DESC LIMIT $3::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return job_page_of(all, most);
+    }
+
+    fn queued_jobs(after: String, limit: Int) -> JobPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(after);
+        a.add(to_string(most + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT " + JOB_COLUMNS
+                + " FROM fine_tuning_job WHERE status = 'queued' AND ($1 = '' OR NOT EXISTS (SELECT 1 FROM fine_tuning_job m WHERE m.id = $1) OR seq > (SELECT seq FROM fine_tuning_job WHERE id = $1)) ORDER BY seq LIMIT $2::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return job_page_of(all, most);
+    }
+
+    fn active_jobs(placement: String) -> JobPage fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(placement);
+        a.add(to_string(JOB_PAGE + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT " + JOB_COLUMNS
+                + " FROM fine_tuning_job WHERE status IN ('validating_files', 'running') AND ($1 = '' OR placement = $1) ORDER BY seq LIMIT $2::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return job_page_of(all, JOB_PAGE);
+    }
+
+    fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.claim_job_locked(row, seat, event) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    /// One transaction: the placement's lock (`placements/<id>`, as `hold`
+    /// takes it), then no seat of it carrying a run, then the job claimed by
+    /// a conditional transition that answers the row only to the one whose
+    /// `WHERE status = 'queued'` held, then the seat's run and its node's
+    /// assignment moved on, then the event. Two instances each holding a
+    /// different placement's lock both reach the `UPDATE`: the second waits
+    /// on the first's row lock and, once it commits, finds the job no
+    /// longer queued and gets no row back.
+    fn claim_job_locked(
+        row: JobRow,
+        seat: SeatRow,
+        event: JobEventRow
+    ) -> Bool fallible(StoreError) {
+        self.begin() or raise;
+        let lock = db::Args { };
+        lock.add("placements/" + row.placement);
+        self.step("SELECT pg_advisory_xact_lock(7204, hashtext($1))", lock) or raise;
+        let b = db::Args { };
+        b.add(row.node);
+        b.add(row.placement);
+        let busy = self.conn.query_params(
+            "SELECT count(*) FROM seat WHERE node = $1 AND config->>'placement' = $2 AND jsonb_typeof(config->'run') = 'object'",
+            b,
+        );
+        if !busy.ok {
+            self.rollback();
+            fail StoreError { message: busy.err.kind + ": " + busy.err.detail };
+        }
+        if (std::str::parse_int(std::str::trim(busy.csv)) or 1) > 0 {
+            self.rollback();
+            return false;
+        }
+        let c = db::Args { };
+        c.add(row.id);
+        c.add(row.placement);
+        c.add(row.node);
+        c.add(row.seat);
+        c.add(std::time::iso8601(row.started_at));
+        let claimed = self.conn.query_params(
+            "UPDATE fine_tuning_job SET status = 'validating_files', placement = $2, node = $3, seat = $4, waiting = NULL, started_at = $5::timestamptz WHERE id = $1 AND status = 'queued' RETURNING id",
+            c,
+        );
+        if !claimed.ok {
+            self.rollback();
+            fail StoreError { message: claimed.err.kind + ": " + claimed.err.detail };
+        }
+        if len(std::str::trim(claimed.csv)) == 0 {
+            self.rollback();
+            return false;
+        }
+        let d = db::Args { };
+        d.add(seat.node);
+        d.add(seat.id);
+        d.add(seat.config);
+        d.add(row.placement);
+        let n = self.step(
+            "UPDATE seat SET config = $3::jsonb WHERE node = $1 AND id = $2 AND config->>'placement' = $4",
+            d,
+        ) or raise;
+        if n == 0 {
+            self.rollback();
+            return false;
+        }
+        self.bump(seat.node) or raise;
+        self.insert_job_events(row.id, "[" + job_event_json(event) + "]") or raise;
+        self.commit_plain() or raise;
+        return true;
+    }
+
+    fn write_job(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents
+    ) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.write_job_locked(row, expect, seat, events) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    fn write_job_locked(
+        row: JobRow,
+        expect: String,
+        seat: SeatRow,
+        events: JobEvents
+    ) -> Bool fallible(StoreError) {
+        self.begin() or raise;
+        let a = db::Args { };
+        a.add(row.id);
+        a.add(expect);
+        a.add(row.status);
+        a.add(row.placement);
+        a.add(row.node);
+        a.add(row.seat);
+        add_json(a, row.waiting);
+        a.add(to_string(row.examples));
+        a.add(to_string(row.tokens));
+        a.add(to_string(row.epochs));
+        a.add(to_string(row.reserved_micros));
+        if row.has_trained_tokens { a.add(to_string(row.trained_tokens)); } else { a.add_null(); }
+        a.add(row.fine_tuned_model);
+        add_json(a, row.result);
+        add_json(a, row.error);
+        if row.has_started { a.add(std::time::iso8601(row.started_at)); } else { a.add_null(); }
+        if row.has_finished { a.add(std::time::iso8601(row.finished_at)); } else { a.add_null(); }
+        let n = self.step(
+            "UPDATE fine_tuning_job SET status = $3, placement = $4, node = $5, seat = $6, waiting = $7::jsonb, examples = $8::bigint, tokens = $9::bigint, epochs = $10::int, reserved_micros = $11::bigint, trained_tokens = $12::bigint, fine_tuned_model = $13, result = $14::jsonb, error = $15::jsonb, started_at = $16::timestamptz, finished_at = $17::timestamptz WHERE id = $1 AND ($2 = '' OR status = $2)",
+            a,
+        ) or raise;
+        if n == 0 {
+            self.rollback();
+            return false;
+        }
+        if seat.present {
+            let d = db::Args { };
+            d.add(seat.node);
+            d.add(seat.id);
+            d.add(seat.config);
+            d.add(row.id);
+            let moved = self.step(
+                "UPDATE seat SET config = $3::jsonb WHERE node = $1 AND id = $2 AND config->'run'->>'id' = $4",
+                d,
+            ) or raise;
+            if moved > 0 { self.bump(seat.node) or raise; }
+        }
+        if events.rows.count() > 0 {
+            let out = JsonList { };
+            for e in events.rows {
+                out.add(job_event_json(e));
+            }
+            self.insert_job_events(row.id, "[" + out.text() + "]") or raise;
+        }
+        self.commit_plain() or raise;
+        return true;
+    }
+
+    fn put_job_waiting(
+        id: String,
+        waiting: String,
+        event: JobEventRow
+    ) -> Bool fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.put_job_waiting_locked(id, waiting, event) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    fn put_job_waiting_locked(
+        id: String,
+        waiting: String,
+        event: JobEventRow
+    ) -> Bool fallible(StoreError) {
+        self.begin() or raise;
+        let a = db::Args { };
+        a.add(id);
+        add_json(a, waiting);
+        let n = self.step(
+            "UPDATE fine_tuning_job SET waiting = $2::jsonb WHERE id = $1 AND status = 'queued' AND waiting IS DISTINCT FROM $2::jsonb",
+            a,
+        ) or raise;
+        if n == 0 {
+            self.rollback();
+            return false;
+        }
+        if len(event.message) > 0 {
+            self.insert_job_events(id, "[" + job_event_json(event) + "]") or raise;
+        }
+        self.commit_plain() or raise;
+        return true;
+    }
+
+    fn add_job_progress(
+        job: String,
+        events: JobEvents,
+        checkpoints: JobCheckpoints
+    ) -> Int fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.add_job_progress_locked(job, events, checkpoints) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    fn add_job_progress_locked(
+        job: String,
+        events: JobEvents,
+        checkpoints: JobCheckpoints
+    ) -> Int fallible(StoreError) {
+        self.begin() or raise;
+        let a = db::Args { };
+        a.add(job);
+        // the job's row held, so its events are numbered by one writer
+        self.step("SELECT 1 FROM fine_tuning_job WHERE id = $1 FOR UPDATE", a) or raise;
+        if events.rows.count() > 0 {
+            let out = JsonList { };
+            for e in events.rows {
+                out.add(job_event_json(e));
+            }
+            self.insert_job_events(job, "[" + out.text() + "]") or raise;
+        }
+        if checkpoints.rows.count() > 0 {
+            let out = JsonList { };
+            for c in checkpoints.rows {
+                out.add(job_checkpoint_json(c));
+            }
+            let b = db::Args { };
+            b.add(job);
+            b.add("[" + out.text() + "]");
+            self.step(
+                "INSERT INTO fine_tuning_checkpoint (job, step, created_at, metrics) SELECT $1, (c->>'step')::bigint, (c->>'created_at')::timestamptz, c->'metrics' FROM jsonb_array_elements($2::jsonb) c ON CONFLICT (job, step) DO UPDATE SET metrics = excluded.metrics",
+                b,
+            ) or raise;
+        }
+        let r = self.conn.query_params(
+            "SELECT coalesce(max(line), -1) + 1 FROM fine_tuning_event WHERE job = $1",
+            a,
+        );
+        if !r.ok {
+            self.rollback();
+            fail StoreError { message: r.err.kind + ": " + r.err.detail };
+        }
+        let next = std::str::parse_int(std::str::trim(r.csv)) or 0;
+        self.commit_plain() or raise;
+        return next;
+    }
+
+    fn job_line(job: String) -> Int fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(job);
+        let line = self.row(
+            "SELECT row_to_json(t) FROM (SELECT coalesce(max(line), -1) + 1 AS next FROM fine_tuning_event WHERE job = $1) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return std::json::find_int_field(line, "next");
+    }
+
+    fn job_events(job: String, before: Int, limit: Int) -> JobEventPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(job);
+        a.add(to_string(before));
+        a.add(to_string(most + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT job, n, line, created_at, level, type, message, data FROM fine_tuning_event WHERE job = $1 AND ($2::bigint <= 0 OR n < $2::bigint) ORDER BY n DESC LIMIT $3::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        let mut out = JobEventPage { };
+        let v = std::str::bytes_view(all);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let line = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(line) == 0 { continue; }
+            if out.rows.count() >= most {
+                out.more = true;
+                return out;
+            }
+            out.rows.push(job_event_row(line)) or discard;
+        }
+        return out;
+    }
+
+    fn job_checkpoints(
+        job: String,
+        before: Int,
+        limit: Int
+    ) -> JobCheckpointPage fallible(StoreError) {
+        let most = if limit < 1 || limit > JOB_PAGE { JOB_PAGE } else { limit };
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(job);
+        a.add(to_string(before));
+        a.add(to_string(most + 1));
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT job, step, created_at, metrics FROM fine_tuning_checkpoint WHERE job = $1 AND ($2::bigint < 0 OR step < $2::bigint) ORDER BY step DESC LIMIT $3::int) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        let mut out = JobCheckpointPage { };
+        let v = std::str::bytes_view(all);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let line = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(line) == 0 { continue; }
+            if out.rows.count() >= most {
+                out.more = true;
+                return out;
+            }
+            let metrics = std::str::trim(std::json::find_field_raw(line, "metrics"));
+            out.rows.push(JobCheckpointRow {
+                job: pg_text(line, "job"),
+                step: std::json::find_int_field(line, "step"),
+                created_at: pg_time(pg_text(line, "created_at")),
+                metrics: if std::json::valid_object(metrics) { metrics } else { "{}" },
+            }) or discard;
+        }
+        return out;
+    }
+
+    /// Inside the open transaction: the events `events` (a JSON array, as
+    /// `job_event_json` writes each) added to job `job`'s, numbered on from
+    /// its last, a progress line it has already passed over.
+    fn insert_job_events(job: String, events: String) fallible(StoreError) {
+        let a = db::Args { };
+        a.add(job);
+        a.add(events);
+        self.step(
+            "INSERT INTO fine_tuning_event (job, n, line, created_at, level, type, message, data) SELECT $1, m.base + row_number() OVER (ORDER BY e.ord), (e.v->>'line')::bigint, (e.v->>'created_at')::timestamptz, e.v->>'level', e.v->>'type', e.v->>'message', e.v->'data' FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS e(v, ord) CROSS JOIN (SELECT coalesce(max(n), 0) AS base FROM fine_tuning_event WHERE job = $1) m WHERE e.v->>'line' IS NULL OR NOT EXISTS (SELECT 1 FROM fine_tuning_event x WHERE x.job = $1 AND x.line = (e.v->>'line')::bigint) ON CONFLICT DO NOTHING",
+            a,
+        ) or raise;
+    }
+
+    /// Commit the open transaction, which records no change.
+    fn commit_plain() fallible(StoreError) {
+        self.held = false;
+        let st = self.conn.commit();
+        if !st.ok {
+            self.conn.rollback();
+            fail StoreError { message: "commit: " + st.err.detail };
+        }
+    }
+
     /// One statement on its own, over a fresh connection once when the
     /// first one is gone.
     fn write(sql: String, a: db::Args) fallible(StoreError) {
@@ -3701,6 +4179,10 @@ fn model_row(j: String) -> ModelRow {
                 ),
                 per_image_micros: std::json::find_int_field(price, "per_image_micros"),
                 currency: pg_text(price, "currency"),
+                training_per_mtok_micros: std::json::find_int_field(
+                    price,
+                    "training_per_mtok_micros",
+                ),
             }
         } else {
             ModelPrice { }
@@ -3919,6 +4401,91 @@ fn dataset_page_of(all: String, most: Int) -> DatasetPage {
         out.rows.push(dataset_row(line)) or discard;
     }
     return out;
+}
+
+/// A `fine_tuning_job` row's columns, as `row_to_json` names them.
+const JOB_COLUMNS: String = "id, seq, project, key, model, account, training_file, training_sha256, training_bytes, validation_file, validation_sha256, validation_bytes, method, suffix, seed, metadata, status, placement, node, seat, waiting, examples, tokens, epochs, reserved_micros, trained_tokens, fine_tuned_model, result, error, created_at, started_at, finished_at";
+
+/// A `fine_tuning_job` row as Postgres answers it (`row_to_json`).
+fn job_row(j: String) -> JobRow {
+    let trained = std::json::string_field(j, "trained_tokens").kind == "number";
+    let started = pg_text(j, "started_at");
+    let finished = pg_text(j, "finished_at");
+    let method = raw_or_empty(j, "method");
+    return JobRow {
+        id: pg_text(j, "id"),
+        seq: std::json::find_int_field(j, "seq"),
+        project: pg_text(j, "project"),
+        key: pg_text(j, "key"),
+        model: pg_text(j, "model"),
+        account: pg_text(j, "account"),
+        training_file: pg_text(j, "training_file"),
+        training_sha256: pg_text(j, "training_sha256"),
+        training_bytes: std::json::find_int_field(j, "training_bytes"),
+        validation_file: pg_text(j, "validation_file"),
+        validation_sha256: pg_text(j, "validation_sha256"),
+        validation_bytes: std::json::find_int_field(j, "validation_bytes"),
+        method: if len(method) > 0 { method } else { "{}" },
+        suffix: pg_text(j, "suffix"),
+        seed: std::json::find_int_field(j, "seed"),
+        metadata: raw_or_empty(j, "metadata"),
+        status: pg_text(j, "status"),
+        placement: pg_text(j, "placement"),
+        node: pg_text(j, "node"),
+        seat: pg_text(j, "seat"),
+        waiting: raw_or_empty(j, "waiting"),
+        examples: std::json::find_int_field(j, "examples"),
+        tokens: std::json::find_int_field(j, "tokens"),
+        epochs: std::json::find_int_field(j, "epochs"),
+        reserved_micros: std::json::find_int_field(j, "reserved_micros"),
+        has_trained_tokens: trained,
+        trained_tokens: if trained { std::json::find_int_field(j, "trained_tokens") } else { 0 },
+        fine_tuned_model: pg_text(j, "fine_tuned_model"),
+        result: raw_or_empty(j, "result"),
+        error: raw_or_empty(j, "error"),
+        created_at: pg_time(pg_text(j, "created_at")),
+        has_started: len(started) > 0,
+        started_at: pg_time(started),
+        has_finished: len(finished) > 0,
+        finished_at: pg_time(finished),
+        present: true
+    };
+}
+
+/// A page of jobs, a row a line: the first `most`, and `more` when there
+/// was one past them.
+@bounded_by(all)
+fn job_page_of(all: String, most: Int) -> JobPage {
+    let mut out = JobPage { };
+    let v = std::str::bytes_view(all);
+    let mut start = 0;
+    while start < v.n {
+        let nl = line_end(v, start);
+        let line = std::str::trim(std::str::slice(v, start, nl));
+        start = nl + 1;
+        if len(line) == 0 { continue; }
+        if out.rows.count() >= most {
+            out.more = true;
+            return out;
+        }
+        out.rows.push(job_row(line)) or discard;
+    }
+    return out;
+}
+
+/// A `fine_tuning_event` row as Postgres answers it.
+fn job_event_row(j: String) -> JobEventRow {
+    let has_line = std::json::string_field(j, "line").kind == "number";
+    return JobEventRow {
+        job: pg_text(j, "job"),
+        n: std::json::find_int_field(j, "n"),
+        line: if has_line { std::json::find_int_field(j, "line") } else { -1 },
+        created_at: pg_time(pg_text(j, "created_at")),
+        level: pg_text(j, "level"),
+        kind: pg_text(j, "type"),
+        message: pg_text(j, "message"),
+        data: raw_or_empty(j, "data"),
+    };
 }
 
 fn peek_row(j: String) -> PeekRow {

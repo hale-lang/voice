@@ -1110,7 +1110,10 @@ node's last `Inventory`, and what a seat there is known to have fetched and
 readied, `readied_on`): a variant's files a node holds take none of its
 free disk (`disk_now`); its runtime's archive (or the engine archive its
 image runs), fetched into the same store, counts when the node does not
-hold it (`unheld_runtime`); a set pinned by a manifest counts its manifest
+hold it (`unheld_runtime`), but a container image, pulled into Docker's own
+storage, counts nothing: that storage must hold the image (the trainer's
+is about 7 GB unpacked), and a pull that runs out of room puts the seat
+down with the node's reason (node/fetch.hl `pull_image`); a set pinned by a manifest counts its manifest
 and, apart, what it lists (its `bytes`, whose files the recipe does not
 name, so no report can say they are held), so a manifest held from a fetch
 cut off is no set held (`unheld_bytes`); and what a variant's prepare step

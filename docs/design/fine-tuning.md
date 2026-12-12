@@ -275,7 +275,13 @@ its slice 4 adds). A training placement names:
 
 As built (#307): `models` takes 1 to 8 bases, each generative and with a
 training figure on some variant; a refusal names the model. Disk counts
-the bases' weights and the trainer's runtime archive together. A training
+the bases' weights together, and a runtime's archive when its runtime
+declares one (`unheld_runtime`). The trainer declares none: it is a
+container image, and placement counts no image's size, so a node that has
+room for the weights can take the placement and then fail to pull the
+trainer, its seat down with Docker's reason (the image is about 7 GB
+unpacked, [`runtimes/README.md`](../../runtimes/README.md)). A documented
+limit; counting a declared image size is a possible follow-up. A training
 placement takes no serving claim, so a pinned or dynamic placement of the
 same base may sit beside it, each counting the other's memory.
 

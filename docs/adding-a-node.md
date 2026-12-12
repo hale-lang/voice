@@ -17,8 +17,12 @@ the coordinator runs on included.
 
 ## What it needs
 
-- On Linux, docker: voice runs a model's runtime there as a container. A
-  Mac runs its runtime itself, and needs Apple silicon. (`[dna.host.node]
+- On Linux, docker, with room in its storage for the runtimes' images:
+  voice runs a model's runtime there as a container. A placement counts the
+  weights, and an archive a runtime declares, against the node's free disk,
+  never an image's size, so a pull that runs out of room puts the seat down
+  with Docker's reason. A Mac runs its runtime itself, and needs Apple
+  silicon. (`[dna.host.node]
   requires` says so, per platform, so a habitat refuses a host that lacks
   them before installing.)
 - A GPU for most models: NVIDIA on Linux (with its driver and container
@@ -153,7 +157,10 @@ capability the trainer's runtime names, on a host driver of R580 or later
 ([`runtimes/README.md`](../runtimes/README.md), `unsloth`), and bases whose
 recipe carries a training figure
 ([`recipes/README.md`](../recipes/README.md)). Its seats fetch each base
-and stand by until a run is assigned.
+and the trainer's image and stand by until a run is assigned. Keep room in
+Docker's storage for that image, about 7 GB unpacked (the runtimes'
+README has the figures): the placement counts the bases' weights against
+the node's disk, not the image.
 
 A trained recipe is placed only on a node whose store holds both its
 adapter files, `~/.voice/node-data/blobs/<sha256>` at their pinned sizes,

@@ -417,6 +417,11 @@ type SeatStateRow {
     // time of the report a row is put with, and kept by `put_seat_state`
     // while a report repeats the status and reason the row holds
     since: Time = `1970-01-01T00:00:00Z`;
+    // the assignment version of the report that wrote the row: a report
+    // naming none (-1 here) keeps the row's (`put_seat_state`). A ready
+    // status counts only while this is not below the seat's
+    // `config_version` (`status_for`)
+    report_version: Int = -1;
 }
 
 /// How many of the latest loads a load time is the median of.
@@ -528,6 +533,19 @@ type SeatStateRows { rows: bounded[SeatStateRow; 16]; }
 /// its node applied may take a seat to (`put_seat_report`).
 fn ready_status(status: String) -> Bool {
     return status == "up" || status == "standby";
+}
+
+/// The status state `st` holds seat `s` at, as readiness counts it: its
+/// status, but "" (no state of the seat as it is) for a ready status a
+/// report of an assignment older than the one that carries the seat's
+/// config wrote (`report_version` below `config_version`): a seat changed
+/// in place is not ready on its old config's word, until its node reports
+/// it under the new one. The one judgment every reader of a seat's
+/// readiness makes (the api's `seat_unready`, `part_up` and seat view, the
+/// brain's `hold_of`).
+fn status_for(st: SeatStateRow, s: SeatRow) -> String {
+    if ready_status(st.status) && st.report_version < s.config_version { return ""; }
+    return st.status;
 }
 
 /// A page of changes; `more` when older ones match too.
@@ -1231,6 +1249,7 @@ interface Store {
     fn put_beat(node: String, when: Time, in_flight: Int) fallible(StoreError);
     fn seat_states(node: String) -> SeatStateRows fallible(StoreError);
     /// Replace one seat's state; a store writes it only when it changed.
+    /// A row naming no `report_version` (-1) keeps the one the row holds.
     fn put_seat_state(row: SeatStateRow) fallible(StoreError);
     /// A report of node `node`'s seats (`rows`, each as `put_seat_state`
     /// writes it) as it applied assignment `version`, taken in one write:
@@ -2655,7 +2674,9 @@ locus MemoryStore {
                 let seat = self.seat_rows.get(r.ref) or SeatRow { };
                 if !seat.present || version < seat.config_version { continue; }
             }
-            self.put_seat_state(r) or raise;
+            let mut w = r;
+            w.report_version = version;
+            self.put_seat_state(w) or raise;
         }
         return true;
     }
@@ -2673,12 +2694,16 @@ locus MemoryStore {
             && cur.context == row.context
             && (len(row.pull) == 0 || cur.pull == row.pull)
             && (row.prefill_rate <= 0 || cur.prefill_rate == row.prefill_rate)
+            && (row.report_version < 0 || cur.report_version == row.report_version)
         {
             return;
         }
         let mut r = row;
         r.present = true;
         if len(r.pull) == 0 { r.pull = cur.pull; }
+        if r.report_version < 0 {
+            r.report_version = if cur.present { cur.report_version } else { -1 };
+        }
         if r.prefill_rate <= 0 { r.prefill_rate = cur.prefill_rate; }
         if cur.present && cur.status == row.status && cur.reason == row.reason {
             r.since = cur.since;

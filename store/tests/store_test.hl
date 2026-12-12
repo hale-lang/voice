@@ -2585,6 +2585,17 @@ fn loader_status(s: st::Store, seat: String) -> String {
     return "";
 }
 
+/// loader/`seat`'s status as readiness counts it (`status_for`): "" for
+/// a ready status reported for its config before.
+fn loader_counted(s: st::Store, seat: String) -> String {
+    let rows = s.seat_states("loader") or st::SeatStateRows { };
+    let row = s.seat("loader", seat) or st::SeatRow { };
+    for r in rows.rows {
+        if r.seat == seat { return st::status_for(r, row); }
+    }
+    return "";
+}
+
 fn held_seat(s: st::Store, id: String) {
     let mut row = st::SeatRow {
         node: "loader",
@@ -2751,6 +2762,11 @@ fn recreated(s: st::Store, label: String) {
         "up",
         label + ": the seat made again is ready on its node's word of the new assignment",
     );
+    std::test::assert_eq_str(
+        loader_counted(s, "again"),
+        "up",
+        label + ": and counts as ready",
+    );
     // a change to it is carried by a later version still: the node's word
     // of the config before, made standby, takes it nowhere
     let mut changed = st::SeatRow {
@@ -2762,6 +2778,22 @@ fn recreated(s: st::Store, label: String) {
     };
     changed.serves.items.push(st::SeatModel { model: "qwen3-8b" }) or discard;
     s.update_seat(changed, ch("update", "nodes/loader/seats/again")) or discard;
+    // changed in place: the `up` its node reported of the config before
+    // is kept, and counts for nothing, the node's acknowledgment of the
+    // change, reporting no seats, notwithstanding
+    let changed_at = (s.seat("loader", "again") or st::SeatRow { }).config_version;
+    s.put_seat_report("loader", changed_at, st::SeatStateRows { }) or discard;
+    std::test::assert(
+        loader_status(s, "again") == "up" && loader_counted(s, "again") == "",
+        label + ": a seat changed in place is not ready on its config before's up",
+    );
+    // nor on that up repeated with no version, which keeps the row's
+    s.put_seat_report("loader", -1, up) or discard;
+    std::test::assert_eq_str(
+        loader_counted(s, "again"),
+        "",
+        label + ": nor on an unversioned up, which keeps the version it was reported at",
+    );
     let mut standby = st::SeatStateRows { };
     standby.rows.push(
         st::SeatStateRow { ref: "loader/again", node: "loader", seat: "again", status: "standby" },
@@ -2772,12 +2804,10 @@ fn recreated(s: st::Store, label: String) {
         "up",
         label + ": a report of a seat's config before does not make it standby",
     );
-    let changed_at = (s.seat("loader", "again") or st::SeatRow { }).config_version;
     s.put_seat_report("loader", changed_at, standby) or discard;
-    std::test::assert_eq_str(
-        loader_status(s, "again"),
-        "standby",
-        label + ": a report of the config it carries does",
+    std::test::assert(
+        loader_status(s, "again") == "standby" && loader_counted(s, "again") == "standby",
+        label + ": a report of the config it carries does, and it counts",
     );
     s.put_seat_load(load_of("again", "gguf-iq3_m", 21, 41730)) or discard;
     let after = load_time(s, "gguf-iq3_m");

@@ -447,4 +447,124 @@ fn main() {
     expect(plane(e, "POST", "/node/v1/seats", token, up), 204, "the new server up");
     let after = api::availability(e.store, "t") or api::Availability { };
     std::test::assert(after.available && after.tools, "up on hermes, it carries tools");
+    in_place(e, catalog, seats, token);
+}
+
+/// The assignment version the node is told now.
+fn told(e: api::DataPlane, token: String) -> Int {
+    return std::json::find_int_field(
+        plane(e, "GET", "/node/v1/assignment", token, "").body,
+        "version",
+    );
+}
+
+/// Seat `id` up at assignment version `version`, on a heartbeat.
+fn beat_up(e: api::DataPlane, token: String, id: String, version: Int) {
+    let body = "{\"in_flight\": 0, \"assignment_version\": " + to_string(version)
+        + ", \"seats\": [{\"id\": \"" + id + "\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(
+        plane(e, "POST", "/node/v1/heartbeat", token, body),
+        204,
+        id + " up at " + to_string(version),
+    );
+}
+
+/// A seat changed in place keeps the `up` its node reported of its config
+/// before, and that `up` counts for nothing (store.hl `status_for`): the
+/// node's acknowledgment of the change, reporting no seats, leaves it
+/// unavailable, its new tools unadvertised and its view pending, until the
+/// node reports it under the assignment that carries the change; a change
+/// that keeps what it serves is ready again on that word as well.
+fn in_place(e: api::DataPlane, catalog: api::Catalog, seats: api::Seats, token: String) {
+    catalog.create(api::CatalogModelCreate { id: "u" }) or discard;
+    let plain = "{\"placement\": \"q\", \"model\": \"u\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"id\": \"v\"}}";
+    let mut c = api::SeatCreate {
+        node: "laptop",
+        id: "inplace",
+        engine: "managed",
+        account: "acct",
+        config: std::json::Value::parse(plain) or std::json::Value::null(),
+    };
+    c.serves.push(st::SeatModel { model: "u" }) or discard;
+    seats.create(c) or {
+        std::test::assert(false, "a vLLM seat without a parser: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    beat_up(e, token, "inplace", told(e, token));
+    let plain_up = api::availability(e.store, "u") or api::Availability { };
+    std::test::assert(
+        plain_up.available && !plain_up.tools,
+        "up without a parser: served, no tools",
+    );
+    let hermes = std::str::replace(
+        plain,
+        "\"id\": \"v\"",
+        "\"id\": \"w\", \"tool_call_parser\": \"hermes\"",
+    );
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "inplace",
+            has_config: true,
+            config: std::json::Value::parse(hermes) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "changed to hermes: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let changed_v = told(e, token);
+    let ack = "{\"in_flight\": 0, \"assignment_version\": " + to_string(changed_v)
+        + ", \"seats\": []}";
+    expect(
+        plane(e, "POST", "/node/v1/heartbeat", token, ack),
+        204,
+        "the change acknowledged, no seats",
+    );
+    let acked = api::availability(e.store, "u") or api::Availability {
+        available: true,
+        tools: true,
+    };
+    let row = e.store.seat("laptop", "inplace") or st::SeatRow { };
+    std::test::assert(
+        !acked.available && !acked.tools && !(api::seat_ready(e.store, row) or true),
+        "the old config's up neither serves the model nor advertises the new tools",
+    );
+    std::test::assert_eq_str(
+        api::seat_unready(e.store, row) or "",
+        "seat inplace has no state from its node for its config as it is yet",
+        "and admission says why",
+    );
+    let view = seats.get(api::SeatRef { node: "laptop", seat: "inplace" }) or {
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    std::test::assert(view.status == api::SeatStatus::pending, "its view is pending");
+    beat_up(e, token, "inplace", changed_v);
+    let hermes_up = api::availability(e.store, "u") or api::Availability { };
+    std::test::assert(
+        hermes_up.available && hermes_up.tools,
+        "up under the change: served, with tools",
+    );
+    // a change that keeps what it serves: ready again on its node's up
+    // under the change, as the node's carry rule lets it report at once
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "inplace",
+            has_config: true,
+            config: std::json::Value::parse(
+                std::str::replace(hermes, "\"id\": \"w\"", "\"id\": \"w2\""),
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "changed alike: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let alike_v = told(e, token);
+    std::test::assert(alike_v > changed_v, "a change is a new assignment");
+    beat_up(e, token, "inplace", alike_v);
+    let alike_up = api::availability(e.store, "u") or api::Availability { };
+    std::test::assert(
+        alike_up.available && alike_up.tools,
+        "a change alike, reported up under it: ready, with tools",
+    );
 }

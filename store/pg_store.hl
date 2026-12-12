@@ -2448,7 +2448,7 @@ locus PgStore {
         let a = db::Args { };
         a.add(node);
         let all = self.rows(
-            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate FROM seat_state WHERE node = $1 ORDER BY seat) t",
+            "SELECT row_to_json(t) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, coalesce(report_version, -1) AS report_version FROM seat_state WHERE node = $1 ORDER BY seat) t",
             a,
         ) or raise;
         let mut out = SeatStateRows { };
@@ -2478,7 +2478,8 @@ locus PgStore {
                 },
                 prefill_rate: std::json::find_int_field(line, "prefill_rate"),
                 present: true,
-                since: pg_time(pg_text(line, "since"))
+                since: pg_time(pg_text(line, "since")),
+                report_version: std::json::find_int_field(line, "report_version")
             }) or discard;
         }
         return out;
@@ -2506,11 +2507,12 @@ locus PgStore {
         a.add(std::time::iso8601(row.since));
         if len(row.pull) > 0 { a.add(row.pull); } else { a.add_null(); }
         if row.prefill_rate > 0 { a.add(to_string(row.prefill_rate)); } else { a.add_null(); }
+        if row.report_version >= 0 { a.add(to_string(row.report_version)); } else { a.add_null(); }
         // `since` is the report's time when the status or the reason
         // changes, and kept while a report repeats them; a report without
-        // the seat's pulls or prefill rate keeps the row's
+        // the seat's pulls or prefill rate, or its version, keeps the row's
         self.write(
-            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate)",
+            "INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, report_version) VALUES ($1, $2, $3, $4, $5::int, now(), $6::bigint, $7::bigint, $8::int, $9::timestamptz, $10::jsonb, $11::int, $12::int) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), report_version = coalesce(excluded.report_version, seat_state.report_version)",
             a,
         ) or raise;
     }
@@ -2931,11 +2933,13 @@ locus PgStore {
 /// changed until the report commits, and one removed meanwhile is not
 /// found) whose `config_version` the report's version is not below, in the
 /// insert and in its conflict update both: the word of a seat's previous
-/// incarnation or config never makes it ready. The node's row is re-read
+/// incarnation or config never makes it ready. A versioned report writes
+/// its version as each row's `report_version`; an unversioned one keeps
+/// the row's (store.hl `status_for` counts a ready status by it). The node's row is re-read
 /// under its lock likewise (read committed re-checks the update's
 /// condition on the row a concurrent report committed), so a versioned
 /// report a newer one overtook while it waited writes nothing.
-const PUT_SEAT_REPORT: String = "WITH ok AS (UPDATE node_state SET applied_version = CASE WHEN $2::int < 0 THEN applied_version ELSE greatest(coalesce(applied_version, -1), $2::int) END WHERE node = $1 AND ($2::int < 0 OR coalesce(applied_version, -1) <= $2::int) RETURNING node), r AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(seat text, status text, reason text, in_flight int, done_bytes bigint, total_bytes bigint, context int, since timestamptz, pull jsonb, prefill_rate int)), sv AS (SELECT seat.id, coalesce(seat.config_version, 0) AS config_version FROM seat WHERE seat.node = $1 AND seat.id IN (SELECT r.seat FROM r WHERE r.status IN ('up', 'standby')) FOR SHARE), w AS (INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate) SELECT ok.node, r.seat, r.status, r.reason, r.in_flight, now(), r.done_bytes, r.total_bytes, r.context, r.since, r.pull, r.prefill_rate FROM ok CROSS JOIN r WHERE r.status NOT IN ('up', 'standby') OR ($2::int >= 0 AND EXISTS (SELECT 1 FROM sv WHERE sv.id = r.seat AND sv.config_version <= $2::int)) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate) WHERE excluded.status NOT IN ('up', 'standby') OR ($2::int >= 0 AND EXISTS (SELECT 1 FROM sv WHERE sv.id = excluded.seat AND sv.config_version <= $2::int)) RETURNING 1), u AS (UPDATE seat_state s SET reason = r.reason, in_flight = r.in_flight, reported_at = now(), done_bytes = r.done_bytes, total_bytes = r.total_bytes, context = r.context, since = CASE WHEN s.reason IS NOT DISTINCT FROM r.reason THEN s.since ELSE r.since END, pull = coalesce(r.pull, s.pull), prefill_rate = coalesce(r.prefill_rate, s.prefill_rate) FROM ok, r WHERE $2::int < 0 AND r.status IN ('up', 'standby') AND s.node = ok.node AND s.seat = r.seat AND s.status = r.status RETURNING 1) SELECT row_to_json(t) FROM (SELECT EXISTS (SELECT 1 FROM ok) AS taken, (SELECT count(*) FROM w) + (SELECT count(*) FROM u) AS written) t";
+const PUT_SEAT_REPORT: String = "WITH ok AS (UPDATE node_state SET applied_version = CASE WHEN $2::int < 0 THEN applied_version ELSE greatest(coalesce(applied_version, -1), $2::int) END WHERE node = $1 AND ($2::int < 0 OR coalesce(applied_version, -1) <= $2::int) RETURNING node), r AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(seat text, status text, reason text, in_flight int, done_bytes bigint, total_bytes bigint, context int, since timestamptz, pull jsonb, prefill_rate int)), sv AS (SELECT seat.id, coalesce(seat.config_version, 0) AS config_version FROM seat WHERE seat.node = $1 AND seat.id IN (SELECT r.seat FROM r WHERE r.status IN ('up', 'standby')) FOR SHARE), w AS (INSERT INTO seat_state (node, seat, status, reason, in_flight, reported_at, done_bytes, total_bytes, context, since, pull, prefill_rate, report_version) SELECT ok.node, r.seat, r.status, r.reason, r.in_flight, now(), r.done_bytes, r.total_bytes, r.context, r.since, r.pull, r.prefill_rate, CASE WHEN $2::int >= 0 THEN $2::int END FROM ok CROSS JOIN r WHERE r.status NOT IN ('up', 'standby') OR ($2::int >= 0 AND EXISTS (SELECT 1 FROM sv WHERE sv.id = r.seat AND sv.config_version <= $2::int)) ON CONFLICT (node, seat) DO UPDATE SET status = excluded.status, reason = excluded.reason, in_flight = excluded.in_flight, reported_at = excluded.reported_at, done_bytes = excluded.done_bytes, total_bytes = excluded.total_bytes, context = excluded.context, since = CASE WHEN seat_state.status = excluded.status AND seat_state.reason IS NOT DISTINCT FROM excluded.reason THEN seat_state.since ELSE excluded.since END, pull = coalesce(excluded.pull, seat_state.pull), prefill_rate = coalesce(excluded.prefill_rate, seat_state.prefill_rate), report_version = coalesce(excluded.report_version, seat_state.report_version) WHERE excluded.status NOT IN ('up', 'standby') OR ($2::int >= 0 AND EXISTS (SELECT 1 FROM sv WHERE sv.id = excluded.seat AND sv.config_version <= $2::int)) RETURNING 1), u AS (UPDATE seat_state s SET reason = r.reason, in_flight = r.in_flight, reported_at = now(), done_bytes = r.done_bytes, total_bytes = r.total_bytes, context = r.context, since = CASE WHEN s.reason IS NOT DISTINCT FROM r.reason THEN s.since ELSE r.since END, pull = coalesce(r.pull, s.pull), prefill_rate = coalesce(r.prefill_rate, s.prefill_rate) FROM ok, r WHERE $2::int < 0 AND r.status IN ('up', 'standby') AND s.node = ok.node AND s.seat = r.seat AND s.status = r.status RETURNING 1) SELECT row_to_json(t) FROM (SELECT EXISTS (SELECT 1 FROM ok) AS taken, (SELECT count(*) FROM w) + (SELECT count(*) FROM u) AS written) t";
 
 /// A DSN's parts; `problem` says what is wrong with it, "" when nothing is.
 /// `vault` names the `std::secret` vault entry that holds the password,

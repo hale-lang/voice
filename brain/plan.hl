@@ -906,8 +906,11 @@ const NODE_UP_SECONDS: Int = 15;
 /// node's report and the seat's state, its account's fullest window and
 /// the earliest reset of a full one, and its heartbeat's age in seconds;
 /// and its engine's kind (the node's declared capabilities, null for a
-/// node that never registered), for the conversations it holds.
-const SEAT_READ: String = "SELECT row_to_json(t) FROM (SELECT s.node || '/' || s.id AS seat, s.node, s.id, s.account, s.serves, s.data_classes, s.concurrency, (SELECT e->>'kind' FROM jsonb_array_elements(ns.capabilities->'engines') e WHERE e->>'id' = s.engine LIMIT 1) AS kind, s.config->>'placement' AS placement, s.config->'runtime'->>'server' AS server, s.config->>'contract' AS contract, s.config->'cache_tokens' AS cache_tokens, s.config->'context_length' AS context_length, s.enabled, n.assignment_version, ns.local, ns.applied_version, ns.draining, extract(epoch FROM now() - ns.last_heartbeat_at)::int AS beat_age, st.status AS seat_status, st.in_flight AS seat_in_flight, a.status AS account_status, (s.config->'cluster'->>'rank')::int AS cluster_rank, (SELECT fst.status = 'up' AND NOT coalesce(fns.draining, false) AND extract(epoch FROM now() - fns.last_heartbeat_at)::int <= 15 AND coalesce(fns.applied_version, -1) >= fnode.assignment_version FROM seat_state fst JOIN node fnode ON fnode.id = fst.node LEFT JOIN node_state fns ON fns.node = fst.node WHERE fst.node = s.config->'cluster'->>'peer' AND fst.seat = s.id AND fnode.status <> 'revoked') AS follower_up, (SELECT max(used_percent) FROM quota_window q WHERE q.account = s.account) AS used, (SELECT min(resets_at) FROM quota_window q WHERE q.account = s.account AND q.used_percent >= 100) AS exhausted_until, EXISTS (SELECT 1 FROM quota_window q WHERE q.account = s.account AND q.used_percent >= 100) AS exhausted FROM seat s JOIN node n ON n.id = s.node JOIN account a ON a.id = s.account LEFT JOIN node_state ns ON ns.node = s.node LEFT JOIN seat_state st ON st.node = s.node AND st.seat = s.id WHERE n.status <> 'revoked' ORDER BY s.node, s.id) t";
+/// node that never registered), for the conversations it holds. The
+/// seat's state's `report_version` and the seat's `config_version` are
+/// read with it, as store.hl `status_for` counts a ready status by them
+/// (`hold_of`); a follower's part's likewise, in the statement.
+const SEAT_READ: String = "SELECT row_to_json(t) FROM (SELECT s.node || '/' || s.id AS seat, s.node, s.id, s.account, s.serves, s.data_classes, s.concurrency, (SELECT e->>'kind' FROM jsonb_array_elements(ns.capabilities->'engines') e WHERE e->>'id' = s.engine LIMIT 1) AS kind, s.config->>'placement' AS placement, s.config->'runtime'->>'server' AS server, s.config->>'contract' AS contract, s.config->'cache_tokens' AS cache_tokens, s.config->'context_length' AS context_length, s.enabled, n.assignment_version, ns.local, ns.applied_version, ns.draining, extract(epoch FROM now() - ns.last_heartbeat_at)::int AS beat_age, st.status AS seat_status, coalesce(st.report_version, -1) AS seat_report_version, coalesce(s.config_version, 0) AS config_version, st.in_flight AS seat_in_flight, a.status AS account_status, (s.config->'cluster'->>'rank')::int AS cluster_rank, (SELECT fst.status = 'up' AND coalesce(fst.report_version, -1) >= coalesce(fs.config_version, 0) AND NOT coalesce(fns.draining, false) AND extract(epoch FROM now() - fns.last_heartbeat_at)::int <= 15 AND coalesce(fns.applied_version, -1) >= fnode.assignment_version FROM seat_state fst JOIN seat fs ON fs.node = fst.node AND fs.id = fst.seat JOIN node fnode ON fnode.id = fst.node LEFT JOIN node_state fns ON fns.node = fst.node WHERE fst.node = s.config->'cluster'->>'peer' AND fst.seat = s.id AND fnode.status <> 'revoked') AS follower_up, (SELECT max(used_percent) FROM quota_window q WHERE q.account = s.account) AS used, (SELECT min(resets_at) FROM quota_window q WHERE q.account = s.account AND q.used_percent >= 100) AS exhausted_until, EXISTS (SELECT 1 FROM quota_window q WHERE q.account = s.account AND q.used_percent >= 100) AS exhausted FROM seat s JOIN node n ON n.id = s.node JOIN account a ON a.id = s.account LEFT JOIN node_state ns ON ns.node = s.node LEFT JOIN seat_state st ON st.node = s.node AND st.seat = s.id WHERE n.status <> 'revoked' ORDER BY s.node, s.id) t";
 
 fn int_or(json: String, name: String, otherwise: Int) -> Int {
     return if std::json::string_field(json, name).kind == "number" {
@@ -919,7 +922,8 @@ fn int_or(json: String, name: String, otherwise: Int) -> Int {
 
 /// Why the seat of `SEAT_READ`'s row serves nothing now, "" when it may
 /// (the board's seats that are not held): it
-/// is enabled, reported `up` for its node's current assignment, held by no
+/// is enabled, reported `up` for its node's current assignment and its
+/// config as it is (store.hl `status_for`), held by no
 /// local control, on a node that is up (a heartbeat younger than three
 /// intervals) and not draining, for an account that is active and not
 /// exhausted, and, a placement's part across two nodes, its leader's while
@@ -933,8 +937,18 @@ fn hold_of(row: String) -> String {
     if int_or(row, "applied_version", -1) < std::json::find_int_field(row, "assignment_version") {
         return "its node has not applied its assignment";
     }
-    let status = st::pg_text(row, "seat_status");
-    if len(status) == 0 { return "the seat has no state from its node"; }
+    let reported = st::pg_text(row, "seat_status");
+    if len(reported) == 0 { return "the seat has no state from its node"; }
+    // a ready status counts only as reported for the seat's config as it
+    // is (store.hl `status_for`)
+    let status = st::status_for(
+        st::SeatStateRow {
+            status: reported,
+            report_version: int_or(row, "seat_report_version", -1),
+        },
+        st::SeatRow { config_version: int_or(row, "config_version", 0) },
+    );
+    if len(status) == 0 { return "the seat has no state from its node for its config as it is"; }
     if status != "up" { return "the seat is " + status; }
     let local = std::json::find_field_raw(row, "local");
     if std::json::find_bool_field(local, "paused")

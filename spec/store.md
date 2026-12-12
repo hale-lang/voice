@@ -401,7 +401,10 @@ assignment version stamped on the seat in the transaction that makes or
 changes it: the delayed word of a seat removed and made again under the
 same id, or of its config before, makes it no readier. A seat's deletion
 removes its `seat_state` row in the same transaction, as its making does
-any left. The
+any left. Each row keeps the version of the report that wrote it
+(`report_version`), and a ready status counts only while that is not
+below its seat's `config_version`, so a seat changed in place is not ready
+on its old config's word. The
 seats' loads (`seat_load`) are recorded whatever the report's version,
 each once by its id.
 
@@ -1860,6 +1863,14 @@ delayed) never makes the seat ready, so a seat removed and made again
 under the same id is ready only on its own node's word of the new
 assignment. Rows from before take their node's current assignment version.
 
+A seat's state records the assignment version of the report that wrote it
+(`report_version`; a report naming none keeps the row's), and a ready
+status counts only while that is not below the seat's `config_version`
+(store.hl `status_for`): a seat changed in place is not ready, nor are its
+tools advertised, on its old config's word, until its node reports it
+under the assignment that carries the change. Rows from before take their
+node's applied version, so they count exactly when they did.
+
 ```sql
 alter table seat_state drop constraint seat_state_status_check;
 alter table seat_state add constraint seat_state_status_check
@@ -1867,4 +1878,6 @@ alter table seat_state add constraint seat_state_status_check
 alter table node_state add column features jsonb;  -- what the node last registered it does beyond its endpoints, of what the api knows (protocol.yaml Registration.features); null for none, as a node from before migration 55
 alter table seat add column config_version integer;  -- the node's assignment version that carries the seat's config as it is: a report of an older one makes it no readier (store.hl put_seat_report)
 update seat s set config_version = n.assignment_version from node n where n.id = s.node;
+alter table seat_state add column report_version integer;  -- the assignment version of the report that wrote the row, null for none: a ready status counts only while it is not below its seat's config_version (store.hl status_for)
+update seat_state st set report_version = ns.applied_version from node_state ns where ns.node = st.node;
 ```

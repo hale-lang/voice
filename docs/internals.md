@@ -750,7 +750,13 @@ leave it out) is taken for liveness and for states that take a seat no
 nearer serving, never to make one `up` or `standby`; and a seat is made
 ready only by a report of the assignment that carries it as it is (its
 `config_version`), or a later one, so the delayed word of a seat removed
-and made again under the same id never makes the new one ready. On NATS it takes
+and made again under the same id never makes the new one ready. A seat's
+state keeps the version of the report that wrote it, and a ready status
+counts (for admission, discovery's availability and tools, the seat's
+view and the brain's board) only while that is not below the seat's
+`config_version` (store.hl `status_for`): a seat changed in place is not
+ready on its old config's `up` until its node reports it under the
+change. On NATS it takes
 `assign`, pulls its seats' work (below), and serves each request it is
 granted on its seat, streaming the standard's events and the result to the
 reply subject the ticket named (`protocol.yaml`); a `cancel` stops it. It

@@ -1,36 +1,45 @@
 // The inbox: a directory on the node its operator copies datasets into
 // (sources.hl, docs/design/fine-tuning.md "The inbox"). The node looks at
-// each inbox every `INBOX_SCAN_MS`, on a thread of its own. A file that
-// held still from one look to the next is hashed, once (its digest kept
-// with its size and mtime), and reported as a candidate, `{sha256, bytes}`
+// each inbox every `INBOX_SCAN_MS`, on a thread of its own, at most
+// `INBOX_SCAN_FILES` files a look, taken in name order from where the look
+// before stopped, so every file is looked at in turn however many there
+// are. A file is known by what one `stat` says of it: its inode and
+// device, size, mtime and ctime. One that stayed the same from one look at
+// it to the next is hashed, once (its digest kept with that identity, so
+// any change, a file replaced by another of the same size and mtime among
+// them, is hashed afresh), and reported as a candidate, `{sha256, bytes}`
 // in the inventory's `inbox` (protocol.yaml `Inventory.inbox`), where it
 // stays: a plain scp that paused through a whole look holds still too, so
-// holding still never makes a file a dataset. The node takes a file into
-// its store only once the coordinator names its digest
-// (`Assignment.adopt`), which it does for a dataset a caller pinned to
-// that digest.
+// holding still never makes a file a dataset. What a look saw of a file is
+// kept until the file is looked at again, or is gone, so a candidate is
+// reported, and a file's stillness judged, across the turns of the
+// rotation.
 //
-// Taken by copy, never by moving the file: a writer that paused holds the
-// file open, and a rename would move its inode, writer and all, into the
-// store. (B is A's lines and one more; a paused scp of B hashes as A twice
-// over, and then appends B's last line to whatever the inode is now
-// called.) So the file is copied to `blobs/<sha256>.inbox` (a clone of
-// its blocks where the filesystem makes one: `cp --reflink=auto` on Linux,
-// `cp -c`, clonefile(2), on macOS, else a plain copy), the copy is hashed,
-// and only a copy that hashes to the digest becomes `blobs/<sha256>`,
-// read-only (`chmod a-w`); a copy that does not is removed and the file is
-// hashed afresh. A writer's descriptor never reaches the store. A kept
-// copy is a blob like any fetched one (`BlobKept`, inventory.hl): the
-// plane sends the inventory again. A digest the store holds already is
-// taken as held, nothing copied.
+// The node takes a file into its store only once the coordinator names its
+// digest (`Assignment.adopt`), which it does for a dataset a caller pinned
+// to that digest; and takes it by copy, never by moving the file: a writer
+// that paused holds the file open, and a rename would move its inode,
+// writer and all, into the store. (B is A's lines and one more; a paused
+// scp of B hashes as A, and then appends B's last line to whatever the
+// inode is now called.) So the file is copied to `blobs/<sha256>.inbox` (a
+// clone of its blocks where the filesystem makes one: `cp --reflink=auto`
+// on Linux, `cp -c`, clonefile(2), on macOS, else a plain copy), the copy
+// is hashed, and only a copy that hashes to the digest becomes
+// `blobs/<sha256>`, read-only (`chmod a-w`); a copy that does not is
+// removed and the file is hashed afresh. A writer's descriptor never
+// reaches the store. A kept copy is a blob like any fetched one
+// (`BlobKept`, inventory.hl): the plane sends the inventory again. A digest
+// the store holds already is taken as held, nothing copied.
 //
-// The original stays in the inbox, never unlinked as it is taken. It is
-// removed once it stayed as it was (its size and mtime) for
-// `INBOX_QUIET_S` after it was taken and still hashes to the digest taken;
-// one that changes meanwhile is a new file, a candidate by its own digest
-// once it holds still, and the store's copy is as it was. The originals
-// waiting to be removed are kept in `inbox.json`, so the rule outlives a
-// restart.
+// The node never removes a file from an inbox: it cannot know that a
+// sender is done with one, and a name it checked could be another file by
+// the time it unlinked it. A file taken (or found held) is an original,
+// listed in `inbox.json` with its digest and when: its digest is in the
+// store, and whether its sender has finished writing it is the sender's to
+// know (the original of a paused upload of B, A's lines and more, is
+// listed as taken for A while B is still being written). The sender or the
+// operator removes it. While it stays as it was taken it is no candidate,
+// and once it changes it is a new file.
 //
 // A file is a JSONL dataset, so only a regular file at the top of the
 // directory whose name ends `.jsonl` is looked at: never a link, a
@@ -40,17 +49,12 @@
 //
 // What the inboxes hold and took lately is kept in the data directory
 // (`inbox.json`): the files waiting, each with its digest, the originals
-// taken and not yet removed, and the newest `INBOX_RECENT` adoptions, so
-// the operator who sent a file can read its digest in the node's local
-// API (`GET /node/v1/status`, node.yaml `NodeStatus.inbox`).
-
-/// How long, in seconds, a file taken into the store stays in its inbox
-/// unchanged before it is removed: an hour, past any pause of a copy
-/// still being sent.
-const INBOX_QUIET_S: Int = 3600;
+// taken, and the newest `INBOX_RECENT` adoptions, so the operator who sent
+// a file can read its digest in the node's local API (`GET
+// /node/v1/status`, node.yaml `NodeStatus.inbox`).
 
 /// How often each inbox is looked at, in ms: a file is hashed once it held
-/// still from one look to the next.
+/// still from one look at it to the next.
 const INBOX_SCAN_MS: Int = 10000;
 
 /// The largest file the node takes, 4 GiB: a dataset's lines are
@@ -58,12 +62,15 @@ const INBOX_SCAN_MS: Int = 10000;
 /// A larger one stays in the inbox, unhashed, and the log says why.
 const INBOX_FILE_MAX: Int = 4294967296;
 
-/// The most files of one inbox judged in a look; any more wait for the
-/// next.
+/// The most files of one inbox looked at in a look; the next look takes
+/// the next ones, in name order, and so on round.
 const INBOX_SCAN_FILES: Int = 64;
 
-/// The most candidates the node reports (protocol.yaml `Inventory.inbox`):
-/// every file of its 8 inboxes at 64 a look.
+/// The most names of one inbox the node keeps track of; past them, the
+/// rest (in name order) wait until the inbox holds fewer.
+const INBOX_NAMES_MAX: Int = 4096;
+
+/// The most candidates the node reports (protocol.yaml `Inventory.inbox`).
 const INBOX_CANDIDATES_MAX: Int = 512;
 
 /// The most digests an assignment names to adopt (protocol.yaml
@@ -89,18 +96,20 @@ type InboxCandidates { lines: String = ""; }
 topic InboxSeen { payload: InboxCandidates; }
 
 /// What one look at the inboxes leaves for the next: each file still in an
-/// inbox as it was seen, `<source>\t<name>\t<size>\t<mtime>\t<sha256>` a
-/// line (the digest "" until it held still and was hashed); the problems
-/// told, one key a line, so each is logged once; the digests the store
-/// took or found held, one a line, for the plane to report; the
-/// candidates, `<sha256> <bytes>` a line, by sha256, each once; and the
-/// originals taken and still in their inbox (`original_lines`).
+/// inbox as it was last seen, `<source>\t<name>\t<identity>\t<sha256>` a
+/// line (`file_key`; the digest "" until it held still and was hashed);
+/// the originals taken and still there (`original_line`, one a line); the
+/// name each inbox's rotation stopped at, `<source>\t<name>` a line; the
+/// problems told, one key a line, so each is logged once; the digests the
+/// store took or found held, one a line, for the plane to report; and the
+/// candidates, `<sha256> <bytes>` a line, by sha256, each once.
 type InboxLook {
     seen: String = "";
+    originals: String = "";
+    cursors: String = "";
     told: String = "";
     kept: String = "";
     candidates: String = "";
-    originals: String = "";
 }
 
 /// The digests an assignment names to adopt (`Assignment.adopt`), one a
@@ -124,25 +133,27 @@ fn adopt_lines(assignment: String) -> String {
 }
 
 /// One look at each inbox in `inboxes` (sources.hl `inbox_lines`), given
-/// what the look before saw (`before`), the digests to adopt (`adopt`,
-/// one a line) and the time now (`now`, unix seconds); `os` as
-/// hardware.hl's `os_of` names it, for how `stat` and `cp` are asked. The
-/// node's store is `<data>/blobs`; what the inboxes hold and took, and the
-/// originals taken and not yet removed, are kept in `<data>/inbox.json`.
+/// what the look before saw (`before`; its originals, when it has none,
+/// from `inbox.json`, as after a restart) and the digests to adopt
+/// (`adopt`, one a line); `os` as hardware.hl's `os_of` names it, for how
+/// `stat` and `cp` are asked. The node's store is `<data>/blobs`; what the
+/// inboxes hold and took is kept in `<data>/inbox.json`.
 @unbounded
 fn inbox_look(
     data: String,
     inboxes: String,
     os: String,
     adopt: String,
-    now: Int,
     before: InboxLook
 ) -> InboxLook {
     let mut out = InboxLook {
         told: if lines_in(before.told) > INBOX_TOLD_MAX { "" } else { before.told },
     };
-    let originals = original_lines(inbox_state(data));
-    let waiting = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let originals = if len(before.originals) > 0 {
+        before.originals
+    } else {
+        original_lines(inbox_state(data))
+    };
     let mut rest = inboxes;
     while len(rest) > 0 {
         let nl = std::str::index_of(rest, "\n");
@@ -156,95 +167,65 @@ fn inbox_look(
                 dir: line[(tab + 1)..len(line)],
                 os: os,
                 adopt: adopt,
-                now: now,
                 seen: before.seen,
                 originals: originals,
+                cursor: cursor_of(before.cursors, line[0..tab]),
             },
             out,
-            waiting,
         );
     }
-    out.candidates = sorted_once(out.candidates, INBOX_CANDIDATES_MAX);
-    write_looked(data, std::str::from_bytes(waiting.snapshot() or b""), out.originals);
+    let waiting = waiting_of(out.seen);
+    out.candidates = waiting.candidates;
+    write_looked(data, waiting.files, out.originals);
     return out;
 }
 
 /// What a look at one inbox goes by: the data directory, the inbox's
 /// source name and directory, how `stat` and `cp` are asked, the digests
-/// to adopt, the time (unix seconds), what the look before saw, and the
-/// originals taken and not yet removed (`original_lines`).
+/// to adopt, what the look before saw, the originals taken and still
+/// there, and the name its rotation stopped at.
 type InboxAt {
     data: String = "";
     source: String = "";
     dir: String = "";
     os: String = "linux";
     adopt: String = "";
-    now: Int = 0;
     seen: String = "";
     originals: String = "";
+    cursor: String = "";
 }
 
-/// `out` with what one inbox holds: each file judged against how the look
-/// before saw it; each file waiting, hashed, put in `waiting` as an
-/// `InboxFile`, one a line.
+/// `out` with what one inbox holds: the next `INBOX_SCAN_FILES` of its
+/// names after the one the look before stopped at, each judged against
+/// how it was last seen; what was seen of its other files, still there,
+/// kept as it was.
 @unbounded
-fn look_at(at: InboxAt, out: InboxLook, waiting: std::bytes::BytesBuilder) -> InboxLook {
+fn look_at(at: InboxAt, out: InboxLook) -> InboxLook {
     let source = at.source;
     let dir = at.dir;
     let mut next = out;
-    let listed = inbox_stat(dir, inbox_names(dir), at.os);
-    let mut rest = listed;
+    let names = inbox_names(dir);
+    let batch = rotation(names, at.cursor, INBOX_SCAN_FILES);
+    if len(batch) > 0 {
+        next.cursors = next.cursors + source + "\t" + last_name(batch) + "\n";
+    }
+    // what is known of the files not looked at this time, still there
+    next.seen = next.seen + unlooked(at.seen, source, names, batch);
+    next.originals = next.originals + unlooked(at.originals, source, names, batch);
+    let mut rest = inbox_stat(dir, batch, at.os);
     while len(rest) > 0 {
         let nl = std::str::index_of(rest, "\n");
         let f = file_seen(rest[0..nl]);
         rest = rest[(nl + 1)..len(rest)];
         if !f.regular { continue; }
         let path = dir + "/" + f.name;
-        let key = source + "\t" + f.name + "\t" + to_string(f.size) + "\t" + f.mtime;
-        // a file taken into the store: removed once it stayed as it was
-        // for `INBOX_QUIET_S` and still hashes to what was taken
+        let key = file_key(source, f);
+        // a file taken, as it was taken: no candidate; changed, a new file
         let o = original_of(at.originals, source, f.name);
-        if len(o.sha) > 0 && o.size == f.size && o.mtime == f.mtime {
-            if at.now - o.since < INBOX_QUIET_S {
-                next.originals = next.originals + original_line(o) + "\n";
-                continue;
-            }
-            let digest = std::crypto::sha256_file(path) or {
-                next.originals = next.originals + original_line(o) + "\n";
-                continue;
-            };
-            let fields = fields2(
-                fields2(std::log::kv("source", source), std::log::kv("name", f.name)),
-                std::log::kv("sha256", o.sha),
-            );
-            if std::hex::encode(digest) == o.sha {
-                std::io::fs::unlink(path) or {
-                    next.told = tell_once(
-                        next.told,
-                        key,
-                        "a file the store took could not be removed from the inbox: " + err.detail,
-                        source,
-                        f.name,
-                    );
-                    next.originals = next.originals + original_line(o) + "\n";
-                    continue;
-                };
-                log_info(
-                    "a file the store took stayed as it was for an hour: removed from the inbox",
-                    fields,
-                );
-                continue;
-            }
-            // rewritten at the same size and time: a new file, hashed
-            // afresh at the next look
-            log_warn(
-                "a file the store took changed in the inbox since: it stays, a new file, and the store's copy is as it was",
-                fields,
-            );
-            next.seen = next.seen + key + "\t\n";
+        if len(o.sha) > 0 && o.identity == identity_of(f) {
+            next.originals = next.originals + original_line(o) + "\n";
             continue;
         }
-        // an original that changed is a new file from here on
         if f.links != 1 {
             next.told = tell_once(
                 next.told,
@@ -265,7 +246,7 @@ fn look_at(at: InboxAt, out: InboxLook, waiting: std::bytes::BytesBuilder) -> In
             );
             continue;
         }
-        // held still since the look before? Its digest, when it was hashed
+        // the same since it was last seen? Its digest, when it was hashed
         let prior = seen_line(at.seen, key);
         if prior < 0 || f.size == 0 {
             // an empty file is waited on: one being made is empty first
@@ -286,23 +267,13 @@ fn look_at(at: InboxAt, out: InboxLook, waiting: std::bytes::BytesBuilder) -> In
                 continue;
             };
             sha = std::hex::encode(digest);
-            // still as it was hashed, or it is seen afresh next look
+            // the same file as it was hashed, or it is seen afresh next look
             let again = file_seen(inbox_stat(dir, f.name + "\n", at.os));
-            if !again.regular || again.size != f.size || again.mtime != f.mtime
-                || again.links != 1
-            {
-                continue;
-            }
+            if file_key(source, again) != key || again.links != 1 { continue; }
         }
         if !std::str::contains("\n" + at.adopt, "\n" + sha + "\n") {
             // a candidate: reported, and left where it is
             next.seen = next.seen + key + "\t" + sha + "\n";
-            next.candidates = next.candidates + sha + " " + to_string(f.size) + "\n";
-            waiting.append_str(
-                "{\"source\": \"" + std::json::escape_string(source) + "\", \"name\": \""
-                    + std::json::escape_string(f.name) + "\", \"sha256\": \"" + sha
-                    + "\", \"bytes\": " + to_string(f.size) + "}\n",
-            );
             continue;
         }
         let outcome = adopt_file(at.data, path, sha, at.os);
@@ -326,9 +297,9 @@ fn look_at(at: InboxAt, out: InboxLook, waiting: std::bytes::BytesBuilder) -> In
         }
         log_info(
             if outcome == "held" {
-                "a file in the inbox whose digest the store holds: taken as held, and left until it stays as it is for an hour"
+                "a file in the inbox whose digest the store holds: taken as held; the inbox keeps it until its sender removes it"
             } else {
-                "a file in the inbox is copied into the store, and left until it stays as it is for an hour"
+                "a file in the inbox is copied into the store; the inbox keeps it until its sender removes it"
             },
             fields,
         );
@@ -338,9 +309,9 @@ fn look_at(at: InboxAt, out: InboxLook, waiting: std::bytes::BytesBuilder) -> In
                     source: source,
                     name: f.name,
                     size: f.size,
-                    mtime: f.mtime,
+                    identity: identity_of(f),
                     sha: sha,
-                    since: at.now,
+                    taken_at: std::time::iso8601(std::time::current()),
                 },
             ) + "\n";
         next.kept = next.kept + sha + "\n";
@@ -348,26 +319,169 @@ fn look_at(at: InboxAt, out: InboxLook, waiting: std::bytes::BytesBuilder) -> In
     return next;
 }
 
-/// A file taken into the store and not yet removed from its inbox: its
-/// source and name, its size and mtime as it was taken, the digest taken
-/// and when (unix seconds).
+/// The names `rotation` takes, `max` of `names` (sorted, one a line) from
+/// the first after `cursor`, round to the start: every name in turn, a
+/// look at a time.
+@unbounded
+fn rotation(names: String, cursor: String, max: Int) -> String {
+    let after = std::bytes::BytesBuilder { initial_cap: 256 };
+    let before = std::bytes::BytesBuilder { initial_cap: 256 };
+    let mut n = 0;
+    let mut rest = names;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let name = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        if len(cursor) > 0 && !(cursor < name) {
+            before.append_str(name + "\n");
+        } else if n < max {
+            after.append_str(name + "\n");
+            n = n + 1;
+        }
+    }
+    let mut out = std::str::from_bytes(after.snapshot() or b"");
+    let mut wrap = std::str::from_bytes(before.snapshot() or b"");
+    while n < max && len(wrap) > 0 {
+        let nl = std::str::index_of(wrap, "\n");
+        out = out + wrap[0..(nl + 1)];
+        wrap = wrap[(nl + 1)..len(wrap)];
+        n = n + 1;
+    }
+    return out;
+}
+
+/// The last line of `lines`, "" for none.
+fn last_name(lines: String) -> String {
+    let t = if std::str::ends_with(lines, "\n") { lines[0..(len(lines) - 1)] } else { lines };
+    let nl = std::str::last_index_of(t, "\n");
+    return if nl >= 0 { t[(nl + 1)..len(t)] } else { t };
+}
+
+/// The name the rotation of `source` stopped at in `cursors`, "" for none.
+@unbounded
+fn cursor_of(cursors: String, source: String) -> String {
+    let head = source + "\t";
+    let at = if std::str::starts_with(cursors, head) {
+        0
+    } else {
+        let i = std::str::index_of(cursors, "\n" + head);
+        if i < 0 { -1 } else { i + 1 }
+    };
+    if at < 0 { return ""; }
+    let tail = cursors[(at + len(head))..len(cursors)];
+    let nl = std::str::index_of(tail, "\n");
+    return if nl >= 0 { tail[0..nl] } else { tail };
+}
+
+/// The lines of `lines` (each `<source>\t<name>\t…`) of `source`'s files
+/// that are still in its inbox (`names`) and not looked at this time
+/// (`batch`): what is known of them, kept until they are.
+@unbounded
+fn unlooked(lines: String, source: String, names: String, batch: String) -> String {
+    let out = std::bytes::BytesBuilder { initial_cap: 256 };
+    let head = source + "\t";
+    let listed = "\n" + names;
+    let looked = "\n" + batch;
+    let mut rest = lines;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        if !std::str::starts_with(line, head) { continue; }
+        let name = name_of_line(line);
+        if std::str::contains(listed, "\n" + name + "\n")
+            && !std::str::contains(looked, "\n" + name + "\n")
+        {
+            out.append_str(line + "\n");
+        }
+    }
+    return std::str::from_bytes(out.snapshot() or b"");
+}
+
+/// The files waiting, as `inbox.json` lists them (`InboxFile`s, one a
+/// line), and the candidates (`<sha256> <bytes>` a line, by digest, each
+/// once, at most `INBOX_CANDIDATES_MAX`): every file seen that was hashed.
+type Waiting { files: String = ""; candidates: String = ""; }
+
+@unbounded
+fn waiting_of(seen: String) -> Waiting {
+    let files = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let mut shas = "";
+    let mut rest = seen;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        let sha = line[(std::str::last_index_of(line, "\t") + 1)..len(line)];
+        if len(sha) != 64 { continue; }
+        let t1 = std::str::index_of(line, "\t");
+        let source = line[0..t1];
+        let name = name_of_line(line);
+        let size = size_of_line(line);
+        shas = shas + sha + " " + to_string(size) + "\n";
+        files.append_str(
+            "{\"source\": \"" + std::json::escape_string(source) + "\", \"name\": \""
+                + std::json::escape_string(name) + "\", \"sha256\": \"" + sha + "\", \"bytes\": "
+                + to_string(size) + "}\n",
+        );
+    }
+    return Waiting {
+        files: std::str::from_bytes(files.snapshot() or b""),
+        candidates: sorted_once(shas, INBOX_CANDIDATES_MAX),
+    };
+}
+
+/// A file as the node knows it: `<source>\t<name>\t<identity>`.
+fn file_key(source: String, f: SeenFile) -> String {
+    return source + "\t" + f.name + "\t" + identity_of(f);
+}
+
+/// What `stat` says of a file that tells one file, or one state of it,
+/// from another: `<size>\t<mtime>\t<inode>\t<device>\t<ctime>`. A file
+/// replaced by another (a new inode), or changed, even back to the same
+/// size and mtime (a new ctime), has another.
+fn identity_of(f: SeenFile) -> String {
+    return to_string(f.size) + "\t" + f.mtime + "\t" + f.inode + "\t" + f.device + "\t" + f.ctime;
+}
+
+/// The name on a line `<source>\t<name>\t…`: its second field.
+fn name_of_line(line: String) -> String {
+    let t = std::str::index_of(line, "\t");
+    let rest = line[(t + 1)..len(line)];
+    let u = std::str::index_of(rest, "\t");
+    return if u >= 0 { rest[0..u] } else { rest };
+}
+
+/// The size on a line `<source>\t<name>\t<size>\t…`: its third field.
+fn size_of_line(line: String) -> Int {
+    let t = std::str::index_of(line, "\t");
+    let r1 = line[(t + 1)..len(line)];
+    let u = std::str::index_of(r1, "\t");
+    let r2 = r1[(u + 1)..len(r1)];
+    let v = std::str::index_of(r2, "\t");
+    return std::str::parse_int(if v >= 0 { r2[0..v] } else { r2 }) or 0;
+}
+
+/// A file taken into the store (or found held there) and still in its
+/// inbox: its source and name, its size and identity (`identity_of`) as
+/// it was taken, the digest taken and when.
 type InboxOriginal {
     source: String = "";
     name: String = "";
     size: Int = 0;
-    mtime: String = "";
+    identity: String = "";
     sha: String = "";
-    since: Int = 0;
+    taken_at: String = "";
 }
 
-/// `o` as `original_lines` keeps it: `<source>\t<name>\t<size>\t<mtime>\t<sha256>\t<since>`.
+/// `o` as a line: `<source>\t<name>\t<identity>\t<sha256>\t<taken_at>`
+/// (its identity begins with its size).
 fn original_line(o: InboxOriginal) -> String {
-    return o.source + "\t" + o.name + "\t" + to_string(o.size) + "\t" + o.mtime + "\t" + o.sha
-        + "\t" + to_string(o.since);
+    return o.source + "\t" + o.name + "\t" + o.identity + "\t" + o.sha + "\t" + o.taken_at;
 }
 
-/// The original of `source`'s file `name` among `lines`
-/// (`original_lines`); one with no digest when there is none.
+/// The original of `source`'s file `name` among `lines` (`original_line`s,
+/// one a line); one with no digest when there is none.
 @unbounded
 fn original_of(lines: String, source: String, name: String) -> InboxOriginal {
     let head = source + "\t" + name + "\t";
@@ -381,26 +495,26 @@ fn original_of(lines: String, source: String, name: String) -> InboxOriginal {
     let tail = lines[(at + len(head))..len(lines)];
     let nl = std::str::index_of(tail, "\n");
     let rest = if nl >= 0 { tail[0..nl] } else { tail };
-    let t1 = std::str::index_of(rest, "\t");
-    if t1 < 0 { return InboxOriginal { }; }
-    let r1 = rest[(t1 + 1)..len(rest)];
-    let t2 = std::str::index_of(r1, "\t");
-    if t2 < 0 { return InboxOriginal { }; }
-    let r2 = r1[(t2 + 1)..len(r1)];
-    let t3 = std::str::index_of(r2, "\t");
-    if t3 < 0 { return InboxOriginal { }; }
+    // `<size>\t<mtime>\t<inode>\t<device>\t<ctime>\t<sha256>\t<taken_at>`
+    let taken = std::str::last_index_of(rest, "\t");
+    if taken < 0 { return InboxOriginal { }; }
+    let front = rest[0..taken];
+    let s = std::str::last_index_of(front, "\t");
+    if s < 0 { return InboxOriginal { }; }
+    let identity = front[0..s];
+    let t = std::str::index_of(identity, "\t");
     return InboxOriginal {
         source: source,
         name: name,
-        size: std::str::parse_int(rest[0..t1]) or - 1,
-        mtime: r1[0..t2],
-        sha: r2[0..t3],
-        since: std::str::parse_int(r2[(t3 + 1)..len(r2)]) or 0,
+        size: std::str::parse_int(if t >= 0 { identity[0..t] } else { identity }) or 0,
+        identity: identity,
+        sha: front[(s + 1)..len(front)],
+        taken_at: rest[(taken + 1)..len(rest)],
     };
 }
 
-/// `inbox.json`'s `originals` (`InboxOriginal`s as JSON) as `original_line`
-/// writes them, one a line.
+/// `inbox.json`'s `originals` (`InboxOriginal`s as JSON) as
+/// `original_line` writes them, one a line.
 @unbounded
 fn original_lines(state: String) -> String {
     let mut out = "";
@@ -408,16 +522,17 @@ fn original_lines(state: String) -> String {
     while !it.done {
         let e = it.element;
         let sha = std::json::find_string_field(e, "sha256");
-        if hex(sha, 64) {
+        let identity = std::str::replace(std::json::find_string_field(e, "identity"), " ", "\t");
+        if hex(sha, 64) && len(identity) > 0 {
             out = out
                 + original_line(
                     InboxOriginal {
                         source: std::json::find_string_field(e, "source"),
                         name: std::json::find_string_field(e, "name"),
                         size: std::json::find_int_field(e, "bytes"),
-                        mtime: to_string(std::json::find_int_field(e, "mtime")),
+                        identity: identity,
                         sha: sha,
-                        since: std::json::find_int_field(e, "held_since"),
+                        taken_at: std::json::find_string_field(e, "taken_at"),
                     },
                 ) + "\n";
         }
@@ -426,7 +541,7 @@ fn original_lines(state: String) -> String {
     return out;
 }
 
-/// `original_lines`' lines as `inbox.json` keeps them, a JSON list.
+/// `original_line`s as `inbox.json` keeps them, a JSON list.
 @unbounded
 fn originals_json(lines: String) -> String {
     let out = std::bytes::BytesBuilder { initial_cap: 256 };
@@ -446,29 +561,21 @@ fn originals_json(lines: String) -> String {
         out.append_str("{\"source\": \"" + std::json::escape_string(o.source));
         out.append_str("\", \"name\": \"" + std::json::escape_string(o.name));
         out.append_str("\", \"sha256\": \"" + o.sha + "\", \"bytes\": " + to_string(o.size));
-        out.append_str(", \"mtime\": " + o.mtime + ", \"held_since\": " + to_string(o.since));
-        out.append_str("}");
+        out.append_str(", \"taken_at\": \"" + o.taken_at);
+        out.append_str("\", \"identity\": \"" + std::str::replace(o.identity, "\t", " ") + "\"}");
     }
     out.append_str("]");
     return std::str::from_bytes(out.snapshot() or b"[]");
-}
-
-/// The name on an `original_line`: its second field.
-fn name_of_line(line: String) -> String {
-    let t = std::str::index_of(line, "\t");
-    let rest = line[(t + 1)..len(line)];
-    let u = std::str::index_of(rest, "\t");
-    return if u >= 0 { rest[0..u] } else { rest };
 }
 
 /// The file at `path` in an inbox, which hashed to `sha` and the
 /// coordinator names to adopt, taken into the store by copy: copied to
 /// `blobs/<sha>.inbox` (never a name the inventory reports; `copy_file`),
 /// the copy hashed, and kept as `blobs/<sha>`, read-only, only when that
-/// matches. The file itself is never moved or changed. `kept` when it was;
-/// `held` when the store already held the digest (nothing copied);
-/// `changed` when the copy does not hash to `sha` (it is removed);
-/// `!<why>` when it could not be copied or kept.
+/// matches. The file itself is never moved, changed or removed. `kept`
+/// when it was; `held` when the store already held the digest (nothing
+/// copied); `changed` when the copy does not hash to `sha` (it is
+/// removed); `!<why>` when it could not be copied or kept.
 @unbounded
 fn adopt_file(data: String, path: String, sha: String, os: String) -> String {
     let blobs = data + "/blobs";
@@ -506,7 +613,8 @@ fn adopt_file(data: String, path: String, sha: String, os: String) -> String {
 /// one: GNU `cp --reflink=auto` on Linux, which falls back to a copy
 /// itself; on macOS `cp -c` (clonefile(2)), and a plain `cp` when the
 /// clone is refused (another volume, or one that clones nothing). "" when
-/// it was copied, else what `cp` said.
+/// it was copied, else what `cp` said. Hale has no clone or streamed copy
+/// of its own.
 @unbounded
 fn copy_file(src: String, dst: String, os: String) -> String {
     let none = std::process::ProcessOutput {
@@ -558,57 +666,83 @@ type SeenFile {
     size: Int = 0;
     mtime: String = "";
     links: Int = 0;
+    inode: String = "";
+    device: String = "";
+    ctime: String = "";
     name: String = "";
 }
 
-/// A line of `inbox_stat`: `<type>\t<size>\t<mtime>\t<links>\t<path>`,
+/// A line of `inbox_stat`:
+/// `<type>\t<size>\t<mtime>\t<links>\t<inode>\t<device>\t<ctime>\t<path>`,
 /// its path's last part the name; a file that is not regular for anything
 /// else.
+@unbounded
 fn file_seen(line: String) -> SeenFile {
-    let t1 = std::str::index_of(line, "\t");
-    if t1 < 0 { return SeenFile { }; }
-    let kind = line[0..t1];
-    let r1 = line[(t1 + 1)..len(line)];
-    let t2 = std::str::index_of(r1, "\t");
-    if t2 < 0 { return SeenFile { }; }
-    let r2 = r1[(t2 + 1)..len(r1)];
-    let t3 = std::str::index_of(r2, "\t");
-    if t3 < 0 { return SeenFile { }; }
-    let r3 = r2[(t3 + 1)..len(r2)];
-    let t4 = std::str::index_of(r3, "\t");
-    if t4 < 0 { return SeenFile { }; }
-    let path = r3[(t4 + 1)..len(r3)];
+    let mut fields = "";
+    let mut rest = line;
+    let mut n = 0;
+    // the first seven fields, a line each; the path is the rest, tabs and all
+    while n < 7 {
+        let t = std::str::index_of(rest, "\t");
+        if t < 0 { return SeenFile { }; }
+        fields = fields + rest[0..t] + "\n";
+        rest = rest[(t + 1)..len(rest)];
+        n = n + 1;
+    }
+    // a line as `inbox_stat` gives it may end in its newline
+    let path = if std::str::ends_with(rest, "\n") { rest[0..(len(rest) - 1)] } else { rest };
+    let kind = field_at(fields, 0);
     let slash = std::str::last_index_of(path, "/");
     return SeenFile {
         // GNU's `%F` (`regular file`, `regular empty file`), BSD's `%HT`
         // (`Regular File`)
         regular: kind == "regular file" || kind == "regular empty file" || kind == "Regular File",
-        size: std::str::parse_int(r1[0..t2]) or - 1,
-        mtime: r2[0..t3],
-        links: std::str::parse_int(r3[0..t4]) or 0,
+        size: std::str::parse_int(field_at(fields, 1)) or - 1,
+        mtime: field_at(fields, 2),
+        links: std::str::parse_int(field_at(fields, 3)) or 0,
+        inode: field_at(fields, 4),
+        device: field_at(fields, 5),
+        ctime: field_at(fields, 6),
         name: if slash >= 0 { path[(slash + 1)..len(path)] } else { path },
     };
 }
 
-/// The names in `dir` that could be datasets, one a line, at most
-/// `INBOX_SCAN_FILES`: ending `.jsonl`, never beginning with `.`, without
-/// a control character, at most 255 bytes. What each is (a file, a link,
-/// a directory) is `inbox_stat`'s to say.
+/// The `i`-th line of `lines`, "" past them.
+fn field_at(lines: String, i: Int) -> String {
+    let mut rest = lines;
+    let mut k = 0;
+    while k < i {
+        let nl = std::str::index_of(rest, "\n");
+        if nl < 0 { return ""; }
+        rest = rest[(nl + 1)..len(rest)];
+        k = k + 1;
+    }
+    let nl = std::str::index_of(rest, "\n");
+    return if nl >= 0 { rest[0..nl] } else { rest };
+}
+
+/// The names in `dir` that could be datasets, sorted, one a line, at most
+/// `INBOX_NAMES_MAX` (the first by name): ending `.jsonl`, never beginning
+/// with `.`, without a control character, at most 255 bytes. What each is
+/// (a file, a link, a directory) is `inbox_stat`'s to say.
 @unbounded
 fn inbox_names(dir: String) -> String {
     let n = std::io::fs::list_dir_count(dir) or 0;
-    let mut out = "";
-    let mut taken = 0;
+    let sorted = InventoryLines { };
     let mut i = 0;
-    while i < n && taken < INBOX_SCAN_FILES {
+    while i < n {
         let name = std::io::fs::list_dir_at(dir, i) or "";
         i = i + 1;
-        if inbox_name(name) {
-            out = out + name + "\n";
-            taken = taken + 1;
-        }
+        if inbox_name(name) { sorted.push(name); }
     }
-    return out;
+    sorted.sort();
+    let out = std::bytes::BytesBuilder { initial_cap: 256 };
+    let mut k = 0;
+    while k < sorted.len() && k < INBOX_NAMES_MAX {
+        out.append_str((sorted.get(k) or "") + "\n");
+        k = k + 1;
+    }
+    return std::str::from_bytes(out.snapshot() or b"");
 }
 
 /// A name a dataset may have in an inbox.
@@ -627,15 +761,17 @@ fn inbox_name(name: String) -> Bool {
 }
 
 /// What `stat` says of each of `names` (one a line) in `dir`, never
-/// following a link: `<type>\t<size>\t<mtime>\t<links>\t<path>` a line; a
-/// name gone meanwhile has none. `os` picks GNU's or BSD's spelling.
+/// following a link:
+/// `<type>\t<size>\t<mtime>\t<links>\t<inode>\t<device>\t<ctime>\t<path>` a
+/// line; a name gone meanwhile has none. `os` picks GNU's or BSD's
+/// spelling.
 @unbounded
 fn inbox_stat(dir: String, names: String, os: String) -> String {
     if len(names) == 0 { return ""; }
     let format = if os == "darwin" {
-        "-f\n%HT\t%z\t%m\t%l\t%N"
+        "-f\n%HT\t%z\t%m\t%l\t%i\t%d\t%c\t%N"
     } else {
-        "-c\n%F\t%s\t%Y\t%h\t%n"
+        "-c\n%F\t%s\t%Y\t%h\t%i\t%d\t%Z\t%n"
     };
     let mut argv = "stat\n" + format + "\n--";
     let mut rest = names;
@@ -657,8 +793,7 @@ fn inbox_stat(dir: String, names: String, os: String) -> String {
     return out;
 }
 
-/// Where `key` (`<source>\t<name>\t<size>\t<mtime>`) begins a line of
-/// `seen`, -1 when none does.
+/// Where `key` (`file_key`) begins a line of `seen`, -1 when none does.
 fn seen_line(seen: String, key: String) -> Int {
     if std::str::starts_with(seen, key + "\t") { return 0; }
     let at = std::str::index_of(seen, "\n" + key + "\t");
@@ -697,7 +832,7 @@ fn lines_in(s: String) -> Int {
 }
 
 /// `inbox.json` with its `waiting` replaced by `files` (`InboxFile`s, one
-/// a line) and its `originals` by `originals` (`original_lines`), its
+/// a line) and its `originals` by `originals` (`original_line`s), its
 /// `adopted` as they were; written only when either changed, so a look
 /// every 10 s writes nothing new.
 @unbounded
@@ -797,8 +932,11 @@ locus Inbox {
         scan_ms: Int = INBOX_SCAN_MS;
         // the digests the assignment names to adopt, one a line
         adopt: String = "";
-        // what the last look saw and told, and the candidates last told
+        // what the last look saw, took, stopped at and told, and the
+        // candidates last told
         seen: String = "";
+        originals: String = "";
+        cursors: String = "";
         told: String = "";
         candidates: String = "";
         // monotonic ns
@@ -836,10 +974,16 @@ locus Inbox {
             self.inboxes,
             self.os,
             self.adopt,
-            std::time::unix(std::time::current()),
-            InboxLook { seen: self.seen, told: self.told },
+            InboxLook {
+                seen: self.seen,
+                originals: self.originals,
+                cursors: self.cursors,
+                told: self.told,
+            },
         );
         self.seen = l.seen;
+        self.originals = l.originals;
+        self.cursors = l.cursors;
         self.told = l.told;
         if l.candidates != self.candidates {
             self.candidates = l.candidates;

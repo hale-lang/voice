@@ -283,9 +283,9 @@ is refused.
 | File | |
 |---|---|
 | `run.json` | The config's sha256, written on the first start: a restart on another config is refused, since its checkpoints are not that run's |
-| `validation.json` | Each file's `examples` (lines), `sequences` (what is trained), `tokens`, `truncated` (sequences cut) and up to 20 `errors` (`{"line", "error"}`), and `ok` |
-| `progress.jsonl` | The events, one JSON object a line, appended and flushed as they happen |
-| `checkpoints/` | The trainer's own state, every tenth of the run, the last two kept. It includes PyTorch's pickles (optimizer, random state), so it never leaves the run directory and never becomes a recipe's file |
+| `validation.json` | This start's validation alone: any earlier report is removed as validation begins, and every outcome writes one. `ok`; on a refusal, `error`; each file's `examples` (lines), `sequences` (what is trained), `tokens`, `truncated` (sequences cut) and up to 20 `errors` (`{"line", "error"}`), or, for a file that cannot be read or has no lines, its own `error` |
+| `progress.jsonl` | The events, one JSON object a line, each one append and synced to disk as it happens. A line a stop cut short is cut off when the trainer next starts, so every whole line is an event |
+| `checkpoints/` | The trainer's own state, every tenth of the run, the last two kept. It includes PyTorch's pickles (optimizer, random state), so it never leaves the run directory and never becomes a recipe's file. A checkpoint is whole once voice's marker, `voice-complete.json` (its step, and each file with its size), is in it; see below |
 | `cache/` | Compiled kernels (Triton, TorchInductor, Unsloth) and the libraries' other caches, set here so the image's own file system need not be writable |
 
 **The events** in `progress.jsonl`:
@@ -305,7 +305,18 @@ failed; 2 the config was refused; 3 the dataset was refused; 4 the base
 model was refused; 143 stopped (SIGTERM, as `docker stop` sends it). Every
 exit but 0 and 143 writes a `failed` event when the run directory could be
 read. A stopped run writes nothing more, and started again on the same
-config it validates again and resumes from its latest checkpoint.
+config it validates again and resumes from its latest whole checkpoint.
+
+**Checkpoints are whole or passed over.** Once the trainer has saved a
+checkpoint, every file in it synced to disk, `train.py` writes
+`voice-complete.json` beside them, whole (written beside, synced, renamed),
+and only then reports the `checkpoint` event. On a start, it resumes from
+the newest checkpoint whose marker is whole, names that step, and lists
+files that are there at the sizes it names, and whose `trainer_state.json`
+parses at that step; a checkpoint a stop cut short (no marker, an empty or
+partial state, a file of another size) is passed over for the one before
+it, and every checkpoint directory past the one resumed from is removed
+before training goes on. Without a whole checkpoint the run starts afresh.
 
 ## `decision-0.3.0-mlx`
 

@@ -22,7 +22,7 @@ Exit codes:
     2    the config is not voice's (a `failed` event, when its run_dir could be read)
     3    the dataset was refused (validation.json lists the lines; a `failed` event)
     4    the base model was refused: no safetensors, or a file that could carry code
-    143  stopped (SIGTERM): nothing more is written; the run resumes from its latest
+    143  stopped (SIGTERM): nothing more is written; the run resumes from its latest whole
          checkpoint when started again on the same config
 """
 
@@ -385,15 +385,50 @@ class ChatTokenizer:
         return enc["input_ids"], enc["offset_mapping"]
 
 
+VALIDATION = "validation.json"
+
+
+def validation_phase(c, events, load=None):
+    """The base model's directory, its tokenizer and the dataset, checked:
+    validation.json says ok only for this start's dataset. A previous report
+    is removed first, and every failure, of whatever kind, writes one that
+    says why before it is raised."""
+    path = os.path.join(c["run_dir"], VALIDATION)
+    remove(path)
+    try:
+        check_base(c["base"])
+        tok = (load or load_tokenizer)(c["base"])
+        return validate(c, tok, events)
+    except Exception as e:
+        if not os.path.exists(path):
+            write_json(path, {"ok": False, "error": str(e) if isinstance(e, Refused) else "%s: %s" % (type(e).__name__, e),
+                              "training_file": None, "validation_file": None})
+        raise
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def validate(c, tok, events):
     """The dataset and its token count: validation.json, a `validated` event,
-    and the tokenized examples; or Refused, naming the lines."""
-    result = {"ok": False, "training_file": {}, "validation_file": None}
+    and the tokenized examples; or Refused, naming the lines (a file that
+    cannot be read, or has no lines, is named with its own error)."""
+    result = {"ok": False, "training_file": None, "validation_file": None}
     sets = {}
     for key in ("training_file", "validation_file"):
         if c[key] is None:
             continue
-        examples, errors = read_dataset(c[key])
+        try:
+            examples, errors = read_dataset(c[key])
+        except Refused as e:
+            result[key] = {"examples": 0, "sequences": 0, "tokens": 0, "truncated": 0, "error": str(e), "errors": []}
+            result["error"] = "%s: %s" % (key, e)
+            write_json(os.path.join(c["run_dir"], VALIDATION), result)
+            raise Refused(e.code, result["error"])
         data, tokens, truncated = [], 0, 0
         for ex in examples:
             if len(errors) >= MAX_ERRORS:
@@ -411,16 +446,16 @@ def validate(c, tok, events):
         result[key] = {"examples": len(examples), "sequences": len(data), "tokens": tokens,
                        "truncated": truncated, "errors": errors[:MAX_ERRORS]}
         if errors:
-            result["ok"] = False
-            write_json(os.path.join(c["run_dir"], "validation.json"), result)
-            raise Refused(EXIT_DATASET, "%s has %s invalid line%s; the first: line %d: %s" % (
+            result["error"] = "%s has %s invalid line%s; the first: line %d: %s" % (
                 key, "%d" % len(errors) if len(errors) < MAX_ERRORS else "%d or more" % MAX_ERRORS,
-                "" if len(errors) == 1 else "s", errors[0]["line"], errors[0]["error"]), errors[:MAX_ERRORS])
+                "" if len(errors) == 1 else "s", errors[0]["line"], errors[0]["error"])
+            write_json(os.path.join(c["run_dir"], VALIDATION), result)
+            raise Refused(EXIT_DATASET, result["error"], errors[:MAX_ERRORS])
         sets[key] = data
         if key == "training_file":
             sets["examples"] = len(examples)
     result["ok"] = True
-    write_json(os.path.join(c["run_dir"], "validation.json"), result)
+    write_json(os.path.join(c["run_dir"], VALIDATION), result)
     t = result["training_file"]
     events.write({"type": "validated", "examples": t["examples"], "tokens": t["tokens"]})
     return sets
@@ -430,22 +465,49 @@ def validate(c, tok, events):
 
 
 class Progress:
-    """<run>/progress.jsonl: one event a line, appended, flushed as written."""
+    """<run>/progress.jsonl: one event a line, each line one append (O_APPEND,
+    a single write) and synced to disk before the trainer goes on. A line a
+    stop cut short (no newline at its end) is cut off when the file is next
+    opened, so every line a reader finds whole is an event."""
 
     def __init__(self, run_dir):
-        self.f = open(os.path.join(run_dir, "progress.jsonl"), "a", encoding="utf-8")
+        path = os.path.join(run_dir, "progress.jsonl")
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+        size = os.fstat(self.fd).st_size
+        if size:
+            with open(path, "rb") as f:
+                data = f.read()
+            if not data.endswith(b"\n"):
+                os.ftruncate(self.fd, data.rfind(b"\n") + 1)
+                os.fsync(self.fd)
 
     def write(self, event):
-        self.f.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
-        self.f.flush()
+        line = (json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n").encode()
+        n = os.write(self.fd, line)
+        if n != len(line):
+            raise OSError("progress.jsonl: a short write (%d of %d bytes)" % (n, len(line)))
+        os.fsync(self.fd)
 
 
 def write_json(path, obj):
+    """The file whole or not at all: written beside it, synced, renamed over
+    it, and the directory synced."""
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=1)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
+    sync_dir(os.path.dirname(path))
+
+
+def sync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def check_base(base):
@@ -466,23 +528,84 @@ def check_base(base):
         raise Refused(EXIT_BASE, "the base model has no safetensors")
 
 
-def latest_checkpoint(run_dir):
-    """The run's latest whole checkpoint: the trainer writes trainer_state.json last."""
+COMPLETE = "voice-complete.json"
+
+
+def checkpoints(run_dir):
+    """[(step, path)] of the run's checkpoint directories, newest first."""
     d = os.path.join(run_dir, "checkpoints")
-    best = None
     try:
         entries = os.listdir(d)
     except FileNotFoundError:
-        return None
+        return []
+    out = []
     for n in entries:
-        if not n.startswith("checkpoint-") or not n[len("checkpoint-"):].isdigit():
-            continue
-        if not os.path.isfile(os.path.join(d, n, "trainer_state.json")):
-            continue
-        step = int(n[len("checkpoint-"):])
-        if best is None or step > best[0]:
-            best = (step, os.path.join(d, n))
-    return best
+        if n.startswith("checkpoint-") and n[len("checkpoint-"):].isdigit() and os.path.isdir(os.path.join(d, n)):
+            out.append((int(n[len("checkpoint-"):]), os.path.join(d, n)))
+    return sorted(out, reverse=True)
+
+
+def mark_complete(path, step):
+    """After the trainer has saved a checkpoint (its on_save): every file in
+    it synced to disk, then voice's marker, naming the step and each file
+    with its size, written whole (written beside, synced, renamed). A
+    checkpoint is whole only when its marker says so."""
+    files = {}
+    for root, dirs, names in os.walk(path):
+        dirs.sort()
+        for n in sorted(names):
+            rel = os.path.relpath(os.path.join(root, n), path)
+            if rel.startswith(COMPLETE):
+                continue
+            fd = os.open(os.path.join(root, n), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            files[rel] = os.path.getsize(os.path.join(root, n))
+        sync_dir(root)
+    write_json(os.path.join(path, COMPLETE), {"step": step, "files": files})
+
+
+def checkpoint_complete(step, path):
+    """The marker is there and whole, names this step, every file it names
+    has its size, and the trainer's state parses and is at this step."""
+    try:
+        with open(os.path.join(path, COMPLETE), encoding="utf-8") as f:
+            mark = json.load(f)
+        if not isinstance(mark, dict) or mark.get("step") != step or not isinstance(mark.get("files"), dict):
+            return False
+        if "trainer_state.json" not in mark["files"]:
+            return False
+        for n, size in mark["files"].items():
+            if os.path.isabs(n) or ".." in n.split(os.sep):
+                return False
+            if os.path.getsize(os.path.join(path, n)) != size:
+                return False
+        with open(os.path.join(path, "trainer_state.json"), encoding="utf-8") as f:
+            state = json.load(f)
+        return isinstance(state, dict) and state.get("global_step") == step
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def latest_checkpoint(run_dir):
+    """The run's newest whole checkpoint, (step, path), or None: one a stop
+    cut short is passed over for the one before it."""
+    for step, path in checkpoints(run_dir):
+        if checkpoint_complete(step, path):
+            return step, path
+    return None
+
+
+def clear_after(run_dir, resume):
+    """Every checkpoint directory past the one the run resumes from (or all,
+    when it starts afresh) is a save a stop cut short: removed, so the
+    trainer saves those steps into empty directories and its rotation counts
+    only whole ones."""
+    for step, path in checkpoints(run_dir):
+        if resume is None or step > resume[0]:
+            shutil.rmtree(path)
 
 
 def hold_run(c):
@@ -528,21 +651,19 @@ def load_tokenizer(base):
 
 def run_validate(c, events):
     set_environment(c["run_dir"])
-    check_base(c["base"])
-    validate(c, load_tokenizer(c["base"]), events)
+    validation_phase(c, events)
     return EXIT_DONE
 
 
 def run_train(c, events):
     set_environment(c["run_dir"])
     hold_run(c)
-    check_base(c["base"])
     # Unsloth patches transformers and PEFT as it is imported: first
     from unsloth import FastLanguageModel
     import torch
     from transformers import Trainer, TrainerCallback, TrainingArguments
 
-    sets = validate(c, load_tokenizer(c["base"]), events)
+    sets = validation_phase(c, events)
     train, evals = sets["training_file"], sets.get("validation_file")
     hp = resolve_hyperparameters(c, sets["examples"], len(train))
 
@@ -572,6 +693,10 @@ def run_train(c, events):
                 events.write({"type": "eval", "step": state.global_step, "eval_loss": float(logs["eval_loss"])})
 
         def on_save(self, args, state, control, **kw):
+            # the trainer calls this once the checkpoint's every file,
+            # trainer_state.json last, is written and older ones rotated out
+            path = os.path.join(args.output_dir, "checkpoint-%d" % state.global_step)
+            mark_complete(path, state.global_step)
             events.write({"type": "checkpoint", "step": state.global_step})
 
     bf16 = torch.cuda.is_bf16_supported()
@@ -588,6 +713,7 @@ def run_train(c, events):
     trainer = Trainer(model=model, args=args, train_dataset=train, eval_dataset=evals,
                       data_collator=collate, callbacks=[Report()])
     resume = latest_checkpoint(c["run_dir"])
+    clear_after(c["run_dir"], resume)
     if resume:
         events.write({"type": "resumed", "step": resume[0]})
     trainer.train(resume_from_checkpoint=resume[1] if resume else None)
@@ -827,13 +953,67 @@ def self_test():
         except Refused as e:
             check("a run directory holds to its config", e.code == EXIT_CONFIG)
 
-        check("no checkpoint yet", latest_checkpoint(run) is None)
-        for step, whole in ((4, True), (8, True), (12, False), (9, True)):
+        with open(os.path.join(run, "run.json")) as f:
+            check("run.json: whole, no temporary left", "config_sha256" in json.load(f)
+                  and not os.path.exists(os.path.join(run, "run.json.tmp")))
+
+        # progress.jsonl: a line a stop cut short is cut off on the next open
+        with open(os.path.join(run, "progress.jsonl"), "ab") as f:
+            f.write(b'{"type":"step","step":2,"tot')
+        Progress(run).write({"type": "checkpoint", "step": 2})
+        with open(os.path.join(run, "progress.jsonl")) as f:
+            lines = [json.loads(x) for x in f]
+        check("progress.jsonl: a torn last line is cut off, the next event whole",
+              [e["type"] for e in lines] == ["validated", "step", "checkpoint"])
+
+        # checkpoints: whole only with voice's marker, the trainer's state
+        # parseable and at its step; a cut-short one is passed over
+        def save(step, state=True):
             d = os.path.join(run, "checkpoints", "checkpoint-%d" % step)
-            os.makedirs(d)
-            if whole:
-                open(os.path.join(d, "trainer_state.json"), "w").close()
-        check("resumes from the latest whole checkpoint", latest_checkpoint(run)[0] == 9)
+            os.makedirs(os.path.join(d, "sub"), exist_ok=True)
+            with open(os.path.join(d, "adapter_model.safetensors"), "wb") as f:
+                f.write(b"x" * step)
+            with open(os.path.join(d, "sub", "extra.bin"), "wb") as f:
+                f.write(b"y")
+            if state:
+                with open(os.path.join(d, "trainer_state.json"), "w") as f:
+                    json.dump({"global_step": step}, f)
+            return d
+
+        check("no checkpoint yet", latest_checkpoint(run) is None)
+        mark_complete(save(4), 4)
+        check("a marked checkpoint is whole", latest_checkpoint(run)[0] == 4)
+        d8 = save(8)
+        check("a checkpoint with no marker is passed over", latest_checkpoint(run)[0] == 4)
+        mark_complete(d8, 8)
+        check("marked, it is the newest", latest_checkpoint(run)[0] == 8)
+        open(os.path.join(d8, "trainer_state.json"), "w").close()
+        check("an empty trainer_state.json falls back to the one before", latest_checkpoint(run)[0] == 4)
+        with open(os.path.join(d8, "trainer_state.json"), "w") as f:
+            f.write('{"global_step": 8, "log_hist')
+        check("a partial trainer_state.json falls back", latest_checkpoint(run)[0] == 4)
+        with open(os.path.join(d8, "trainer_state.json"), "w") as f:
+            json.dump({"global_step": 8}, f)
+        check("restored, whole again", latest_checkpoint(run)[0] == 8)
+        with open(os.path.join(d8, "adapter_model.safetensors"), "ab") as f:
+            f.write(b"more")
+        check("a file not the size its marker names falls back", latest_checkpoint(run)[0] == 4)
+        with open(os.path.join(d8, COMPLETE), "w") as f:
+            f.write('{"step": 8, "fi')
+        check("a partial marker falls back", latest_checkpoint(run)[0] == 4)
+        d12 = save(12, state=False)
+        mark_complete(save(16), 16)
+        with open(os.path.join(run, "checkpoints", "checkpoint-16", COMPLETE), "w") as f:
+            json.dump({"step": 12, "files": {"trainer_state.json": 16}}, f)
+        check("a marker for another step falls back", latest_checkpoint(run)[0] == 4)
+        with open(os.path.join(run, "checkpoints", "checkpoint-16", COMPLETE), "w") as f:
+            f.write("[16]")
+        check("a marker that is not an object falls back", latest_checkpoint(run)[0] == 4)
+        clear_after(run, latest_checkpoint(run))
+        check("the checkpoints past the one resumed from are removed",
+              [st for st, _ in checkpoints(run)] == [4] and not os.path.exists(d12))
+        clear_after(run, None)
+        check("starting afresh removes them all", checkpoints(run) == [])
 
         base = os.path.join(tmp, "base")
         os.makedirs(base)
@@ -847,6 +1027,53 @@ def self_test():
             check("a base with a pickle is refused", False)
         except Refused as e:
             check("a base with a pickle is refused", e.code == EXIT_BASE and "pytorch_model.bin" in str(e))
+        os.unlink(os.path.join(base, "pytorch_model.bin"))
+
+        # validation.json is this start's alone: a refusal of any kind
+        # replaces an ok report, and says why
+        report = os.path.join(run, VALIDATION)
+
+        def phase(**kw):
+            c = parse_config(dict(good, base=base, **kw))
+            try:
+                validation_phase(c, Progress(run), load=lambda _b: tok)
+                code = EXIT_DONE
+            except Refused as e:
+                code = e.code
+            with open(report) as f:
+                return code, json.load(f)
+
+        code, v = phase(training_file=SAMPLE)
+        check("validation_phase: ok", code == EXIT_DONE and v["ok"] and v["training_file"]["examples"] == 4)
+        empty = os.path.join(tmp, "empty.jsonl")
+        open(empty, "w").close()
+        code, v = phase(training_file=empty)
+        check("an emptied dataset replaces the ok report", code == EXIT_DATASET and not v["ok"]
+              and "no lines" in v["error"] and v["training_file"]["examples"] == 0)
+        phase(training_file=SAMPLE)
+        code, v = phase(training_file=os.path.join(tmp, "missing.jsonl"))
+        check("an unreadable dataset replaces the ok report", code == EXIT_DATASET and not v["ok"]
+              and "cannot be read" in v["error"])
+        phase(training_file=SAMPLE)
+        code, v = phase(training_file=SAMPLE, validation_file=empty)
+        check("an empty validation file is named", code == EXIT_DATASET and not v["ok"]
+              and v["validation_file"]["error"] and v["training_file"]["examples"] == 4)
+        phase(training_file=SAMPLE)
+        open(os.path.join(base, "model.bin"), "w").close()
+        code, v = phase(training_file=SAMPLE)
+        check("a refused base replaces the ok report", code == EXIT_BASE and not v["ok"] and "model.bin" in v["error"])
+        os.unlink(os.path.join(base, "model.bin"))
+        phase(training_file=SAMPLE)
+
+        def broken(_b):
+            raise OSError("tokenizer.json is truncated")
+        try:
+            validation_phase(parse_config(dict(good, base=base, training_file=SAMPLE)), Progress(run), load=broken)
+            check("a tokenizer that fails to load replaces the ok report", False)
+        except OSError:
+            with open(report) as f:
+                v = json.load(f)
+            check("a tokenizer that fails to load replaces the ok report", not v["ok"] and "truncated" in v["error"])
 
     print("self-test: ok, %d checks" % len(checks))
     return EXIT_DONE

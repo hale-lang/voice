@@ -1240,8 +1240,11 @@ that key is the one of its config now (`SeatView.verified`, lib/work
 `inputs_verified`, the one judgment `readied_on` makes too), whatever its
 status: a report on standby may name no inputs, or those of a config it
 had before. A training seat is ready for a run only on `standby` and
-verified, its node up and on its assignment (api/inference.hl
-`training_unready`), and the UI says a training placement ready only when
+verified, its node up and on its assignment, and assigned enabled as its
+node is told now (api/fleet.hl `assigned_disabled`, the one rule
+`assignment_of`, `seat_unready` and it share: a node that registered again
+without `training` makes its seats disabled, and none ready on a report
+from before) (api/inference.hl `training_unready`), and the UI says a training placement ready only when
 each of its bases is. It registers `training`
 (lib/work `FEATURES`); a training seat is refused `409` on a node that has
 not (api/nodes.hl `check_training`, after `check_standby`, so the first is

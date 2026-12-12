@@ -29,6 +29,11 @@ is a different thing, on the customer side, and routing never looks at it
 
 ## Why
 
+What this section describes is the path as it was when this was
+proposed: the route table, `brain/routes.hl` and the api's re-offers went
+with the push path ([#268](https://github.com/hale-lang/voice/pull/268);
+store migration 50 drops the table).
+
 Once a second the brain writes a ranked table per model
 ([`brain/routes.hl`](../../brain/routes.hl), `judge`, `model_routes`): a
 seat's rank is its provider account's fullest quota window, then its load from
@@ -575,6 +580,12 @@ the stampede and of the 250 ms re-offers, and delivery by free capacity.
 Moving capacity between models on such a fleet is loading and unloading:
 phase 2.
 
+Since built: moving capacity between models is a dynamic placement's
+([dynamic-placement.md](./dynamic-placement.md)), which the working brain
+schedules in the same tick, after reclaim and the sweep of lapsed
+interests, by calling the api's admin plane (`brain/schedule.hl`). The
+brain writes no configuration still: the api applies each decision.
+
 ## Pairs
 
 A placement across two nodes serves from its leader's seat (rank 0); the
@@ -1006,6 +1017,8 @@ Each with a recommendation.
    placements it made itself* (marked by their origin). Every placement
    an operator made, by hand or by applying an arrangement, and every
    model a saved arrangement pins, is pinned.
+   Superseded with phase 2: the scheduler runs only the models of a
+   dynamic placement the operator made, and touches no other placement.
 7. **The longest wait.** A request with a `voice.deadline` waits for a
    slot until that deadline, however far; the stream's max age must bound
    every ticket. *Recommend at most 10 minutes whatever the deadline*, the

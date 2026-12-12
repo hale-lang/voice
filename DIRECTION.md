@@ -127,8 +127,9 @@ code conforms to them.
   runtime that serves it: a runtime that reads the variant's format on the
   nodes' platform and accelerator, a variant that fits them as they
   declared their hardware. It keeps why for every variant; a variant or
-  runtime the operator names is taken only if it fits. One node today, but nothing assumes it: a model split across nodes
-  changes the judging, not the shape.
+  runtime the operator names is taken only if it fits. One node, or two
+  cabled to each other once their link passed its check: a model split
+  across nodes changed the judging, not the shape.
 - `axiom` **The operator may hand a node to the scheduler.** A dynamic
   placement ([`dynamic-placement.md`](./docs/design/dynamic-placement.md))
   names a node and the catalog models voice may run there; its weights
@@ -201,7 +202,9 @@ The coordinator is two roles. **Api** instances serve callers, the admin
 plane and nodes' connections; they hold no state of their own and scale out.
 One **brain** turns the fleet's reported state into a board: which queues
 each seat consumes, in what order, and how full each queue is
-([`docs/design/queue-routing.md`](./docs/design/queue-routing.md)).
+([`docs/design/queue-routing.md`](./docs/design/queue-routing.md)). It
+also decides which model each dynamic placement runs, and sweeps lapsed
+interest ([`dynamic-placement.md`](./docs/design/dynamic-placement.md)).
 Postgres holds all durable state: configuration, reservations and counters,
 the fleet as reported, the board, and the ledger.
 
@@ -262,7 +265,9 @@ changes.
    requests like any other, so usage across every project is visible in one
    place. Voice runs no CLI itself.
 3. **Later.** Local engines (llama.cpp server, MLX, vLLM) join as seats, with
-   routing by memory fit, load and weights on disk.
+   routing by memory fit, load and weights on disk. Built: the operator
+   places a local model, voice fits it to a node by memory and disk and
+   the weights it holds, and its seat pulls from the work queues.
 
 The first useful version is the one that lets its operator route their own
 tooling through voice and see how many tokens each project uses.

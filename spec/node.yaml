@@ -100,6 +100,40 @@ info:
     The token is sent only to the hub's own origin, never to the host a
     download redirects to.
 
+    The file may name where datasets reach the node from (`sources`, at
+    most 8), each with a name (`^[a-z0-9][a-z0-9-]{0,62}$`) and a kind. This
+    build reads one kind, `inbox`: a directory the operator copies JSONL
+    files into, `inbox` in the data directory unless its `path` names
+    another (absolute, with no `.` or `..` part, never in the node's store,
+    `blobs/`). The node makes a missing one, readable by the node's user
+    alone (0700), and refuses at start one on another filesystem than the
+    data directory, since it moves each file into the store by renaming it:
+
+    ```json
+    "sources": [{ "name": "inbox", "kind": "inbox" },
+                { "name": "drop", "kind": "inbox", "path": "/srv/datasets" }]
+    ```
+
+    Every 10 s the node looks at each inbox: a regular file at its top whose
+    name ends `.jsonl` and does not begin with `.`, never a link or a
+    directory, and none another name links to. Once a file held its size
+    and modification time from one look to the next, the node hashes it,
+    once, and reports it with its store (protocol `Inventory.inbox`), and
+    leaves it where it is: a plain scp that paused holds still too. It
+    moves a file into its store only once the coordinator names its digest
+    (protocol `Assignment.adopt`), which it does for a dataset pinned to
+    it: renamed to `blobs/<sha256>`, hashed again, and kept, read-only,
+    only when that still matches; a file that changed goes back to the
+    inbox and is reported by its new digest, and one whose digest the store
+    already holds is removed. A file over 4 GiB stays, unhashed, and the
+    log says why. Sending to a name that begins with `.` and renaming it
+    once whole (`rsync` does) keeps a half-sent file from being reported.
+    What each inbox holds, with each file's digest, and what it took lately
+    are in `/node/v1/status` (`inbox`). `git` and `s3` are reserved for
+    kinds to come; the node refuses them at start, as it does any other
+    kind. The node declares each source's name and kind with its
+    capabilities (protocol `Capabilities.sources`), never its path.
+
     The file may also hold back memory from models, which the node
     otherwise offers whole: `"hardware": {"model_memory_bytes": N}`. The node
     measures the rest of `hardware` itself (the platform, memory, its
@@ -313,3 +347,73 @@ components:
             allOf:
               - $ref: './protocol.yaml#/components/schemas/Seat'
               - $ref: './protocol.yaml#/components/schemas/SeatState'
+        inbox:
+          type: object
+          description: |
+            What the node's inboxes hold and took lately (the capabilities
+            file's `sources`), each file with its digest, so the operator
+            who sent it can name it. Both empty until an inbox held one.
+          required: [waiting, adopted]
+          properties:
+            waiting:
+              type: array
+              maxItems: 512
+              description: |
+                The files the inboxes hold, hashed and reported as
+                candidates, not yet taken into the store.
+              items: { $ref: '#/components/schemas/InboxFile' }
+            adopted:
+              type: array
+              maxItems: 16
+              description: What the inboxes took lately, the newest first.
+              items: { $ref: '#/components/schemas/InboxAdoption' }
+
+    InboxFile:
+      type: object
+      description: One file an inbox source holds, hashed.
+      required: [source, name, sha256, bytes]
+      properties:
+        source:
+          type: string
+          description: The inbox's name, as the capabilities file gives it.
+        name:
+          type: string
+          description: The file's name in the inbox.
+        sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Its digest when it was hashed, as its size and mtime were then.
+        bytes:
+          type: integer
+          minimum: 1
+
+    InboxAdoption:
+      type: object
+      description: One inbox file whose digest the coordinator named, and what became of it.
+      required: [source, name, sha256, bytes, adopted_at, outcome]
+      properties:
+        source:
+          type: string
+          description: The inbox's name, as the capabilities file gives it.
+        name:
+          type: string
+          description: The file's name in the inbox.
+        sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Its digest, the name it has in the store (`blobs/<sha256>`).
+        bytes:
+          type: integer
+          minimum: 1
+        adopted_at:
+          type: string
+          format: date-time
+        outcome:
+          type: string
+          enum: [kept, held, changed]
+          description: |
+            `kept`: moved into the store. `held`: the store held its digest
+            already, so it was removed from the inbox. `changed`: its bytes
+            no longer hashed to the digest named, so it went back to the
+            inbox (or, when a new file took its name meanwhile, was
+            removed) and is reported by its new digest.

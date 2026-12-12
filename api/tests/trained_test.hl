@@ -89,6 +89,12 @@ fn refused(recipes: api::Recipes, c: api::RecipeCreate) -> String {
 /// A node that registered, declaring a GB10's hardware, its store holding
 /// `blobs` (`<sha256> <bytes>` a line; "" for none reported).
 fn node(store: st::Store, id: String, blobs: String) {
+    registered(store, id, blobs, "[\"adapters\"]");
+}
+
+/// `node`, registered with `features` (`Registration.features`; "" for a
+/// node from before the field).
+fn registered(store: st::Store, id: String, blobs: String, features: String) {
     store.insert_node(
         st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
         api::change("create", "nodes/" + id, "", "{}"),
@@ -99,6 +105,7 @@ fn node(store: st::Store, id: String, blobs: String) {
             capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 120000000000, \"accelerators\": "
                 + GB10 + ", \"disk_free_bytes\": 3500000000000}}",
             local: "{}",
+            features: features,
             present: true,
         },
     ) or discard;
@@ -205,6 +212,19 @@ fn rules() {
     std::test::assert(
         !other.fits && std::str::contains(other.reason, "served over a generative model"),
         "and only as a generative model: " + other.reason,
+    );
+
+    // what a node registers it does beyond its endpoints: the features this
+    // coordinator knows, each once; another read past; none from before
+    let kept = api::read_features(
+        "{\"features\": [\"adapters\", \"teleport\", \"adapters\"]}",
+    ) or "refused";
+    std::test::assert_eq_str(kept, "[\"adapters\"]", "a node's features as kept: adapters, once");
+    std::test::assert_eq_str(api::read_features("{}") or "refused", "", "a node from before: none");
+    std::test::assert_eq_str(
+        api::read_features("{\"features\": \"adapters\"}") or "refused",
+        "refused",
+        "features that are no list are refused",
     );
 
     // voice ships none
@@ -450,23 +470,117 @@ fn exercise(store: st::Store, label: String, run: String) {
         label + ": nor anywhere, when no node holds it",
     );
 
+    // ---- an adapter at another size than its pin is not held -----------------
+    let short = "short-" + run;
+    node(store, short, c + " 799\n" + w + " 40000000\n");
+    let mut there_short = api::PlacementCreate {
+        id: "short-" + run,
+        model: model,
+        account: "local",
+    };
+    there_short.nodes.push(short) or discard;
+    failed = "";
+    placements.create(there_short) or {
+        failed = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        failed,
+        "node " + short + " does not hold the adapter of trained recipe " + id
+            + ", which a node takes only from its own store: node " + trainer + " holds it",
+        label
+            + ": an inventory that reports an adapter file at another size than its pin does not hold it",
+    );
+
+    // ---- only on a node that registered it serves adapters ---------------------
+    let older = "older-" + run;
+    registered(store, older, c + " 800\n" + w + " 40000000\n", "");
+    let mut on_older = api::PlacementCreate { id: "older-" + run, model: model, account: "local" };
+    on_older.nodes.push(older) or discard;
+    failed = "";
+    placements.create(on_older) or {
+        failed = api::ctl_problem(err).param + ": " + api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        failed,
+        "nodes: node " + older + " predates adapters: upgrade its node",
+        label + ": not on a node from before adapters, though it holds the files",
+    );
+    // nor a seat of one put there by hand
+    let mut by_hand = api::SeatCreate {
+        node: older,
+        id: "by-hand-" + run,
+        engine: "managed",
+        account: "local",
+        config: std::json::Value::parse(seat.config) or std::json::Value::null(),
+    };
+    by_hand.serves.push(st::SeatModel { model: model }) or discard;
+    failed = "";
+    api::Seats { store: store, link: api::NatsLink { } }.create(by_hand) or {
+        failed = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(
+        failed,
+        "node " + older + " predates adapters: upgrade its node",
+        label + ": a trained seat made by hand on it is refused",
+    );
+    // a node that holds one and registers again from a release from before
+    // has it assigned disabled, a problem said, and never ready
+    let fleet = store.fleet(trainer) or st::FleetRow { };
+    let mut back = fleet;
+    back.features = "";
+    store.put_fleet(back) or discard;
+    let trainer_row = store.node(trainer) or st::NodeRow { };
+    let assigned = api::assignment_of(store, trainer_row) or api::AssignmentRead { };
+    let mut enabled = true;
+    for a in assigned.seats {
+        if a.id == "home-" + run { enabled = a.enabled; }
+    }
+    std::test::assert(!enabled, label + ": assigned disabled to a node that predates adapters");
+    let held_seat = store.seat(trainer, "home-" + run) or st::SeatRow { };
+    let viewed = api::seat_view(store, held_seat, trainer_row) or api::SeatRead {
+        status: api::SeatStatus::pending,
+    };
+    let mut said = false;
+    for p in viewed.problems {
+        if std::str::contains(p, "predates adapters") { said = true; }
+    }
+    std::test::assert(said, label + ": its seat says why");
+    std::test::assert(
+        std::str::contains(api::seat_unready(store, held_seat) or "", "predates adapters"),
+        label + ": and is never ready there",
+    );
+    store.put_fleet(fleet) or discard;
+    let again = api::assignment_of(store, trainer_row) or api::AssignmentRead { };
+    enabled = false;
+    for a in again.seats {
+        if a.id == "home-" + run { enabled = a.enabled; }
+    }
+    std::test::assert(enabled, label + ": and enabled once it registers adapters again");
+
     // the fit page says the same (its first page, which the memory store
     // holds it on)
     if label != "memory" { return; }
     let fits = placements.fits(api::RecipeAsk { }) or api::RecipeFits { };
-    let mut said = "";
+    let mut on_other = "";
+    let mut on_older_said = "";
     for rf in fits.data {
         if rf.recipe.id == id {
             for vf in rf.variants {
                 for t in vf.on {
-                    if (t.nodes.at(0) or "") == other { said = t.reason; }
+                    if (t.nodes.at(0) or "") == other { on_other = t.reason; }
+                    if (t.nodes.at(0) or "") == older { on_older_said = t.reason; }
                 }
             }
         }
     }
     std::test::assert(
-        std::str::contains(said, "does not hold the adapter of trained recipe " + id),
-        label + ": the fit says why it does not fit a node without it: " + said,
+        std::str::contains(on_other, "does not hold the adapter of trained recipe " + id),
+        label + ": the fit says why it does not fit a node without it: " + on_other,
+    );
+    std::test::assert_eq_str(
+        on_older_said,
+        "node " + older + " predates adapters: upgrade its node",
+        label + ": nor a node from before adapters",
     );
 }
 

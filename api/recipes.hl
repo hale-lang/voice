@@ -295,11 +295,23 @@ locus Recipes {
         }
         let row = st::RecipeRow { id: c.id, body: body, created_at: now_seconds() };
         let v = recipe_view(body, Origin::operator, true, row.created_at) or raise;
-        let added = self.store.insert_recipe(
-            row,
-            checked_change("create", "recipes/" + c.id, "", recipe_json(v)) or raise,
-        ) or fail store_down(err);
-        if !added { fail clash("recipe " + c.id + " exists; a recipe id is never reused"); }
+        let change = checked_change("create", "recipes/" + c.id, "", recipe_json(v)) or raise;
+        // a trained recipe is written holding its base's row, so a removal
+        // of the base on another api instance is serialized with it, and
+        // one that went first refuses it here
+        let outcome = if c.has_origin {
+            self.store.insert_recipe_over(row, c.base.recipe, change) or fail store_down(err)
+        } else if self.store.insert_recipe(row, change) or fail store_down(err) {
+            ""
+        } else {
+            "taken"
+        };
+        if outcome == "base" {
+            fail bad("no recipe " + c.base.recipe + "; it was withdrawn", "base");
+        }
+        if len(outcome) > 0 {
+            fail clash("recipe " + c.id + " exists; a recipe id is never reused");
+        }
         return v;
     }
 
@@ -364,10 +376,15 @@ locus Recipes {
                 fail clash("trained recipe " + r.id + " is trained over recipe " + id);
             }
         }
-        self.store.remove_recipe(
+        // and again as it is removed, holding its row, which a trained
+        // recipe's creation on another api instance holds too
+        let named = self.store.remove_recipe(
             st::RecipeRow { id: id, removed: true, removed_at: now_seconds() },
             checked_change("delete", "recipes/" + id, recipe_json(v), "") or raise,
         ) or fail store_down(err);
+        if len(named) > 0 {
+            fail clash("trained recipe " + named + " is trained over recipe " + id);
+        }
         return v;
     }
 

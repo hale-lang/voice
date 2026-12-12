@@ -209,7 +209,9 @@ adapter is held by the node that trained it alone. An adapter has no source
 to fetch it from yet: a node takes its files only from its own store
 (`blobs/<sha256>`, where training puts them, or the operator by hand,
 reported in the node's inventory), so a trained recipe is placed only on
-nodes whose store holds every one, the node it was trained on, and a
-placement elsewhere is refused naming the nodes that hold it. It is served by
+nodes whose store holds every one at its pinned size, the node it was
+trained on, and a placement elsewhere is refused naming the nodes that
+hold it; and only on nodes that registered they serve adapters (a node
+from before would serve the base weights alone under its name). It is served by
 a runtime that loads adapters (`runtimes/README.md`), vLLM, as the catalog
 model made from it, over the base's weights.

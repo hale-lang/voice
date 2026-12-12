@@ -1047,8 +1047,22 @@ interface Store {
     fn recipes() -> RecipeRows fallible(StoreError);
     /// Add a row; false, and nothing written, when its id is taken.
     fn insert_recipe(row: RecipeRow, change: ChangeRow) -> Bool fallible(StoreError);
-    /// Mark the row with `row.id` removed, at `row.removed_at`.
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) fallible(StoreError);
+    /// Add a trained recipe's row over its base, recipe `base`, holding the
+    /// base's row while it does (Postgres: `FOR UPDATE`), so a removal of
+    /// the base on any api instance is serialized with it: "base", and
+    /// nothing written, when the base's row is withdrawn; "taken" when its
+    /// id is; "" when added. A base voice ships has no row, and is never
+    /// withdrawn.
+    fn insert_recipe_over(
+        row: RecipeRow,
+        base: String,
+        change: ChangeRow
+    ) -> String fallible(StoreError);
+    /// Mark the row with `row.id` removed, at `row.removed_at`, holding it
+    /// as `insert_recipe_over` does: the id of a live recipe trained over it
+    /// (its body's `base.recipe`), and nothing written, when there is one;
+    /// "" when removed.
+    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError);
 
     /// The arrangement row for `id`; `present` is false when there is none.
     fn arrangement(id: String) -> ArrangementRow fallible(StoreError);
@@ -1522,13 +1536,40 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) fallible(StoreError) {
+    fn insert_recipe_over(
+        row: RecipeRow,
+        base: String,
+        change: ChangeRow
+    ) -> String fallible(StoreError) {
+        let b = self.recipe_rows.get(base) or RecipeRow { };
+        if b.present && b.removed { return "base"; }
+        let added = self.insert_recipe(row, change) or raise;
+        return if added { "" } else { "taken" };
+    }
+
+    @unbounded
+    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError) {
         let mut r = self.recipe_rows.get(row.id) or RecipeRow { };
-        if !r.present { return; }
+        if !r.present { return ""; }
+        let mut i = 0;
+        while i < self.recipe_order.len() {
+            let other = self.recipe_rows.get(self.recipe_order.get(i) or "") or RecipeRow { };
+            i = i + 1;
+            if other.present && !other.removed && other.id != row.id
+                && std::json::find_string_field(
+                    std::json::find_field_raw(other.body, "base"),
+                    "recipe",
+                )
+                == row.id
+            {
+                return other.id;
+            }
+        }
         r.removed = true;
         r.removed_at = row.removed_at;
         self.recipe_rows.set(r);
         self.append(change);
+        return "";
     }
 
     // ---- runtimes

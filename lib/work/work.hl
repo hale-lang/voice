@@ -70,9 +70,12 @@ fn endpoints_json(list: String) -> String {
 /// what it registers (`Registration.features`, as `endpoints_json` writes a
 /// list), so the api asks of a node only what it registered. `standby`: it
 /// keeps a managed seat whose config says `standby` fetched and ready, and
-/// does not start its server (`ManagedConfig.standby`). A feature joins here
+/// does not start its server (`ManagedConfig.standby`). `adapters`: it
+/// serves a trained recipe's variant with its LoRA adapter, taken from its
+/// own store (`RecipeVariant.adapter`); a node from before would serve the
+/// base weights alone under the trained model's name. A feature joins here
 /// once the node does it.
-const FEATURES: String = "standby";
+const FEATURES: String = "standby\nadapters";
 
 /// True when a node that registered `declared` (`Registration.features`, the
 /// JSON list as the store keeps it, `node_state.features`; "" or `null` for
@@ -132,8 +135,10 @@ fn serving_identity(config: String) -> String {
 /// (`carries_tools`, the tool-call parser), how it plays reasoning back
 /// (the runtime's server and the variant's `reasoning_parser`, api
 /// catalog.hl `managed_reasoning`), its part across two nodes (`rank_of`),
-/// and what it serves at once and holds (the placement's runtime, cache
-/// and context: lib/concurrency `placed`, `conversations_held`). The node
+/// what it serves at once and holds (the placement's runtime, cache and
+/// context: lib/concurrency `placed`, `conversations_held`), and the
+/// adapter a trained recipe's seat serves over its base (`adapter_digests`:
+/// another adapter answers as another model, whatever its name). The node
 /// keeps a re-placed seat's old server serving only while this holds of
 /// the old config and the new (node/session.hl `serves_alike`): else the
 /// coordinator would admit and route by a seat the running server is not.
@@ -158,7 +163,8 @@ fn admits_alike(a: String, b: String) -> Bool {
             "cache_tokens",
         )
         && std::json::find_int_field(a, "context_length")
-        == std::json::find_int_field(b, "context_length");
+        == std::json::find_int_field(b, "context_length")
+        && adapter_digests(va) == adapter_digests(vb);
 }
 
 /// The inputs a managed seat's `config` has its node fetch and verify, as
@@ -169,6 +175,35 @@ fn admits_alike(a: String, b: String) -> Bool {
 @unbounded
 fn inputs_key(config: String) -> String {
     return std::hex::encode(std::crypto::sha256(std::bytes::from_string(serving_identity(config))));
+}
+
+/// True when a managed seat's `config` (protocol.yaml `ManagedConfig`)
+/// serves a trained recipe's variant: one that carries an adapter
+/// (`RecipeVariant.adapter`), which only a node that registered `adapters`
+/// serves.
+fn seat_adapted(config: String) -> Bool {
+    return len(std::json::find_field_raw(std::json::find_field_raw(config, "variant"), "adapter"))
+        > 0;
+}
+
+/// The adapter a managed seat's variant (`variant`, protocol.yaml
+/// `ManagedConfig.variant`) serves, as one text: each of its files' path
+/// and sha256, a line each, in the order the variant lists them; "" for a
+/// variant with none. Two variants with the same serve the same adapter.
+@bounded_by(variant)
+fn adapter_digests(variant: String) -> String {
+    let b = std::bytes::BytesBuilder { };
+    let mut it = std::json::array_first(
+        std::json::find_field_raw(std::json::find_field_raw(variant, "adapter"), "files"),
+    );
+    while !it.done {
+        b.append_str(std::json::find_string_field(it.element, "path"));
+        b.append_str(" ");
+        b.append_str(std::json::find_string_field(it.element, "sha256"));
+        b.append_str("\n");
+        it = std::json::array_next(it);
+    }
+    return std::str::clone(b.text_view());
 }
 
 // ---- the work stream (internal.yaml `WorkStream`) -------------------------

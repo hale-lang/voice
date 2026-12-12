@@ -33,12 +33,17 @@ export function isDynamic(p: { kind?: string }): boolean {
   return p.kind === 'dynamic';
 }
 
+/** True for a training placement: its models are bases its jobs train, which it serves none of. */
+export function isTraining(p: { kind?: string }): boolean {
+  return p.kind === 'training';
+}
+
 /** The models a placement places: a pinned one's model, each of a dynamic one's. */
 export function placedModels(p: { model?: string; models?: { model: string }[] }): string[] {
   return p.models ? p.models.map((m) => m.model) : p.model ? [p.model] : [];
 }
 
-/** The seats a placement made: a pinned one's leader's and follower's, each of a dynamic one's models'. */
+/** The seats a placement made: a pinned one's leader's and follower's, each of a dynamic or training one's models'. */
 export function placementSeatRefs(p: PlacementSeats): string[] {
   return p.models ? p.models.map((m) => m.seat) : [p.seat, p.follower_seat].filter((r): r is string => !!r);
 }
@@ -48,7 +53,8 @@ export function placementSeatRefs(p: PlacementSeats): string[] {
  * every seat up or on its way (pending, fetching, loading the model), and
  * how far; `stopped`, nothing coming up (a seat missing, down, refused,
  * paused, disabled, or its node offline), with why; `standby`, a dynamic
- * placement whose scheduler runs none of its models, its seats ready.
+ * placement whose scheduler runs none of its models, its seats ready, or a
+ * training placement whose bases are ready for its runs.
  */
 export type PlacementState = { state: 'up' | 'starting' | 'stopped' | 'standby'; label: string; detail: string };
 
@@ -67,6 +73,7 @@ const COMING = new Set(['pending', 'fetching', 'starting']);
  */
 export function placementState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | undefined, now = Date.now()): PlacementState {
   if (isDynamic(p)) return dynamicState(p, seatAt, now);
+  if (isTraining(p)) return trainingState(p, seatAt, now);
   const refs = [p.seat ?? '', ...(p.follower_seat ? [p.follower_seat] : [])];
   const seats = refs.map((ref) => ({ ref, s: seatAt(ref) }));
   const up = seats.filter((x) => x.s?.status === 'up').length;
@@ -109,6 +116,24 @@ function dynamicState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | u
     return { state: 'starting', label: 'starting', detail: `${seats.length - coming.length} of ${seats.length} ready · ${coming.map((x) => comingUp(x.s!, now)).join(', ')}` };
   }
   return { state: 'standby', label: 'standby', detail: `no model active; ${seats.length} ready` };
+}
+
+/**
+ * A training placement's state: `ready` once every base's seat stands by on
+ * its node, its weights and the trainer fetched and verified; `starting`
+ * while one is fetched; `stopped` when one is not coming. It serves none.
+ */
+function trainingState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | undefined, now: number): PlacementState {
+  const seats = (p.models ?? []).map((m) => ({ ref: m.seat, s: seatAt(m.seat) }));
+  const stopped = seats.filter((x) => !x.s || (!COMING.has(x.s.status) && x.s.status !== 'standby'));
+  if (stopped.length > 0) {
+    return { state: 'stopped', label: 'not ready', detail: stopped.map((x) => whyStopped(x.ref, x.s, now)).join('; ') };
+  }
+  const coming = seats.filter((x) => x.s!.status !== 'standby');
+  if (coming.length > 0) {
+    return { state: 'starting', label: 'starting', detail: `${seats.length - coming.length} of ${seats.length} bases ready · ${coming.map((x) => comingUp(x.s!, now)).join(', ')}` };
+  }
+  return { state: 'standby', label: 'ready', detail: `${seats.length} ${seats.length === 1 ? 'base' : 'bases'} ready to train` };
 }
 
 /** A seat on its way up, in words, and for how long: "node-a fetching 42 of 167 GiB · 3 m", "node-a loading the model · 1 h 12 m". */

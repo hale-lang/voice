@@ -80,3 +80,17 @@ test('a dynamic placement with no model active: standby once its seats are ready
   // its active model's seat is its state, the model named
   assert.deepEqual(placementState({ ...flex, active: { model: 'medium' } }, at(seat('node-a/flex-1', 'standby'), seat('node-a/flex-2', 'up'))), { state: 'up', label: 'up', detail: 'medium' });
 });
+
+test('a training placement is ready once each base stands by, and serves no model', () => {
+  const tune = { kind: 'training', models: [{ model: 'small', seat: 'node-a/tune-1' }, { model: 'medium', seat: 'node-a/tune-2' }] };
+  assert.deepEqual(placementSeatRefs(tune), ['node-a/tune-1', 'node-a/tune-2']);
+  assert.deepEqual(placementState(tune, at(seat('node-a/tune-1', 'standby'), seat('node-a/tune-2', 'standby'))), { state: 'standby', label: 'ready', detail: '2 bases ready to train' });
+  const fetching = placementState(tune, at(seat('node-a/tune-1', 'standby'), seat('node-a/tune-2', 'fetching')));
+  assert.deepEqual(fetching, { state: 'starting', label: 'starting', detail: '1 of 2 bases ready · node-a fetching' });
+  const disabled = placementState(tune, at(seat('node-a/tune-1', 'standby'), seat('node-a/tune-2', 'disabled')));
+  assert.equal(disabled.state, 'stopped');
+  assert.equal(disabled.detail, 'node-a/tune-2 disabled');
+  // its base is not served by it: the model's state never reads it
+  const m = modelState({ id: 'small', available: false, seats: [] }, [tune], at(seat('node-a/tune-1', 'standby')));
+  assert.deepEqual(m, { state: 'stopped', label: NO_SEAT, detail: 'none is assigned: place it on a node' });
+});

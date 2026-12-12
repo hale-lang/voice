@@ -45,3 +45,16 @@ test("a dynamic placement's seats are each its model's, in that model's form", (
   assert.equal(heldSaid(rows[1].download), 'whole');
   assert.equal(rows.length, 2, 'nothing held that no seat here serves');
 });
+
+test("a training placement's seats are each its base's, serving none, in that base's form", () => {
+  const tune = {
+    id: 'tune', kind: 'training', nodes: ['node-a'], leader: 'node-a', account: 'local', created_at: '2026-12-11T00:00:00Z',
+    models: [{ model: 'small', recipe: 'small-r', variant: 'bf16', runtime: 'unsloth-rt', seat: 'node-a/tune-1' }],
+  };
+  const rows = nodeModels('node-a', [seat('tune-1', [], 'standby')], [tune], [download('small-r', 'bf16', true, 'tune')]);
+  assert.equal(rows[0].model, 'small (training base)');
+  assert.equal(rows[0].placement?.id, 'tune');
+  assert.deepEqual(rows[0].form, { variant: 'bf16', runtime: 'unsloth-rt' });
+  assert.equal(heldSaid(rows[0].download), 'whole');
+  assert.equal(rows.length, 1);
+});

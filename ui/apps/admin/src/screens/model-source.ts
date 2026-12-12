@@ -25,8 +25,8 @@ export type SeatInfo = {
   placement?: string | null;
 };
 
-/** A placement, as far as a model's source reads it: a pinned one's model, or a dynamic one's models. */
-export type PlacementInfo = { id: string; model?: string; models?: { model: string }[]; nodes: string[]; account: string };
+/** A placement, as far as a model's source reads it: a pinned one's model, or a dynamic one's models; a training one's bases, which it serves none of. */
+export type PlacementInfo = { id: string; kind?: string; model?: string; models?: { model: string }[]; nodes: string[]; account: string };
 
 /** The engine kind a node declares for an engine id; undefined until the node says. */
 export type EngineKindOf = (node: string, engine: string) => string | undefined;
@@ -70,7 +70,8 @@ export function modelSource(
   placements: PlacementInfo[],
 ): ModelSource {
   const seats = m.seats.map(seatAt).filter((s): s is SeatInfo => !!s);
-  const mine = placements.filter((p) => (p.models ? p.models.some((x) => x.model === m.id) : p.model === m.id));
+  // a training placement serves none of its bases
+  const mine = placements.filter((p) => p.kind !== 'training' && (p.models ? p.models.some((x) => x.model === m.id) : p.model === m.id));
   const found = new Set<Source>();
   for (const s of seats) {
     const src = seatSource(s, kindOf);

@@ -70,9 +70,11 @@ fn endpoints_json(list: String) -> String {
 /// what it registers (`Registration.features`, as `endpoints_json` writes a
 /// list), so the api asks of a node only what it registered. `standby`: it
 /// keeps a managed seat whose config says `standby` fetched and ready, and
-/// does not start its server (`ManagedConfig.standby`). A feature joins here
-/// once the node does it.
-const FEATURES: String = "standby";
+/// does not start its server (`ManagedConfig.standby`). `training`: it keeps
+/// a training seat (`ManagedConfig.contract: training`) fetched and ready on
+/// standby, a training placement's base, and starts no server for it. A
+/// feature joins here once the node does it.
+const FEATURES: String = "standby\ntraining";
 
 /// True when a node that registered `declared` (`Registration.features`, the
 /// JSON list as the store keeps it, `node_state.features`; "" or `null` for
@@ -83,10 +85,21 @@ fn has_feature(declared: String, feature: String) -> Bool {
 
 /// True when a managed seat's `config` (protocol.yaml `ManagedConfig`) says
 /// `standby`: its node fetches and readies it and does not start its server.
-/// A config that does not say, or says anything but `true`, is not.
+/// A config that does not say, or says anything but `true`, is not; but a
+/// training seat's (`seat_trains`) stands by whatever it says: its server
+/// is a trainer, which serves nothing, and its node starts no server for it.
 fn seat_standby(config: String) -> Bool {
+    if seat_trains(config) { return true; }
     return std::json::string_field(config, "standby").kind == "bool"
         && std::json::find_bool_field(config, "standby");
+}
+
+/// True when a managed seat's `config` is a training seat's: its
+/// `contract` says `training` (`seat_contract`), a training placement's
+/// base, fetched and verified on its node for the runs a job is given
+/// (docs/design/fine-tuning.md). It serves no model and consumes no queue.
+fn seat_trains(config: String) -> Bool {
+    return seat_contract(config) == TRAINING;
 }
 
 /// What a managed seat's `config` (protocol.yaml `ManagedConfig`) has its
@@ -590,32 +603,47 @@ fn consumer_name(subject: String) -> String {
 // it by the node, the brain and the api, never inferred from the server
 // alone: vLLM serves text and transcription both. Placement picks a
 // runtime by it (api/placements.hl `runtime_for`).
+//
+// A seat's contract may be one more, which no model's is: `training`, a
+// training placement's seat (docs/design/fine-tuning.md), which serves no
+// requests and runs a job's runs on its base. A catalog model and a recipe
+// say one of `ModelContract`'s alone (api/enums.hl `contract_of` reads
+// anything else as `generative`), so a model is never served as training;
+// only a training placement writes it, into the seat it makes.
+
+/// The contract of a training placement's seat (`seat_trains`).
+const TRAINING: String = "training";
 
 /// True when a runtime whose server is `server` serves models of
 /// `contract`: vLLM text (`generative`) and speech to text
 /// (`transcription`); llama-server and TensorFold text; the decision
-/// server (`decision`) decisions; sd-server images (`image`); any other
-/// server nothing.
+/// server (`decision`) decisions; sd-server images (`image`); voice's
+/// trainer (`unsloth`) a training seat (`training`) and nothing else; any
+/// other server nothing.
 fn serves_contract(server: String, contract: String) -> Bool {
     if server == "vllm" { return contract == "generative" || contract == "transcription"; }
     if server == "llama-server" || server == "tensorfold" { return contract == "generative"; }
     if server == "decision" { return contract == "decision"; }
     if server == "sd-server" { return contract == "image"; }
+    if server == "unsloth" { return contract == TRAINING; }
     return false;
 }
 
-/// True when `contract` is one a seat's config may say.
+/// True when `contract` is one a seat's config may say: a model's, or a
+/// training seat's (`TRAINING`).
 fn contract_known(contract: String) -> Bool {
     return contract == "generative" || contract == "decision" || contract == "transcription"
-        || contract == "image";
+        || contract == "image" || contract == TRAINING;
 }
 
 /// The contract a seat whose config says `declared` (`ManagedConfig.contract`,
 /// "" for none) under a runtime of `server` serves: what it says, when it is
 /// one voice knows; else, for a config from before the field, `decision`
-/// under the decision server and `generative` under any other.
+/// under the decision server and `generative` under any other; a config
+/// that says none under the trainer, `training`, which it alone runs.
 fn contract_served(declared: String, server: String) -> String {
     if contract_known(declared) { return declared; }
+    if server == "unsloth" { return TRAINING; }
     return if server == "decision" { "decision" } else { "generative" };
 }
 

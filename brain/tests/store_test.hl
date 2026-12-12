@@ -479,10 +479,84 @@ fn main() {
         "voice.work.s.laptop.static\nvoice.work.m.echo-1.internal.any\nvoice.work.s.laptop.tf\nvoice.work.s.spark.coder\nvoice.work.m.echo-1.internal.tools\nvoice.work.m.echo-1.public.any\nvoice.work.m.echo-1.public.tools\n",
         "the queues of the seats configured to serve, whether up or not",
     );
+    adapter_pair(c2);
     c2.close();
     if std::env::var_exists("VOICE_TEST_NATS_URL") {
         controller(url, std::env::var("VOICE_TEST_NATS_URL"));
     }
+}
+
+/// A trained recipe's seat across two nodes, as the brain reads it
+/// (`SEAT_READ`): its leader serves while both parts are up and both nodes
+/// registered `adapters`; once its follower's node registered again without
+/// it, the follower's part is assigned disabled (`assigned_off`) and the
+/// leader is held, though the follower's `up` matches its config's
+/// version. The rows are removed after, so the ticks that follow see none.
+fn adapter_pair(c: pq::PgConn) {
+    run(c, "INSERT INTO account (id, name, billing) VALUES ('pair', 'Pair', 'none')");
+    run(
+        c,
+        "INSERT INTO node (id, name, token_digest, assignment_version, status) VALUES ('pair-a', 'Pair A', '\\x00', 2, 'up'), ('pair-b', 'Pair B', '\\x00', 2, 'up')",
+    );
+    run(
+        c,
+        "INSERT INTO node_state (node, version, capabilities, local, registered_at, last_heartbeat_at, applied_version, features) VALUES ('pair-a', '0.1.0', '{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}]}', '{\"paused\": false, \"paused_seats\": []}', now(), now(), 2, '[\"standby\", \"adapters\"]'), ('pair-b', '0.1.0', '{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}]}', '{\"paused\": false, \"paused_seats\": []}', now(), now(), 2, '[\"standby\", \"adapters\"]')",
+    );
+    let variant = "{\"id\": \"safetensors-bf16\", \"files\": [], \"adapter\": {\"files\": [{\"path\": \"adapter_model.safetensors\", \"bytes\": 1, \"sha256\": \"a1\"}]}}";
+    run(
+        c,
+        "INSERT INTO seat (node, id, engine, account, serves, data_classes, enabled, config, config_version) VALUES ('pair-a', 'tuned', 'managed', 'pair', '[{\"model\": \"echo-1\", \"as\": null}]', '{internal}', true, '{\"placement\": \"tuned\", \"variant\": "
+            + variant
+            + ", \"cluster\": {\"rank\": 0, \"peer\": \"pair-b\"}}', 2), ('pair-b', 'tuned', 'managed', 'pair', '[{\"model\": \"echo-1\", \"as\": null}]', '{internal}', true, '{\"placement\": \"tuned\", \"variant\": "
+            + variant + ", \"cluster\": {\"rank\": 1, \"peer\": \"pair-a\"}}', 2)",
+    );
+    run(
+        c,
+        "INSERT INTO seat_state (node, seat, status, in_flight, reported_at, report_version) VALUES ('pair-a', 'tuned', 'up', 0, now(), 2), ('pair-b', 'tuned', 'up', 0, now(), 2)",
+    );
+    std::test::assert_eq_str(
+        brain::hold_of(seat_read(c, "pair-a/tuned")),
+        "",
+        "a trained pair serves while both its nodes serve adapters and both parts are up",
+    );
+    run(c, "UPDATE node_state SET features = '[\"standby\"]' WHERE node = 'pair-b'");
+    std::test::assert_eq_str(
+        brain::hold_of(seat_read(c, "pair-a/tuned")),
+        "its pair's follower is not up",
+        "its leader is held once the follower's node registered again without adapters, its up from before matching its version",
+    );
+    std::test::assert(
+        std::json::find_bool_field(seat_read(c, "pair-b/tuned"), "assigned_off"),
+        "the follower's part is assigned disabled, as the api tells its node",
+    );
+    run(c, "UPDATE node_state SET features = NULL WHERE node = 'pair-a'");
+    std::test::assert_eq_str(
+        brain::hold_of(seat_read(c, "pair-a/tuned")),
+        "the seat is assigned disabled to its node, which has not registered what it needs",
+        "and a trained seat on a node from before is held itself",
+    );
+    run(c, "DELETE FROM seat_state WHERE node IN ('pair-a', 'pair-b')");
+    run(c, "DELETE FROM seat WHERE node IN ('pair-a', 'pair-b')");
+    run(c, "DELETE FROM node_state WHERE node IN ('pair-a', 'pair-b')");
+    run(c, "DELETE FROM node WHERE id IN ('pair-a', 'pair-b')");
+    run(c, "DELETE FROM account WHERE id = 'pair'");
+}
+
+/// `SEAT_READ`'s row for seat `seat` (`<node>/<id>`), "" for none.
+fn seat_read(c: pq::PgConn, seat: String) -> String {
+    let rows = c.query_params(brain::SEAT_READ, db::Args { });
+    std::test::assert(rows.ok, "the seats are read: " + rows.err.detail);
+    let v = std::str::bytes_view(rows.csv);
+    let mut from = 0;
+    while from < v.n {
+        let rest = rows.csv[from..v.n];
+        let nl = std::str::index_of(rest, "\n");
+        let end = if nl < 0 { v.n } else { from + nl };
+        let line = std::str::trim(std::str::slice(v, from, end));
+        from = end + 1;
+        if std::json::find_string_field(line, "seat") == seat { return line; }
+    }
+    return "";
 }
 
 /// What a tick leaves for the next: the keeper's readings and the board

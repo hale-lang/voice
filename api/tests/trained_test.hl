@@ -584,12 +584,96 @@ fn exercise(store: st::Store, label: String, run: String) {
     );
 }
 
+/// A trained recipe's seat across two nodes: its leader ready while both
+/// parts are up and both nodes serve adapters; never while its follower's
+/// node has registered again without `adapters`, though the follower's
+/// `up` from before matches its assignment's version.
+fn paired(store: st::Store, label: String, run: String) {
+    let lead = "pair-lead-" + run;
+    let follow = "pair-follow-" + run;
+    let seat = "pair-" + run;
+    registered(store, lead, "", "[\"adapters\"]");
+    registered(store, follow, "", "[\"adapters\"]");
+    let variant = "{\"id\": \"safetensors-bf16\", \"format\": \"safetensors\", \"files\": [], \"memory_bytes\": 1, \"adapter\": {\"files\": ["
+        + adapter_files(sha("a2", run), sha("c2", run)) + "]}}";
+    for part in [lead, follow] {
+        let peer = if part == lead { follow } else { lead };
+        let mut row = st::SeatRow {
+            node: part,
+            id: seat,
+            engine: "managed",
+            account: "local",
+            config: "{\"placement\": \"" + seat
+                + "\", \"model\": \"tuned-pair\", \"contract\": \"generative\", \"variant\": "
+                + variant + ", \"cluster\": {\"size\": 2, \"rank\": "
+                + (if part == lead { "0" } else { "1" }) + ", \"peer\": \"" + peer + "\"}}",
+        };
+        row.serves.items.push(st::SeatModel { model: "tuned-pair" }) or discard;
+        store.insert_seat(row, api::change("create", "nodes/" + part + "/seats/" + seat, "", "{}"))
+        or discard;
+        // the node on its assignment, beating, its part up for it
+        let n = store.node(part) or st::NodeRow { };
+        let mut f = store.fleet(part) or st::FleetRow { };
+        f.applied_version = n.assignment_version;
+        store.put_fleet(f) or discard;
+        store.put_beat(part, api::now_seconds(), 0) or discard;
+        let mut rows = st::SeatStateRows { };
+        rows.rows.push(
+            st::SeatStateRow { ref: part + "/" + seat, node: part, seat: seat, status: "up" },
+        ) or discard;
+        store.put_seat_report(part, n.assignment_version, rows) or discard;
+    }
+    let leader = store.seat(lead, seat) or st::SeatRow { };
+    std::test::assert_eq_str(
+        api::seat_unready(store, leader) or "failed",
+        "",
+        label
+            + ": a trained pair is ready while both its nodes serve adapters and both parts are up",
+    );
+    // the follower's node registers again from a release from before: its
+    // part is assigned disabled, and its `up` from before, of the same
+    // assignment version, makes it no part of a ready pair
+    let mut back = store.fleet(follow) or st::FleetRow { };
+    back.features = "";
+    store.put_fleet(back) or discard;
+    let why = api::seat_unready(store, leader) or "failed";
+    std::test::assert(
+        std::str::contains(why, "follower part on node " + follow + " is not up"),
+        label + ": the leader is never ready while its follower's node predates adapters: " + why,
+    );
+    let follower_row = store.node(follow) or st::NodeRow { };
+    let assigned = api::assignment_of(store, follower_row) or api::AssignmentRead { };
+    let mut enabled = true;
+    for a in assigned.seats {
+        if a.id == seat { enabled = a.enabled; }
+    }
+    std::test::assert(!enabled, label + ": the follower's part is assigned disabled");
+    back.features = "[\"adapters\"]";
+    store.put_fleet(back) or discard;
+    std::test::assert_eq_str(
+        api::seat_unready(store, leader) or "failed",
+        "",
+        label + ": and ready again once it registers adapters",
+    );
+}
+
 fn main() {
     rules();
     let run = to_string(std::time::nanos(std::time::current()) % 1000000000);
     exercise(st::MemoryStore { }, "memory", run);
+    paired(memory_paired(), "memory", run);
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
     exercise(pg, "postgres", run);
+    paired(pg, "postgres", run);
+}
+
+/// A memory store with the account a pair's seats spend.
+fn memory_paired() -> st::Store {
+    let store = st::MemoryStore { };
+    api::Accounts { store: store }.create(
+        api::AccountCreate { id: "local", name: "Local" },
+    ) or discard;
+    return store;
 }

@@ -728,7 +728,12 @@ is never put on one by hand either (nodes.hl `check_adapters`), and one
 already held is assigned disabled, with a problem said and never ready,
 to a node that last registered without `adapters` (fleet.hl
 `assigned_disabled`, the one rule the assignment and readiness share,
-beside a standby seat's), until it registers it again; it is ready only
+beside a standby seat's), until it registers it again; across two nodes,
+the follower's part counts as up only while it is assigned enabled by
+the same rule (inference.hl `part_up`, and the brain's `SEAT_READ`, which
+states the rule's feature conditions in SQL), so a pair whose follower's
+node went back to a release from before serves nothing on its `up` from
+before; it is ready only
 as any seat is, on a report for its config as it is (store.hl
 `status_for`). A trained recipe and the
 removal of its base are serialized across api instances on the base's

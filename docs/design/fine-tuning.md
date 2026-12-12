@@ -281,7 +281,12 @@ api instance holds a caller across a multi-hour run.
   the report that makes it eligible;
 - a training seat's node applies an assignment version it had not: a seat
   whose run ended is ready again only once its node has applied the
-  assignment that took the run away, so that report is what frees it.
+  assignment that took the run away, so that report is what frees it;
+- a node with a training placement comes back up: the api's down→up
+  transition, its first heartbeat after it was marked down, whatever its
+  assignment version. A node that returns with the same version, its base
+  verified and the dataset in its inventory reports nothing else new, and
+  this is what lets the job waiting for it start.
 
 Each try runs after the write that caused it commits, so it reads it.
 Jobs are ordered by a monotonic `seq` the store gives each as it is made,
@@ -621,6 +626,10 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
     `unsloth-0.2.0-cuda`, the first earlier in the order: only the second
     claims it. With only the first, the job stays `queued`, waiting for
     `method`, while supervised jobs behind it are taken (slice 8).
+  - *A node that comes back.* The only eligible node is marked down while
+    a job waits for it, and comes back on a plain heartbeat, with the
+    same assignment version, its base verified and the dataset in its
+    inventory: the queued job starts, with no other event (slice 6).
 - **End to end on a DGX Spark, after slice 7:**
   1. scp a small chat JSONL that teaches a distinctive fixed reply style
      into the node's inbox, and see its digest among the inventory's

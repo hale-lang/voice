@@ -1862,6 +1862,12 @@ Interest is not on the admin events, and its weight grows as it waits, so
 the read is made every 10 s while a dynamic placement is listed, and
 again on any placement's change
 (ui/apps/admin/src/screens/dynamic-schedule.ts).
+Fine-tuning has a screen of its own in the Models layer
+(`GET /admin/v1/fine-tuning/jobs`): every project's jobs, each saying what
+it is doing now (what it waits for, its tokens trained, what it trained or
+why it failed), and a job's inspector its events and its loss by step; a
+training placement's inspector lists its run and the jobs waiting for one of
+its bases, the oldest first.
 
 ## The contract
 

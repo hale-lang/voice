@@ -207,7 +207,15 @@ model=$(jq -r .fine_tuned_model <<<"$job")
 # held the dataset could have taken the job, not only NODE
 trained_on=$(jq -r '.voice.node // empty' <<<"$job")
 [ -n "$trained_on" ] || die "the job succeeded but names no node (voice.node)"
-account=${VOICE_ACCOUNT:-<account>}
+# the account the placements spend: VOICE_ACCOUNT, else that of the training
+# placement that ran the job, which may be one this script found, not made
+account=${VOICE_ACCOUNT:-}
+if [ -z "$account" ]; then
+  ran=$(jq -r '.voice.placement // empty' <<<"$job")
+  [ -n "$ran" ] || die "the job succeeded but names no placement (voice.placement); set VOICE_ACCOUNT"
+  account=$(call admin GET "/admin/v1/placements/$ran" | jq -r '.account // empty')
+  [ -n "$account" ] || die "placement $ran names no account; set VOICE_ACCOUNT"
+fi
 stamp=$(date +%s)
 place() {  # the body of a pinned placement $1 of model $2 on the node that trained it
   jq -nc --arg id "$1" --arg m "$2" --arg n "$trained_on" --arg a "$account" \
@@ -239,7 +247,7 @@ Once they serve, ask both the same question:
 
   for m in $base $model; do
     echo "== \$m"
-    curl -sS "\$VOICE_API/v1/chat/completions" -H "Authorization: Bearer \$VOICE_KEY" -H 'Content-Type: application/json' \\
+    curl -sS "\$VOICE_API/v1/chat/completions" -H "Authorization: Bearer \${VOICE_KEY:-\$VOICE_API_KEY}" -H 'Content-Type: application/json' \\
       -d "{\\"model\\": \\"\$m\\", \\"max_tokens\\": 1000, \\"messages\\": [{\\"role\\": \\"user\\", \\"content\\": \\"How do I keep cut flowers fresh?\\"}]}" \\
       | jq -r '.choices[0].message.content // .error.message'
   done

@@ -87,6 +87,9 @@ const auth = { authorization: `Bearer ${key.secret}` };
 }
 // a second dataset, which the create's job trains on
 const other = await (await fetch(base + '/v1/datasets', { method: 'POST', body: JSON.stringify({ format: 'chat', sha256: 'e'.repeat(64), bytes: 2048, source: { kind: 'inbox' } }), headers: { 'content-type': 'application/json', ...auth } })).json();
+// a preference dataset, which a dpo job trains on and a supervised one refuses
+const pairs = await (await fetch(base + '/v1/datasets', { method: 'POST', body: JSON.stringify({ format: 'preference', sha256: 'f'.repeat(64), bytes: 4096, source: { kind: 'inbox' } }), headers: { 'content-type': 'application/json', ...auth } })).json();
+if (!pairs.id) { console.log('FAIL setup preference dataset', JSON.stringify(pairs).slice(0, 200)); process.exit(1); }
 // a fine-tuning job, which the reads, the run's report and the cancel name:
 // queued, as no node holds its file
 {
@@ -185,7 +188,9 @@ const transcriptionForm = () => {
 // a fine-tuning job refused for what voice judges without the bytes, each
 // as the contract says, while the key is live
 for (const [body, status, says] of [
-  [{ model: 'live-base', training_file: sample.dataset, method: { type: 'dpo' } }, 400, 'method dpo is not trained yet'],
+  [{ model: 'live-base', training_file: sample.dataset, method: { type: 'dpo' } }, 400, 'a dpo job trains on preference'],
+  [{ model: 'live-base', training_file: pairs.id }, 400, 'a supervised job trains on chat'],
+  [{ model: 'live-base', training_file: pairs.id, method: { type: 'dpo', dpo: { hyperparameters: { beta: 2.5 } } } }, 400, 'beta` is'],
   [{ model: 'live-local', training_file: sample.dataset }, 400, 'carries no training figure'],
   [{ model: 'live-base', training_file: 'ds_none' }, 400, 'no dataset ds_none in this project'],
   [{ model: 'live-base', training_file: sample.dataset, hyperparameters: { batch_size: 257 } }, 400, 'batch_size'],

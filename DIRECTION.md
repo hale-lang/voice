@@ -157,13 +157,13 @@ code conforms to them.
   sender may still be writing, only if the copy has that digest. Training data is the organisation's own material or
   the model's own samples.
 - `derived` **A job runs where its data is.** Of the training placements
-  free to take it, the oldest job first, only those whose node's inventory
-  holds its digests may ([`protocol.yaml`](./spec/protocol.yaml):
-  `Inventory`). One api instance claims a job, by a conditional
-  transition out of `queued` in the transaction that assigns it. A job no
-  holder can take waits `queued`, saying which digest it waits for and
-  where it is held. Moving data between nodes, later, changes neither the
-  API nor the job.
+  free to take it, jobs in the order they were queued, only those whose
+  node's inventory holds its digests may
+  ([`protocol.yaml`](./spec/protocol.yaml): `Inventory`). One api instance
+  claims a job, by a conditional transition out of `queued` in the
+  transaction that assigns it. A job no holder can take waits `queued`,
+  saying what it waits for. Moving data between nodes, later, changes
+  neither the API nor the job.
 - `axiom` **A trained model is a recipe.** Its `origin` is `trained`: the
   base and a LoRA adapter, every file pinned by its sha256, never a
   checkpoint. The operator places it like any model, on a node that holds

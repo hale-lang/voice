@@ -156,8 +156,8 @@ inode a sender may still be writing through its descriptor; a hard link
 would too, and scp to an existing name truncates and rewrites that inode.
 A copy is a new inode no writer holds, and its digest is taken from it as
 it rests in the store. A copy works across filesystems, so the inbox need
-not be on the data directory's. **Disk:** an inbox on the data directory's filesystem, where
-that filesystem can clone (APFS, btrfs, XFS with reflink), costs its bytes
+not be on the data directory's. **Disk:** an inbox on the data
+directory's filesystem, where that filesystem can clone (APFS, btrfs, XFS with reflink), costs its bytes
 once: the clone shares them with the original until the original
 changes. Anywhere else (ext4, or another filesystem than the data
 directory's) an adopted file is on disk twice, the original and the blob,
@@ -190,17 +190,23 @@ A job names its dataset by id, and a dataset is pinned to a sha256. Where
 the job runs is decided when it is assigned:
 
 - **The job names a digest, never a node.** Callers never name a node.
-- **Of the training placements free to take the job, oldest job first,
-  only those whose node's inventory holds the digest are eligible:** the
-  training file's and, when the job names one, the validation file's.
-- **A job no holder can take stays `queued`.** It says which digest it
-  waits for and which nodes hold it (each busy), or which nodes' inboxes
-  hold it as a candidate being adopted; when none does, it says to scp the
-  file into a training node's inbox, and names the training nodes that
-  declare one.
+- **Of the training placements free to take the job, jobs in the order
+  they were queued, only those whose node's inventory holds the digest
+  are eligible:** the training file's and, when the job names one, the
+  validation file's.
+- **A job no holder can take stays `queued`, and says why**
+  (`voice.waiting.reason`): `placement`, no training placement lists its
+  base under an account it may spend; `busy`, the placements whose node
+  holds its files are not free (each saying why: another job, its base
+  still fetched, its node down); `adopting`, its file is in a node's inbox
+  and being taken into the store; `dataset`, no training node holds it,
+  with the nodes that do (`held_by`) and the training nodes to scp it into
+  the inbox of (`scp_to`). Each change of it is an event.
 - A dataset's `held_by` is read from the inventories when it is read: the
   nodes whose last report lists its sha256 at its size in `blobs`, after
-  adoption. A candidate is never held.
+  adoption. A candidate is never held; the nodes whose inbox holds it are
+  the dataset's `inbox`, and its `status` is `waiting`, `adopting` or
+  `held`.
 
 Later steps change neither the API nor the job object, because a job names
 only a digest: first a node-to-node fetch from a holder, then a habitat
@@ -253,11 +259,16 @@ api instance holds a caller across a multi-hour run.
 - a training seat reports a `verified` that newly matches the key of the
   config it was assigned: a placement made where its base and dataset were
   already on disk fetches nothing and reports no new inventory, and this is
-  the report that makes it eligible.
+  the report that makes it eligible;
+- a training seat's node applies an assignment version it had not: a seat
+  whose run ended is ready again only once its node has applied the
+  assignment that took the run away, so that report is what frees it.
 
-Each try runs after the write that caused it commits, so it reads it. For
-each free training placement, under the placement's lock, it takes the
-oldest `queued` job that placement may take:
+Each try runs after the write that caused it commits, so it reads it.
+Jobs are ordered by a monotonic `seq` the store gives each as it is made,
+never by their creation time, which two api instances may stamp out of
+order. For each free training placement it takes the first `queued` job by
+`seq` that placement may take:
 
 - the job's base is one of the placement's `models`, and that seat is
   verified;
@@ -268,18 +279,28 @@ oldest `queued` job that placement may take:
 
 A job no free placement can take never holds back one behind it.
 
-**The job is claimed atomically.** The placement's lock keeps one seat from
-two runs, but two api instances, each holding a different placement's
-lock, could both pick the same oldest job. So the transaction that writes
-the seat's assignment first claims the job by a conditional transition:
-`UPDATE` the job to `validating_files` and this placement `WHERE` its
-status is still `queued`, `RETURNING` it. Only the instance that gets the
-row back writes the run into its seat; one that gets nothing lost the job
-to another placement, and takes the next. The memory store makes the same
-compare-and-set. The run goes into its base seat's `ManagedConfig.run`,
-with `standby: false`, in that transaction, and reaches the node through
-the assignment path that already exists ([`api/link.hl`](../../api/link.hl)
-`assign`).
+**The job is claimed atomically**, in one transaction:
+
+1. take the placement's advisory lock, as a write takes the lock on its
+   path;
+2. check that none of the placement's seats carries a run;
+3. claim the job by a conditional transition: `UPDATE` it to
+   `validating_files` and this placement `WHERE` its status is still
+   `queued`, `RETURNING` it;
+4. write the run into its base seat's config (`ManagedConfig.run`, with
+   `standby: false`).
+
+The lock keeps one seat from two runs; the conditional `UPDATE` keeps one
+job from two seats, since two api instances, each holding a different
+placement's lock, could both pick the same job. Only the instance that
+gets the row back writes the run; one that gets nothing lost the job to
+another placement, and takes the next. The memory store makes the same
+compare-and-set. The run reaches the node through the assignment path that
+already exists ([`api/link.hl`](../../api/link.hl) `assign`).
+
+**A run nobody saw end.** The brain fails a run whose seat no longer
+carries it, or whose node is revoked, with nothing reported of its end
+(`run_lost`). Removing a training placement fails its job the same way.
 
 ## A run on the node
 
@@ -294,8 +315,8 @@ assignment says:
      already there, fetched with the placement.
    - Check each line against its format's schema, and count its tokens with
      the base model's tokenizer.
-   - Report the count. The api reserves the job's budget on it (below) and
-     sets the stage to `train`, or fails the job.
+   - Report the count. The api resolves the job's epochs on it, reserves
+     its budget (below) and sets the stage to `train`, or fails the job.
 2. **`train`.**
    - Start the trainer container: by digest, under `--network none`, the
      weights and the dataset mounted read-only, one writable run directory
@@ -310,8 +331,18 @@ assignment says:
 
 The node reports a run on the node plane, `PUT /node/v1/runs/{id}`: its
 stage, its progress, its count, its adapter's files by sha256 and size, or
-why it failed. It reports at each change of stage and at most every 10 s
-between. The api turns each report into the job's events.
+why it failed. Progress goes as the trainer's lines, numbered from the
+run's first, so a line sent again is counted once. It reports at each
+change of stage and at most every 10 s between. The api turns each report
+into the job's events.
+
+**How a trainer ends.** Its exit code says why, and the job fails with it:
+3 `invalid_training_file`, 4 `invalid_base_model`, 2
+`invalid_trainer_config`, 1 `training_failed`. Any other end (the
+container killed, the machine out of memory) is retried, up to 3 times in
+a row, from the last complete checkpoint; past that the job fails
+`run_failed`. The node stops a trainer only by its exact container id or
+pid.
 
 **Cancel.** The api takes the run out of the assignment, and the node stops
 the container. A run directory leaves the node when its run leaves the
@@ -345,11 +376,14 @@ POST /v1/datasets
  "source": {"kind": "inbox"}, "name": "support-replies", "metadata": {}}
 ```
 
-- It answers the dataset: `id` (`ds_…`), `object: "dataset"`, the fields
-  above, `created_at`, and `held_by`, the nodes that hold its digest now.
+- It answers the dataset (`201`): `id` (`ds_` and 24 hex digits),
+  `object: "dataset"`, the fields above, `created_at`, and where its file
+  is now: `status`, `held_by` and `inbox`.
 - A dataset of the same `sha256` and `format` in the project is answered as
-  the one already there, never made twice.
-- A source kind no node declares is refused `400`, naming it.
+  the one already there (`200`), never made twice; the same digest at
+  another size is `409`.
+- A source kind voice does not read, or one no registered node declares,
+  is refused `400`, naming it.
 - `GET /v1/datasets` and `GET /v1/datasets/{id}`.
 
 **Jobs** are OpenAI-shaped:
@@ -358,20 +392,26 @@ POST /v1/datasets
   `validation_file` (dataset ids), `method` (`{type: supervised | dpo,
   supervised | dpo: {hyperparameters}}`), `suffix`, `seed`, `metadata`,
   and `voice: {account}`. What the api can judge without the bytes is
-  refused `400` at once: a dataset not in the project, a format the method
-  does not take, a base no training placement lists.
-- `GET /v1/fine_tuning/jobs[/{id}]`, `/{id}/events`, `/{id}/checkpoints`,
-  `POST /{id}/cancel`.
+  refused at once: a model that is no base (a catalog model whose recipe's
+  variant carries a training figure), a dataset not in the project or of a
+  format the method does not take, a hyperparameter out of range, no
+  training placement that lists the base (`400`); a model the key may not
+  use, or no account it may spend that such a placement spends (`403`).
+  Made, the job is answered `200`, as OpenAI answers it, `queued`.
+- `POST /{id}/cancel` cancels a job not yet ended; one that has ended is
+  `400`.
+- `GET /v1/fine_tuning/jobs[/{id}]`, `/{id}/events`, `/{id}/checkpoints`.
 - Statuses: `queued`, then `validating_files` (the node's `validate`
   stage), `running`, and one of `succeeded | failed | cancelled`. OpenAI
   validates before it queues; voice validates where the bytes are, once a
   placement takes the job. A client that waits for a terminal status sees
   no difference.
-- A `queued` job's `voice.waiting` says what it waits for: the digest, and
-  the nodes that hold it or, when none does, the inboxes to scp it to. Each
-  change of it is a `message` event too.
+- A `queued` job's `voice.waiting` says what it waits for (`placement`,
+  `busy`, `adopting` or `dataset`, above). Each change of it is a
+  `message` event too.
 - `fine_tuned_model` is the catalog model voice creates for the trained
-  recipe (`ft:<base>[:<suffix>]:<job>`). It serves once placed, and is
+  recipe, `ft:<base>[:<suffix>]:<the first 8 hex digits of the job's id>`
+  (all 24 on a clash), priced as its base. It serves once placed, and is
   refused `no_eligible_seat` until then.
 - `/checkpoints` lists the steps the run checkpointed, with their metrics.
   None is a model, so `fine_tuned_model_checkpoint` is null on each.
@@ -379,19 +419,23 @@ POST /v1/datasets
 **Billing.** The unit is the trained token. `ModelPrice` gains
 `training_per_mtok_micros`, the one price a generative model carries beside
 its own unit's, and `UsageRecord` gains `trained_tokens`. The api reserves
-the budget for the count times the epochs when the node reports the count,
-and fails a job the budget cannot cover. A job records its usage once, when
-it ends: the trained tokens its last report gave, whatever its outcome, as
-a request cut off records what it generated.
+the budget for the count times the resolved epochs, at the base's training
+price, when the node reports the count, against what the project's budget
+has left in its window, and fails a job the budget cannot cover
+(`budget_exhausted`). A job records its usage once, when it ends, at the
+trained tokens its last report gave: a job that succeeded or was cancelled
+is charged them, as a request cut off is charged what it generated; a job
+that failed is charged nothing.
 
-**Admin.** `GET /admin/v1/fine-tuning/jobs`, every project's. A training
-placement's inspector shows its run and the jobs waiting for it.
+**Admin.** `GET /admin/v1/fine-tuning/jobs`, every project's, each job and
+its events. A training placement's inspector shows its run and the jobs
+waiting for it.
 
 ## Trained recipe and serving
 
-- **Recipe:** `Recipe.origin` gains `trained`. A trained recipe names
-  `base: {recipe, variant}` and `adapter.files` (each pinned by sha256), and
-  records its job and the node that trained it. It is held to every rule a
+- **Recipe:** `Recipe.origin` gains `trained`. A trained recipe, whose id
+  is its job's, names `base: {recipe, variant}` and `adapter.files` (each
+  pinned by sha256), and records its job and the node that trained it. It is held to every rule a
   recipe is: tensors and settings only, never a checkpoint.
 - **Serving:** vLLM, `--enable-lora --lora-modules`. A runtime gains
   `adapters: true`, and placement fit picks such a runtime. Memory is the
@@ -433,8 +477,9 @@ protocol.yaml, node.yaml, store.md) beside its code:
    seats on standby ([`api/placements.hl`](../../api/placements.hl)
    `fit_recipe`, `reserve`), the `training` feature, the UI form.
 6. **Jobs:** admission, the two stages, reservation, FIFO assignment on the
-   digest and its triggers, the atomic claim, the run on the node,
-   progress, events, cancel, resume.
+   digest by `seq` and its triggers, the atomic claim, the run on the node,
+   progress, exit codes and retries, events, cancel, resume, the lost run
+   in the brain.
 7. **Trained recipe and serving:** `origin: trained`, the catalog model,
    vLLM LoRA, placement on held blobs.
 8. **DPO:** the `preference` format, `method.type: dpo`.
@@ -481,6 +526,10 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
     Postgres as `scripts/race.sh` runs two instances, and on the memory
     store: exactly one claims the job and writes a run; the other assigns
     nothing or the next job (slice 6).
+  - *A run that ended.* Its seat takes the next job only once its node has
+    applied the assignment without the run, and that report assigns it;
+    a trainer that ends on no known code is retried from its last
+    checkpoint, three times at most (slice 6).
 - **End to end on a DGX Spark, after slice 7:**
   1. scp a small chat JSONL that teaches a distinctive fixed reply style
      into the node's inbox, and see its digest among the inventory's

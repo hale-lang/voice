@@ -115,11 +115,12 @@ The first kind is an inbox, a directory you copy JSONL files into:
 ```
 
 The node makes `~/.voice/node-data/inbox` (or the absolute `path` the
-source names, on the data directory's filesystem) and, once a file there
-held still for a 10 s look, hashes it and reports its digest. It moves the
-file into its store only when the coordinator asks for that digest, for a
-dataset pinned to it, and hashes it again as it does. Copy to a dot-name
-and rename it whole, so no half-sent file is reported:
+source names) and, once a file there held still for a 10 s look, hashes it
+and reports its digest. It copies the file into its store only when the
+coordinator asks for that digest, for a dataset pinned to it, and keeps the
+copy only when it hashes to that digest. The file itself is removed an hour
+later, once it stayed as it was. Copy to a dot-name and rename it whole, so
+no half-sent file is reported:
 
 ```sh
 scp chat.jsonl node-a:.voice/node-data/inbox/.chat.jsonl

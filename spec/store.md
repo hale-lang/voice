@@ -1923,6 +1923,12 @@ migrates again. Claiming one and skipping the other would leave a live
 placement that claims nothing, whose model a removal of the other frees
 while it still runs.
 
+What a seat on a node is known to have fetched and readied, which a
+placement's disk is judged by, is read only from a status a report of the
+node's assignment now wrote (the seat state's `report_version`, migration
+55), which carries every seat's config, so a report of an older one, a
+heartbeat that was on its way, vouches for none of a config changed since.
+
 ```sql
 create table placement_claim (
   node      text not null,

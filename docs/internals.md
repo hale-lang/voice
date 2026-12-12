@@ -979,14 +979,16 @@ and, apart, what it lists (its `bytes`, whose files the recipe does not
 name, so no report can say they are held), so a manifest held from a fetch
 cut off is no set held (`unheld_bytes`); and what a variant's prepare step
 makes counts unless a seat there readied the same inputs (`readying_bytes`,
-`prepared_key`: the step, the runtime's image and engine, every file and
-every output pinned, and the rank), since the node checks its readied
-inputs apart from its store and makes again what is missing. A seat
-counts as having fetched and readied what its config names when its node
-reports it `up` or `standby`, and only while that report answers the
-node's assignment now (its `applied_version` at the node's
-`assignment_version`): a seat whose config changed says nothing of the new
-one until its node answers the assignment that carries it. A judgment of
+lib/work `prepared_key`, the one the node keeps them under: the step, the
+runtime's image and engine, every file by its name and digest, every
+output pinned, and the rank), since the node checks its readied inputs
+apart from its store and makes again what is missing. A seat counts as
+having fetched and readied what its config names when its node reports it
+`up` or `standby` in a report of the node's assignment now: each seat's
+state keeps the assignment the report it came in answered (its
+`report_version`, migration 55), so a heartbeat of an older one on its
+way says nothing of a config changed since, whatever the node has answered
+meanwhile. A judgment of
 the hardware alone (the fit view, the arranger) counts every file, as
 before. A node serves a model once: no model of it may be one another
 placement there places, pinned or dynamic (`beside_row`, for each model a

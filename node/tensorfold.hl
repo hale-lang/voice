@@ -17,7 +17,7 @@
 // serving_1017.py), then the rank's weight file of about 93 GB and Engram's
 // token map (the engine's node_inputs.sh). Each is checked against the
 // variant's pins (`prepared`) and kept under `prepared/<key>`, the key all
-// they are made from and must be (`prepared_identity`: the step, the image,
+// they are made from and must be (lib/work `prepared_identity`: the step, the image,
 // the engine, every file by name and digest, the pins, the rank), so a seat
 // placed again with the same reads them at once while each file is there.
 //
@@ -107,64 +107,6 @@ fn rank_of(config: String) -> Int {
     return if len(cluster) > 0 { std::json::find_int_field(cluster, "rank") } else { 0 };
 }
 
-/// What a seat's readied inputs are made from and must be, as one text:
-/// the prepare step, the image it runs in (by digest) and the engine that
-/// makes and reads them (its archive's sha256), every file of the variant
-/// and of its sets (each by its name and sha256, a manifest's for a set it
-/// pins), every file the step must make as the variant pins it (`prepared`:
-/// path, size, sha256, rank), and the rank. Two seats with the same read
-/// the same inputs; any of it changed, inputs of their own.
-@unbounded
-fn prepared_identity(config: String) -> String {
-    let variant = std::json::find_field_raw(config, "variant");
-    let artifact = std::json::find_field_raw(
-        std::json::find_field_raw(config, "runtime"),
-        "artifact",
-    );
-    let b = std::bytes::BytesBuilder { };
-    b.append_str("prepare " + std::json::find_string_field(variant, "prepare") + "\n");
-    b.append_str(
-        "image " + std::json::find_string_field(artifact, "image") + "@"
-            + std::json::find_string_field(artifact, "digest")
-            + "\n",
-    );
-    b.append_str(
-        "engine "
-            + std::json::find_string_field(std::json::find_field_raw(artifact, "archive"), "sha256")
-            + "\n",
-    );
-    let pins = variant_pins("", variant);
-    let v = std::str::bytes_view(pins);
-    let mut from = 0;
-    while from < v.n {
-        let nl = line_end(v, from);
-        let line = std::str::slice(v, from, nl);
-        b.append_str("file " + tab_field(line, 1) + " " + tab_field(line, 2) + "\n");
-        from = nl + 1;
-    }
-    let mut it = std::json::array_first(std::json::find_field_raw(variant, "prepared"));
-    while !it.done {
-        let ranked = len(std::json::find_field_raw(it.element, "rank")) > 0;
-        b.append_str(
-            "makes " + std::json::find_string_field(it.element, "path") + " "
-                + to_string(std::json::find_int_field(it.element, "bytes"))
-                + " "
-                + std::json::find_string_field(it.element, "sha256") + " "
-                + (
-                    if ranked {
-                        to_string(std::json::find_int_field(it.element, "rank"))
-                    } else {
-                        "-"
-                    }
-                )
-                + "\n",
-        );
-        it = std::json::array_next(it);
-    }
-    b.append_str("rank " + to_string(rank_of(config)) + " of 2\n");
-    return std::str::clone(b.text_view());
-}
-
 /// Why the inputs kept in `dir` cannot be read as rank `rank`'s, "" when
 /// they can: every file the variant pins for it there, at its size. A
 /// folder is kept only once each file in it matched its sha256, so its
@@ -186,12 +128,16 @@ fn prepared_missing(dir: String, variant: String, rank: Int) -> String {
 }
 
 /// Where a seat's readied inputs are kept: `prepared/<key>`, the key the
-/// first 32 hex digits of the sha256 of `prepared_identity`.
+/// first 32 hex digits of the sha256 of their identity (lib/work
+/// `prepared_key` of its config's variant, its runtime's artifact and its
+/// rank), as the api reads what a seat readied.
 fn prepared_dir(data: String, config: String) -> String {
-    let key = std::hex::encode(
-        std::crypto::sha256(std::bytes::from_string(prepared_identity(config))),
-    );
-    return data + "/prepared/" + key[0..32];
+    return data + "/prepared/"
+        + work::prepared_key(
+            std::json::find_field_raw(config, "variant"),
+            std::json::find_field_raw(std::json::find_field_raw(config, "runtime"), "artifact"),
+            rank_of(config),
+        );
 }
 
 /// The files the prepare step makes on the node of rank `rank`, from the

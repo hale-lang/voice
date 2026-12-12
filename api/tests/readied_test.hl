@@ -1,0 +1,180 @@
+// What a node is known to hold, for a placement's disk (placements.hl
+// `readied_on`), as its node reports its seats on the node plane: a seat's
+// status vouches for what its config names only when the report it came in
+// answered the node's assignment now, which carries that config. A seat
+// changed to another set, reported `starting` for the new assignment, and
+// then a heartbeat of the old one saying it `up`: the new set is not
+// fetched until the node says so of the assignment that carries it.
+import ".." as api;
+import "../../store" as st;
+
+/// A link that publishes nothing.
+locus Recorder {
+    params { assigned: Int = 0; }
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn queues() -> Int { return 0; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return Lost { };
+    }
+    fn assign(node: String, body: String) -> Bool {
+        self.assigned = self.assigned + 1;
+        return true;
+    }
+}
+
+/// An attempt no seat answers.
+locus Lost {
+    fn next(wait: Duration) -> api::LinkMsg { return api::LinkMsg { kind: "lost" }; }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
+        return "no_stream";
+    }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+const CAPS: String = "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {\"type\": \"object\"}}]}";
+const LOCAL: String = "{\"paused\": false, \"paused_seats\": [], \"reason\": null}";
+
+fn plane(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    token: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + token,
+            body: body,
+        },
+    );
+}
+
+fn expect(r: std::http::Response, status: Int, what: String) {
+    std::test::assert_eq_int(r.status, status, what + ": " + r.body);
+}
+
+/// A seat's config, its variant's one set pinned by a manifest of sha256
+/// `m` 64 times, listing 60 GB.
+fn kit(m: String) -> std::json::Value {
+    let text = "{\"placement\": \"kit\", \"model\": \"m\", \"variant\": {\"id\": \"kit\", \"files\": [{\"path\": \"config.json\", \"bytes\": 10, \"sha256\": \""
+        + std::str::repeat("1", 64)
+        + "\"}], \"file_sets\": [{\"name\": \"kit\", \"manifest\": {\"path\": \"kit/MANIFEST\", \"bytes\": 300, \"sha256\": \""
+        + std::str::repeat(m, 64) + "\"}, \"bytes\": 60000000000}]}}";
+    return std::json::Value::parse(text) or std::json::Value::null();
+}
+
+/// The node's assignment's version, as it reads it.
+fn version(e: api::DataPlane, token: String) -> Int {
+    return std::json::find_int_field(
+        plane(e, "GET", "/node/v1/assignment", token, "").body,
+        "version",
+    );
+}
+
+/// Seat kit `status`, in a report of `path` answering assignment `v`.
+fn report(e: api::DataPlane, token: String, path: String, v: Int, status: String) {
+    expect(
+        plane(
+            e,
+            "POST",
+            path,
+            token,
+            "{\"assignment_version\": " + to_string(v)
+                + ", \"in_flight\": 0, \"seats\": [{\"id\": \"kit\", \"status\": \""
+                + status + "\", \"in_flight\": 0}]}",
+        ),
+        204,
+        "seat kit " + status + " for assignment " + to_string(v) + " on " + path,
+    );
+}
+
+fn main() {
+    let link = Recorder { };
+    let e = api::DataPlane { link: link };
+    let seats = api::Seats { store: e.store, link: link };
+    let placements = api::Placements { store: e.store, seats: seats };
+    api::Catalog { store: e.store }.create(api::CatalogModelCreate { id: "m" }) or discard;
+    api::Accounts { store: e.store }.create(api::AccountCreate { id: "acct", name: "Acct" })
+    or discard;
+    let made = api::Nodes { store: e.store, link: link }.create(api::NodeCreate { id: "box" })
+    or {
+        api::Node { status: api::NodeStatus::down }
+    };
+    let token = made.enrollment_token;
+    expect(
+        plane(
+            e,
+            "POST",
+            "/node/v1/register",
+            token,
+            "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\"], \"capabilities\": "
+                + CAPS + ", \"local\": " + LOCAL + "}",
+        ),
+        200,
+        "registered",
+    );
+    let mut seat = api::SeatCreate {
+        node: "box",
+        id: "kit",
+        engine: "managed",
+        account: "acct",
+        config: kit("7"),
+    };
+    seat.serves.push(st::SeatModel { model: "m" }) or discard;
+    let mut why = "";
+    seats.create_read(seat) or {
+        why = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(why, "", "a seat of a set pinned by a manifest");
+    let sevens = "\n" + std::str::repeat("7", 64) + "\n";
+    let eights = "\n" + std::str::repeat("8", 64) + "\n";
+
+    let first = version(e, token);
+    report(e, token, "/node/v1/seats", first, "up");
+    std::test::assert(
+        std::str::contains(placements.readied_on("box") or "", sevens),
+        "up for the assignment that carries it: its set is fetched",
+    );
+
+    seats.update_read(
+        api::SeatUpdate { node: "box", seat: "kit", has_config: true, config: kit("8") },
+    ) or {
+        why = api::ctl_message(err);
+    };
+    std::test::assert_eq_str(why, "", "its config changed to another set");
+    let second = version(e, token);
+    std::test::assert(second > first, "in a new assignment");
+    std::test::assert(
+        !std::str::contains(placements.readied_on("box") or "", eights),
+        "the node has said nothing of it yet",
+    );
+    report(e, token, "/node/v1/seats", second, "starting");
+    std::test::assert(
+        !std::str::contains(placements.readied_on("box") or "", eights),
+        "starting for the new assignment: its set not yet fetched",
+    );
+    // a heartbeat on its way since before: the old assignment, the seat up
+    report(e, token, "/node/v1/heartbeat", first, "up");
+    std::test::assert_eq_int(
+        (e.store.fleet("box") or st::FleetRow { }).applied_version,
+        second,
+        "the node has answered the new assignment",
+    );
+    let stale = placements.readied_on("box") or "";
+    std::test::assert(
+        !std::str::contains(stale, eights) && !std::str::contains(stale, sevens),
+        "but an up of the old one vouches for neither set: " + stale,
+    );
+    report(e, token, "/node/v1/heartbeat", second, "up");
+    std::test::assert(
+        std::str::contains(placements.readied_on("box") or "", eights),
+        "up for the assignment that carries it: the new set is fetched",
+    );
+}

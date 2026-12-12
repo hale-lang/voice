@@ -68,6 +68,8 @@ await setup('/admin/v1/recipes', { id: 'live-trainable', license: { name: 'apach
 await setup('/admin/v1/models', { id: 'live-base', recipe: 'live-trainable', price: { input_per_mtok_micros: 100000, output_per_mtok_micros: 300000, training_per_mtok_micros: 2000000, currency: 'USD' } });
 await setup('/admin/v1/runtimes', { id: 'live-unsloth', license: { name: 'apache-2.0', url: 'https://github.com/unslothai/unsloth/blob/main/LICENSE' }, server: 'unsloth', formats: ['safetensors'], accelerator: 'cuda', platforms: [{ os: 'linux', arch: 'arm64' }], artifact: { kind: 'container', image: 'ghcr.io/hale-lang/voice-trainer', digest: 'sha256:' + '7'.repeat(64) }, methods: ['supervised'] });
 await setup('/admin/v1/placements', { id: 'live-tune', kind: 'training', models: [{ model: 'live-base' }], nodes: ['laptop'], account: 'claude-work' });
+// and one that lists no base, taking any voice trains, its trainer named
+await setup('/admin/v1/placements', { id: 'live-any', kind: 'training', nodes: ['laptop'], account: 'claude-work', runtime: 'live-unsloth' });
 await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', nodes: ['laptop'], account: 'claude-work', runtime: 'llama-server-b12977-cuda' });
 await setup('/admin/v1/placements', { id: 'live-dynamic', kind: 'dynamic', models: [{ model: 'live-dynamic', runtime: 'llama-server-b12977-cuda' }, { model: 'live-dynamic-2', runtime: 'llama-server-b12977-cuda' }], nodes: ['laptop'], account: 'claude-work' });
 // and a second, which the scheduler's decision starts (a decision answers

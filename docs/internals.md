@@ -1421,6 +1421,48 @@ before refuses an inventory with `inbox` (`400`): the plane reports the
 store alone to it until it registers again. The node never reads a
 dataset's lines here: they are judged before a run trains on them.
 
+A training seat's run ([`node/train.hl`](../node/train.hl); `Trainer`, a
+thread of its own) is a fine-tuning job's, in the seat's config
+(`ManagedConfig.run`), which the session hands the trainer with each
+assignment (`TrainAssigned`); the runner hands it a training seat once the
+fetcher has verified the seat's inputs (`TrainReady`, the inputs' key),
+and starts no server for it. A run's stage starts once its seat's inputs
+are verified: the base laid out in `models/<seat>` as links into the store
+(as a server's weights are), at `validate` each dataset's blob hashed
+against its digest, voice's config for the trainer written into the run's
+directory (`train/<id>/voice-config.json`: version 1, the base, the
+datasets in the store, the run's directory and its `adapter/`, the
+variant's sequence length, the job's hyperparameters and seed), and the
+trainer started: voice's image by digest, under `--network none`, as the
+node's own account, the base and the store read-only, the run's directory
+its one writable mount, the GPUs at `train` alone (`--validate` needs
+none), named for the node and run and labelled with the node, so a node
+that restarts stops it as it stops any server it left (`stop_left`). A
+shell in the background runs it and writes the container's exact id
+(`--cidfile`), its pid and its exit code into files of the launch's own
+(`cid.<mark>`, `child.<mark>`, `exit.<mark>`): a stop names that container
+alone (`docker stop`, then `docker rm -f`), and a launch from before is
+never read as this one's. Its exit code ends the stage: 0 at `validate`
+reports the count (`validation.json`), 0 at `train` keeps the adapter's two
+files in the store by their digests, read-only, as an adopted file is
+(inbox.hl `adopt_file`), tells the plane the store changed (`BlobKept`)
+and reports them; 1 to 4, the trainer's refusals, report `failed` with the
+error its last event said; any other (a crash, or the node killed as it
+stopped) starts it again after 15 s, resuming from its last whole
+checkpoint, up to three times in a row. Each stage's end is kept in the
+run's directory (`voice-state.json`, written beside and renamed), so a node
+that restarted reports it again rather than running it again, and one that
+restarted mid-stage runs it again on the same config, which the trainer
+resumes. The trainer reports each run through the plane
+(`PUT /node/v1/runs/{id}`, `RunReported`): at each change of state, at most
+every 10 s between, with the progress lines (`progress.jsonl`, whole lines
+alone) from the line the coordinator last said it expects
+(`RunAck.next_line`, `RunAcked`), at most 200 a report, and again a second
+after one that left lines behind. A run that leaves the assignment, or that
+the coordinator no longer holds, has its trainer stopped; one that left
+the assignment has its directory removed, the adapter it trained kept in
+the store.
+
 ```sh
 hale build node
 node/node --id laptop --api http://127.0.0.1:8080 --token-vault node-laptop-enrollment --data node-data --capabilities deploy/node/capabilities.json --port 8081

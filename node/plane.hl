@@ -130,6 +130,9 @@ locus Plane {
         // whether the coordinator refused them, as one from before does
         candidates: String = "";
         candidates_refused: Bool = false;
+        // runs' reports to send (train.hl), the latest of each run: its id,
+        // a tab, its body escaped, a line each
+        run_reports: String = "";
         // work the session asked for
         report_due: Bool = false;
         read_due: Bool = false;
@@ -146,10 +149,12 @@ locus Plane {
         subscribe BlobKept as on_kept;
         subscribe InboxSeen as on_inbox;
         subscribe PortsFound as on_ports;
+        subscribe RunReported as on_run;
         publish PlaneJoined;
         publish AssignmentRead;
         publish LocalApplied;
         publish PlaneReport;
+        publish RunAcked;
     }
 
     run() {
@@ -202,6 +207,7 @@ locus Plane {
         if self.ports_due { self.report_capabilities(); }
         self.check_local();
         if len(self.checked) > 0 { self.report_checked(); }
+        if len(self.run_reports) > 0 { self.report_run(); }
         if std::time::monotonic_ns() >= self.next_beat { self.heartbeat(); }
         std::time::sleep(100ms);
     }
@@ -228,6 +234,38 @@ locus Plane {
         if resp.status == 0 || resp.status >= 500 { return; }
         if resp.status == 401 || resp.status == 403 { self.registered = false; }
         self.checked = self.checked[(nl + 1)..len(self.checked)];
+    }
+
+    /// A run's report to send: it replaces one of the run's not sent yet.
+    @unbounded
+    fn on_run(r: RunReportMsg) {
+        self.run_reports = line_set(self.run_reports, r.id, std::json::escape_string(r.body));
+    }
+
+    /// `PUT /node/v1/runs/{id}`, the first run's report waiting; the
+    /// coordinator's answer to the trainer (`RunAcked`). One the api could
+    /// not take waits for the trainer's next.
+    @unbounded
+    fn report_run() {
+        let nl = std::str::index_of(self.run_reports, "\n");
+        let line = self.run_reports[0..nl];
+        self.run_reports = self.run_reports[(nl + 1)..len(self.run_reports)];
+        let tab = std::str::index_of(line, "\t");
+        if tab < 1 { return; }
+        let id = line[0..tab];
+        let resp = self.call(
+            "PUT",
+            "/node/v1/runs/" + id,
+            std::json::unescape_string(line[(tab + 1)..len(line)]),
+        );
+        if resp.status == 401 || resp.status == 403 { self.registered = false; }
+        let answer = std::str::from_bytes(resp.body);
+        RunAcked <- RunAckMsg {
+            id: id,
+            status: resp.status,
+            held: resp.status != 200 || std::json::find_bool_field(answer, "held"),
+            next_line: std::json::find_int_field(answer, "next_line"),
+        };
     }
 
     /// The cabled ports changed: the capabilities are reported again next

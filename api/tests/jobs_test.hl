@@ -263,11 +263,17 @@ fn refuse_writes(pg: st::PgStore, table: String) {
     );
 }
 
-/// Postgres fails a read the success's draft makes: `recipe`, the recipe
-/// table gone (its base's row read); `seats`, every read of the seats but
-/// the one of the run's own seat (`node-a/tune-1`), as the catalog model's
-/// view reads them all (a view over the table whose filter raises on any
-/// other seat; Postgres orders the lookup's own conditions before it).
+/// Postgres fails a read the success's draft makes, each the statement
+/// that read alone issues:
+/// - `recipe`: the recipe table gone, so the trained recipe's base read
+///   (`Recipes.draft`, `Store.recipe`) fails;
+/// - `seats`: the store's read of every seat (`Store.seats`, the one
+///   statement over `seat` that says `ORDER BY node, id`), which the
+///   catalog model's change reads (`Catalog.created_change`, its view and
+///   its availability), fails, while the draft's read of the run's own seat
+///   (`Store.seat`, by node and id) still answers: a view over the table
+///   whose filter raises when the statement being run is that one, whatever
+///   rows the table holds and in whatever order Postgres checks them.
 fn unreadable(pg: st::PgStore, what: String) {
     if what == "recipe" {
         pg.conn.exec("ALTER TABLE recipe RENAME TO recipe_away");
@@ -275,9 +281,21 @@ fn unreadable(pg: st::PgStore, what: String) {
     }
     pg.conn.exec("ALTER TABLE seat RENAME TO seat_away");
     pg.conn.exec(
-        "CREATE FUNCTION test_one_seat(n text, i text) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF n = 'node-a' AND i = 'tune-1' THEN RETURN true; END IF; RAISE EXCEPTION 'seat read refused (test)'; END $$",
+        "CREATE FUNCTION test_seat_scan() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF current_query() LIKE '%ORDER BY node, id%' THEN RAISE EXCEPTION 'every seat read refused (test)'; END IF; RETURN true; END $$",
     );
-    pg.conn.exec("CREATE VIEW seat AS SELECT * FROM seat_away WHERE test_one_seat(node, id)");
+    pg.conn.exec("CREATE VIEW seat AS SELECT * FROM seat_away WHERE test_seat_scan()");
+}
+
+/// True when the store's read of every seat fails.
+fn seats_refused(store: st::Store) -> Bool {
+    store.seats() or { return true; };
+    return false;
+}
+
+/// True when the store reads seat `node`/`id`.
+fn seat_answered(store: st::Store, node: String, id: String) -> Bool {
+    let s = store.seat(node, id) or { return false; };
+    return s.present;
 }
 
 /// `unreadable` undone.
@@ -287,7 +305,7 @@ fn readable(pg: st::PgStore, what: String) {
         return;
     }
     pg.conn.exec("DROP VIEW seat");
-    pg.conn.exec("DROP FUNCTION test_one_seat(text, text)");
+    pg.conn.exec("DROP FUNCTION test_seat_scan()");
     pg.conn.exec("ALTER TABLE seat_away RENAME TO seat");
 }
 
@@ -713,6 +731,14 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         // still running, and the report sent again goes on
         for read in ["recipe", "seats"] {
             unreadable(pg, read);
+            if read == "seats" {
+                // the injection itself: every seat's read refused, the run's
+                // own seat's read answered
+                std::test::assert(
+                    seats_refused(store) && seat_answered(store, "node-a", "tune-1"),
+                    "postgres: the seats' read is refused and the run's seat's is not",
+                );
+            }
             let unread = report(e, token, first, "tune-1", "train", "done", adapter);
             readable(pg, read);
             std::test::assert(

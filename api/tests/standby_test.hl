@@ -341,4 +341,61 @@ fn main() {
         std::str::contains(failed, "seat plain is on standby"),
         "a seat changed to standby on such a node is refused: " + failed,
     );
+
+    // a re-place that adds tools (vLLM, no parser, to hermes): the node
+    // reports the seat fetching until the new server is up (node session.hl
+    // `serves_alike`, lib/work `admits_alike`), so discovery advertises no
+    // tools from it and admission takes it for nothing meanwhile; up on its
+    // own server, it carries them
+    catalog.create(api::CatalogModelCreate { id: "t" }) or discard;
+    let plain_vllm = "{\"placement\": \"p\", \"model\": \"t\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"id\": \"v\"}}";
+    let mut swap = api::SeatCreate {
+        node: "laptop",
+        id: "swap",
+        engine: "managed",
+        account: "acct",
+        config: std::json::Value::parse(plain_vllm) or std::json::Value::null(),
+    };
+    swap.serves.push(st::SeatModel { model: "t" }) or discard;
+    seats.create(swap) or {
+        std::test::assert(false, "a vLLM seat: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    seats.update(
+        api::SeatUpdate {
+            node: "laptop",
+            seat: "swap",
+            has_config: true,
+            config: std::json::Value::parse(
+                std::str::replace(
+                    plain_vllm,
+                    "\"id\": \"v\"",
+                    "\"id\": \"w\", \"tool_call_parser\": \"hermes\"",
+                ),
+            ) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "re-placed on hermes: " + why(err));
+        api::SeatView { status: api::SeatStatus::down }
+    };
+    let now_v = std::json::find_int_field(
+        plane(e, "GET", "/node/v1/assignment", token, "").body,
+        "version",
+    );
+    let fetching = "{\"assignment_version\": " + to_string(now_v)
+        + ", \"seats\": [{\"id\": \"swap\", \"status\": \"fetching\", \"in_flight\": 0, \"progress\": {\"done_bytes\": 3, \"total_bytes\": 7}}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, fetching), 204, "the re-placed seat fetching");
+    let during = api::availability(e.store, "t") or api::Availability {
+        available: true,
+        tools: true,
+    };
+    std::test::assert(
+        !during.available && !during.tools,
+        "no tools advertised, nor the model served, from a seat fetching its re-place",
+    );
+    let up = "{\"assignment_version\": " + to_string(now_v)
+        + ", \"seats\": [{\"id\": \"swap\", \"status\": \"up\", \"in_flight\": 0}]}";
+    expect(plane(e, "POST", "/node/v1/seats", token, up), 204, "the new server up");
+    let after = api::availability(e.store, "t") or api::Availability { };
+    std::test::assert(after.available && after.tools, "up on hermes, it carries tools");
 }

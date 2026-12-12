@@ -872,8 +872,12 @@ when the seat asks the same; on standby on the same inputs, `standby`,
 its inputs verified and its server stopped (`stood_by`); off standby on
 the same inputs, the fetcher's word or the runner's `standby` until the
 runner starts it; on other inputs while both assignments run a server
-of the same model, models served and contract (a re-place,
-`serves_alike`), the old server's `up` while the new inputs are fetched,
+of the same models served and with nothing the coordinator admits or
+discovers by changed (a re-place, `serves_alike`, lib/work
+`admits_alike`: the model, the contract, tools, reasoning, the part
+across nodes, the runtime's server, cache and context, the api reading
+each of those from a seat's config for `/v1/models`, admission and the
+queue plan), the old server's `up` while the new inputs are fetched,
 as the runner keeps it serving the model until the new one replaces it
 (a seat moved to another model is not up on a server of the old one,
 since its pulls follow the new assignment). While a server serves a seat,
@@ -881,13 +885,16 @@ the seat serves by the config that server was started with, which the
 runner's `up` carries (`FetchState.config`, `NodeSeat.running`,
 `serving_config`), not by what it is assigned: the queues it consumes and
 whether one is `tools` (pull.hl `seat_pull_of`, `eligible_queues`, a
-plan's `tools` queue left out when the server carries none), the claim's
-check that it carries tools, the config a request is dispatched with,
-the conversations its engine holds, how many it serves at once and
-whether it is a pair's follower; the new server's own `up` makes the new
-config the one. So during a re-place onto a variant that adds tools the
-old server takes no tool request, and onto one that drops them it takes
-them until it is replaced;
+plan's partition `tools` queues, read by the subject's structure, lib/work
+`subject_need`, left out when the server carries none; a seat's own queue
+kept whatever it is called), the claim's check that it carries tools,
+the config a request is dispatched with, the conversations its engine
+holds, how many it serves at once and whether it is a pair's follower;
+the new server's own `up` makes the new config the one. A re-place that
+would change tools is not carried at all (`admits_alike`), so the two
+agree on them; what still differs while the old server serves (another
+parser of the same capability, other weights) is the running server's to
+say;
 else (other inputs, a seat new to the node or a local control's)
 `fetching`, nothing kept but its last load, until the fetcher verifies
 what it is assigned now. Apart

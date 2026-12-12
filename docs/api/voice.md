@@ -204,6 +204,7 @@ client can pace itself instead of discovering the wall by failing.
 - [inference](#tag-inference) (4)
 - [catalog](#tag-catalog) (2)
 - [capabilities](#tag-capabilities) (1)
+- [datasets](#tag-datasets) (5)
 - [projects](#tag-projects) (9)
 - [keys](#tag-keys) (5)
 - [usage](#tag-usage) (7)
@@ -705,6 +706,187 @@ Responses:
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+<a id="tag-datasets"></a>
+
+## datasets
+
+Caller plane. Files a project trains on, each declared by its sha256; and every project's, for the operator.
+
+### GET `/v1/datasets`
+
+**This project's datasets** · `listDatasets`
+
+Authentication: projectKey, or operatorToken
+
+The datasets of the presented key's project, in the order they
+were made (by `created_at`, then by `id`), each with where its file
+is now. A page holds at most 100. A `cursor` is a page's
+`next_cursor`, the page after it, which the last page has as
+`null`: following it reaches every dataset there all the while,
+each once, since a page begins past the last one listed and not at
+a count. A `cursor` that is no page's `next_cursor`, or a `limit`
+outside 1 to 100, is a `400`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `limit` | query | integer |  |  |
+| `cursor` | query | string |  |  |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of the project's datasets. | `application/json` [DatasetList](#schema-datasetlist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### POST `/v1/datasets`
+
+**Declare a dataset by its file's sha256** · `createDataset`
+
+Authentication: projectKey, or operatorToken
+
+A dataset is one JSONL file, the project's own, declared by its
+sha256 and size: a record of a digest, never its bytes, which voice
+never holds or reads. Its bytes reach a node through a source the
+node declares (`source`): first an `inbox`, a directory on the node
+its operator copies the file into, which names no file (the file's
+name on the node is never part of a dataset). A node takes the file
+into its store only once its digest is a dataset's, and only at the
+declared size; the dataset is then `held` there (`held_by`). The
+file and the dataset may come in either order. A dataset of the
+same `format` and `sha256` in the project is answered as the one
+already there (`200`), never made twice; the same digest at another
+size is `409 conflict`. Refused `400` for a source kind voice does
+not read, and while no registered node declares a source of the
+kind (the message names it): no node could hold the file.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Request body
+
+`application/json`
+
+Schema: [DatasetCreate](#schema-datasetcreate)
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `format` | string, one of `chat`, `preference` | yes | `chat`: a `messages` array a line, for supervised fine-tuning. `preference`: a prompt with a chosen and a rejected answer a line, for preference tuning (DPO). |  |
+| `sha256` | string | yes | The file's sha256. A node uses a file only if its digest is this, whichever way it arrived. | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes | The file's size. A node takes in only a file of this size. | ≥ 1; ≤ 4294967296 |
+| `source` | [DatasetSource](#schema-datasetsource) | yes |  |  |
+| `name` | string \| null |  | The caller's own name for it. | length ≤ 256 |
+| `metadata` | object \| null |  | The caller's own, kept with the dataset untouched. |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The project's dataset of that format and sha256, already there. | `application/json` [Dataset](#schema-dataset) |
+| 201 | The dataset, made now. | `application/json` [Dataset](#schema-dataset) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No model by that name in the catalog; or, for the operator, no project by the name `Voice-Project` gives. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 409 | The project's dataset of that format declares the sha256 at another size: one digest is one file. `code` is `conflict`. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/v1/datasets/{dataset}`
+
+**One of this project's datasets** · `getDataset`
+
+Authentication: projectKey, or operatorToken
+
+The dataset, with where its file is now. Another project's is `404
+not_found`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `dataset` | path | string | yes | A dataset's id (`Dataset.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | The dataset. | `application/json` [Dataset](#schema-dataset) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### DELETE `/v1/datasets/{dataset}`
+
+**Remove one of this project's datasets** · `deleteDataset`
+
+Authentication: projectKey, or operatorToken
+
+The dataset is gone: no node is named its file to take in any more,
+unless another dataset declares it. A node keeps a file it took in,
+as it keeps weights a placement no longer uses. Another project's,
+or one removed, is `404 not_found`.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `dataset` | path | string | yes | A dataset's id (`Dataset.id`). |
+| `Voice-Project` | header | [ProjectIdValue](#schema-projectidvalue) |  | With the operator token, the project the request is charged to, as that project's operator key (see "The operator, charged to a project"). Refused with a project key (`401 invalid_key`). |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 204 | Removed. |  |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 404 | No such resource. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
+
+### GET `/admin/v1/datasets`
+
+**Every project's datasets** · `listAllDatasets`
+
+Authentication: operatorToken
+
+Every project's datasets, paged as a project's are (`listDatasets`):
+in the order they were made, at most 100 a page, followed by
+`next_cursor`. Each says where its file is: the nodes whose store
+holds it (`held_by`) and those whose inbox holds it, not yet taken
+in (`inbox`). Served beside the rows, as the caller plane's list is.
+
+Parameters:
+
+| Name | In | Type | Required | Description |
+|---|---|---|---|---|
+| `limit` | query | integer |  |  |
+| `cursor` | query | string |  |  |
+
+Responses:
+
+| Status | Description | Body |
+|---|---|---|
+| 200 | A page of every project's datasets. | `application/json` [DatasetList](#schema-datasetlist) |
+| 400 | The request is malformed or names an unsupported option. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
+| 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 503 | Nothing can serve the request now. `no_eligible_seat`: no enabled seat on a connected node serves this model for this data class and these accounts; the message names the first condition unmet, in this order: the key's project may spend no account (its `accounts` are `[]`), the key may spend none, no seat serving the model spends an account the key may spend, none takes the data class, none of those is up (its node not up, draining, or the seat not `up`); or, of those up, none is on a node that pulls its work (a node of protocol 2, the message naming the seat and the release its node needs), or the model's one queue is an account the request may not spend while the brain changes the model's shape (try again shortly). `no_capacity`: the work queue every request is queued on is not reachable (no NATS, no JetStream, or no brain has made it yet), `Retry-After: 1`; or seats serve the model for this data class and these accounts, but every provider account among them that the request may spend (the one it names, if it names one) is exhausted, a provider window at 100%; the message names them and when the first has headroom again, and `Retry-After` is the seconds until then (the latest reset of its windows at 100%; a minute when none has said when it resets; at least 1). Nothing is recorded in the ledger. `metering_unavailable`: the ledger cannot record usage, so nothing is served until it can. Seat saturation alone never produces this: the request waits in its queue, and is `429 no_capacity` if no seat takes it. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-projects"></a>
@@ -4081,6 +4263,78 @@ Type: object
 |---|---|---|---|---|
 | `object` | `"list"` | yes |  |  |
 | `data` | array of [Model](#schema-model) | yes |  |  |
+
+<a id="schema-datasetcreate"></a>
+
+### DatasetCreate
+
+One JSONL file, declared by its sha256 and size. JSONL alone: never
+code, a pickle or a remote reference. Its lines are judged where
+its bytes are, on the node, before a run trains on them.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `format` | string, one of `chat`, `preference` | yes | `chat`: a `messages` array a line, for supervised fine-tuning. `preference`: a prompt with a chosen and a rejected answer a line, for preference tuning (DPO). |  |
+| `sha256` | string | yes | The file's sha256. A node uses a file only if its digest is this, whichever way it arrived. | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes | The file's size. A node takes in only a file of this size. | ≥ 1; ≤ 4294967296 |
+| `source` | [DatasetSource](#schema-datasetsource) | yes |  |  |
+| `name` | string \| null |  | The caller's own name for it. | length ≤ 256 |
+| `metadata` | object \| null |  | The caller's own, kept with the dataset untouched. |  |
+
+<a id="schema-datasetsource"></a>
+
+### DatasetSource
+
+Where a dataset's bytes reach a node from: a source the node
+declares (`Capabilities.sources`, protocol.yaml), its credentials,
+if any, kept on the node. `inbox`, the one kind voice reads now, is
+a directory on the node its operator copies the file into, and
+names nothing else: the node finds the file by its sha256.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `kind` | string, one of `inbox` | yes |  |  |
+
+<a id="schema-dataset"></a>
+
+### Dataset
+
+A project's dataset: a file declared by its digest, and where that
+file is now, read from the nodes' last reports of what they hold.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `id` | string | yes | Voice's id for it, `ds_` and 24 hex digits. |  |
+| `object` | `"dataset"` | yes |  |  |
+| `project` | string | yes |  |  |
+| `format` | string, one of `chat`, `preference` | yes |  |  |
+| `sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
+| `bytes` | integer | yes |  | ≥ 1; ≤ 4294967296 |
+| `source` | [DatasetSource](#schema-datasetsource) | yes |  |  |
+| `name` | string \| null | yes |  |  |
+| `metadata` | object | yes | The caller's `metadata`, untouched; `{}` for none. |  |
+| `created_at` | string (date-time) | yes |  |  |
+| `status` | string, one of `waiting`, `adopting`, `held` | yes | `held`: a node's store holds the file (`held_by`). `adopting`: only nodes' inboxes hold it (`inbox`), and each is named it to take into its store. `waiting`: no node reports it; copy it into the inbox of a node that declares one. |  |
+| `held_by` | array of string | yes | The nodes whose store holds the file at its size, by their last report, in the order of their ids. A revoked node is never listed. | items ≤ 64 |
+| `inbox` | array of string | yes | The nodes whose inboxes hold the file at its size, hashed and not yet taken into their store, in the order of their ids; a node that holds it is listed in `held_by` alone. | items ≤ 64 |
+
+<a id="schema-datasetlist"></a>
+
+### DatasetList
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `object` | `"list"` | yes |  |  |
+| `data` | array of [Dataset](#schema-dataset) | yes |  | items ≤ 100 |
+| `next_cursor` | string \| null | yes | The `cursor` of the page after this one; `null` when this is the last. |  |
 
 <a id="schema-capabilities"></a>
 
@@ -7534,7 +7788,7 @@ Type: object
 | `max_in_flight` | integer | yes | The sum of its seats' `concurrency` (at least 1), for a node from before, which reads it as its cap. A node now reads past it: it has no cap of its own. | ≥ 1; deprecated |
 | `seats` | array of [Seat](#schema-seat) | yes | A seat the node is running and this list leaves out is stopped once its in-flight requests finish. | items ≤ 16 |
 | `link_checks` | array of [LinkCheckJob](#schema-linkcheckjob) |  | The link checks the node is to run, one rank of each. A node runs each once and reports it; a check it has reported, or one thirty minutes old, is left out. | items ≤ 4 |
-| `adopt` | array of string |  | The digests of inbox files the node is to take into its store (`Inventory.inbox`): the coordinator names one a dataset is pinned to. For each, a file in an inbox the node last hashed to it is copied into the store, never moved (a paused writer may hold it open), the copy hashed and kept as `blobs/<sha256>` only when it matches; a copy that does not is dropped and the file hashed afresh, reported by its new digest. A digest the store holds already is taken as held. The node never removes the file from its inbox: its sender does. A digest no inbox file has is passed over. Absent when it names none; a node from before reads past it. | items ≤ 64 |
+| `adopt` | array of string |  | The digests of inbox files the node is to take into its store (`Inventory.inbox`): of the files its inboxes last reported, each one a dataset is pinned to at that size and its store does not hold (`blobs`), by sha256, at most 64. The coordinator sends the assignment again, its version moved on, when a dataset made names a file in the node's inbox, and when the node's report changes the list. For each, a file in an inbox the node last hashed to it is copied into the store, never moved (a paused writer may hold it open), the copy hashed and kept as `blobs/<sha256>` only when it matches; a copy that does not is dropped and the file hashed afresh, reported by its new digest. A digest the store holds already is taken as held. The node never removes the file from its inbox: its sender does. A digest no inbox file has is passed over. Absent when it names none; a node from before reads past it. | items ≤ 64 |
 
 <a id="schema-registered"></a>
 

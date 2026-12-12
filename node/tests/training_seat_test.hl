@@ -1,10 +1,12 @@
 // A training seat (protocol.yaml `ManagedConfig.contract: training`): a
-// training placement's base, whose weights and the trainer's image the node
-// fetches and verifies as any managed seat's, and then starts nothing: it
-// stands by whatever its config's `standby` says (lib/work `seat_trains`,
-// `seat_standby`), serves no model, consumes no queue, and says so once its
-// inputs are verified (run.hl `standby_reason`). Its runs are a later
-// release's.
+// training placement's one seat, given a job's base with the job's run,
+// whose weights and the trainer's image the node fetches and verifies as
+// any managed seat's, and then starts nothing: it stands by whatever its
+// config's `standby` says (lib/work `seat_trains`, `seat_standby`), serves
+// no model, consumes no queue, and says so once its inputs are verified
+// (run.hl `standby_reason`). Idle, as its placement makes it, it names no
+// base (`seat_idle`), and its node fetches its trainer alone. Its runs are
+// the trainer's (train_test.hl).
 import ".." as node;
 import "../../lib/work" as work;
 import "../../lib/concurrency" as concurrency;
@@ -128,4 +130,72 @@ fn main() {
         up.status == "standby" && up.endpoint == "" && up.key == "",
         "an up is no training seat serving: " + up.status,
     );
+
+    // ---- idle: as its placement makes it, its config names no base, and
+    // its trainer is all its node fetches
+    let idle = idle_config();
+    std::test::assert(
+        work::seat_trains(idle) && work::seat_idle(idle) && work::seat_standby(idle)
+            && !work::seat_idle(config("")),
+        "an idle training seat names no base; one given a base is not idle",
+    );
+    std::test::assert_eq_str(node::managed_problem(idle), "", "the node takes it");
+    std::test::assert_eq_str(
+        node::managed_problem(
+            "{\"placement\": \"tp\", \"contract\": \"training\", \"runtime\": {\"id\": \"x\", \"server\": \"unsloth\"}}",
+        ),
+        "config.runtime needs an artifact",
+        "its trainer pinned all the same",
+    );
+    std::test::assert_eq_str(
+        node::managed_problem(
+            "{\"placement\": \"tp\", \"model\": \"base\", \"runtime\": {\"id\": \"x\", \"server\": \"vllm\", \"artifact\": {\"kind\": \"container\", \"image\": \"i\", \"digest\": \"sha256:"
+                + std::str::repeat("7a", 32) + "\"}}}",
+        ),
+        "config.variant needs a source: a repo and a revision",
+        "a seat that trains nothing still names its variant",
+    );
+    std::test::assert_eq_str(
+        node::standby_reason(idle),
+        node::TRAINING_IDLE,
+        "fetched, it says it is idle",
+    );
+    std::test::assert(
+        node::input_key(idle) != node::input_key(config("")),
+        "and a base given it is inputs of their own",
+    );
+    let idle_seat = "{\"id\": \"tp-1\", \"engine\": \"managed\", \"account\": \"a\", \"serves\": [], \"config\": "
+        + idle + "}";
+    let waiting = node::seat_of(
+        node::apply_assignment(
+            "{\"version\": 4, \"seats\": [" + idle_seat + "]}",
+            caps,
+            node::LOCAL_DEFAULT,
+        ),
+        "tp-1",
+    );
+    std::test::assert(
+        waiting.managed && waiting.status == "fetching",
+        "assigned, it is fetched: " + waiting.status + " " + waiting.reason,
+    );
+    let stood = node::as_assigned(
+        node::FetchState { seat: "tp-1", status: "fetching", verified: true },
+        waiting,
+    );
+    std::test::assert(
+        stood.status == "standby" && stood.reason == node::TRAINING_IDLE,
+        "its trainer fetched, it stands by idle: " + stood.status + " " + stood.reason,
+    );
+    std::test::assert_eq_str(
+        node::reported(waiting, stood, node::input_key(idle)).status,
+        "standby",
+        "reported standby on its inputs verified",
+    );
+}
+
+/// An idle training seat's config, as a training placement makes it: no
+/// base, its trainer pinned.
+fn idle_config() -> String {
+    return "{\"placement\": \"tp\", \"contract\": \"training\", \"cache_tokens\": 0, \"reserved_bytes\": 6000000000, \"runtime\": {\"id\": \"fixture-unsloth\", \"server\": \"unsloth\", \"formats\": [\"safetensors\"], \"artifact\": {\"kind\": \"container\", \"image\": \"ghcr.io/hale-lang/voice-trainer\", \"digest\": \"sha256:"
+        + std::str::repeat("7a", 32) + "\"}}, \"standby\": true}";
 }

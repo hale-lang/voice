@@ -91,7 +91,9 @@ info:
          models a node has on disk, and that placing one again is a reload
          rather than a download.
        - The node reports a training seat's run (`ManagedConfig.run`, a
-         fine-tuning job's) as it goes (`PUT /node/v1/runs/{id}`,
+         fine-tuning job's, given it with the job's base, which the node
+         fetches before the run starts; the seat's state says how far) as
+         it goes (`PUT /node/v1/runs/{id}`,
          `RunReport`): at each change of its state and at most every 10 s
          between, with the trainer's progress lines from the first the
          coordinator does not hold. The coordinator turns each into the
@@ -784,8 +786,9 @@ components:
         seat whose node does not hold one is down, saying so), and laid out
         beside the base's weights, which vLLM serves the adapter over. Where the hub is and the token it takes
         are the node's own (its managed engine's `local` object), never
-        the coordinator's.
-      required: [placement, model, variant, runtime]
+        the coordinator's. `model` and `variant` are every seat's but an
+        idle training seat's (`contract: training`), which names neither.
+      required: [placement, runtime]
       properties:
         placement:
           type: string
@@ -800,15 +803,24 @@ components:
             What the seat's requests are, which the node starts and checks
             its server by; a config from before says none, and the node
             reads `generative`, or `decision` for a `decision` server.
-            `training`: a training placement's seat (openapi.yaml
-            `PlacementCreate.kind: training`), one a base, which serves no
-            request: `model` is its base, `variant` the base's variant that
-            carries a training figure (`RecipeVariant.training`), `runtime`
-            voice's trainer (`unsloth`), `reserved_bytes` that figure. Its
-            node fetches and verifies them as any seat's, and the seat
-            stands by whatever `standby` says (it runs no server), serving
-            no model (`Seat.serves` is empty) and consuming no queue. No
-            catalog model is served as `training`: it is a seat's alone.
+            `training`: a training placement's one seat (openapi.yaml
+            `PlacementCreate.kind: training`), which serves no request:
+            `runtime` is voice's trainer (`unsloth`), pinned as its
+            placement was made. Idle, as its placement makes it, it names
+            no `model` or `variant`, and `reserved_bytes` is what its
+            placement holds: its node fetches the trainer alone, and
+            reports it `standby`. A job assigned it brings its base with its
+            run (`run`): `model` is the base, `variant` the base's variant
+            that carries a training figure (`RecipeVariant.training`),
+            `reserved_bytes` that figure; its node fetches and verifies
+            them as any seat's (`fetching`, then `standby`), and runs the
+            run once they are verified. When the run ends the seat keeps
+            that base, on standby, until a job of another base replaces
+            it, when its node had it verified; else it is idle again. The
+            seat stands by whatever `standby` says (it runs no
+            server), serving no model (`Seat.serves` is empty) and
+            consuming no queue. No catalog model is served as `training`:
+            it is a seat's alone.
         variant:
           $ref: './openapi.yaml#/components/schemas/RecipeVariant'
         runtime:
@@ -849,8 +861,10 @@ components:
         A fine-tuning job's run (docs/design/fine-tuning.md, "A run on the
         node"), in a training seat's config (`contract: training`) alone,
         which then says `standby: false`. The coordinator writes it when a
-        training placement takes the job and sets its `stage`; the node
-        runs the stage, which it takes up again from the run's directory
+        training placement takes the job, with the job's base (`model`,
+        `variant`) in the same write, and sets its `stage`; the node runs
+        the stage once it has fetched and verified that base (a base its
+        store holds it fetches no more), which it takes up again from the run's directory
         when it restarts, and reports it (`PUT /node/v1/runs/{id}`,
         `RunReport`). A run that leaves the assignment (its job cancelled,
         failed or ended) has its trainer stopped and its directory removed,
@@ -2157,10 +2171,12 @@ components:
             keeps a managed seat whose config says `standby` fetched and
             ready, and does not start it (`ManagedConfig.standby`).
             `training`: it keeps a training seat (`ManagedConfig.contract:
-            training`), a training placement's base, fetched and ready on
-            standby, and starts no server for it, and runs the run its
-            config carries (`ManagedConfig.run`); the coordinator assigns
-            one to a node that did not say so disabled. `adapters`: it
+            training`), a training placement's one seat, on standby and
+            starts no server for it: idle, its config naming no base, with
+            its trainer alone fetched; given a job's base with the job's
+            run (`ManagedConfig.run`), it fetches and verifies the base and
+            then runs the run; the coordinator assigns one to a node that
+            did not say so disabled. `adapters`: it
             serves a trained recipe's variant with its LoRA adapter, taken
             from its own store (openapi.yaml `RecipeVariant.adapter`); a
             node from before reads past the adapter and would serve the

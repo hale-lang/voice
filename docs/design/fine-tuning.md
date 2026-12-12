@@ -15,7 +15,7 @@ provider's model outputs (no distillation): a standing rule of the operator.
 
 ## What the operator decided
 
-- **Methods.** LoRA SFT first; DPO next, on the same job object; RL against
+- **Methods.** LoRA SFT, then DPO, on the same job object; RL against
   tests later.
 - **Trainer.** A voice-built Unsloth container, pinned by digest, as
   sd-server is.
@@ -40,7 +40,8 @@ plane. It is a record of a digest, never the bytes: the api never holds or
 reads a dataset's content.
 
 - `format`: `chat` (SFT, a `messages` array per line) or `preference` (DPO,
-  a prompt with a chosen and a rejected answer per line).
+  a prompt with a preferred and a non-preferred answer per line, in
+  OpenAI's shape; see [DPO](#dpo)).
 - `sha256` and `bytes`: what the file is. A node uses a file only if its
   sha256 matches, whichever way it arrived.
 - `source`: where the bytes come from, with that source's locator. First
@@ -71,8 +72,9 @@ The node declares each source's name and kind with its capabilities
 its path or its secret, and again when the file changes; the api keeps
 them with the node's capabilities. Until a kind is built, a source of it is
 refused at start (`git` and `s3` today), as is a kind the node does not
-know. The coordinator and the brain never see a credential. Later, the Hugging Face path reads as one more
-source kind; nothing is refactored for it now.
+know. The coordinator and the brain never see a credential. Later, the
+Hugging Face path reads as one more source kind; nothing is refactored for
+it now.
 
 ### The inbox
 
@@ -157,8 +159,9 @@ ignores goes unsaid.
    operator's to remove, once the dataset shows the node in `held_by`.
    The node's status lists each original whose digest the store holds as
    safe to remove: safe for the store, which no longer needs it; whether a
-   sender is still writing it is the sender's to know. One that changes is a new candidate under its new
-   digest once it holds still: B, in the case above.
+   sender is still writing it is the sender's to know. One that changes
+   is a new candidate under its new digest once it holds still: B, in the
+   case above.
 
 A file in the inbox that no dataset declares stays there, reported, and is
 never copied. Datasets are created on the caller plane and the files are
@@ -170,12 +173,12 @@ would too, and scp to an existing name truncates and rewrites that inode.
 A copy is a new inode no writer holds, and its digest is taken from it as
 it rests in the store. A copy works across filesystems, so the inbox need
 not be on the data directory's. **Disk:** an inbox on the data
-directory's filesystem, where that filesystem can clone (APFS, btrfs, XFS with reflink), costs its bytes
-once: the clone shares them with the original until the original
-changes. Anywhere else (ext4, or another filesystem than the data
-directory's) an adopted file is on disk twice, the original and the blob,
-until the operator removes the original. A copy the node's free disk
-cannot hold waits, and the node logs why.
+directory's filesystem, where that filesystem can clone (APFS, btrfs,
+XFS with reflink), costs its bytes once: the clone shares them with the
+original until the original changes. Anywhere else (ext4, or another
+filesystem than the data directory's) an adopted file is on disk twice,
+the original and the blob, until the operator removes the original. A
+copy the node's free disk cannot hold waits, and the node logs why.
 
 The node logs each candidate and each adoption (the name, the digest,
 the size), and records in `inbox.json` in its data directory what its
@@ -376,6 +379,45 @@ assignment, its adapter already in the store.
   `trust_remote_code=False`. Voice sets no knobs beyond the OpenAI
   hyperparameters (epochs, learning rate multiplier, batch size, and DPO's
   beta).
+- **Versions:** SFT runs on the trainer image 0.1.0; DPO needs 0.2.0,
+  published once its slice merges and pinned by
+  `runtimes/unsloth-0.2.0-cuda.json`.
+
+## DPO
+
+DPO trains on the same job object as SFT: `method: {type: "dpo", dpo:
+{hyperparameters}}` over a `preference` dataset.
+
+- **Format.** OpenAI's, a line each:
+
+  ```
+  {"input": {"messages": [...], "tools": [...], "parallel_tool_calls": true},
+   "preferred_output": [{"role": "assistant", ...}],
+   "non_preferred_output": [{"role": "assistant", ...}]}
+  ```
+
+  `tools` and `parallel_tool_calls` are optional. `input` ends on a user or a tool
+  message. Each output is exactly one assistant message, and a line whose
+  two outputs are the same is refused. There is no `weight`. The field
+  names are the ones OpenAI's guide uses (`_output`), not its
+  specification's (`_completion`).
+- **Reference model.** The base with the adapter off: one model in memory,
+  so the training figure holds. A fine-tuned model is refused as a base.
+  Chaining SFT into DPO is deferred: it needs the earlier adapter both as
+  what is trained and as the reference, and a trained recipe made from a
+  trained recipe.
+- **Length.** Each sequence, the input with one output, is capped at half
+  the variant's `max_seq_len`, so a pair fits in what the recipe's one
+  training figure was measured for.
+- **Hyperparameters.** `beta`: `"auto"` is 0.1, a number in (0, 2]. The
+  base learning rate is 5×10⁻⁶ at a multiplier of 1 (SFT's own is
+  higher); epochs and batch size resolve as SFT's do, a batch counting
+  pairs.
+- **Trained tokens.** A pair counts its input once and each output once,
+  times the epochs. The validation count, the step events, the
+  reservation and the usage record all count it so.
+- **Events.** A DPO step's `metrics` event carries, beside the loss,
+  `rewards: {chosen, rejected, accuracy, margin}` in its data.
 
 ## Caller API
 
@@ -449,8 +491,9 @@ waiting for it.
 
 - **Recipe:** `Recipe.origin` gains `trained`. A trained recipe, whose id
   is its job's, names `base: {recipe, variant}` and `adapter.files` (each
-  pinned by sha256), and records its job and the node that trained it. It is held to every rule a
-  recipe is: tensors and settings only, never a checkpoint.
+  pinned by sha256), and records its job and the node that trained it.
+  It is held to every rule a recipe is: tensors and settings only, never a
+  checkpoint.
 - **Serving:** vLLM, `--enable-lora --lora-modules`. A runtime gains
   `adapters: true`, and placement fit picks such a runtime. Memory is the
   base's plus the adapter's.
@@ -464,6 +507,9 @@ waiting for it.
   from a holder.
 - Training across two nodes (a multi-node trainer).
 - RL scored by tests.
+- DPO on a fine-tuned model (SFT then DPO): the earlier adapter as both
+  what is trained and the reference, and a trained recipe of a trained
+  recipe.
 - Adapters on llama-server (GGUF).
 - Training as a tenant of dynamic placement.
 - Removing a dataset's bytes from a node: the store keeps what it adopted,
@@ -496,7 +542,9 @@ protocol.yaml, node.yaml, store.md) beside its code:
    in the brain.
 7. **Trained recipe and serving:** `origin: trained`, the catalog model,
    vLLM LoRA, placement on held blobs.
-8. **DPO:** the `preference` format, `method.type: dpo`.
+8. **DPO:** the `preference` format, `method.type: dpo`, the base as its
+   own reference, the trainer image 0.2.0 ([DPO](#dpo)). Done as
+   specified, on the same job object.
 
 Slices 2 and 4 start now, in parallel. Slice 3 follows 2. Slice 5 builds on
 dynamic placement's `kind` (its slice 4) and on standby seats and their

@@ -362,11 +362,20 @@ organism (a provider of models to the habitat's other organisms, each a
 project under the habitat's). Local models run text (one node, or one model
 across two cabled DGX Sparks), decisions, transcription (Whisper large-v3
 turbo on vLLM) and images (Z-Image-Turbo on sd-server), each priced in its
-own unit; arrangements plan the fleet and apply only when asked.
-
-Next: **dynamic placement**, a node the operator hands to voice to run, one
-at a time, whichever of a set of models callers are waiting for
+own unit; arrangements plan the fleet and apply only when asked. A dynamic
+placement hands a node to voice to run, one at a time, whichever of its
+models callers wait for: a request for one not running answers
+`503 model_not_loaded` with a `Retry-After`, its interest is kept, and the
+brain's scheduler starts the model most asked for, a tenure at a time
 ([design](./docs/design/dynamic-placement.md)).
+
+Next: **fine-tuning**, LoRA training (supervised, then DPO) on a node the
+operator hands to training, from datasets copied into a node's inbox and
+pinned by digest, through OpenAI-shaped `/v1/fine_tuning/jobs`; the result
+is a trained recipe the operator places
+([design](./docs/design/fine-tuning.md)). Nodes' inboxes, `/v1/datasets`,
+training placements and the trainer image are in; the jobs and trained
+recipes follow.
 
 ## More
 

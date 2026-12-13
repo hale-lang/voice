@@ -9,7 +9,9 @@
 // waits for it (`awaits_follower`).
 //
 // Then a runner, with stub servers: processes that ended, processes that
-// run, and one that answers its health and nothing else.
+// run, one that answers its health and nothing else, and a port where
+// nothing answers. What it tells is read until it says what is asserted,
+// for up to 15 s: a loaded machine looks late.
 import ".." as node;
 
 const S: Int = 1000000000;
@@ -277,6 +279,18 @@ locus Engine {
     }
 }
 
+/// A port where nothing answers: each connection closed unread.
+locus Mute {
+    params { fd: Int = -1; }
+    run() {
+        while true {
+            let conn = std::io::tcp::accept_one(self.fd) or - 1;
+            if conn < 0 { return; }
+            std::io::tcp::close_fd(conn);
+        }
+    }
+}
+
 /// The assignment, as the session says it: `ids`, one a line.
 locus Session {
     params { }
@@ -289,6 +303,7 @@ locus Session {
 main locus App {
     params {
         engine: Engine = Engine { };
+        mute: Mute = Mute { };
         runner: node::Runner = node::Runner { };
         session: Session = Session { };
         data: String = "";
@@ -297,45 +312,49 @@ main locus App {
     }
     placement {
         engine: cooperative(pool = io);
+        // in a pool of its own: each waits on its accept
+        mute: cooperative(pool = quiet);
         runner: pinned;
     }
     run() {
         let told_file = self.data + "/told";
-        std::time::sleep(1500ms);
-        let told = std::io::fs::read_file(told_file) or "";
+        let single = "single\tstarting\trestarting after its server ended (boom: out of memory), attempt 1\n";
+        let told = told_once(told_file, single);
         std::test::assert(
-            std::str::contains(
-                told,
-                "single\tstarting\trestarting after its server ended (boom: out of memory), attempt 1\n",
-            ),
+            std::str::contains(told, single),
             "a seat whose server ended is starting again, saying why and which attempt: " + told,
         );
+        let follower = "follower\tstarting\trestarting after its server ended ({\"rank\": 1, \"follow\": \"PeerDown\"}), attempt 1\n";
+        let told = told_once(told_file, follower);
         std::test::assert(
-            std::str::contains(
-                told,
-                "follower\tstarting\trestarting after its server ended ({\"rank\": 1, \"follow\": \"PeerDown\"}), attempt 1\n",
-            ),
+            std::str::contains(told, follower),
             "a follower its leader's end ended is starting again: " + told,
         );
+        let looping = "looping\tdown\tits server keeps ending: segfault\n";
+        let told = told_once(told_file, looping);
         std::test::assert(
-            std::str::contains(told, "looping\tdown\tits server keeps ending: segfault\n"),
+            std::str::contains(told, looping),
             "one that keeps ending is down, saying so: " + told,
         );
+        let unassigned = "unassigned\tdown\tits server ended: bye\n";
+        let told = told_once(told_file, unassigned);
         std::test::assert(
-            std::str::contains(told, "unassigned\tdown\tits server ended: bye\n"),
+            std::str::contains(told, unassigned),
             "one the assignment no longer holds is down, as before: " + told,
         );
+        let waits = "leader\tstarting\twaiting for its follower on node-b to join\n";
+        let told = told_once(told_file, waits);
         std::test::assert(
-            std::str::contains(
-                told,
-                "leader\tstarting\twaiting for its follower on node-b to join\n",
-            ),
+            std::str::contains(told, waits),
             "a leader whose follower has not joined says it waits for it: " + told,
         );
+        let told = told_once(told_file, "smoke\tdown\t");
+        ends_within(self.smoke_pid);
         std::test::assert(
             std::str::contains(told, "smoke\tdown\t") && !node::alive(self.smoke_pid),
             "one whose first answers are wrong is stopped, its seat down: " + told,
         );
+        let told = std::io::fs::read_file(told_file) or "";
         std::test::assert(!std::str::contains(told, REFUSED), "none started again yet: " + told);
 
         // the follower joins the leader; a seat is withdrawn
@@ -348,21 +367,19 @@ main locus App {
         )
         or discard;
         self.session.assign("single\nfollower\nlooping\nleader\nsmoke\n");
-        std::time::sleep(1500ms);
-        let joined = std::io::fs::read_file(told_file) or "";
-        std::test::assert(
-            std::str::contains(joined, "leader\tstarting\tits server is loading the model\n"),
-            "joined, the leader loads: " + joined,
-        );
+        let loads = "leader\tstarting\tits server is loading the model\n";
+        let joined = told_once(told_file, loads);
+        std::test::assert(std::str::contains(joined, loads), "joined, the leader loads: " + joined);
+        ends_within(self.removed_pid);
         std::test::assert(!node::alive(self.removed_pid), "a withdrawn seat's server is stopped");
 
         // past the first step
-        std::time::sleep(4000ms);
-        let after = std::io::fs::read_file(told_file) or "";
+        let after = told_once(told_file, "single\t" + REFUSED);
         std::test::assert(
             std::str::contains(after, "single\t" + REFUSED),
             "after 5 s the seat's server is started again with its config: " + after,
         );
+        let after = told_once(told_file, "follower\t" + REFUSED);
         std::test::assert(
             std::str::contains(after, "follower\t" + REFUSED),
             "and the follower's, within the first step: " + after,
@@ -388,6 +405,28 @@ main locus App {
     }
 }
 
+/// What the runner has told, read every 50 ms until it holds `line`, for
+/// up to 15 s: as it stands then if it never does.
+fn told_once(file: String, line: String) -> String {
+    let mut told = std::io::fs::read_file(file) or "";
+    let mut i = 0;
+    while i < 300 && !std::str::contains(told, line) {
+        std::time::sleep(50ms);
+        told = std::io::fs::read_file(file) or "";
+        i = i + 1;
+    }
+    return told;
+}
+
+/// Process `pid`, looked at every 50 ms until it has ended, for up to 15 s.
+fn ends_within(pid: Int) {
+    let mut i = 0;
+    while i < 300 && node::alive(pid) {
+        std::time::sleep(50ms);
+        i = i + 1;
+    }
+}
+
 /// A process standing in for a seat's server, running `argv`, writing
 /// `says` first.
 fn stand_in(data: String, seat: String, says: String, argv: String) -> Int {
@@ -407,17 +446,18 @@ fn ended(data: String, seat: String, says: String) -> Int {
     return pid;
 }
 
-fn listen_from(from: Int) -> Int {
+/// A socket listening at `port`, held from the moment it is found free:
+/// no other process takes its port while the test runs.
+type Listening { fd: Int = -1; port: Int = -1; }
+
+fn listen_from(from: Int) -> Listening {
     let mut port = from;
     while port < from + 500 {
         let fd = std::io::tcp::__listen_socket("127.0.0.1", port);
-        if fd >= 0 {
-            std::io::tcp::__close_fd(fd);
-            return port;
-        }
+        if fd >= 0 { return Listening { fd: fd, port: port }; }
         port = port + 1;
     }
-    return -1;
+    return Listening { };
 }
 
 fn main() {
@@ -430,8 +470,9 @@ fn main() {
     or discard;
     let sink = Told { file: data + "/told" };
     let now = std::time::monotonic_ns();
-    let port = listen_from(43000 + std::process::pid() % 7000);
-    let closed = listen_from(port + 1);
+    let engine = listen_from(43000 + std::process::pid() % 7000);
+    let port = engine.port;
+    let mute = listen_from(port + 1);
     let removed_pid = stand_in(data, "removed", "", "sleep\n60");
     let smoke_pid = stand_in(data, "smoke", "", "sleep\n60");
     let leader_pid = stand_in(data, "leader", "", "sleep\n60");
@@ -496,7 +537,7 @@ fn main() {
         seat: "leader",
         pid: leader_pid,
         log: data + "/run/leader.log",
-        health: "http://127.0.0.1:" + to_string(closed) + "/v1/models",
+        health: "http://127.0.0.1:" + to_string(mute.port) + "/v1/models",
         server: "tensorfold",
         spans: true,
         config: CONFIG,
@@ -518,7 +559,8 @@ fn main() {
     })
     or discard;
     App {
-        engine: Engine { fd: std::io::tcp::__listen_socket("127.0.0.1", port) },
+        engine: Engine { fd: engine.fd },
+        mute: Mute { fd: mute.fd },
         runner: node::Runner {
             id: "restart-test-" + to_string(std::process::pid()),
             data: data,

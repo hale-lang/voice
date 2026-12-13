@@ -1160,7 +1160,8 @@ and each output's), `running` (the budget reserved for its tokens
 times its epochs), and one of `succeeded`, `failed` or
 `cancelled`. A client that waits for a final status sees no
 difference from OpenAI's order. A queued job says what it waits
-for (`voice.waiting`): a training placement, its file on a node
+for (`voice.waiting`): a training placement that takes its base,
+or one whose trainer trains its method, its file on a node
 (with the nodes to `scp` it into the inbox of), its file being
 taken in from an inbox, the placement that holds its file to be
 free, or room on its node's disk for its base; a job a placement
@@ -1183,7 +1184,7 @@ Schema: [FineTuningJobCreate](#schema-finetuningjobcreate)
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists; never a fine-tuned model. |  |
+| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement takes (one that lists it, or one that lists none whose memory covers its figure); never a fine-tuned model. |  |
 | `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job, `preference` for a dpo one. |  |
 | `validation_file` | string \| null |  | A second dataset of the project, of the same format, evaluated at each checkpoint and at the end. |  |
 | `method` | [FineTuningMethod](#schema-finetuningmethod) |  |  |  |
@@ -2674,9 +2675,10 @@ voice trains (docs/design/fine-tuning.md), one run at a time, and
 no tenure. Its trainer is pinned as it is made: the runtime
 `runtime` names, which must be voice's trainer (a runtime whose
 server is `unsloth`) running on the node, or else the one voice
-picks there. It allows the bases `models` lists: each a generative
-model whose recipe has a safetensors variant that carries a
-training figure (`RecipeVariant.training`), fitted to the node by
+picks there (the one that trains the most methods, of those the
+node runs equally well). It allows the bases `models` lists: each
+a generative model whose recipe has a safetensors variant that
+carries a training figure (`RecipeVariant.training`), fitted to the node by
 that figure under the trainer, beside what the node's other
 placements hold; a base with no such variant, one named by a
 variant that carries none, and one that does not fit are refused,
@@ -2718,7 +2720,7 @@ Schema: [PlacementCreate](#schema-placementcreate)
 | `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned or a training placement names none. | ≥ 900; ≤ 86400 |
 | `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic or training placement names one node. | items ≥ 1; items ≤ 2 |
 | `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
-| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. A training placement's trainer, one for all its bases, which must be voice's trainer (`unsloth`) running on its node; left out, the coordinator picks it as it picks a runtime for a safetensors variant there. |  |
+| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. A training placement's trainer, one for all its bases, which must be voice's trainer (`unsloth`) running on its node; left out, the coordinator picks it as it picks a runtime for a safetensors variant there, of trainers equally placed the one that trains the most methods (`RuntimeCreate.methods`). |  |
 
 Responses:
 
@@ -5227,7 +5229,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement lists; never a fine-tuned model. |  |
+| `model` | string | yes | The base: a catalog model made from a published recipe whose safetensors variant carries a training figure, which a training placement takes (one that lists it, or one that lists none whose memory covers its figure); never a fine-tuned model. |  |
 | `training_file` | string | yes | A dataset of the project (`Dataset.id`), `chat` for a supervised job, `preference` for a dpo one. |  |
 | `validation_file` | string \| null |  | A second dataset of the project, of the same format, evaluated at each checkpoint and at the end. |  |
 | `method` | [FineTuningMethod](#schema-finetuningmethod) |  |  |  |
@@ -5301,7 +5303,7 @@ Type: object
 | `waiting` | [FineTuningJobWaiting](#schema-finetuningjobwaiting) \| null | yes |  |  |
 | `placement` | string \| null | yes | The training placement that took it. |  |
 | `node` | string \| null | yes |  |  |
-| `seat` | string \| null | yes | `<node>/<seat>`, its base's seat there. |  |
+| `seat` | string \| null | yes | `<node>/<seat>`, the training placement's one seat there, which its run was given with its base. |  |
 | `examples` | integer \| null | yes | The training file's lines, as its node counted them. |  |
 | `tokens` | integer \| null | yes | Their tokens, an epoch's; a `dpo` pair's its prompt's once and each output's. |  |
 | `epochs` | integer \| null | yes |  |  |
@@ -5326,7 +5328,7 @@ Type: object
 | `fine_tuned_model` | string \| null | yes | The catalog model voice made of its trained recipe once it succeeded, `ft:<base>[:<suffix>]:<the first 8 hex digits of its id>`, served once the operator places it. |  |
 | `organization_id` | string | yes | Its project. |  |
 | `result_files` | array | yes | None; its adapter is a recipe's (`voice.result`). | items ≤ 0 |
-| `status` | string, one of `validating_files`, `queued`, `running`, `succeeded`, `failed`, `cancelled` | yes | `queued`, then `validating_files` (a placement took it; its node validates its files), `running`, and one of `succeeded`, `failed`, `cancelled`. |  |
+| `status` | string, one of `validating_files`, `queued`, `running`, `succeeded`, `failed`, `cancelled` | yes | `queued`, then `validating_files` (a placement took it; its node fetches its base, unless its store holds it, then validates its files), `running`, and one of `succeeded`, `failed`, `cancelled`. |  |
 | `validation_file` | string \| null | yes |  |  |
 | `training_file` | string | yes |  |  |
 | `hyperparameters` | [FineTuningHyperparameters](#schema-finetuninghyperparameters) | yes |  |  |
@@ -5699,7 +5701,7 @@ Type: object
 | `requested_model` | string | yes | The model the caller named: a catalog model's id, or a name its project gives one (`ModelAlias`). |  |
 | `resolved_model` | string |  | The catalog model the request was routed and served as: `requested_model` itself when the caller named a model, the model it named when it is a name the project gives one, read when the request was admitted. Absent from a record written before it was kept, and from an abandoned one (its instance stopped before it settled). |  |
 | `requested_account` | string \| null |  | The account the request named in `voice.account`, if any. |  |
-| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `fine_tuning.jobs`, `attempt` | yes | `audio.transcriptions` and `images.generations`: a transcription model's and an image model's requests, once those endpoints are served (a later release). `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
+| `endpoint` | string, one of `responses`, `chat.completions`, `audio.transcriptions`, `images.generations`, `fine_tuning.jobs`, `attempt` | yes | `audio.transcriptions` and `images.generations`: a transcription model's and an image model's requests. `fine_tuning.jobs`: a fine-tuning job's record, written once as it ends, its id the job's (`trained_tokens`). `attempt`: a coding attempt's record, written before coding attempts left voice (a harness is a client of this API now, its model calls requests like any other); none is written since. |  |
 | `status` | string, one of `served`, `incomplete`, `failed`, `rate_limited`, `budget_exhausted`, `no_capacity`, `deadline_exceeded`, `cancelled`, `abandoned` | yes | Every request admitted and queued for a seat has a record, however it ended. `failed`: a seat failed it after output, or every seat granted it failed it (the `502`), its `attempts` each seat's error, `served` the last seat tried; `no_capacity` and `deadline_exceeded`: it waited in its queue and no seat took it in time (`429`, `504`); `cancelled`: its caller went away. Such a record's tokens are voice's estimate (`input_tokens_estimated`, and `output_tokens_estimated` once output had come) unless its engine reported usage first, and it is charged nothing. A request refused before it was queued (its key, its model, its limits, its body, every provider account it may spend exhausted) has none. `abandoned`: the api instance serving it stopped before it settled. The brain records it when the instance's heartbeat stops, with the reservation released and tokens as far as they were known. |  |
 | `served` | [Served](#schema-served) \| null | yes |  |  |
 | `data_class` | [DataClass](#schema-dataclass) |  |  |  |
@@ -6165,7 +6167,7 @@ Type: object
 | `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned or a training placement names none. | ≥ 900; ≤ 86400 |
 | `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic or training placement names one node. | items ≥ 1; items ≤ 2 |
 | `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
-| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. A training placement's trainer, one for all its bases, which must be voice's trainer (`unsloth`) running on its node; left out, the coordinator picks it as it picks a runtime for a safetensors variant there. |  |
+| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. A training placement's trainer, one for all its bases, which must be voice's trainer (`unsloth`) running on its node; left out, the coordinator picks it as it picks a runtime for a safetensors variant there, of trainers equally placed the one that trains the most methods (`RuntimeCreate.methods`). |  |
 
 <a id="schema-placementkind"></a>
 

@@ -14,8 +14,9 @@ what the request used against the project, the key and the account that pays.
 It speaks the OpenAI-compatible `/v1/chat/completions` and `/v1/responses`,
 streamed or not, `/v1/images/generations` and `/v1/audio/transcriptions`,
 and serves many requests at once. Its own `/v1/open-interest` keeps a
-caller's wait for a model run on demand, and `/v1/datasets` declares
-training data by its digest.
+caller's wait for a model run on demand, `/v1/datasets` declares
+training data by its digest, and `/v1/fine_tuning/jobs` trains a LoRA
+adapter on it.
 
 A seat is a hosted model under one of your accounts (any OpenAI-compatible
 endpoint) or a model voice runs itself on your own GPUs, pinned to the byte.
@@ -302,7 +303,8 @@ screens in layers:
   counting down, each model's queue, the interests waiting and the
   scheduler's decisions), **Nodes** (and **Arrange**), **Recipes**,
   **Runtimes**, **Datasets** (every project's, by digest, and the nodes that
-  hold each), **Accounts**, **Queues** (the brain's board: each queue's depth and
+  hold each), **Fine-tuning** (every project's jobs, what each waits for or
+  does now, its events and its loss), **Accounts**, **Queues** (the brain's board: each queue's depth and
   oldest wait, each seat's plan), **Requests** (the ledger,
   each request, filtered by project, key, model, status and time, paged,
   the filters kept in the URL; one opened shows its recording, for a

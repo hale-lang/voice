@@ -337,7 +337,7 @@ function ModelForm({ model, local }: { model?: CatalogModel; local?: boolean }) 
         <Field label="owned by" help="the provider, or local">
           <TextInput value={ownedBy} onChange={setOwnedBy} />
         </Field>
-        <Field label="answers" help="decision: only a structured request (a JSON schema of choices, yes/no and scores), with each answer's probability; for a Jev-style model, local or behind a service. transcription and image: audio in, text out, and a prompt in, images out, on their own endpoints, which come with a later release">
+        <Field label="answers" help="decision: only a structured request (a JSON schema of choices, yes/no and scores), with each answer's probability; for a Jev-style model, local or behind a service. transcription and image: audio in, text out, and a prompt in, images out, on their own endpoints, /v1/audio/transcriptions and /v1/images/generations">
           <Select
             value={contract}
             onChange={(v) => setContract(v as typeof contract)}

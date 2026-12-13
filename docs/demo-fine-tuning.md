@@ -60,7 +60,7 @@ It holds the organisation's own writing, as training data must
    of the base's that its trainer reads: such a placement was sized as it
    was made, and a base added since may need more). It reserves
    the recipe's training figure, 7.0 GB, and has one seat, which pulls the
-   trainer image (about 3.4 GB compressed, once per node) and fetches no
+   trainer image (about 3.7 GB compressed, once per node) and fetches no
    base until a job runs.
 3. **The job runs.** `POST /v1/fine_tuning/jobs`, then its events as they
    come: `queued` until the seat stands by (its trainer pulled), then

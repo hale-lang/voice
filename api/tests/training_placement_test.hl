@@ -176,7 +176,7 @@ fn main() {
     api::Accounts { store: store }.create(
         api::AccountCreate { id: "local", name: "Local" },
     ) or discard;
-    let both = "[\"standby\", \"training\"]";
+    let both = "[\"standby\", \"training\", \"training-on-demand\"]";
     let overhead = api::SEAT_OVERHEAD_BYTES;
     base(recipes, catalog, "small", "a", 1500000000, 2000000000, 6000000000);
     base(recipes, catalog, "medium", "b", 16000000000, 18000000000, 40000000000);
@@ -628,6 +628,37 @@ fn main() {
         seat.id == "back-tune-1" && !seat.enabled && seat.serves.count() == 0
             && seat.concurrency == 1,
         "its training seat is assigned disabled, serving none",
+    );
+    // a node that keeps training seats but predates training on demand
+    // refuses an idle seat: a placement there is refused, saying to upgrade
+    // it, and one there before it went back has its seat assigned disabled,
+    // saying so, never free for a job
+    node(store, "older", 128000000000, 3500000000000, "[\"standby\", \"training\"]");
+    let older = refused(placements, training("older-tune", "older", "small\n"));
+    std::test::assert_eq_str(
+        older,
+        "conflict : seat older-tune-1 is a training seat, and node older predates training on demand: upgrade its node",
+        "a node that predates training on demand is refused, 409",
+    );
+    std::test::assert(
+        !seat_of(store, "older", "older-tune-1").present
+            && !(store.placement("older-tune") or st::PlacementRow { }).present,
+        "with nothing made",
+    );
+    let mut went_back = store.fleet("back") or st::FleetRow { };
+    went_back.features = "[\"standby\", \"training\"]";
+    store.put_fleet(went_back) or discard;
+    let told_back = api::assignment_of(store, back) or api::AssignmentRead { };
+    let back_seat = told_back.seats.at(0) or api::AssignedRead { };
+    let back_row = seat_of(store, "back", "back-tune-1");
+    std::test::assert(
+        back_seat.id == "back-tune-1" && !back_seat.enabled,
+        "a node gone back to training seats without training on demand is told its seat is disabled",
+    );
+    std::test::assert_eq_str(
+        api::training_unready(store, back_row) or "store down",
+        "seat back-tune-1 is a training seat, and node back predates training on demand: upgrade its node, so it is assigned disabled",
+        "and the seat is never free, saying to upgrade the node",
     );
 
     // ---- its trainer is not removed under it

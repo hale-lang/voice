@@ -145,11 +145,11 @@ wrote.
 
 A node tells the api what it does beyond its engines when it registers
 (`Registration.features`): it keeps `standby` seats (a dynamic
-placement's, fetched and verified and not started), `training` seats (a
-training placement's one seat, idle until a job's base is given it) and
-serves `adapters` (a trained
-recipe's LoRA adapter over its base). Every node of this release says all
-three; one installed from before is refused a seat that needs one, naming
+placement's, fetched and verified and not started) and `training` seats,
+takes them on demand (`training-on-demand`: a training placement's one
+seat, idle until a job's base is given it) and serves `adapters` (a
+trained recipe's LoRA adapter over its base). Every node of this release
+says all four; one installed from before is refused a seat that needs one, naming
 it, and a seat it already has is sent to it disabled. Install it again at
 the api's revision.
 

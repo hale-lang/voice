@@ -1854,14 +1854,25 @@ interface Store {
     /// `placement`, every placement's when "": at most `JOB_PAGE`.
     fn active_jobs(placement: String) -> JobPage fallible(StoreError);
     /// Claim job `row.id` for placement `row.placement`, in one write: the
-    /// job, only while it is still `queued` and no seat of the placement
-    /// carries a run (the placement's lock held, `placements/<id>`), takes
+    /// job, only while it is still `queued`, no seat of the placement
+    /// carries a run (the placement's lock held, `placements/<id>`) and,
+    /// when `disk.checked`, the runs on its node (the node's lock held,
+    /// `nodes/<node>`) hold no more of its disk with this one's
+    /// (`disk.disk_bytes`) than `disk.room_bytes` leaves, takes
     /// `row`'s status, placement, node, seat and start; its seat, only
     /// while it is still the placement's, takes `seat.config` (the job's
     /// base and its run), its node's assignment moved on; and `event` is
-    /// added. False, and nothing written, when another took the job or the
-    /// placement first, on any api instance.
-    fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError);
+    /// added. The seat is stamped with the node's new assignment version
+    /// (`config_version`), so its node's report of an assignment from before
+    /// the claim is no word of the base and run it is given now. False, and
+    /// nothing written, when another took the job, the placement or the
+    /// node's disk first, on any api instance.
+    fn claim_job(
+        row: JobRow,
+        seat: SeatRow,
+        event: JobEventRow,
+        disk: JobDisk
+    ) -> Bool fallible(StoreError);
     /// Write job `row.id`'s changing fields from `row` (all but its trained
     /// tokens, which its progress writes), only while its status is
     /// `expect` ("" for any), and with it `events`; when
@@ -4295,11 +4306,33 @@ locus MemoryStore {
         return false;
     }
 
+    /// What the runs node `node`'s seats carry hold of its disk together
+    /// (`run_disk_bytes`).
+    @bounded_by(self.seat_rows)
+    fn runs_disk(node: String) -> Int {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.seat_order.len() {
+            let s = self.seat_rows.get(self.seat_order.get(i) or "") or SeatRow { };
+            i = i + 1;
+            if s.present && s.node == node { total = total + run_disk_bytes(s.config); }
+        }
+        return total;
+    }
+
     @unbounded
-    fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError) {
+    fn claim_job(
+        row: JobRow,
+        seat: SeatRow,
+        event: JobEventRow,
+        disk: JobDisk
+    ) -> Bool fallible(StoreError) {
         let cur = self.job_rows.get(row.id) or JobRow { };
         if !cur.present || cur.status != JOB_QUEUED { return false; }
         if self.placement_busy(row.node, row.placement) { return false; }
+        if disk.checked && self.runs_disk(row.node) + disk.disk_bytes > disk.room_bytes {
+            return false;
+        }
         let held = self.seat_rows.get(seat.node + "/" + seat.id) or SeatRow { };
         if !held.present
             || std::json::find_string_field(held.config, "placement") != row.placement
@@ -4310,6 +4343,7 @@ locus MemoryStore {
         next.config = seat.config;
         self.seat_rows.set(next);
         self.bump(seat.node);
+        self.stamp(seat.node, seat.id);
         let mut r = cur;
         r.status = row.status;
         r.placement = row.placement;

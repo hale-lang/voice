@@ -319,8 +319,10 @@ trainer (`runtime`), which its node fetches, and the memory the placement
 holds (`reserved_bytes`); the node reports it `standby`. Nothing else is
 fetched until a job is assigned it. A training seat consumes no queue: a
 run is no ticket. The api assigns a training placement only to a node that
-registered the `training` feature (`Registration.features`), which keeps
-an idle training seat and fetches a base given it.
+registered the `training` feature (`Registration.features`), which keeps a
+training seat and runs its run, and `training-on-demand`, which takes it
+idle and fetches a base given it: a node with `training` alone refuses an
+idle seat, so its seat is assigned disabled, saying to upgrade the node.
 
 As built (slice 9): the training seat has no `serves`, so eligibility,
 `/v1/models` and queue planning never see it, and the brain holds it,
@@ -396,7 +398,19 @@ it.
 4. write the job's base and its run into the seat's config: the base's
    `model`, `variant` (whole), `context_length` and figure
    (`reserved_bytes`), its trainer as it is, and the run
-   (`ManagedConfig.run`, with `standby: false`).
+   (`ManagedConfig.run`, with `standby: false`, and what it holds of the
+   node's disk, `disk_bytes`), the seat stamped with the node's new
+   assignment version, so a report of an assignment from before the claim
+   is no word of the base and run it is given now.
+
+The claim takes the node's lock too (before the placement's), and holds
+the disk to what the node's runs hold together: its claimer judged the
+node's room for runs (the disk it declared free less what its seats with
+no run still fetch), and the store, with the node's lock held, adds this
+run's `disk_bytes` to every other run's on the node and takes the job
+only when that fits the room. Two placements on one node that claim at
+once take turns, and the second counts the first's run, so they never
+spend one room.
 
 The lock keeps one seat from two runs; the conditional `UPDATE` keeps one
 job from two seats, since two api instances, each holding a different

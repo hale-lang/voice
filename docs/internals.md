@@ -681,23 +681,31 @@ runtime's `methods`, carried in the seat's config; a runtime placed before
 runtimes named them trains `supervised` alone), so a dpo job passes over a
 free supervised-only trainer for one that runs dpo, an account the job may
 spend, the node's last inventory holding the job's files at their sizes,
-and room on the node's disk (`disk_short`: what of the base its store does
+and room on the node's disk (`disk_fit`: what of the base its store does
 not hold, as placements.hl `disk_once` counts it, and the run's output, a
-sixteenth of the base's files and at least 1 GiB, against the disk it
-declared free less what its other seats still fetch). The seat is free
-when it carries no run and is free as api/inference.hl `training_unready`
-judges it (its node registered `training`: enabled, its account active,
+sixteenth of the base's files and at least 1 GiB, beside what the node's
+other runs hold, each its `disk_bytes` as it was claimed, against the disk
+it declared free less what its seats with no run still fetch). The seat is
+free when it carries no run and is free as api/inference.hl
+`training_unready` judges it (its node registered `training` and
+`training-on-demand`, else its seat is assigned disabled, saying to
+upgrade the node: enabled, its account active,
 its node up and not draining, the assignment applied, no hold, and its
 node's report for its config as it is `standby` or `down`; never one from
 before its config, whatever its status). A job no free placement can take
 never holds back one behind it. The job is claimed in one transaction
-(`Store.claim_job`, store.md migration 61): the placement's advisory lock,
-no seat of it carrying a run, `UPDATE ... WHERE status = 'queued'
+(`Store.claim_job`, store.md migrations 61 and 62): the node's advisory
+lock and the placement's, in that order, no seat of the placement carrying
+a run, the node's runs' `disk_bytes` with this one's within the room its
+claimer judged (`st::JobDisk`), so two placements on one node that claim
+at once never spend one room, `UPDATE ... WHERE status = 'queued'
 RETURNING`, the job's base and its run written into the seat's config
 (`claimed_config`: `model`, the variant whole, `context_length`, the
 figure as `reserved_bytes`, the trainer as it is, `ManagedConfig.run` at
-stage `validate`, `standby: false`) with the node's assignment moved on,
-and the event; the node is told its assignment as any seat change tells
+stage `validate` with its `disk_bytes`, `standby: false`) with the node's
+assignment moved on and the seat stamped with it (`config_version`, so a
+report of the assignment before the claim is no word of the run and fails
+no job), and the event; the node is told its assignment as any seat change tells
 it. A base its node's store does not hold whole is said fetched at once
 (`voice.waiting` `fetching`, with the bytes held of all of it, and an
 event). Of two api instances that pick one job for two placements, one
@@ -1243,7 +1251,7 @@ what a server serves (`serving_identity`), so a flip is a start or a stop,
 never a replacement: the fetcher finds every file held and downloads
 nothing. A node from before would start every seat, so the node registers
 what it does beyond its endpoints (`Registration.features`, lib/work
-`FEATURES`: `standby`, `training` and `adapters`, each below), and the api keeps the features it knows with the
+`FEATURES`: `standby`, `training`, `adapters` and `training-on-demand`, each below), and the api keeps the features it knows with the
 node (`node_state.features`; one it does not know is read past, so a node
 upgraded first still registers). A seat on standby is refused `409` on a
 node that has not registered `standby` (api/nodes.hl `check_standby`,
@@ -1530,10 +1538,13 @@ share: a node that registered again without `training`, whatever engines
 it declares, or without the managed engine a placement's seat runs on
 (`engine_unknown`), makes those seats disabled, and none free on a report
 from before) (api/inference.hl `training_unready`). It registers
-`training` (lib/work `FEATURES`); a training seat is refused `409` on a
-node that has not (api/nodes.hl `check_training`, after `check_standby`)
-and assigned disabled to one that went back to a release from before
-(api/fleet.hl `training_unknown`). A training placement claims no model
+`training` and `training-on-demand` (lib/work `FEATURES`): a node with
+`training` alone, from before, refuses an idle seat. A training seat is
+refused `409` on a node that has not registered both (api/nodes.hl
+`check_training`, after `check_standby`; "node N predates training on
+demand: upgrade its node") and assigned disabled to one that went back to
+a release from before (api/fleet.hl `training_unknown`,
+`on_demand_unknown`). A training placement claims no model
 (store `placement_claims` reads its body's `kind`): it serves none of its
 bases, so `beside_row` finds no clash with it, either way, and a placement
 that serves one of its bases on its node is placed beside it, its memory

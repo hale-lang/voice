@@ -24,7 +24,7 @@
 // placement may take: its base one the placement allows (`placement_base`),
 // a method its trainer trains, an account the job may spend, the node
 // holding the job's digests in its store, and room on its disk for the
-// base's files it does not hold and the run's output (`disk_short`). A job
+// base's files it does not hold and the run's output (`disk_fit`). A job
 // no free placement can take never holds back one behind it. The job is
 // claimed in the write that gives the seat its base and run
 // (`Store.claim_job`): of two api instances that both pick it, one gets it
@@ -75,12 +75,16 @@ fn config_with(config: String, drop: String, extra: String) -> String {
 
 /// Job `j`'s run at `stage`, as a seat's config carries it (protocol.yaml
 /// `ManagedRun`): the run's id, its stage, its method and hyperparameters
-/// as the job asked them ("auto" for the trainer to resolve), its seed, and
-/// its datasets by sha256 and size, which its node holds in its store.
-fn run_json(j: st::JobRow, stage: String) -> String {
+/// as the job asked them ("auto" for the trainer to resolve), its seed, its
+/// datasets by sha256 and size, which its node holds in its store, and what
+/// it holds of its node's disk (`disk_bytes`, as it was claimed: its base's
+/// files the node did not hold and its output; `disk_fit`), which the node
+/// reads past.
+fn run_json(j: st::JobRow, stage: String, disk_bytes: Int) -> String {
     return "{\"id\": " + jq(j.id) + ", \"stage\": " + jq(stage) + ", \"method\": "
         + jq(text_of(j.method, "type")) + ", \"hyperparameters\": "
         + hyperparameters_of(j.method) + ", \"seed\": " + to_string(j.seed)
+        + ", \"disk_bytes\": " + to_string(disk_bytes)
         + ", \"training_file\": {\"sha256\": " + jq(j.training_sha256) + ", \"bytes\": "
         + to_string(j.training_bytes) + "}"
         + (
@@ -94,15 +98,16 @@ fn run_json(j: st::JobRow, stage: String) -> String {
 }
 
 /// Seat config `config` running job `j` at `stage`: off standby, with the
-/// run (`run_json`), its base as it is. Off any run (`stage` ""): on
-/// standby again, keeping its base, so a job of the same base after it has
-/// its node fetch nothing again.
+/// run (`run_json`, what it holds of its node's disk as it was claimed),
+/// its base as it is. Off any run (`stage` ""): on standby again, keeping
+/// its base, so a job of the same base after it has its node fetch nothing
+/// again.
 fn config_of(config: String, j: st::JobRow, stage: String) -> String {
     if len(stage) == 0 { return config_with(config, ",run,standby,", ", \"standby\": true"); }
     return config_with(
         config,
         ",run,standby,",
-        ", \"standby\": false, \"run\": " + run_json(j, stage),
+        ", \"standby\": false, \"run\": " + run_json(j, stage, st::run_disk_bytes(config)),
     );
 }
 
@@ -110,10 +115,11 @@ fn config_of(config: String, j: st::JobRow, stage: String) -> String {
 /// run, at its first stage (`validate`): the base's catalog model, the
 /// context its recipe is made for, its variant whole and its figure
 /// reserved, in place of what the seat held before (none while idle, or the
-/// last run's base); its trainer as it is, pinned. Its node fetches the
-/// base, as any seat's weights, before the run starts; a base its store
-/// holds, it fetches no more.
-fn claimed_config(config: String, j: st::JobRow, b: TrainingBase) -> String {
+/// last run's base); its trainer as it is, pinned; the run holding
+/// `disk_bytes` of its node's disk. Its node fetches the base, as any
+/// seat's weights, before the run starts; a base its store holds, it
+/// fetches no more.
+fn claimed_config(config: String, j: st::JobRow, b: TrainingBase, disk_bytes: Int) -> String {
     return config_with(
         config,
         ",model,context_length,reserved_bytes,variant,run,standby,",
@@ -125,7 +131,7 @@ fn claimed_config(config: String, j: st::JobRow, b: TrainingBase) -> String {
                     ""
                 }
             ) + ", \"reserved_bytes\": " + to_string(b.figure) + ", \"variant\": " + b.variant
-            + ", \"standby\": false, \"run\": " + run_json(j, "validate"),
+            + ", \"standby\": false, \"run\": " + run_json(j, "validate", disk_bytes),
     );
 }
 
@@ -350,39 +356,69 @@ fn run_output_bytes(v: String) -> Int {
 /// The least a run's output is counted at (`run_output_bytes`): 1 GiB.
 const RUN_OUTPUT_MIN: Int = 1073741824;
 
-/// Why node `node`'s disk cannot take base `model` (its variant `v`, under
-/// its seat `seat`'s trainer `runtime`) for a run, "" when it can: what of
-/// the base its store does not hold (held blobs take no disk: placements.hl
-/// `disk_once`, against its store's last report and what it is known to
-/// hold, `readied_at`) and the run's output (`run_output_bytes`) must fit
-/// the disk it declared free (its hardware's `disk_free_bytes`), less what
-/// its other seats still fetch there, each file counted once. A node that
-/// declared no disk is not judged.
-fn disk_short(
+/// What node `node`'s disk leaves a run of base `model` (its variant `v`,
+/// under its seat `seat`'s trainer `runtime`), as `disk_fit` judges it: why
+/// it cannot take it (`why`, "" when it can); and what a claim holds the
+/// store to (`st::JobDisk`): the room the node's disk leaves for runs, and
+/// what this one takes.
+type DiskFit { why: String = ""; disk: st::JobDisk = st::JobDisk { }; }
+
+/// Whether node `node`'s disk takes base `model` (its variant `v`, under
+/// its seat `seat`'s trainer `runtime`) for a run: what of the base its
+/// store does not hold (held blobs take no disk: placements.hl `disk_once`,
+/// against its store's last report and what it is known to hold,
+/// `readied_at`) and the run's output (`run_output_bytes`), together with
+/// what the runs on its other seats hold of it (each its `disk_bytes` as it
+/// was claimed; a run from before they said, its base's files not held and
+/// its output), must fit the disk it declared free (its hardware's
+/// `disk_free_bytes`) less what its seats that carry no run still fetch
+/// there, each file counted once. The room and this run's need go to the
+/// claim, which holds them to the runs the store holds with the node's
+/// lock, so two runs claimed at once on one node never spend one room. A
+/// node that declared no disk is not judged.
+@unbounded
+fn disk_fit(
     store: st::Store,
     node: String,
     seat: String,
     model: String,
     v: String,
     runtime: String
-) -> String fallible(st::StoreError) {
+) -> DiskFit fallible(st::StoreError) {
     let f = store.fleet(node) or raise;
     let hw = std::str::trim(std::json::find_field_raw(f.capabilities, "hardware"));
-    if len(std::json::find_field_raw(hw, "disk_free_bytes")) == 0 { return ""; }
+    if len(std::json::find_field_raw(hw, "disk_free_bytes")) == 0 { return DiskFit { }; }
     let free = std::json::find_int_field(hw, "disk_free_bytes");
     let held = HeldBlobs { };
     hold_blobs(held, (store.inventory(node) or raise).blobs);
     let counted = HeldBlobs { };
     let readied = readied_at(store, node) or raise;
     let mut under_way = 0;
+    let mut runs = 0;
     let seats = store.seats() or raise;
     for s in seats.rows {
         if s.node != node || s.id == seat { continue; }
+        let sv = std::json::find_field_raw(s.config, "variant");
+        let sr = std::json::find_field_raw(s.config, "runtime");
+        if st::carries_run(s.config) {
+            let said = std::json::find_field_raw(
+                std::json::find_field_raw(s.config, "run"),
+                "disk_bytes",
+            );
+            runs = runs + (
+                if len(said) > 0 {
+                    st::run_disk_bytes(s.config)
+                } else {
+                    disk_once(sv, sr, 0, held, HeldBlobs { }, readied) + run_output_bytes(sv)
+                }
+            );
+            continue;
+        }
         let cluster = std::str::trim(std::json::find_field_raw(s.config, "cluster"));
         under_way = under_way
             + disk_once(
-                std::json::find_field_raw(s.config, "variant"),
-                std::json::find_field_raw(s.config, "runtime"),
+                sv,
+                sr,
                 if len(cluster) > 0 { std::json::find_int_field(cluster, "rank") } else { 0 },
                 held,
                 counted,
@@ -391,17 +427,24 @@ fn disk_short(
     }
     let fetched = disk_once(v, runtime, 0, held, counted, readied);
     let output = run_output_bytes(v);
-    if fetched + output <= free - under_way { return ""; }
-    return "base " + model + " needs " + gb(fetched + output) + " of node " + node + "'s disk ("
+    let room = free - under_way;
+    let out = DiskFit {
+        disk: st::JobDisk { checked: true, room_bytes: room, disk_bytes: fetched + output },
+    };
+    if runs + fetched + output <= room { return out; }
+    let mut short = out;
+    short.why = "base " + model + " needs " + gb(fetched + output) + " of node " + node
+        + "'s disk ("
         + gb(fetched) + " of its files the node does not hold, " + gb(output)
         + " for the run's output), and it has " + gb(free) + " free"
         + (
             if under_way > 0 {
-                ", less " + gb(under_way) + " its other seats' downloads under way will take"
+                ", less " + gb(under_way) + " its seats' downloads under way will take"
             } else {
                 ""
             }
-        );
+        ) + (if runs > 0 { ", less " + gb(runs) + " its other runs hold" } else { "" });
+    return short;
 }
 
 /// True when job `j` may spend account `account`: the one it names, or,
@@ -439,7 +482,7 @@ fn assign_runs(store: st::Store, link: Link, shipped: String) -> Int fallible(st
 /// queued job it may take: its base one the placement allows
 /// (`placement_base`), its method one its trainer trains, an account it
 /// may spend, its files in the node's store, and the node's disk room for
-/// the base's files it does not hold and the run's output (`disk_short`).
+/// the base's files it does not hold and the run's output (`disk_fit`).
 /// Claimed in the write that puts the base and the run in its seat
 /// (`Store.claim_job`, `claimed_config`), the node told; a base its node
 /// does not hold whole yet is said to be fetched at once (`fetch_waiting`).
@@ -473,11 +516,10 @@ fn assign_place(
             let b = placement_base(store, shipped, r, j.model) or raise;
             if len(b.why) > 0 { continue; }
             if !(may_spend(store, j, account) or raise) { continue; }
-            if len(disk_short(store, node, seat, j.model, b.variant, runtime) or raise) > 0 {
-                continue;
-            }
+            let fit = disk_fit(store, node, seat, j.model, b.variant, runtime) or raise;
+            if len(fit.why) > 0 { continue; }
             let mut next = s;
-            next.config = claimed_config(s.config, j, b);
+            next.config = claimed_config(s.config, j, b, fit.disk.disk_bytes);
             let now = now_seconds();
             let claimed = store.claim_job(
                 st::JobRow {
@@ -495,6 +537,7 @@ fn assign_place(
                     "Training placement " + r.id + " on node " + node + " takes it: base "
                         + j.model + " there, then its files validated",
                 ),
+                fit.disk,
             ) or raise;
             if claimed {
                 tell_assignment(store, link, node) or raise;
@@ -672,7 +715,7 @@ fn note_waiting(store: st::Store, shipped: String) fallible(st::StoreError) {
 /// would but for its memory or its base's recipe); `busy` while those whose
 /// node holds its files are not free (each says why); `disk` while those
 /// that are free have no room on their node's disk for its base and its
-/// run's output (`disk_short`); `adopting` while the file it waits for is in
+/// run's output (`disk_fit`); `adopting` while the file it waits for is in
 /// such a node's inbox, which it is taking into its store; else `dataset`:
 /// which file (its dataset and sha256), the nodes that hold it
 /// (`held_by`), and the training nodes to copy it into the inbox of
@@ -732,14 +775,16 @@ fn waiting_of(store: st::Store, shipped: String, j: st::JobRow) -> String fallib
             place_unready(store, r) or raise
         };
         if len(unready) == 0 {
-            let short = disk_short(
-                store,
-                node,
-                place_seat(r),
-                j.model,
-                b.variant,
-                std::json::find_field_raw(s.config, "runtime"),
-            ) or raise;
+            let short = (
+                disk_fit(
+                    store,
+                    node,
+                    place_seat(r),
+                    j.model,
+                    b.variant,
+                    std::json::find_field_raw(s.config, "runtime"),
+                ) or raise
+            ).why;
             if len(short) > 0 {
                 fulls = fulls + 1;
                 unready = short;

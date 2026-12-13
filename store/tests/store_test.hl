@@ -5515,6 +5515,7 @@ fn job_claim(s: st::Store, id: String, placement: String, node: String, seat_id:
         job_claimed(id, placement, node, seat_id),
         st::SeatRow { node: node, id: seat_id, config: run_config(placement, id), present: true },
         job_said("taken by " + placement),
+        st::JobDisk { },
     ) or false;
 }
 
@@ -5943,6 +5944,66 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
         "ftjob-3",
         label + ": and leaves another job's run where it is",
     );
+
+    // a claim stamps its seat with the assignment that carries its run, so
+    // a report of an assignment before it is no word of the run
+    job_seat(s, "node-a", "disk-1", "disk");
+    job_seat(s, "node-a", "disk2-1", "disk2");
+    std::test::assert(
+        job_claim_disk(s, "ftjob-4", "disk", "disk-1", 1000, 1500),
+        label + ": a run that fits the room its claimer judged is claimed",
+    );
+    let stamped = s.seat("node-a", "disk-1") or st::SeatRow { };
+    std::test::assert_eq_int(
+        stamped.config_version,
+        (s.node("node-a") or st::NodeRow { }).assignment_version,
+        label + ": its seat stamped with the assignment that carries it",
+    );
+    // two placements on one node claim at once, each having judged the
+    // node's room without the other's run: the second finds the first's
+    // run on the disk, and takes nothing
+    s.insert_job(job_row("ftjob-5", "work", "2026-12-12T09:00:05Z"), job_said("created"))
+    or discard;
+    std::test::assert(
+        !job_claim_disk(other, "ftjob-5", "disk2", "disk2-1", 600, 1500),
+        label + ": a run the node's runs leave no room for is not claimed",
+    );
+    std::test::assert(
+        (s.job("ftjob-5") or st::JobRow { }).status == "queued"
+            && !st::carries_run((s.seat("node-a", "disk2-1") or st::SeatRow { }).config),
+        label + ": still queued, its seat with no run",
+    );
+    std::test::assert(
+        job_claim_disk(other, "ftjob-5", "disk2", "disk2-1", 500, 1500),
+        label + ": one that fits beside them is",
+    );
+}
+
+/// Job `id` claimed for placement `placement`'s seat `seat_id` on node-a,
+/// its run holding `disk_bytes` of the node's disk, the claimer having
+/// judged the node's room for runs `room`.
+fn job_claim_disk(
+    s: st::Store,
+    id: String,
+    placement: String,
+    seat_id: String,
+    disk_bytes: Int,
+    room: Int
+) -> Bool {
+    return s.claim_job(
+        job_claimed(id, placement, "node-a", seat_id),
+        st::SeatRow {
+            node: "node-a",
+            id: seat_id,
+            config: "{\"placement\": \"" + placement
+                + "\", \"model\": \"base\", \"contract\": \"training\", \"standby\": false, \"run\": {\"id\": \""
+                + id + "\", \"stage\": \"validate\", \"disk_bytes\": " + to_string(disk_bytes)
+                + "}}",
+            present: true,
+        },
+        job_said("taken by " + placement),
+        st::JobDisk { checked: true, room_bytes: room, disk_bytes: disk_bytes },
+    ) or false;
 }
 
 /// A job's usage row: its trained tokens counted in the ledger, summed

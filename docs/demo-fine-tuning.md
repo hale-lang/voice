@@ -17,7 +17,9 @@ is [`scripts/demo-fine-tuning.sh`](../scripts/demo-fine-tuning.sh).
   ([`recipes/README.md`](../recipes/README.md#training-figures)), as a
   catalog model of that id the project's key may use.
 - A node with an NVIDIA GPU the trainer runs on (a DGX Spark's GB10, say)
-  that registered it keeps training seats and serves adapters, and declares
+  that registered it keeps training seats, takes them on demand
+  (`training-on-demand`: install the node at this revision) and serves
+  adapters, and declares
   an `inbox` source you can scp into
   ([An inbox for datasets](adding-a-node.md#an-inbox-for-datasets):
   `~/.voice/node-data/inbox` unless its capabilities file names another).

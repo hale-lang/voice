@@ -53,7 +53,7 @@ sample.key = key.id;
 // it leaves interest
 const hardware = { os: 'linux', arch: 'arm64', memory_bytes: 137438953472, model_memory_bytes: 120000000000, accelerators: [{ kind: 'cuda', name: 'NVIDIA GB10', memory_bytes: 137438953472, unified: true }], disk_free_bytes: 3500000000000 };
 {
-  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware, sources: [{ name: 'inbox', kind: 'inbox' }] }, features: ['standby', 'training'], local: { paused: false, paused_seats: [], reason: null } }) });
+  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware, sources: [{ name: 'inbox', kind: 'inbox' }] }, features: ['standby', 'training', 'training-on-demand'], local: { paused: false, paused_seats: [], reason: null } }) });
   if (r.status !== 200) { console.log('FAIL setup register', r.status, (await r.text()).slice(0, 200)); process.exit(1); }
 }
 await setup('/admin/v1/recipes', recipe('live-placed'));

@@ -2412,6 +2412,15 @@ was: its base, now its last run's, and the run it carries. A placement in
 the new shape names its seat already, and is left as it is, so the
 migration changes nothing run again.
 
+A claim (`claim_job`) takes the node's advisory lock (`nodes/<node>`)
+before the placement's, and holds the node's disk to its runs: each run's
+config says what it holds of the node's disk (`disk_bytes`), and the claim
+takes the job only when every run's on the node with this one's fits the
+room its claimer judged; two claims on one node's placements take turns.
+It stamps the seat with the node's new assignment version
+(`config_version`), so a report of an assignment from before the claim is
+no word of the run it is given.
+
 `waiting` (migration 61) is also what a job a placement took waits for
 while its node fetches its base (`voice.waiting` `fetching`, with how far),
 written only at the status its writer read (`put_job_waiting`), so a

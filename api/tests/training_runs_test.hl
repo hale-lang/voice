@@ -71,7 +71,7 @@ fn expect(r: std::http::Response, status: Int, what: String) {
 
 /// A registration of a training node with an inbox, `disk` bytes free.
 fn registration(disk: Int) -> String {
-    return "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\", \"training\"], \"capabilities\": {\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}], \"disk_free_bytes\": "
+    return "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\", \"training\", \"training-on-demand\"], \"capabilities\": {\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}], \"disk_free_bytes\": "
         + to_string(disk)
         + "}, \"sources\": [{\"name\": \"drop\", \"kind\": \"inbox\"}]}, \"local\": {\"paused\": false, \"paused_seats\": [], \"reason\": null}}";
 }
@@ -135,8 +135,29 @@ fn state(
     status: String,
     more: String
 ) {
+    state_at(
+        e,
+        token,
+        node,
+        seat,
+        status,
+        more,
+        (e.store.node(node) or st::NodeRow { }).assignment_version,
+    );
+}
+
+/// The same, as the node reports it for assignment `version`, one it may
+/// not have moved past yet.
+fn state_at(
+    e: api::DataPlane,
+    token: String,
+    node: String,
+    seat: String,
+    status: String,
+    more: String,
+    version: Int
+) {
     let s = e.store.seat(node, seat) or st::SeatRow { };
-    let version = (e.store.node(node) or st::NodeRow { }).assignment_version;
     expect(
         call(
             e,
@@ -303,6 +324,7 @@ fn exercise(store: st::Store, label: String) {
 
     // ---- the seat idle and standing by: the job is written into it with
     // its base, which its node fetches, the job saying how far
+    let before_claim = (store.node("node-a") or st::NodeRow { }).assignment_version;
     state(e, ta, "node-a", "any-a-1", "standby", "");
     let taken = job_of(store, first);
     let seat = seat_of(store, "node-a", "any-a-1");
@@ -328,6 +350,22 @@ fn exercise(store: st::Store, label: String) {
             )
             == 1500000000,
         label + ": its base not in the node's store, the job waits for it: " + taken.waiting,
+    );
+    // a report of the assignment before the claim, its seat then down,
+    // reaches the api after the claim and before its node acknowledges it:
+    // no word of the base and run the seat is given now
+    state_at(
+        e,
+        ta,
+        "node-a",
+        "any-a-1",
+        "down",
+        ", \"reason\": \"its trainer could not be pulled\"",
+        before_claim,
+    );
+    std::test::assert(
+        job_of(store, first).status == "validating_files" && reason(store, first) == "fetching",
+        label + ": a report from before the claim fails no job: " + job_of(store, first).error,
     );
     state(
         e,
@@ -496,5 +534,49 @@ fn exercise(store: st::Store, label: String) {
             && job_of(store, behind).placement == "list-b"
             && job_of(store, unlisted).status == "queued",
         label + ": the job behind it, of a base it lists, is: " + job_of(store, behind).status,
+    );
+
+    // ---- two placements on one node: each run's output holds the node's
+    // disk, so a second run the node's room does not take beside the
+    // first's waits, though its own base is held
+    let tc = (nodes.create(api::NodeCreate { id: "node-c" }) or api::Node {
+        status: api::NodeStatus::down
+    }).enrollment_token;
+    expect(call(e, "POST", "/node/v1/register", tc, registration(1600000000)), 200, "node-c");
+    holds(e, tc, file + small_file);
+    for p in ["c1", "c2"] {
+        let mut c = api::PlacementCreate {
+            id: "tune-" + p,
+            kind: api::PlacementKind::training,
+            account: "local",
+        };
+        c.nodes.push("node-c") or discard;
+        c.models.push(api::PlacementModelCreate { model: "small" }) or discard;
+        placements.create(c) or {
+            std::test::assert(
+                false,
+                label + ": placement " + p + ": " + api::ctl_problem(err).message,
+            );
+            api::Placement { }
+        };
+        state(e, tc, "node-c", "tune-" + p + "-1", "standby", "");
+    }
+    let one = job(e, key, "small", ds);
+    let two = job(e, key, "small", ds);
+    let c1 = st::run_of(seat_of(store, "node-c", "tune-c1-1").config);
+    let c2 = st::run_of(seat_of(store, "node-c", "tune-c2-1").config);
+    std::test::assert(
+        (c1 == one && c2 == "") || (c1 == "" && c2 == one),
+        label + ": the first run takes one of the node's placements: " + c1 + " " + c2,
+    );
+    // the node applies the claim's assignment, the other seat free
+    let free = if c1 == "" { "tune-c1-1" } else { "tune-c2-1" };
+    state(e, tc, "node-c", free, "standby", "");
+    std::test::assert(
+        job_of(store, two).status == "queued"
+            && !st::carries_run(seat_of(store, "node-c", free).config)
+            && std::str::contains(job_of(store, two).waiting, "its other runs hold"),
+        label + ": the second waits, the first run's output on the node's disk: "
+            + job_of(store, two).waiting,
     );
 }

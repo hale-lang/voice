@@ -56,7 +56,9 @@ It holds the organisation's own writing, as training data must
 2. **The node is handed to training.** A training placement for
    `qwen3-0.6b` on the node (`ft-demo-<node>-<unix time>`: a removed
    placement's id stays taken), unless one there already takes the base
-   (lists it, or lists no base and so takes any voice trains). It reserves
+   (lists it, or lists no base and holds the memory for a training figure
+   of the base's that its trainer reads: such a placement was sized as it
+   was made, and a base added since may need more). It reserves
    the recipe's training figure, 7.0 GB, and has one seat, which pulls the
    trainer image (about 3.4 GB compressed, once per node) and fetches no
    base until a job runs.

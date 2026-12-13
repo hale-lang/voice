@@ -77,14 +77,15 @@ fn config_with(config: String, drop: String, extra: String) -> String {
 /// `ManagedRun`): the run's id, its stage, its method and hyperparameters
 /// as the job asked them ("auto" for the trainer to resolve), its seed, its
 /// datasets by sha256 and size, which its node holds in its store, and what
-/// it holds of its node's disk (`disk_bytes`, as it was claimed: its base's
-/// files the node did not hold and its output; `disk_fit`), which the node
-/// reads past.
-fn run_json(j: st::JobRow, stage: String, disk_bytes: Int) -> String {
+/// it holds of its node's disk (`disk`, the JSON of its `disk_bytes` as it
+/// was claimed: its base's files the node did not hold and its output,
+/// `disk_fit`; "" leaves it out, as a run claimed before runs said it and
+/// not backfilled says none), which the node reads past.
+fn run_json(j: st::JobRow, stage: String, disk: String) -> String {
     return "{\"id\": " + jq(j.id) + ", \"stage\": " + jq(stage) + ", \"method\": "
         + jq(text_of(j.method, "type")) + ", \"hyperparameters\": "
         + hyperparameters_of(j.method) + ", \"seed\": " + to_string(j.seed)
-        + ", \"disk_bytes\": " + to_string(disk_bytes)
+        + (if len(disk) > 0 { ", \"disk_bytes\": " + disk } else { "" })
         + ", \"training_file\": {\"sha256\": " + jq(j.training_sha256) + ", \"bytes\": "
         + to_string(j.training_bytes) + "}"
         + (
@@ -98,8 +99,9 @@ fn run_json(j: st::JobRow, stage: String, disk_bytes: Int) -> String {
 }
 
 /// Seat config `config` running job `j` at `stage`: off standby, with the
-/// run (`run_json`, what it holds of its node's disk as it was claimed),
-/// its base as it is. Off any run (`stage` ""): on standby again, keeping
+/// run (`run_json`, what it holds of its node's disk as it was claimed,
+/// carried as the run said it, never made up where it said none), its base
+/// as it is. Off any run (`stage` ""): on standby again, keeping
 /// its base, so a job of the same base after it has its node fetch nothing
 /// again.
 fn config_of(config: String, j: st::JobRow, stage: String) -> String {
@@ -107,7 +109,17 @@ fn config_of(config: String, j: st::JobRow, stage: String) -> String {
     return config_with(
         config,
         ",run,standby,",
-        ", \"standby\": false, \"run\": " + run_json(j, stage, st::run_disk_bytes(config)),
+        ", \"standby\": false, \"run\": "
+            + run_json(
+                j,
+                stage,
+                std::str::trim(
+                    std::json::find_field_raw(
+                        std::json::find_field_raw(config, "run"),
+                        "disk_bytes",
+                    ),
+                ),
+            ),
     );
 }
 
@@ -131,7 +143,7 @@ fn claimed_config(config: String, j: st::JobRow, b: TrainingBase, disk_bytes: In
                     ""
                 }
             ) + ", \"reserved_bytes\": " + to_string(b.figure) + ", \"variant\": " + b.variant
-            + ", \"standby\": false, \"run\": " + run_json(j, "validate", disk_bytes),
+            + ", \"standby\": false, \"run\": " + run_json(j, "validate", to_string(disk_bytes)),
     );
 }
 
@@ -194,7 +206,9 @@ fn place_run(store: st::Store, r: st::PlacementRow) -> String fallible(st::Store
 
 /// Why training placement `r`'s seat takes no run now, "" when it is free
 /// to: the seat gone, its node revoked or registered without training
-/// seats, or the seat not free as a training seat is judged (inference.hl
+/// seats or training on demand (`training-on-demand`: a node from before
+/// keeps a run under way, and is given no other), or the seat not free as
+/// a training seat is judged (inference.hl
 /// `training_unready`: enabled, its account active, its node up and not
 /// draining, its assignment applied, no local hold, and reported
 /// `standby` or `down` for its config as it is). Whether it carries a run
@@ -211,6 +225,11 @@ fn place_unready(store: st::Store, r: st::PlacementRow) -> String fallible(st::S
     let f = store.fleet(node) or raise;
     if !work::has_feature(f.features, "training") {
         return "node " + node + " registered without training seats";
+    }
+    // a node from before runs the run it has to its end, and is given no
+    // other: it would refuse the idle seat the run's end leaves
+    if !work::has_feature(f.features, "training-on-demand") {
+        return predates_on_demand(node);
     }
     return training_unready(store, s) or raise;
 }
@@ -369,8 +388,8 @@ type DiskFit { why: String = ""; disk: st::JobDisk = st::JobDisk { }; }
 /// against its store's last report and what it is known to hold,
 /// `readied_at`) and the run's output (`run_output_bytes`), together with
 /// what the runs on its other seats hold of it (each its `disk_bytes` as it
-/// was claimed; a run from before they said, its base's files not held and
-/// its output), must fit the disk it declared free (its hardware's
+/// was claimed, or backfilled for a run from before they said it), must
+/// fit the disk it declared free (its hardware's
 /// `disk_free_bytes`) less what its seats that carry no run still fetch
 /// there, each file counted once. The room and this run's need go to the
 /// claim, which holds them to the runs the store holds with the node's
@@ -400,18 +419,11 @@ fn disk_fit(
         if s.node != node || s.id == seat { continue; }
         let sv = std::json::find_field_raw(s.config, "variant");
         let sr = std::json::find_field_raw(s.config, "runtime");
+        // a run holds what it says it holds, as the store's claim counts
+        // it (a run from before runs said it, backfilled by store.md
+        // migration 62)
         if st::carries_run(s.config) {
-            let said = std::json::find_field_raw(
-                std::json::find_field_raw(s.config, "run"),
-                "disk_bytes",
-            );
-            runs = runs + (
-                if len(said) > 0 {
-                    st::run_disk_bytes(s.config)
-                } else {
-                    disk_once(sv, sr, 0, held, HeldBlobs { }, readied) + run_output_bytes(sv)
-                }
-            );
+            runs = runs + st::run_disk_bytes(s.config);
             continue;
         }
         let cluster = std::str::trim(std::json::find_field_raw(s.config, "cluster"));

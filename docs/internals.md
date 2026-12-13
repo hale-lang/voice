@@ -684,12 +684,13 @@ spend, the node's last inventory holding the job's files at their sizes,
 and room on the node's disk (`disk_fit`: what of the base its store does
 not hold, as placements.hl `disk_once` counts it, and the run's output, a
 sixteenth of the base's files and at least 1 GiB, beside what the node's
-other runs hold, each its `disk_bytes` as it was claimed, against the disk
+other runs hold, each its `disk_bytes` as it was claimed and kept through
+its stages (a run from before given its output by store.md migration 62), against the disk
 it declared free less what its seats with no run still fetch). The seat is
 free when it carries no run and is free as api/inference.hl
 `training_unready` judges it (its node registered `training` and
-`training-on-demand`, else its seat is assigned disabled, saying to
-upgrade the node: enabled, its account active,
+`training-on-demand`, else it is given no run, and its seat once idle is
+assigned disabled, saying to upgrade the node: enabled, its account active,
 its node up and not draining, the assignment applied, no hold, and its
 node's report for its config as it is `standby` or `down`; never one from
 before its config, whatever its status). A job no free placement can take
@@ -1543,8 +1544,11 @@ from before) (api/inference.hl `training_unready`). It registers
 refused `409` on a node that has not registered both (api/nodes.hl
 `check_training`, after `check_standby`; "node N predates training on
 demand: upgrade its node") and assigned disabled to one that went back to
-a release from before (api/fleet.hl `training_unknown`,
-`on_demand_unknown`). A training placement claims no model
+a release from before (api/fleet.hl `training_unknown`; with `training`
+alone, `on_demand_unknown`, only once it is idle: a seat that names a
+base, and a run under way there, the node runs as it always did, so the
+run goes on to its end, its checkpoints kept, and api/training.hl
+`place_unready` gives the seat no other). A training placement claims no model
 (store `placement_claims` reads its body's `kind`): it serves none of its
 bases, so `beside_row` finds no clash with it, either way, and a placement
 that serves one of its bases on its node is placed beside it, its memory

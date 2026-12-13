@@ -226,6 +226,15 @@ fn job(e: api::DataPlane, key: String, model: String, ds: String) -> String {
     return std::json::find_string_field(r.body, "id");
 }
 
+/// True when node `n`'s assignment has its seat `seat` enabled.
+fn enabled_on(store: st::Store, n: st::NodeRow, seat: String) -> Bool {
+    let told = api::assignment_of(store, n) or api::AssignmentRead { };
+    for a in told.seats {
+        if a.id == seat { return a.enabled; }
+    }
+    return false;
+}
+
 fn reason(store: st::Store, id: String) -> String {
     return std::json::find_string_field(job_of(store, id).waiting, "reason");
 }
@@ -236,7 +245,7 @@ fn main() {
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
     pg.conn.exec(
-        "TRUNCATE fine_tuning_checkpoint, fine_tuning_event, fine_tuning_job, dataset, node_inventory, seat_state, seat, node_state, node, placement_claim, placement, recipe, catalog_model, api_key, project, account, usage, usage_hourly, budget, \"limit\", change RESTART IDENTITY CASCADE",
+        "TRUNCATE fine_tuning_checkpoint, fine_tuning_event, fine_tuning_job, dataset, node_inventory, seat_state, seat, node_state, node, placement_claim, placement, recipe, runtime, catalog_model, api_key, project, account, usage, usage_hourly, budget, \"limit\", change RESTART IDENTITY CASCADE",
     );
     exercise(pg, "postgres");
 }
@@ -578,5 +587,38 @@ fn exercise(store: st::Store, label: String) {
             && std::str::contains(job_of(store, two).waiting, "its other runs hold"),
         label + ": the second waits, the first run's output on the node's disk: "
             + job_of(store, two).waiting,
+    );
+
+    // ---- the coordinator upgraded under a node from before, a run under
+    // way there: the seat that carries it stays enabled, so its node runs
+    // it to its end, and the node is given no other run
+    let mut older = store.fleet("node-b") or st::FleetRow { };
+    older.features = "[\"standby\", \"training\"]";
+    store.put_fleet(older) or discard;
+    let node_b = store.node("node-b") or st::NodeRow { };
+    std::test::assert(
+        enabled_on(store, node_b, "list-b-1"),
+        label + ": a run under way on a node from before is assigned enabled",
+    );
+    // its base fetched there, its run cancelled: the seat keeps the base,
+    // which the node keeps as it always did, enabled; and no new run goes
+    // to it, whose end would leave it an idle seat the node refuses
+    state(e, tb, "node-b", "list-b-1", "standby", "");
+    expect(
+        call(e, "POST", "/v1/fine_tuning/jobs/" + behind + "/cancel", key, ""),
+        200,
+        "cancelled",
+    );
+    let after_run = seat_of(store, "node-b", "list-b-1");
+    std::test::assert(
+        !work::seat_idle(after_run.config) && enabled_on(store, node_b, "list-b-1"),
+        label + ": its run ended, its seat keeps its base there, enabled: " + after_run.config,
+    );
+    state(e, tb, "node-b", "list-b-1", "standby", "");
+    let refused = job(e, key, "small", ds);
+    std::test::assert(
+        job_of(store, refused).placement != "list-b"
+            && !st::carries_run(seat_of(store, "node-b", "list-b-1").config),
+        label + ": and no new run goes to it",
     );
 }

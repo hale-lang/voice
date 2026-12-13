@@ -140,10 +140,27 @@ say "held by $NODE"
 # ---- 3. a training placement on the node for the base
 
 placements=$(call admin GET /admin/v1/placements)
-# one that lists the base, or lists none (any base voice trains whose
-# training figure its memory covers; voice refuses the job if it does not)
+# one that lists the base; or one that lists none (any base voice trains),
+# but only when the memory it holds covers a training figure of the base's
+# that its trainer reads: it was sized as it was made, and voice refuses it
+# a base it cannot hold
 placement=$(jq -r --arg n "$NODE" --arg b "$base" \
-  '[.data[] | select(.kind == "training" and .leader == $n and (((.models // []) | length) == 0 or any(.models[]?; .model == $b)))][0].id // empty' <<<"$placements")
+  '[.data[] | select(.kind == "training" and .leader == $n and any(.models[]?; .model == $b))][0].id // empty' <<<"$placements")
+if [ -z "$placement" ]; then
+  recipe_id=$(call admin GET "/admin/v1/models/$base" | jq -r '.recipe // empty')
+  recipe=$([ -z "$recipe_id" ] || call admin GET "/admin/v1/recipes/$recipe_id")
+  while read -r candidate runtime reserved; do
+    [ -n "$candidate" ] && [ -n "$recipe" ] || continue
+    formats=$(call admin GET "/admin/v1/runtimes/$runtime" | jq -c '.formats // []')
+    if jq -e --argjson f "$formats" --argjson r "$reserved" \
+      'any(.variants[]?; (.format as $x | $f | index($x)) and (.training.memory_bytes // 0) > 0 and .training.memory_bytes <= $r)' \
+      <<<"$recipe" >/dev/null; then
+      placement=$candidate
+      break
+    fi
+  done < <(jq -r --arg n "$NODE" \
+    '.data[] | select(.kind == "training" and .leader == $n and ((.models // []) | length) == 0) | "\(.id) \(.runtime // "") \(.reserved_bytes // 0)"' <<<"$placements")
+fi
 if [ -n "$placement" ]; then
   say "training placement $placement already takes $base on $NODE"
 else

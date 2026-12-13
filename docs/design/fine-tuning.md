@@ -322,7 +322,9 @@ run is no ticket. The api assigns a training placement only to a node that
 registered the `training` feature (`Registration.features`), which keeps a
 training seat and runs its run, and `training-on-demand`, which takes it
 idle and fetches a base given it: a node with `training` alone refuses an
-idle seat, so its seat is assigned disabled, saying to upgrade the node.
+idle seat, so it is given no run, and its seat, once idle, is assigned
+disabled, saying to upgrade the node (a run under way there, as the api
+is upgraded under it, goes on to its end).
 
 As built (slice 9): the training seat has no `serves`, so eligibility,
 `/v1/models` and queue planning never see it, and the brain holds it,

@@ -36,4 +36,9 @@ delete from seat s
  where k.seat is not null and s.node = k.node and s.config->>'placement' = k.placement and s.id <> k.seat;
 update node set assignment_version = assignment_version + 1
  where id in (select node from training_kept where seat is not null);
+update seat
+   set config = jsonb_set(config, '{run,disk_bytes}', to_jsonb(greatest(1073741824::bigint,
+         coalesce((select sum((f->>'bytes')::bigint)::bigint from jsonb_array_elements(config->'variant'->'files') as f), 0) / 16)))
+ where config->>'contract' = 'training' and jsonb_typeof(config->'run') = 'object'
+   and config->'run'->'disk_bytes' is null;
 drop table training_kept;

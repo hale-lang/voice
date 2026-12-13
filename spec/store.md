@@ -2421,6 +2421,13 @@ It stamps the seat with the node's new assignment version
 (`config_version`), so a report of an assignment from before the claim is
 no word of the run it is given.
 
+A run present at this migration was claimed before runs said what they
+hold of their node's disk: each is given it here (`run.disk_bytes`), its
+output as voice counts a run's (a sixteenth of its base's files, at least
+1 GiB; its base was fetched with its placement, so none of it is), so the
+claim's check (`claim_job`) and the api's (`disk_fit`) count it as they
+count a run claimed since. A run keeps what it says through its stages.
+
 `waiting` (migration 61) is also what a job a placement took waits for
 while its node fetches its base (`voice.waiting` `fetching`, with how far),
 written only at the status its writer read (`put_job_waiting`), so a
@@ -2465,5 +2472,10 @@ delete from seat s
  where k.seat is not null and s.node = k.node and s.config->>'placement' = k.placement and s.id <> k.seat;
 update node set assignment_version = assignment_version + 1
  where id in (select node from training_kept where seat is not null);
+update seat
+   set config = jsonb_set(config, '{run,disk_bytes}', to_jsonb(greatest(1073741824::bigint,
+         coalesce((select sum((f->>'bytes')::bigint)::bigint from jsonb_array_elements(config->'variant'->'files') as f), 0) / 16)))
+ where config->>'contract' = 'training' and jsonb_typeof(config->'run') = 'object'
+   and config->'run'->'disk_bytes' is null;
 drop table training_kept;
 ```

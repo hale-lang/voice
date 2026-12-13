@@ -11,7 +11,9 @@
 // Then a runner, with stub servers: processes that ended, processes that
 // run, one that answers its health and nothing else, and a port where
 // nothing answers. What it tells is read until it says what is asserted,
-// for up to 15 s: a loaded machine looks late.
+// for up to 15 s: a loaded machine looks late. Read late, a seat may be
+// past its first step, so what it tells is asserted in its order, each
+// seat's lines; the waits themselves are `policy`'s.
 import ".." as node;
 
 const S: Int = 1000000000;
@@ -354,8 +356,14 @@ main locus App {
             std::str::contains(told, "smoke\tdown\t") && !node::alive(self.smoke_pid),
             "one whose first answers are wrong is stopped, its seat down: " + told,
         );
+        // started again only after its seat said why and which attempt: the
+        // runner may be past the first step by the time this is read
         let told = std::io::fs::read_file(told_file) or "";
-        std::test::assert(!std::str::contains(told, REFUSED), "none started again yet: " + told);
+        std::test::assert(
+            before(told, single, "single\t" + REFUSED)
+                && before(told, follower, "follower\t" + REFUSED),
+            "none started again before its seat said so: " + told,
+        );
 
         // the follower joins the leader; a seat is withdrawn
         std::io::fs::write_file(
@@ -383,6 +391,10 @@ main locus App {
         std::test::assert(
             std::str::contains(after, "follower\t" + REFUSED),
             "and the follower's, within the first step: " + after,
+        );
+        std::test::assert(
+            once(after, "single\t" + REFUSED) && once(after, "follower\t" + REFUSED),
+            "each started again once, at its first step: " + after,
         );
         std::test::assert(
             !std::str::contains(after, "looping\t" + REFUSED),
@@ -416,6 +428,21 @@ fn told_once(file: String, line: String) -> String {
         i = i + 1;
     }
     return told;
+}
+
+/// True when `then` is not in `told`, or comes after `first`'s first line.
+fn before(told: String, first: String, then: String) -> Bool {
+    let at = std::str::index_of(told, then);
+    if at < 0 { return true; }
+    let f = std::str::index_of(told, first);
+    return f >= 0 && f < at;
+}
+
+/// True when `line` is in `told` exactly once.
+fn once(told: String, line: String) -> Bool {
+    let at = std::str::index_of(told, line);
+    if at < 0 { return false; }
+    return std::str::index_of(told[(at + len(line))..len(told)], line) < 0;
 }
 
 /// Process `pid`, looked at every 50 ms until it has ended, for up to 15 s.

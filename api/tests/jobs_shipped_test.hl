@@ -1,0 +1,129 @@
+// A fine-tuning job whose base is a recipe voice ships (docs/design/
+// fine-tuning.md, "Caller API"): the data plane, built as the front builds
+// it, with voice's own recipes and no recipes of its own given, reads the
+// base's recipe among them, so a job on a shipped recipe that carries a
+// training figure is admitted, as one on an operator's recipe is.
+import ".." as api;
+import "../../store" as st;
+
+/// A link that keeps nothing.
+locus Quiet {
+    fn place() -> String { return "nats://nats.test:4222"; }
+    fn root() -> String { return "voice"; }
+    fn queues() -> Int { return 0; }
+    fn queue(request_id: String, attempt: Int, reply_to: String) -> api::Offer {
+        return Lost { };
+    }
+    fn assign(node: String, body: String) -> Bool { return true; }
+}
+
+/// An attempt no seat answers.
+locus Lost {
+    fn next(wait: Duration) -> api::LinkMsg { return api::LinkMsg { kind: "lost" }; }
+    fn put(subject: String, msg_id: String, ttl_ms: Int, ticket: String) -> String {
+        return "no_stream";
+    }
+    fn republish(ttl_ms: Int) -> Int { return 0; }
+    fn claim(wait: Duration) -> api::ClaimIn { return api::ClaimIn { kind: "lost" }; }
+    fn decline(reason: String) { }
+    fn grant(grant: Bytes, seat: String, copy: String) { }
+    fn finish() { }
+}
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+fn call(
+    e: api::DataPlane,
+    method: String,
+    path: String,
+    secret: String,
+    body: String
+) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: method,
+            path: path,
+            headers: "Authorization: Bearer " + secret,
+            body: body,
+        },
+    );
+}
+
+const REGISTRATION: String = "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\", \"training\"], \"capabilities\": {\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}], \"disk_free_bytes\": 3500000000000}, \"sources\": [{\"name\": \"drop\", \"kind\": \"inbox\"}]}, \"local\": {\"paused\": false, \"paused_seats\": [], \"reason\": null}}";
+
+fn main() {
+    let store = st::MemoryStore { };
+    let shipped = api::shipped_recipes(fixtures("recipes/ok"));
+    // the data plane as the front builds it: voice's recipes, none given
+    let e = api::DataPlane { link: Quiet { }, store: store, shipped: shipped };
+    let recipes = api::Recipes { store: store, shipped: shipped };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: api::Runtimes {
+            store: store,
+            shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+        },
+        seats: api::Seats { store: store, link: Quiet { } },
+    };
+    api::Accounts { store: store }.create(api::AccountCreate { id: "local", name: "Local" })
+    or discard;
+    api::Projects { store: store }.create(api::ProjectCreate { id: "work", name: "Work" })
+    or discard;
+    let key = (api::Keys { store: store }.create(api::KeyCreate { project: "work", name: "ci" })
+        or api::Key { status: api::KeyStatus::revoked }).secret;
+    let token = (api::Nodes { store: store, link: Quiet { } }.create(
+        api::NodeCreate { id: "node-a" },
+    ) or api::Node { status: api::NodeStatus::down }).enrollment_token;
+    std::test::assert_eq_int(
+        call(e, "POST", "/node/v1/register", token, REGISTRATION).status,
+        200,
+        "node-a registers",
+    );
+    // a catalog model of the recipe voice ships with a training figure
+    catalog.create(
+        api::CatalogModelCreate { id: "fixture", has_recipe: true, recipe: "fixture-trainable" },
+    ) or discard;
+    let mut c = api::PlacementCreate {
+        id: "tune",
+        kind: api::PlacementKind::training,
+        account: "local",
+    };
+    c.nodes.push("node-a") or discard;
+    c.models.push(api::PlacementModelCreate { model: "fixture" }) or discard;
+    placements.create(c) or {
+        std::test::assert(false, "the training placement: " + api::ctl_problem(err).message);
+        api::Placement { }
+    };
+    let ds = call(
+        e,
+        "POST",
+        "/v1/datasets",
+        key,
+        "{\"format\": \"chat\", \"sha256\": \"" + std::str::repeat("1", 64)
+            + "\", \"bytes\": 100, \"source\": {\"kind\": \"inbox\"}}",
+    );
+    std::test::assert(ds.status == 201 || ds.status == 200, "a dataset: " + ds.body);
+    let made = call(
+        e,
+        "POST",
+        "/v1/fine_tuning/jobs",
+        key,
+        "{\"model\": \"fixture\", \"training_file\": "
+            + api::jq(std::json::find_string_field(ds.body, "id")) + "}",
+    );
+    std::test::assert_eq_int(
+        made.status,
+        200,
+        "a job whose base is a shipped recipe with a training figure is admitted: " + made.body,
+    );
+    std::test::assert_eq_str(
+        std::json::find_string_field(made.body, "status"),
+        "queued",
+        "queued",
+    );
+}

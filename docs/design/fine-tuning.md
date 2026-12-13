@@ -8,11 +8,15 @@ datasets on the api [#306](https://github.com/hale-lang/voice/pull/306)
 [#304](https://github.com/hale-lang/voice/pull/304), its runtime
 `unsloth-0.1.0-cuda` shipped with the training placement
 [#307](https://github.com/hale-lang/voice/pull/307); trained recipes and
-their serving [#303](https://github.com/hale-lang/voice/pull/303). Not
-built yet: jobs (slice 6), and so runs, `/v1/fine_tuning/jobs`, billing
-and `RuntimeCreate.methods`; DPO (slice 8). No recipe voice ships carries
-a training figure yet. Notes marked "As built" say where what shipped
-differs from what follows.
+their serving [#303](https://github.com/hale-lang/voice/pull/303); jobs
+[#309](https://github.com/hale-lang/voice/pull/309) (migration 61), and
+so runs, `/v1/fine_tuning/jobs` and billing; DPO and
+`RuntimeCreate.methods` [#310](https://github.com/hale-lang/voice/pull/310);
+bases on demand [#319](https://github.com/hale-lang/voice/pull/319)
+(migration 62). `qwen3-0.6b` carries a training figure
+([#316](https://github.com/hale-lang/voice/pull/316), with the demo,
+[`demo-fine-tuning.md`](../demo-fine-tuning.md)). Notes marked "As built"
+say where what shipped differs from what follows.
 
 Proposed, 2026-12-11. Decided with the operator the same day
 ([hale-lang/voice#295](https://github.com/hale-lang/voice/issues/295)); the
@@ -693,9 +697,9 @@ as for any recipe. Voice ships none.
 ## Slices
 
 Merged: 1 (#302), 2 (#305), 3 (#306), 4 (#304; its runtime JSON with
-#307, and no shipped recipe carries a training figure yet), 5 (#307), 7
-(#303, ahead of 6: a hand-made trained recipe stands on its own). Open: 6,
-8 and 9. Each a pull request, with its part of the contract (openapi.yaml,
+#307, and `qwen3-0.6b`'s training figure with #316), 5 (#307), 7 (#303,
+ahead of 6: a hand-made trained recipe stands on its own), 6 (#309), 8
+(#310), 9 (#319). Each a pull request, with its part of the contract (openapi.yaml,
 protocol.yaml, node.yaml, store.md) beside its code:
 
 1. This design and DIRECTION.md.

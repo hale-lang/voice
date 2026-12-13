@@ -445,7 +445,7 @@ assignment, its adapter already in the store.
   GPU; the contract, its events and exit codes are in
   [`runtimes/README.md`](../../runtimes/README.md).
 - **Versions:** `unsloth-0.1.0-cuda` declares `[supervised]`; DPO needs
-  the trainer image 0.2.0, published once its slice merges and pinned by
+  the trainer image 0.2.0, published after its slice merged and pinned by
   `runtimes/unsloth-0.2.0-cuda.json`, which declares
   `[supervised, dpo]`.
 

@@ -19,6 +19,7 @@ URL and sha256. A runtime names no command.
 | `sd-server-1218-cuda-arm64` | safetensors and gguf, image models | CUDA, linux arm64; compute capability 9.0 or 12.1 | `ghcr.io/hale-lang/voice-sd-server:cuda-1218`, voice's own image, built by [`sd-server/build.sh`](sd-server/build.sh) |
 | `sd-server-1218-cuda-x86-64` | safetensors and gguf, image models | CUDA, linux x86_64; compute capability 8.0, 8.6, 8.9, 9.0 or 12.0 | the same image |
 | `unsloth-0.1.0-cuda` | safetensors, a training placement's bases (it serves no requests) | CUDA, linux arm64 and x86_64; compute capability 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 or 12.1; host driver R580 or later | `ghcr.io/hale-lang/voice-trainer:cuda-0.1.0`, voice's own trainer image, built from [`unsloth/`](unsloth) |
+| `unsloth-0.2.0-cuda` | safetensors, a training placement's bases, supervised and DPO (it serves no requests) | CUDA, linux arm64 and x86_64; compute capability 8.0, 8.6, 8.9, 9.0, 10.0, 12.0 or 12.1; host driver R580 or later | `ghcr.io/hale-lang/voice-trainer:cuda-0.2.0`, voice's own trainer image, built from [`unsloth/`](unsloth) |
 | `decision-0.3.0-mlx` | mlx, decision models only | Metal, macOS arm64 | voice's own archive, built by [`decision-mlx/build.sh`](decision-mlx/build.sh) |
 | `decision-0.1.2-metal` | gguf, decision models only | Metal, macOS 14+ arm64 | voice's own archive: `voice-decide` and `jev-score-v2`, built by [`decision/build.sh`](decision/build.sh) |
 | `decision-0.1.2-cpu` | gguf, decision models only | CPU, linux arm64 and x86_64 | `ghcr.io/hale-lang/voice-decision:cpu-0.1.2` |
@@ -242,10 +243,14 @@ driver of R580 or later (CUDA 13.0).
 
 A trainer runtime names the methods its image trains (`methods`, required
 of an `unsloth` runtime and of no other): `unsloth-0.1.0-cuda` trains
-`supervised` alone, and image 0.2.0 adds `dpo`. A job is handed only to a
-training seat whose runtime trains its method; a dpo job that only
-supervised trainers could take waits, saying to place one on
-unsloth-0.2.0 or later.
+`supervised` alone; `unsloth-0.2.0-cuda` pins image `cuda-0.2.0` (its
+manifest list `sha256:d5f87a1d…`, 6.99 GB unpacked on arm64 and 7.23 GB on
+x86_64) and trains `supervised` and `dpo`. Of trainers a node runs
+equally, voice picks the one that trains the most methods, so a training
+placement takes `unsloth-0.2.0-cuda` unless its operator pins another. A
+job is handed only to a training seat whose runtime trains its method; a
+dpo job that only supervised trainers could take waits, saying to place
+one on unsloth-0.2.0 or later.
 
 `cuda-0.1.0` is 3.70 GB of layers on arm64 and 3.60 GB on x86_64 (the
 registry's manifests), 6.99 GB and 7.23 GB unpacked (`docker image

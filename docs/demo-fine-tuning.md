@@ -8,10 +8,9 @@ is [`scripts/demo-fine-tuning.sh`](../scripts/demo-fine-tuning.sh).
 
 ## What it needs
 
-- A voice whose api serves fine-tuning jobs (`/v1/fine_tuning/jobs`,
-  [hale-lang/voice#309](https://github.com/hale-lang/voice/pull/309)): the
-  demo waits for it to merge.
-- The trainer runtime pinned, `unsloth-0.1.0-cuda`
+- A voice whose api serves fine-tuning jobs (`/v1/fine_tuning/jobs`, in
+  main since [hale-lang/voice#309](https://github.com/hale-lang/voice/pull/309)).
+- A trainer runtime pinned, `unsloth-0.1.0-cuda` or `unsloth-0.2.0-cuda`
   ([`runtimes/README.md`](../runtimes/README.md#unsloth)), and a base whose
   recipe carries a training figure: `qwen3-0.6b`
   ([`recipes/README.md`](../recipes/README.md#training-figures)), as a

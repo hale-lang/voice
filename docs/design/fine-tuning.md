@@ -1,6 +1,6 @@
 # Fine-tuning
 
-Implementation status: in part. Merged: this design
+Implementation status: built, every slice merged: this design
 [#302](https://github.com/hale-lang/voice/pull/302); the node's inbox
 source [#305](https://github.com/hale-lang/voice/pull/305) (migration 59);
 datasets on the api [#306](https://github.com/hale-lang/voice/pull/306)
@@ -13,10 +13,13 @@ their serving [#303](https://github.com/hale-lang/voice/pull/303); jobs
 so runs, `/v1/fine_tuning/jobs` and billing; DPO and
 `RuntimeCreate.methods` [#310](https://github.com/hale-lang/voice/pull/310);
 bases on demand [#319](https://github.com/hale-lang/voice/pull/319)
-(migration 62). `qwen3-0.6b` carries a training figure
+(migration 62); the trainer image 0.2.0, which trains DPO, pinned as
+`unsloth-0.2.0-cuda` [#321](https://github.com/hale-lang/voice/pull/321).
+`qwen3-0.6b` carries a training figure
 ([#316](https://github.com/hale-lang/voice/pull/316), with the demo,
-[`demo-fine-tuning.md`](../demo-fine-tuning.md)). Notes marked "As built"
-say where what shipped differs from what follows.
+[`demo-fine-tuning.md`](../demo-fine-tuning.md)), an estimate until the
+end-to-end run on a DGX Spark ([Verification](#verification)) measures it.
+Notes marked "As built" say where what shipped differs from what follows.
 
 Proposed, 2026-12-11. Decided with the operator the same day
 ([hale-lang/voice#295](https://github.com/hale-lang/voice/issues/295)); the
@@ -281,7 +284,9 @@ its slice 4 adds). A training placement names:
   it holds covers;
 - `runtime`, optional: its trainer, one for all its bases. Left out, voice
   picks the trainer that runs on the node, as it picks a runtime for a
-  safetensors variant there. A base names no runtime of its own;
+  safetensors variant there (as built, #321: of trainers the node runs
+  equally well, the one that trains the most methods). A base names no
+  runtime of its own;
 - `account`: what its runs spend.
 
 **Fit.**
@@ -525,7 +530,7 @@ assignment, its adapter already in the store.
 - **Runtime:** a new `SERVERS` entry, `unsloth`
   ([`api/runtimes.hl`](../../api/runtimes.hl)), that serves the `training`
   contract alone, and a runtime JSON per architecture.
-- **Methods** (not built yet; comes with the jobs and DPO): a trainer
+- **Methods** (as built, #310): a trainer
   runtime declares the methods it trains,
   `RuntimeCreate.methods` (`supervised`, `dpo`): required for server
   `unsloth`, and refused for any other. A training seat's methods are its
@@ -541,12 +546,15 @@ assignment, its adapter already in the store.
   beta). As built (#304): the config takes `method: supervised` (`dpo`
   reserved), `n_epochs`, `learning_rate_multiplier`, `batch_size` and
   `seed`; `--validate` checks a dataset and counts its tokens without a
-  GPU; the contract, its events and exit codes are in
+  GPU. Image 0.2.0 (#310) takes `method: dpo` and its `beta`. The
+  contract, its events and exit codes are in
   [`runtimes/README.md`](../../runtimes/README.md).
 - **Versions:** `unsloth-0.1.0-cuda` declares `[supervised]`; DPO needs
   the trainer image 0.2.0, published after its slice merged and pinned by
   `runtimes/unsloth-0.2.0-cuda.json`, which declares
-  `[supervised, dpo]`.
+  `[supervised, dpo]` (#321). A training placement that names no trainer
+  is given the one that trains the most methods, so 0.2.0; 0.1.0 stays
+  shipped for the placements pinned to it.
 
 ## DPO
 
@@ -613,8 +621,9 @@ its own project (another project's is `404`), a hard delete that is not
 in the change log, and a node keeps what it adopted; unknown fields are
 `400`; `GET /admin/v1/datasets` lists every project's, and the admin UI
 shows them on a Datasets screen under Models. `Assignment.adopt` names at
-most 64 digests, sorted. `preference` is accepted now; matching a job's
-method to a dataset's format comes with the jobs.
+most 64 digests, sorted. `preference` is accepted now; a job's method is
+matched to its datasets' format (`chat` for supervised, `preference` for
+DPO) by the jobs (#309, #310).
 
 **Jobs** are OpenAI-shaped:
 
@@ -751,9 +760,9 @@ protocol.yaml, node.yaml, store.md) beside its code:
    62 for the placements of slice 5; the node's idle training seat; the
    UI's form and inspector.
 
-Slices 2 and 4 start now, in parallel. Slice 3 follows 2. Slice 5 builds on
+Slices 2 and 4 started in parallel. Slice 3 followed 2. Slice 5 built on
 dynamic placement's `kind` (its slice 4) and on standby seats and their
-`verified` inputs (its slice 3), and comes after both merge.
+`verified` inputs (its slice 3), and came after both merged.
 
 ## Verification
 

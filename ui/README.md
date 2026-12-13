@@ -122,7 +122,8 @@ One per part of the admin API, listed on the rail in layers
 (`apps/admin/src/nav.ts`, which places each screen under its layer's
 route, `#/models/nodes/<node>`; a route from before the layers opens where
 its screen lives now): Overview; Models (Catalogue, Placements, Nodes,
-Recipes, Runtimes, Datasets, Accounts, Queues, Requests, Live); Projects;
+Recipes, Runtimes, Datasets, Fine-tuning, Accounts, Queues, Requests,
+Live); Projects;
 Conversations (Chat, Conversations, Tools: the hosted tools Chat offers);
 and apart, Changes and API. A route of the Harness layer from before opens
 the overview, its Tools under Conversations.
@@ -146,6 +147,10 @@ the overview, its Tools under Conversations.
   rotation, the sources (inboxes) it declares.
 - **Datasets:** every project's datasets: format, digest, size, status,
   the nodes that hold each and the nodes whose inbox has it.
+- **Fine-tuning:** every project's jobs, the newest first: base, status,
+  placement and what each is doing now (what it waits for, its tokens
+  trained, what it trained or why it failed); a job's inspector has its
+  events and its loss by step.
 - **Seats:** a form per engine, rendered from its `config_schema`.
 - **Models:** every model, however it is served, in one list: its source
   read off what serves it (a placement: local; an `openai-compatible`

@@ -189,11 +189,13 @@ it reads it.
 
 ## Training figures
 
-A safetensors variant a training placement may name as a base carries a
+A safetensors variant a training placement may take as a base carries a
 training figure (`training`: `memory_bytes` at `max_seq_len`;
-`RecipeVariant.training` in the contract): what one run of voice's one
-method holds of its node's memory for models, the method fixed by the
-trainer ([`runtimes/README.md`](../runtimes/README.md#unsloth): the base in
+`RecipeVariant.training` in the contract); only a generative recipe's
+carries one, and a variant without one is never trained. It is what one
+run of voice's one method holds of its node's memory for models, the
+method fixed by the trainer
+([`runtimes/README.md`](../runtimes/README.md#unsloth): the base in
 4 bits, a rank-16 adapter, one sequence of at most `max_seq_len` tokens a
 micro-batch whatever the batch, 8-bit AdamW). Its seat adds its process's
 own 2 GiB, as every seat does (`api/placements.hl`, `SEAT_OVERHEAD_BYTES`):
@@ -227,8 +229,8 @@ and replace it with what the run held.
 ## Trained recipes
 
 A trained recipe (`origin: trained`) is a LoRA adapter trained over a
-published recipe: a fine-tuning run makes one, and until runs do, the
-operator allows one made by hand on the admin plane. It names its base (a
+published recipe: a fine-tuning job's run makes one, and the operator may
+allow one made by hand on the admin plane. It names its base (a
 generative recipe and one of its `safetensors` variants, never a trained
 one), its adapter (exactly `adapter_model.safetensors` and
 `adapter_config.json`, as PEFT writes them, each pinned by its size and
@@ -244,23 +246,11 @@ adapter of rank up to 16; `api/trained.hl` `trained_memory`). While a
 trained recipe names a base, the base is not removed. Voice ships none: its
 adapter is held by the node that trained it alone. An adapter has no source
 to fetch it from yet: a node takes its files only from its own store
-(`blobs/<sha256>`, where the operator puts them by hand until a run
-does, reported in the node's inventory), so a trained recipe is placed only on
+(`blobs/<sha256>`, where a run puts them, or the operator by hand,
+reported in the node's inventory), so a trained recipe is placed only on
 nodes whose store holds every one at its pinned size, the node it was
 trained on, and a placement elsewhere is refused naming the nodes that
 hold it; and only on nodes that registered they serve adapters (a node
 from before would serve the base weights alone under its name). It is served by
 a runtime that loads adapters (`runtimes/README.md`), vLLM, as the catalog
 model made from it, over the base's weights.
-
-## Training figures
-
-A `safetensors` variant of a generative recipe may say what training it
-takes with voice's one method, QLoRA at rank 16: `training: {memory_bytes,
-max_seq_len}`, measured by hand on the trainer, as `memory_bytes` is for
-serving (`RecipeVariantTraining` in
-[`spec/openapi.yaml`](../spec/openapi.yaml)). Only a recipe with such a
-variant is a base a training placement may name, judged on that figure; a
-variant without one is never trained. No shipped recipe carries one yet,
-since none has been measured on the trainer, so a training placement names
-a recipe the operator allowed with one.

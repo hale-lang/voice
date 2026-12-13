@@ -19,13 +19,15 @@ the data plane ([`api/data_plane.hl`](../api/data_plane.hl)), a `std::http`
 handler on the same listener and connection: the OpenAI-compatible inference
 wire (`/v1/responses`, `/v1/chat/completions`, streamed,
 `/v1/images/generations`, `/v1/audio/transcriptions`), the caller plane's
-`/v1/models`, `/v1/capabilities`, `/v1/datasets` and `/v1/open-interest`,
-the node link (`/node/v1/*`), the admin event stream, the board
-(`/admin/v1/queues`, the brain's JSON as it is stored), the admin lists of
-interests and datasets (`/admin/v1/open-interest`, `/admin/v1/datasets`),
-the probes (`/healthz`, `/readyz`) and the app. The data plane
-authenticates its own callers (a project key, a node's token, the operator
-token on the event stream, the board and the two admin lists) and keeps the OpenAI error
+`/v1/models`, `/v1/capabilities`, `/v1/datasets`, `/v1/open-interest` and
+`/v1/fine_tuning/jobs`, the node link (`/node/v1/*`), the admin event
+stream, the board (`/admin/v1/queues`, the brain's JSON as it is stored),
+the admin lists of interests, datasets and fine-tuning jobs
+(`/admin/v1/open-interest`, `/admin/v1/datasets`,
+`/admin/v1/fine-tuning/jobs`), the probes (`/healthz`, `/readyz`) and the
+app. The data plane authenticates its own callers (a project key, a
+node's token, the operator token on the event stream, the board and the
+admin lists) and keeps the OpenAI error
 shape, which never moves; the exposure's gate judges only the rows. The probes
 ignore credentials: the exposure judges every credential a request sends
 before it routes it, so a probe as a row refused a project key; the data plane
@@ -75,6 +77,7 @@ id"}}`. The rows are the contract: `hale api export` of the surface is
 | inference | `POST /v1/responses`, `POST /v1/chat/completions`, served by a node's seat over NATS, streamed or not (as SSE with `"stream": true`); `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, answered whole |
 | interest | `GET`, `POST /v1/open-interest`; `PUT`, `DELETE /v1/open-interest/{interest}` (a project key); `GET /admin/v1/open-interest` |
 | datasets | `GET`, `POST /v1/datasets`; `GET`, `DELETE /v1/datasets/{dataset}` (a project key); `GET /admin/v1/datasets` |
+| fine-tuning | `GET`, `POST /v1/fine_tuning/jobs`; `GET /v1/fine_tuning/jobs/{job}`, `.../events`, `.../checkpoints`; `POST .../cancel` (a project key); `GET /admin/v1/fine-tuning/jobs`, `.../{job}`, `.../{job}/events` |
 | the catalog | `GET`, `POST /admin/v1/models`; `GET`, `PATCH`, `DELETE /admin/v1/models/{model}` |
 | projects, budgets, limits | `/admin/v1/projects`, `.../{project}`, `.../{project}/budget`, `.../{project}/limits` |
 | keys | `GET`, `POST .../keys`; `GET`, `PATCH`, `DELETE .../keys/{key}` |
@@ -82,7 +85,7 @@ id"}}`. The rows are the contract: `hale api export` of the surface is
 | nodes and seats | `/admin/v1/nodes`, `.../{node}`, `.../{node}/token`, `.../{node}/seats`, `.../{node}/seats/{seat}` |
 | the schedule | `POST /admin/v1/placements/{placement}/schedule` (the scheduler token alone); `POST /admin/v1/scheduler/token` |
 | the change log | `GET /admin/v1/changes`, written by every admin write above |
-| the node plane | `/node/v1/register`, `assignment`, `heartbeat`, `seats`, `capabilities`, `local`, `quota`, `draining` (an enrollment token required) |
+| the node plane | `/node/v1/register`, `assignment`, `heartbeat`, `seats`, `capabilities`, `local`, `inventory`, `quota`, `link-checks`, `draining`, `runs/{run}` (an enrollment token required) |
 
 Everything above reaches the configuration and the fleet's reports through
 the `Store` interface ([`store/store.hl`](../store/store.hl)). Given
@@ -1480,7 +1483,9 @@ trainer is pinned first (`trainer_on`): the runtime named, which must be
 one whose server serves the contract `training` (lib/work
 `serves_contract`: voice's trainer, `unsloth`, alone) and reads
 safetensors on the node's platform and accelerator, or else the one
-`runtime_reading` picks there, as for a safetensors variant. A base it
+`runtime_reading` picks there, as for a safetensors variant (of trainers
+equally placed, the one that trains the most methods, so
+`unsloth-0.2.0-cuda` over `unsloth-0.1.0-cuda`). A base it
 lists is a catalog model whose own contract is `generative` (one that
 answers anything else is refused, its recipe's contract notwithstanding),
 whose recipe has a variant that carries a training figure

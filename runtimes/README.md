@@ -233,8 +233,8 @@ bitsandbytes' CUDA 13.0 library carries sm_121 code of its own.
 `unsloth-0.1.0-cuda` pins `cuda-0.1.0` by its manifest list's digest, one
 tag over linux arm64 and x86_64. It serves no requests: only a training
 placement's seat runs it (`ManagedConfig.contract: training`), and the api
-picks it for one as the one runtime whose server serves that contract
-(`unsloth`), unless the placement names its trainer (`PlacementCreate.runtime`).
+picks a runtime whose server serves that contract (`unsloth`) for one,
+unless the placement names its trainer (`PlacementCreate.runtime`).
 Its license is Unsloth's, Apache 2.0, at the commit that made
 2026.12.7 (`339a5c8`, upstream's `v0.1.933-beta`); every other package in
 the image runs under its own. It names compute capabilities 8.0, 8.6, 8.9,
@@ -253,21 +253,22 @@ job is handed only to a training seat whose runtime trains its method; a
 dpo job that only supervised trainers could take waits, saying to place
 one on unsloth-0.2.0 or later.
 
-`cuda-0.1.0` is 3.70 GB of layers on arm64 and 3.60 GB on x86_64 (the
-registry's manifests), 6.99 GB and 7.23 GB unpacked (`docker image
-inspect` in the workflow run that published it). A node pulls it into
-Docker's storage, not its store, and a placement counts only an archive a
-runtime declares, never an image's size: a training node needs that room
-in Docker's storage beside the bases' weights, or its seats go down with
-Docker's reason as the pull fails.
+`cuda-0.1.0` and `cuda-0.2.0` are each 3.70 GB of layers on arm64 and
+3.60 GB on x86_64 (the registry's manifests), 6.99 GB and 7.23 GB
+unpacked (`docker image inspect` in the workflow run that published each).
+A node pulls the image into Docker's storage, not its store, and a placement
+counts only an archive a runtime declares, never an image's size: a
+training node needs that room in Docker's storage beside the bases'
+weights, or its seat goes down with Docker's reason as the pull fails.
 
-A node does not start it yet: a training seat stands by, its base's
-weights and this image fetched and verified, until fine-tuning's jobs
-assign it a run. The node is to run it as it runs every image: by digest,
-as its own account (`--user`, `HOME=/tmp`), with `--gpus all` and **no
-network** (`--network none`), the base model's directory and the dataset
-read-only, and one writable run directory. Voice writes one config, and the image's
-entrypoint takes it:
+A training seat stands by idle, this image alone fetched and verified,
+until a job is assigned it with its base, whose weights its node then
+fetches and verifies; it starts no server. The node runs the trainer for
+each of a run's stages as it runs every image: by digest, as its own
+account (`--user`, `HOME=/tmp`), with **no network** (`--network none`),
+`--gpus all` to train (validating takes none), the base model's
+directory and the dataset read-only, and one writable run directory.
+Voice writes one config, and the image's entrypoint takes it:
 
     train.py --config CONFIG            train (resuming the run's latest checkpoint)
     train.py --config CONFIG --validate validate the dataset and count its tokens; no GPU

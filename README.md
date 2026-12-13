@@ -387,14 +387,13 @@ models callers wait for: a request for one not running answers
 brain's scheduler starts the model most asked for, a tenure at a time
 ([design](./docs/design/dynamic-placement.md)).
 
-Next: **fine-tuning**, LoRA training (supervised, then DPO) on a node the
-operator hands to training, from datasets copied into a node's inbox and
-pinned by digest, through OpenAI-shaped `/v1/fine_tuning/jobs`; the result
-is a trained recipe the operator places
-([design](./docs/design/fine-tuning.md)). Nodes' inboxes, `/v1/datasets`,
-training placements, the trainer image and trained recipes (a base and a
-LoRA adapter pinned by digest, served by vLLM on a node that holds the
-adapter) are in; the jobs, then DPO, follow.
+**Fine-tuning**: LoRA training, supervised or DPO, on a node the operator
+hands to training, from datasets copied into a node's inbox and pinned by
+digest, through OpenAI-shaped `/v1/fine_tuning/jobs`; the result is a
+trained recipe the operator places
+([design](./docs/design/fine-tuning.md), a
+[demo](./docs/demo-fine-tuning.md)). Voice's trainer image 0.2.0
+(`unsloth-0.2.0-cuda`) trains both; 0.1.0 trains supervised alone.
 
 ## More
 

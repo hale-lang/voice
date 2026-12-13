@@ -53,7 +53,7 @@ sample.key = key.id;
 // it leaves interest
 const hardware = { os: 'linux', arch: 'arm64', memory_bytes: 137438953472, model_memory_bytes: 120000000000, accelerators: [{ kind: 'cuda', name: 'NVIDIA GB10', memory_bytes: 137438953472, unified: true }], disk_free_bytes: 3500000000000 };
 {
-  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware, sources: [{ name: 'inbox', kind: 'inbox' }] }, features: ['standby', 'training'], local: { paused: false, paused_seats: [], reason: null } }) });
+  const r = await fetch(base + '/node/v1/register', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${nodeToken}` }, body: JSON.stringify({ protocol: 3, version: 'live', capabilities: { engines: [{ id: 'static', kind: 'static', models: null, config_schema: { type: 'object' } }, { id: 'managed', kind: 'managed', models: null, config_schema: { type: 'object' } }], hardware, sources: [{ name: 'inbox', kind: 'inbox' }] }, features: ['standby', 'training', 'training-on-demand'], local: { paused: false, paused_seats: [], reason: null } }) });
   if (r.status !== 200) { console.log('FAIL setup register', r.status, (await r.text()).slice(0, 200)); process.exit(1); }
 }
 await setup('/admin/v1/recipes', recipe('live-placed'));
@@ -68,6 +68,8 @@ await setup('/admin/v1/recipes', { id: 'live-trainable', license: { name: 'apach
 await setup('/admin/v1/models', { id: 'live-base', recipe: 'live-trainable', price: { input_per_mtok_micros: 100000, output_per_mtok_micros: 300000, training_per_mtok_micros: 2000000, currency: 'USD' } });
 await setup('/admin/v1/runtimes', { id: 'live-unsloth', license: { name: 'apache-2.0', url: 'https://github.com/unslothai/unsloth/blob/main/LICENSE' }, server: 'unsloth', formats: ['safetensors'], accelerator: 'cuda', platforms: [{ os: 'linux', arch: 'arm64' }], artifact: { kind: 'container', image: 'ghcr.io/hale-lang/voice-trainer', digest: 'sha256:' + '7'.repeat(64) }, methods: ['supervised'] });
 await setup('/admin/v1/placements', { id: 'live-tune', kind: 'training', models: [{ model: 'live-base' }], nodes: ['laptop'], account: 'claude-work' });
+// and one that lists no base, taking any voice trains, its trainer named
+await setup('/admin/v1/placements', { id: 'live-any', kind: 'training', nodes: ['laptop'], account: 'claude-work', runtime: 'live-unsloth' });
 await setup('/admin/v1/placements', { id: 'live-sample', model: 'live-local', nodes: ['laptop'], account: 'claude-work', runtime: 'llama-server-b12977-cuda' });
 await setup('/admin/v1/placements', { id: 'live-dynamic', kind: 'dynamic', models: [{ model: 'live-dynamic', runtime: 'llama-server-b12977-cuda' }, { model: 'live-dynamic-2', runtime: 'llama-server-b12977-cuda' }], nodes: ['laptop'], account: 'claude-work' });
 // and a second, which the scheduler's decision starts (a decision answers

@@ -1,28 +1,34 @@
 // Fine-tuning's runs on the api (docs/design/fine-tuning.md, "Training
 // placement", "A run on the node"): which queued job each free training
-// placement takes, the claim that hands it the job, what a job no placement
-// can take waits for, and the end of a run.
+// placement takes, the claim that hands its seat the job's base and run,
+// what a job no placement can take waits for, the fetch of a run's base,
+// and the end of a run.
 //
 // A run is no ticket on the work queues: a job is a row (store/jobs.hl),
-// and its run is the `run` of its base's seat's config (protocol.yaml
-// `ManagedConfig.run`), which reaches the node through the assignment as
-// every seat's config does (fleet.hl `assignment_of`, link.hl `assign`).
-// The api tries to hand out runs (`assign_runs`) after any write that may
-// let a placement take a job, once it has committed: a job made or a run
-// ended (jobs.hl), a training placement made (placements.hl), a node
-// registered, a node's store holding a digest it did not (fleet.hl
-// `inventory`), and a training seat's `verified` newly the key of the config
-// it was assigned (fleet.hl `put_states`): a placement made where its base
-// and the dataset were on disk already fetches nothing, and that report is
-// the one that makes it eligible.
+// and its run is the `run` of its placement's one seat's config
+// (protocol.yaml `ManagedConfig.run`), written there with the job's base
+// (its `model` and `variant`), which reaches the node through the
+// assignment as every seat's config does (fleet.hl `assignment_of`, link.hl
+// `assign`). The node fetches the base as any seat's weights, and runs the
+// run once they are verified: a training placement fetches nothing of a
+// base until a job of it is assigned, and a base its node's store holds is
+// fetched no more. The api tries to hand out runs (`assign_runs`) after any
+// write that may let a placement take a job, once it has committed: a job
+// made or a run ended (jobs.hl), a training placement made (placements.hl),
+// a node registered or back up, a node's store holding a digest it did not
+// (fleet.hl `inventory`), a training seat's state for its config as it is
+// changed or its node applying an assignment it had not (fleet.hl
+// `put_states`).
 //
 // For each free training placement it takes the oldest queued job that
-// placement may take: its base among the placement's, that base's seat
-// verified, an account the job may spend, the node up and holding the job's
-// digests in its store. A job no free placement can take never holds back
-// one behind it. The job is claimed in the write that gives the seat its
-// run (`Store.claim_job`): of two api instances that both pick it, one gets
-// it and the other takes the next.
+// placement may take: its base one the placement allows (`placement_base`),
+// a method its trainer trains, an account the job may spend, the node
+// holding the job's digests in its store, and room on its disk for the
+// base's files it does not hold and the run's output (`disk_fit`). A job
+// no free placement can take never holds back one behind it. The job is
+// claimed in the write that gives the seat its base and run
+// (`Store.claim_job`): of two api instances that both pick it, one gets it
+// and the other takes the next.
 
 // ---- helpers ---------------------------------------------------------
 
@@ -67,31 +73,77 @@ fn config_with(config: String, drop: String, extra: String) -> String {
     return "{" + out.text() + extra + "}";
 }
 
-/// Seat config `config` running job `j` at `stage` (protocol.yaml
-/// `ManagedConfig.run`): off standby, with the run's id, its stage, its
-/// method and hyperparameters as the job asked them ("auto" for the trainer
-/// to resolve), its seed, and its datasets by sha256 and size, which its
-/// node holds in its store. Off any run (`stage` ""): on standby again, its
-/// base's weights kept.
+/// Job `j`'s run at `stage`, as a seat's config carries it (protocol.yaml
+/// `ManagedRun`): the run's id, its stage, its method and hyperparameters
+/// as the job asked them ("auto" for the trainer to resolve), its seed, its
+/// datasets by sha256 and size, which its node holds in its store, and what
+/// it holds of its node's disk (`disk`, the JSON of its `disk_bytes` as it
+/// was claimed: its base's files the node did not hold and its output,
+/// `disk_fit`; "" leaves it out, as a run claimed before runs said it and
+/// not backfilled says none), which the node reads past.
+fn run_json(j: st::JobRow, stage: String, disk: String) -> String {
+    return "{\"id\": " + jq(j.id) + ", \"stage\": " + jq(stage) + ", \"method\": "
+        + jq(text_of(j.method, "type")) + ", \"hyperparameters\": "
+        + hyperparameters_of(j.method) + ", \"seed\": " + to_string(j.seed)
+        + (if len(disk) > 0 { ", \"disk_bytes\": " + disk } else { "" })
+        + ", \"training_file\": {\"sha256\": " + jq(j.training_sha256) + ", \"bytes\": "
+        + to_string(j.training_bytes) + "}"
+        + (
+            if len(j.validation_file) > 0 {
+                ", \"validation_file\": {\"sha256\": " + jq(j.validation_sha256) + ", \"bytes\": "
+                    + to_string(j.validation_bytes) + "}"
+            } else {
+                ""
+            }
+        ) + "}";
+}
+
+/// Seat config `config` running job `j` at `stage`: off standby, with the
+/// run (`run_json`, what it holds of its node's disk as it was claimed,
+/// carried as the run said it, never made up where it said none), its base
+/// as it is. Off any run (`stage` ""): on standby again, keeping
+/// its base, so a job of the same base after it has its node fetch nothing
+/// again.
 fn config_of(config: String, j: st::JobRow, stage: String) -> String {
     if len(stage) == 0 { return config_with(config, ",run,standby,", ", \"standby\": true"); }
-    let kind = text_of(j.method, "type");
     return config_with(
         config,
         ",run,standby,",
-        ", \"standby\": false, \"run\": {\"id\": " + jq(j.id) + ", \"stage\": " + jq(stage)
-            + ", \"method\": " + jq(kind) + ", \"hyperparameters\": "
-            + hyperparameters_of(j.method) + ", \"seed\": " + to_string(j.seed)
-            + ", \"training_file\": {\"sha256\": " + jq(j.training_sha256) + ", \"bytes\": "
-            + to_string(j.training_bytes) + "}"
+        ", \"standby\": false, \"run\": "
+            + run_json(
+                j,
+                stage,
+                std::str::trim(
+                    std::json::find_field_raw(
+                        std::json::find_field_raw(config, "run"),
+                        "disk_bytes",
+                    ),
+                ),
+            ),
+    );
+}
+
+/// Training seat config `config` given job `j`'s base `b` with the job's
+/// run, at its first stage (`validate`): the base's catalog model, the
+/// context its recipe is made for, its variant whole and its figure
+/// reserved, in place of what the seat held before (none while idle, or the
+/// last run's base); its trainer as it is, pinned; the run holding
+/// `disk_bytes` of its node's disk. Its node fetches the base, as any
+/// seat's weights, before the run starts; a base its store holds, it
+/// fetches no more.
+fn claimed_config(config: String, j: st::JobRow, b: TrainingBase, disk_bytes: Int) -> String {
+    return config_with(
+        config,
+        ",model,context_length,reserved_bytes,variant,run,standby,",
+        ", \"model\": " + jq(j.model)
             + (
-                if len(j.validation_file) > 0 {
-                    ", \"validation_file\": {\"sha256\": " + jq(j.validation_sha256)
-                        + ", \"bytes\": " + to_string(j.validation_bytes) + "}"
+                if b.context_length > 0 {
+                    ", \"context_length\": " + to_string(b.context_length)
                 } else {
                     ""
                 }
-            ) + "}",
+            ) + ", \"reserved_bytes\": " + to_string(b.figure) + ", \"variant\": " + b.variant
+            + ", \"standby\": false, \"run\": " + run_json(j, "validate", to_string(disk_bytes)),
     );
 }
 
@@ -117,16 +169,15 @@ fn missing_of(blobs: String, files: String) -> String {
     return "";
 }
 
-/// What training placement row `r` gives base `model`: its node (`leader`)
-/// and the id of the base's seat there, "" when it lists none.
-fn base_seat(r: st::PlacementRow, model: String) -> String {
+// ---- a training placement's seat and the bases it allows -----------------
+
+/// The id of training placement row `r`'s one seat on its node (its body's
+/// `seat`, `<node>/<id>`), "" for none.
+fn place_seat(r: st::PlacementRow) -> String {
     let leader = text_of(r.body, "leader");
-    for pm in placed_models(r).items {
-        if pm.model == model && std::str::starts_with(pm.seat, leader + "/") {
-            return pm.seat[(len(leader) + 1)..len(pm.seat)];
-        }
-    }
-    return "";
+    let seat = text_of(r.body, "seat");
+    if !std::str::starts_with(seat, leader + "/") { return ""; }
+    return seat[(len(leader) + 1)..len(seat)];
 }
 
 /// True when the trainer of training seat config `config` trains `method`
@@ -144,34 +195,30 @@ fn trains_method(config: String, method: String) -> Bool {
     };
 }
 
-/// The job a seat of training placement row `r` runs now, "" for none.
+/// The job training placement row `r`'s seat runs now, "" for none.
 fn place_run(store: st::Store, r: st::PlacementRow) -> String fallible(st::StoreError) {
-    let leader = text_of(r.body, "leader");
-    for pm in placed_models(r).items {
-        if !std::str::starts_with(pm.seat, leader + "/") { continue; }
-        let s = store.seat(leader, pm.seat[(len(leader) + 1)..len(pm.seat)]) or raise;
-        if s.present && text_of(s.config, "placement") == r.id && len(st::run_of(s.config)) > 0 {
-            return st::run_of(s.config);
-        }
-    }
+    let seat = place_seat(r);
+    if len(seat) == 0 { return ""; }
+    let s = store.seat(text_of(r.body, "leader"), seat) or raise;
+    if s.present && text_of(s.config, "placement") == r.id { return st::run_of(s.config); }
     return "";
 }
 
-/// Why the base seat `seat` of training placement `r` takes no run now, ""
-/// when it may: the seat gone, its node revoked or registered without
-/// training seats, or the seat not ready for a run as a training seat is
-/// judged (inference.hl `training_unready`: enabled, its account active, its
-/// node up and not draining, its assignment applied, no local hold,
-/// `standby`, and the inputs of its config now verified on the node).
-fn base_unready(
-    store: st::Store,
-    r: st::PlacementRow,
-    seat: String
-) -> String fallible(st::StoreError) {
+/// Why training placement `r`'s seat takes no run now, "" when it is free
+/// to: the seat gone, its node revoked or registered without training
+/// seats or training on demand (`training-on-demand`: a node from before
+/// keeps a run under way, and is given no other), or the seat not free as
+/// a training seat is judged (inference.hl
+/// `training_unready`: enabled, its account active, its node up and not
+/// draining, its assignment applied, no local hold, and reported
+/// `standby` or `down` for its config as it is). Whether it carries a run
+/// is `place_run`'s.
+fn place_unready(store: st::Store, r: st::PlacementRow) -> String fallible(st::StoreError) {
     let node = text_of(r.body, "leader");
+    let seat = place_seat(r);
     let s = store.seat(node, seat) or raise;
-    if !s.present || text_of(s.config, "placement") != r.id {
-        return "its seat " + node + "/" + seat + " is gone";
+    if len(seat) == 0 || !s.present || text_of(s.config, "placement") != r.id {
+        return "its seat " + text_of(r.body, "seat") + " is gone";
     }
     let n = store.node(node) or raise;
     if !n.present || n.revoked { return "node " + node + " is revoked"; }
@@ -179,7 +226,237 @@ fn base_unready(
     if !work::has_feature(f.features, "training") {
         return "node " + node + " registered without training seats";
     }
+    // a node from before runs the run it has to its end, and is given no
+    // other: it would refuse the idle seat the run's end leaves
+    if !work::has_feature(f.features, "training-on-demand") {
+        return predates_on_demand(node);
+    }
     return training_unready(store, s) or raise;
+}
+
+/// A job's base as a training placement trains it (`placement_base`): its
+/// recipe, the variant its seat is given (as the recipe holds it, JSON),
+/// the context the recipe is made for, and its training figure, what a run
+/// of it takes of the node's memory; or why the placement does not take it
+/// (`why`, "" when it does).
+type TrainingBase {
+    why: String = "";
+    recipe: String = "";
+    variant: String = "";
+    context_length: Int = 0;
+    figure: Int = 0;
+}
+
+/// Recipe `id`'s body: the operator's, kept in `store` and not withdrawn,
+/// or voice's own (`shipped`, a body a line: runtimes.hl `shipped_line`);
+/// "" when there is none.
+fn recipe_text(store: st::Store, shipped: String, id: String) -> String fallible(st::StoreError) {
+    if len(id) == 0 { return ""; }
+    let row = store.recipe(id) or raise;
+    if row.present { return if row.removed { "" } else { row.body }; }
+    return shipped_line(shipped, id);
+}
+
+/// Base `model` as training placement row `r` trains it (`TrainingBase`),
+/// under its seat's trainer: a base it lists, on the variant chosen when it
+/// was placed; listing none, any catalog model that answers text, made from
+/// a published recipe (never a fine-tuned model, as a job's base never is),
+/// on the variant of the largest training figure (`RecipeVariant.training`)
+/// that its trainer reads and the memory it holds covers (its
+/// `reserved_bytes`, the largest figure that fitted its node when it was
+/// placed), as a base it lists is chosen. Otherwise why not, naming the
+/// placement.
+fn placement_base(
+    store: st::Store,
+    shipped: String,
+    r: st::PlacementRow,
+    model: String
+) -> TrainingBase fallible(st::StoreError) {
+    let m = store.model(model) or raise;
+    if !m.present || m.removed {
+        return TrainingBase { why: "no model " + model + " in the catalog" };
+    }
+    let listed = placed_models(r);
+    let mut named = "";
+    for pm in listed.items {
+        if pm.model == model { named = pm.variant; }
+    }
+    if listed.items.count() > 0 && len(named) == 0 {
+        return TrainingBase { why: "training placement " + r.id + " does not list base " + model };
+    }
+    let body = recipe_text(store, shipped, m.recipe) or raise;
+    if len(body) == 0 {
+        return TrainingBase { why: "base " + model + "'s recipe " + m.recipe + " is gone" };
+    }
+    let variants = std::json::find_field_raw(body, "variants");
+    let mut out = TrainingBase {
+        recipe: m.recipe,
+        context_length: std::json::find_int_field(body, "context_length"),
+    };
+    if len(named) > 0 {
+        let v = variant_body_of(variants, named);
+        let figure = std::json::find_int_field(
+            std::json::find_field_raw(v, "training"),
+            "memory_bytes",
+        );
+        if v == "{}" || figure <= 0 {
+            return TrainingBase {
+                why: "variant " + named + " of base " + model + "'s recipe " + m.recipe
+                    + ", which training placement " + r.id + " trains it on, is gone",
+            };
+        }
+        out.variant = v;
+        out.figure = figure;
+        return out;
+    }
+    let contract = contract_of(m.contract);
+    if contract != "generative" {
+        return TrainingBase {
+            why: "model " + model + " answers " + contract
+                + ": a training placement trains a model that answers text",
+        };
+    }
+    if len(std::str::trim(std::json::find_field_raw(body, "base"))) > 0 {
+        return TrainingBase {
+            why: "model " + model + " is fine-tuned: a job trains a base, never a fine-tuned model",
+        };
+    }
+    // its trainer, as its seat's config pins it
+    let s = store.seat(text_of(r.body, "leader"), place_seat(r)) or raise;
+    let formats = std::json::find_field_raw(
+        std::json::find_field_raw(s.config, "runtime"),
+        "formats",
+    );
+    let held = std::json::find_int_field(r.body, "reserved_bytes");
+    let mut least = 0;
+    let mut it = std::json::array_first(variants);
+    while !it.done {
+        let v = std::str::trim(it.element);
+        it = std::json::array_next(it);
+        let figure = std::json::find_int_field(
+            std::json::find_field_raw(v, "training"),
+            "memory_bytes",
+        );
+        if figure <= 0
+            || !std::str::contains(formats, jq(std::json::find_string_field(v, "format")))
+        {
+            continue;
+        }
+        if figure > held {
+            if least == 0 || figure < least { least = figure; }
+            continue;
+        }
+        if figure > out.figure {
+            out.variant = v;
+            out.figure = figure;
+        }
+    }
+    if out.figure > 0 { return out; }
+    return TrainingBase {
+        why: if least > 0 {
+            "base " + model + " takes " + gb(least) + " to train, more than training placement "
+                + r.id + " holds (" + gb(held) + ")"
+        } else {
+            "no variant of base " + model + "'s recipe " + m.recipe
+                + " carries a training figure its trainer reads, so it is not trained"
+        },
+    };
+}
+
+/// The bytes a run's output takes on its node's disk, beside its base's
+/// files (`v`, the variant): its adapter and the two checkpoints its
+/// trainer keeps, each the adapter with its optimizer's state, in its run's
+/// directory; counted as a sixteenth of the base's files, at least 1 GiB.
+fn run_output_bytes(v: String) -> Int {
+    let share = fetched_bytes(v) / 16;
+    return if share < RUN_OUTPUT_MIN { RUN_OUTPUT_MIN } else { share };
+}
+
+/// The least a run's output is counted at (`run_output_bytes`): 1 GiB.
+const RUN_OUTPUT_MIN: Int = 1073741824;
+
+/// What node `node`'s disk leaves a run of base `model` (its variant `v`,
+/// under its seat `seat`'s trainer `runtime`), as `disk_fit` judges it: why
+/// it cannot take it (`why`, "" when it can); and what a claim holds the
+/// store to (`st::JobDisk`): the room the node's disk leaves for runs, and
+/// what this one takes.
+type DiskFit { why: String = ""; disk: st::JobDisk = st::JobDisk { }; }
+
+/// Whether node `node`'s disk takes base `model` (its variant `v`, under
+/// its seat `seat`'s trainer `runtime`) for a run: what of the base its
+/// store does not hold (held blobs take no disk: placements.hl `disk_once`,
+/// against its store's last report and what it is known to hold,
+/// `readied_at`) and the run's output (`run_output_bytes`), together with
+/// what the runs on its other seats hold of it (each its `disk_bytes` as it
+/// was claimed, or backfilled for a run from before they said it), must
+/// fit the disk it declared free (its hardware's
+/// `disk_free_bytes`) less what its seats that carry no run still fetch
+/// there, each file counted once. The room and this run's need go to the
+/// claim, which holds them to the runs the store holds with the node's
+/// lock, so two runs claimed at once on one node never spend one room. A
+/// node that declared no disk is not judged.
+@unbounded
+fn disk_fit(
+    store: st::Store,
+    node: String,
+    seat: String,
+    model: String,
+    v: String,
+    runtime: String
+) -> DiskFit fallible(st::StoreError) {
+    let f = store.fleet(node) or raise;
+    let hw = std::str::trim(std::json::find_field_raw(f.capabilities, "hardware"));
+    if len(std::json::find_field_raw(hw, "disk_free_bytes")) == 0 { return DiskFit { }; }
+    let free = std::json::find_int_field(hw, "disk_free_bytes");
+    let held = HeldBlobs { };
+    hold_blobs(held, (store.inventory(node) or raise).blobs);
+    let counted = HeldBlobs { };
+    let readied = readied_at(store, node) or raise;
+    let mut under_way = 0;
+    let mut runs = 0;
+    let seats = store.seats() or raise;
+    for s in seats.rows {
+        if s.node != node || s.id == seat { continue; }
+        let sv = std::json::find_field_raw(s.config, "variant");
+        let sr = std::json::find_field_raw(s.config, "runtime");
+        // a run holds what it says it holds, as the store's claim counts
+        // it (a run from before runs said it, backfilled by store.md
+        // migration 62)
+        if st::carries_run(s.config) {
+            runs = runs + st::run_disk_bytes(s.config);
+            continue;
+        }
+        let cluster = std::str::trim(std::json::find_field_raw(s.config, "cluster"));
+        under_way = under_way
+            + disk_once(
+                sv,
+                sr,
+                if len(cluster) > 0 { std::json::find_int_field(cluster, "rank") } else { 0 },
+                held,
+                counted,
+                readied,
+            );
+    }
+    let fetched = disk_once(v, runtime, 0, held, counted, readied);
+    let output = run_output_bytes(v);
+    let room = free - under_way;
+    let out = DiskFit {
+        disk: st::JobDisk { checked: true, room_bytes: room, disk_bytes: fetched + output },
+    };
+    if runs + fetched + output <= room { return out; }
+    let mut short = out;
+    short.why = "base " + model + " needs " + gb(fetched + output) + " of node " + node
+        + "'s disk ("
+        + gb(fetched) + " of its files the node does not hold, " + gb(output)
+        + " for the run's output), and it has " + gb(free) + " free"
+        + (
+            if under_way > 0 {
+                ", less " + gb(under_way) + " its seats' downloads under way will take"
+            } else {
+                ""
+            }
+        ) + (if runs > 0 { ", less " + gb(runs) + " its other runs hold" } else { "" });
+    return short;
 }
 
 /// True when job `j` may spend account `account`: the one it names, or,
@@ -195,32 +472,46 @@ fn may_spend(store: st::Store, j: st::JobRow, account: String) -> Bool fallible(
     return allows(spends_of(p, k), account);
 }
 
+// ---- handing out runs ----------------------------------------------------
+
 /// Hand out runs: each free training placement takes the oldest queued job
 /// it may take, each told to its node; then each queued job left says what
-/// it waits for. How many jobs were taken.
-fn assign_runs(store: st::Store, link: Link) -> Int fallible(st::StoreError) {
+/// it waits for. `shipped` is voice's own recipes, a body a line (main.hl
+/// `shipped_recipes`), which a base may be made from. How many jobs were
+/// taken.
+fn assign_runs(store: st::Store, link: Link, shipped: String) -> Int fallible(st::StoreError) {
     let rows = store.placements() or raise;
     let mut taken = 0;
     for r in rows.rows {
         if r.removed || !training_kind(r.body) { continue; }
-        if assign_place(store, link, r) or raise { taken = taken + 1; }
+        if assign_place(store, link, shipped, r) or raise { taken = taken + 1; }
     }
-    note_waiting(store) or raise;
+    note_waiting(store, shipped) or raise;
     return taken;
 }
 
-/// Training placement row `r`, when it is free, given the oldest queued job
-/// it may take: claimed in the write that puts the run in its base's seat
-/// (`Store.claim_job`), the node told. True when it took one; false when
-/// it took none, another api instance taking the job or the placement
-/// first included.
+/// Training placement row `r`, when its seat is free, given the oldest
+/// queued job it may take: its base one the placement allows
+/// (`placement_base`), its method one its trainer trains, an account it
+/// may spend, its files in the node's store, and the node's disk room for
+/// the base's files it does not hold and the run's output (`disk_fit`).
+/// Claimed in the write that puts the base and the run in its seat
+/// (`Store.claim_job`, `claimed_config`), the node told; a base its node
+/// does not hold whole yet is said to be fetched at once (`fetch_waiting`).
+/// True when it took one; false when it took none, another api instance
+/// taking the job or the placement first included.
 fn assign_place(
     store: st::Store,
     link: Link,
+    shipped: String,
     r: st::PlacementRow
 ) -> Bool fallible(st::StoreError) {
     if len(place_run(store, r) or raise) > 0 { return false; }
+    if len(place_unready(store, r) or raise) > 0 { return false; }
     let node = text_of(r.body, "leader");
+    let seat = place_seat(r);
+    let s = store.seat(node, seat) or raise;
+    let runtime = std::json::find_field_raw(s.config, "runtime");
     let account = text_of(r.body, "account");
     let blobs = (store.inventory(node) or raise).blobs;
     let mut after = "";
@@ -230,16 +521,17 @@ fn assign_place(
         more = page.more;
         for j in page.rows {
             after = j.id;
-            let seat = base_seat(r, j.model);
-            if len(seat) == 0 || len(missing_of(blobs, files_of(j))) > 0 { continue; }
-            if !(may_spend(store, j, account) or raise) { continue; }
+            if len(missing_of(blobs, files_of(j))) > 0 { continue; }
             // a seat whose trainer does not train the job's method is
             // passed over, so another placement's may take the job
-            let s = store.seat(node, seat) or raise;
             if !trains_method(s.config, text_of(j.method, "type")) { continue; }
-            if len(base_unready(store, r, seat) or raise) > 0 { continue; }
+            let b = placement_base(store, shipped, r, j.model) or raise;
+            if len(b.why) > 0 { continue; }
+            if !(may_spend(store, j, account) or raise) { continue; }
+            let fit = disk_fit(store, node, seat, j.model, b.variant, runtime) or raise;
+            if len(fit.why) > 0 { continue; }
             let mut next = s;
-            next.config = config_of(s.config, j, "validate");
+            next.config = claimed_config(s.config, j, b, fit.disk.disk_bytes);
             let now = now_seconds();
             let claimed = store.claim_job(
                 st::JobRow {
@@ -254,11 +546,14 @@ fn assign_place(
                 next,
                 job_event(
                     "info",
-                    "Validating its files on node " + node + " (training placement " + r.id + ")",
+                    "Training placement " + r.id + " on node " + node + " takes it: base "
+                        + j.model + " there, then its files validated",
                 ),
+                fit.disk,
             ) or raise;
             if claimed {
                 tell_assignment(store, link, node) or raise;
+                said_fetching(store, j, node, blobs, b.variant) or raise;
                 return true;
             }
             // another instance took the job, or this placement
@@ -273,11 +568,136 @@ fn job_event(level: String, message: String) -> st::JobEventRow {
     return st::JobEventRow { created_at: now_seconds(), level: level, message: message };
 }
 
+// ---- a run's base, fetched -------------------------------------------------
+
+/// Job `j`, just claimed on node `node`, told its base (variant `v`) is
+/// fetched there when the node's store (`blobs`, its last inventory) does
+/// not hold it whole: said at once, how much of it the store holds of all
+/// of it, the node's reports saying how far from then (`follow_fetch`).
+@unbounded
+fn said_fetching(
+    store: st::Store,
+    j: st::JobRow,
+    node: String,
+    blobs: String,
+    v: String
+) fallible(st::StoreError) {
+    let whole = HeldBlobs { };
+    hold_blobs(whole, blobs);
+    if variant_whole(v, whole) { return; }
+    let held = variant_held(v, whole, HeldBlobs { }, HeldBlobs { });
+    let mut row = j;
+    row.status = st::JOB_VALIDATING;
+    row.node = node;
+    store.put_job_waiting(
+        j.id,
+        st::JOB_VALIDATING,
+        fetch_waiting(row, held.bytes_held, fetched_bytes(v)),
+        job_event("info", fetching_message(j.model, node)),
+    ) or raise;
+}
+
+/// The event a job's base being fetched for it says.
+fn fetching_message(model: String, node: String) -> String {
+    return "Fetching base " + model + " on node " + node + " before its files are validated";
+}
+
+/// What job `j`, its run claimed on node `j.node`, waits for while that
+/// node fetches its base (`voice.waiting`, reason `fetching`): how far, in
+/// bytes (`done` of `total`; `total` 0 before the node says).
+fn fetch_waiting(j: st::JobRow, done: Int, total: Int) -> String {
+    return waiting_json(
+        "fetching",
+        "node " + j.node + " fetches its base " + j.model
+            + (if total > 0 { ": " + gb(done) + " of " + gb(total) } else { "" }),
+        j,
+        "",
+        "",
+        "",
+        "",
+        "{\"done_bytes\": " + to_string(done) + ", \"total_bytes\": " + to_string(total) + "}",
+    );
+}
+
+/// What training seat `s`'s report says of the base it was given with its
+/// run, once its node reported it for its config as it is (`reported`, the
+/// assignment version of the report, at least the one that carries that
+/// config): `fetching`, the job's waiting says how far (`done` of `total`
+/// bytes), an event when it starts; `standby`, the base is fetched and
+/// verified, which ends the wait, an event saying so, and the run starts on
+/// the node; `down` or `refused`, the base could not be fetched (`reason`,
+/// the node's word), and the job fails `base_fetch_failed`, its seat freed
+/// for the next. A seat with no run, or whose job is past validation, says
+/// nothing of its job.
+fn follow_fetch(
+    store: st::Store,
+    link: Link,
+    shipped: String,
+    s: st::SeatRow,
+    reported: Int,
+    status: String,
+    reason: String,
+    done: Int,
+    total: Int
+) fallible(st::StoreError) {
+    let run = st::run_of(s.config);
+    if len(run) == 0 || reported < s.config_version { return; }
+    let j = store.job(run) or raise;
+    if !j.present || j.status != st::JOB_VALIDATING || j.node != s.node || j.seat != s.id {
+        return;
+    }
+    let was = text_of(j.waiting, "reason");
+    if status == "fetching" {
+        let w = fetch_waiting(j, done, total);
+        if w != j.waiting {
+            store.put_job_waiting(
+                j.id,
+                st::JOB_VALIDATING,
+                w,
+                job_event(
+                    "info",
+                    if was == "fetching" { "" } else { fetching_message(j.model, s.node) },
+                ),
+            ) or raise;
+        }
+        return;
+    }
+    if status == "down" || status == "refused" {
+        let why = if len(reason) > 0 { reason } else { "its seat is " + status };
+        end_job(
+            store,
+            link,
+            shipped,
+            j,
+            JobEnd {
+                status: "failed",
+                code: "base_fetch_failed",
+                error: "node " + s.node + " could not fetch base " + j.model + ": " + why,
+                param: "model",
+                message: "Fine-tuning job failed: node " + s.node + " could not fetch base "
+                    + j.model + ": " + why,
+            },
+        ) or raise;
+        return;
+    }
+    if status == "standby" && len(j.waiting) > 0 {
+        store.put_job_waiting(
+            j.id,
+            st::JOB_VALIDATING,
+            "",
+            job_event(
+                "info",
+                "Base " + j.model + " is on node " + s.node + ": its files are validated",
+            ),
+        ) or raise;
+    }
+}
+
 // ---- what a queued job waits for --------------------------------------
 
 /// Each queued job, the oldest 200, with what it waits for written when it
 /// changed (`voice.waiting`), each change a `message` event.
-fn note_waiting(store: st::Store) fallible(st::StoreError) {
+fn note_waiting(store: st::Store, shipped: String) fallible(st::StoreError) {
     let mut after = "";
     let mut seen = 0;
     let mut more = true;
@@ -287,24 +707,32 @@ fn note_waiting(store: st::Store) fallible(st::StoreError) {
         for j in page.rows {
             after = j.id;
             seen = seen + 1;
-            let w = waiting_of(store, j) or raise;
+            let w = waiting_of(store, shipped, j) or raise;
             if w != j.waiting {
-                store.put_job_waiting(j.id, w, job_event("info", text_of(w, "message"))) or raise;
+                store.put_job_waiting(
+                    j.id,
+                    st::JOB_QUEUED,
+                    w,
+                    job_event("info", text_of(w, "message")),
+                ) or raise;
             }
         }
     }
 }
 
-/// What queued job `j` waits for (`voice.waiting`): `reason` `method` while
-/// every training placement that lists its base runs a trainer that does
-/// not train its method; `placement`
-/// while no training placement that may take it lists its base; `busy`
-/// while those whose node holds its files are not free (each says why);
-/// `adopting` while the file it waits for is in such a node's inbox, which
-/// it is taking into its store; else `dataset`: which file (its dataset and
-/// sha256), the nodes that hold it (`held_by`), and the training nodes to
-/// copy it into the inbox of (`scp_to`).
-fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError) {
+/// What queued job `j` waits for (`voice.waiting`): `method` while every
+/// training placement that allows its base (`placement_base`) runs a
+/// trainer that does not train its method; `placement` while no training
+/// placement that may take it allows its base (saying why when one placement
+/// would but for its memory or its base's recipe); `busy` while those whose
+/// node holds its files are not free (each says why); `disk` while those
+/// that are free have no room on their node's disk for its base and its
+/// run's output (`disk_fit`); `adopting` while the file it waits for is in
+/// such a node's inbox, which it is taking into its store; else `dataset`:
+/// which file (its dataset and sha256), the nodes that hold it
+/// (`held_by`), and the training nodes to copy it into the inbox of
+/// (`scp_to`).
+fn waiting_of(store: st::Store, shipped: String, j: st::JobRow) -> String fallible(st::StoreError) {
     let rows = store.placements() or raise;
     let files = files_of(j);
     let mut listing = 0;
@@ -312,15 +740,23 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
     let mut inboxes = "";
     let mut holding = "";
     let mut why = "";
+    let mut holders = 0;
+    let mut fulls = 0;
     let mut wanted = "";
+    let mut refused = "";
     let mut other_account = false;
     let mut other_method = false;
     let kind = text_of(j.method, "type");
     for r in rows.rows {
         if r.removed || !training_kind(r.body) { continue; }
-        let seat = base_seat(r, j.model);
-        if len(seat) == 0 { continue; }
-        let s = store.seat(text_of(r.body, "leader"), seat) or raise;
+        let b = placement_base(store, shipped, r, j.model) or raise;
+        if len(b.why) > 0 {
+            // a placement that would take any base but this one: why, once
+            if placed_models(r).items.count() == 0 && len(refused) == 0 { refused = b.why; }
+            continue;
+        }
+        let node = text_of(r.body, "leader");
+        let s = store.seat(node, place_seat(r)) or raise;
         if !trains_method(s.config, kind) {
             other_method = true;
             continue;
@@ -330,7 +766,6 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
             continue;
         }
         listing = listing + 1;
-        let node = text_of(r.body, "leader");
         nodes = with_line(nodes, node);
         let f = store.fleet(node) or raise;
         if f.present && declares_source(f.capabilities, "inbox") {
@@ -344,12 +779,29 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
             continue;
         }
         holding = with_line(holding, node);
+        holders = holders + 1;
         let run = place_run(store, r) or raise;
-        let unready = if len(run) > 0 {
+        let mut unready = if len(run) > 0 {
             "training placement " + r.id + " runs " + run
         } else {
-            base_unready(store, r, seat) or raise
+            place_unready(store, r) or raise
         };
+        if len(unready) == 0 {
+            let short = (
+                disk_fit(
+                    store,
+                    node,
+                    place_seat(r),
+                    j.model,
+                    b.variant,
+                    std::json::find_field_raw(s.config, "runtime"),
+                ) or raise
+            ).why;
+            if len(short) > 0 {
+                fulls = fulls + 1;
+                unready = short;
+            }
+        }
         why = why + (if len(why) > 0 { "; " } else { "" })
             + (if len(unready) > 0 { unready } else { r.id + " takes it next" });
     }
@@ -369,24 +821,30 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
             "",
             "",
             "",
+            "",
         );
     }
     if listing == 0 {
         let none = if other_account {
-            "no training placement that lists base " + j.model
+            "no training placement that takes base " + j.model
                 + " spends an account this job may spend"
         } else {
-            "no training placement lists base " + j.model + ": the operator places one"
+            "no training placement takes base " + j.model
+                + ": the operator places one that lists it, or that lists none on a node with the memory to train it"
+                + (if len(refused) > 0 { " (" + refused + ")" } else { "" })
         };
-        return waiting_json("placement", none, j, "", "", "", "");
+        return waiting_json("placement", none, j, "", "", "", "", "");
     }
     if len(holding) > 0 {
+        // every placement that holds its files free, and lacking the disk
+        // for its base and its run's output
         return waiting_json(
-            "busy",
+            if fulls == holders { "disk" } else { "busy" },
             "its files are on node " + and_said(holding) + ": " + why,
             j,
             "",
             holding,
+            "",
             "",
             "",
         );
@@ -422,6 +880,7 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
             held,
             taking,
             "",
+            "",
         );
     }
     let to = if len(inboxes) > 0 { inboxes } else { nodes };
@@ -442,12 +901,14 @@ fn waiting_of(store: st::Store, j: st::JobRow) -> String fallible(st::StoreError
         held,
         "",
         to,
+        "",
     );
 }
 
 /// `voice.waiting`: `reason`, its `message`, the file it waits for (`sha`,
-/// "" for none, and the dataset of `j` that is), and the nodes (a line
-/// each) that hold it, have it in an inbox and that it is to be copied to.
+/// "" for none, and the dataset of `j` that is), the nodes (a line each)
+/// that hold it, have it in an inbox and that it is to be copied to, and,
+/// for a base being fetched, how far (`progress`, JSON; "" leaves it out).
 fn waiting_json(
     reason: String,
     message: String,
@@ -455,7 +916,8 @@ fn waiting_json(
     sha: String,
     held: String,
     inbox: String,
-    scp: String
+    scp: String,
+    progress: String
 ) -> String {
     let file = if len(sha) == 0 {
         ""
@@ -467,7 +929,8 @@ fn waiting_json(
     return "{\"reason\": " + jq(reason) + ", \"message\": " + jq(message) + ", \"file\": "
         + jstring_or_null(len(file) > 0, file) + ", \"sha256\": "
         + jstring_or_null(len(sha) > 0, sha) + ", \"held_by\": " + lines_json(held)
-        + ", \"inbox\": " + lines_json(inbox) + ", \"scp_to\": " + lines_json(scp) + "}";
+        + ", \"inbox\": " + lines_json(inbox) + ", \"scp_to\": " + lines_json(scp)
+        + (if len(progress) > 0 { ", \"progress\": " + progress } else { "" }) + "}";
 }
 
 // ---- a run's end --------------------------------------------------------
@@ -486,17 +949,58 @@ type JobEnd {
     message: String = "";
 }
 
+/// Training seat `s`'s config once job `j`'s run leaves it: on standby
+/// again, keeping its base (`config_of`) when its node has it fetched and
+/// verified, its last report `standby` on the inputs of its config (a run
+/// is no part of them, so a report from before the run was written in
+/// says so of the same base); else idle again (`idle_again`), naming no
+/// base: a base its node has not fetched (its fetch cut off by a cancel,
+/// or failed) is no base to keep, and the next job's base is then other
+/// inputs, which its node fetches afresh and reports anew.
+fn config_ended(
+    store: st::Store,
+    s: st::SeatRow,
+    j: st::JobRow
+) -> String fallible(st::StoreError) {
+    let states = store.seat_states(s.node) or raise;
+    for r in states.rows {
+        if r.seat == s.id && r.status == "standby" && work::inputs_verified(r.verified, s.config) {
+            return config_of(s.config, j, "");
+        }
+    }
+    let p = store.placement(j.placement) or raise;
+    let held = std::json::find_int_field(p.body, "reserved_bytes");
+    return idle_again(
+        s.config,
+        if held > 0 { held } else { std::json::find_int_field(s.config, "reserved_bytes") },
+    );
+}
+
+/// Training seat config `config` idle again (lib/work `seat_idle`), as its
+/// placement made it: no base and no run, on standby, its trainer as it is,
+/// `reserved_bytes` what its placement holds.
+fn idle_again(config: String, reserved_bytes: Int) -> String {
+    return config_with(
+        config,
+        ",model,context_length,reserved_bytes,variant,run,standby,",
+        ", \"reserved_bytes\": " + to_string(reserved_bytes) + ", \"standby\": true",
+    );
+}
+
 /// Job `j` ended as `e` says, written only at the status it was read at:
-/// its run out of its seat (on standby again), the node told, its usage
-/// recorded once, and the placement it leaves free handed a job. False when
-/// another writer changed the job first.
+/// its run out of its seat (on standby again, its base kept when its node
+/// has it, else idle: `config_ended`), the node told, its usage recorded
+/// once, and the placement it leaves free handed a job (`shipped`, as
+/// `assign_runs` reads it). False when another writer changed the job
+/// first.
 fn end_job(
     store: st::Store,
     link: Link,
+    shipped: String,
     j: st::JobRow,
     e: JobEnd
 ) -> Bool fallible(st::StoreError) {
-    return (end_with(store, link, j, e, st::JobOutputs { }) or raise) == "";
+    return (end_with(store, link, shipped, j, e, st::JobOutputs { }) or raise) == "";
 }
 
 /// Job `j` ended as `end_job` ends it, with `outputs`, what its success
@@ -507,6 +1011,7 @@ fn end_job(
 fn end_with(
     store: st::Store,
     link: Link,
+    shipped: String,
     j: st::JobRow,
     e: JobEnd,
     outputs: st::JobOutputs
@@ -529,7 +1034,7 @@ fn end_with(
         let s = store.seat(j.node, j.seat) or raise;
         if s.present && st::run_of(s.config) == j.id {
             seat = s;
-            seat.config = config_of(s.config, j, "");
+            seat.config = config_ended(store, s, j) or raise;
         }
     }
     let mut events = st::JobEvents { };
@@ -546,7 +1051,7 @@ fn end_with(
     let outcome = store.finish_job(row, j.status, seat, events, usage, bill, outputs) or raise;
     if len(outcome) > 0 { return outcome; }
     if seat.present { tell_assignment(store, link, j.node) or raise; }
-    assign_runs(store, link) or raise;
+    assign_runs(store, link, shipped) or raise;
     return "";
 }
 

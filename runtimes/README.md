@@ -232,9 +232,10 @@ bitsandbytes' CUDA 13.0 library carries sm_121 code of its own.
 
 `unsloth-0.1.0-cuda` pins `cuda-0.1.0` by its manifest list's digest, one
 tag over linux arm64 and x86_64. It serves no requests: only a training
-placement's seats run it (`ManagedConfig.contract: training`), and the api
-picks it for them as the one runtime whose server serves that contract
-(`unsloth`). Its license is Unsloth's, Apache 2.0, at the commit that made
+placement's seat runs it (`ManagedConfig.contract: training`), and the api
+picks it for one as the one runtime whose server serves that contract
+(`unsloth`), unless the placement names its trainer (`PlacementCreate.runtime`).
+Its license is Unsloth's, Apache 2.0, at the commit that made
 2026.12.7 (`339a5c8`, upstream's `v0.1.933-beta`); every other package in
 the image runs under its own. It names compute capabilities 8.0, 8.6, 8.9,
 9.0, 10.0, 12.0 and 12.1, the GPUs its code runs on (the DGX Spark's GB10

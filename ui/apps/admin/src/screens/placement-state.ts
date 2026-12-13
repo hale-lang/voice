@@ -12,6 +12,8 @@ export type SeatReport = {
   since?: string | null;
   // its node has verified every input of its config now (`SeatSummary.verified`)
   verified?: boolean;
+  // a training seat's base now (`SeatSummary.base`), none while it is idle
+  base?: string | null;
 };
 
 /** A dynamic placement's model, as far as its state reads it. */
@@ -20,7 +22,7 @@ export type DynamicModel = { model: string; seat: string };
 /**
  * What a placement's state is read from: a pinned one's leader's seat, and
  * across two nodes its follower's; a dynamic one's models' seats, and the
- * model its scheduler runs.
+ * model its scheduler runs; a training one's one seat.
  */
 export type PlacementSeats = {
   kind?: string;
@@ -45,8 +47,9 @@ export function placedModels(p: { model?: string; models?: { model: string }[] }
   return p.models ? p.models.map((m) => m.model) : p.model ? [p.model] : [];
 }
 
-/** The seats a placement made: a pinned one's leader's and follower's, each of a dynamic or training one's models'. */
+/** The seats a placement made: a pinned one's leader's and follower's, each of a dynamic one's models', a training one's one. */
 export function placementSeatRefs(p: PlacementSeats): string[] {
+  if (isTraining(p)) return p.seat ? [p.seat] : [];
   return p.models ? p.models.map((m) => m.seat) : [p.seat, p.follower_seat].filter((r): r is string => !!r);
 }
 
@@ -56,7 +59,7 @@ export function placementSeatRefs(p: PlacementSeats): string[] {
  * how far; `stopped`, nothing coming up (a seat missing, down, refused,
  * paused, disabled, or its node offline), with why; `standby`, a dynamic
  * placement whose scheduler runs none of its models, its seats ready, or a
- * training placement whose bases are ready for its runs.
+ * training placement whose seat is free for a job.
  */
 export type PlacementState = { state: 'up' | 'starting' | 'stopped' | 'standby'; label: string; detail: string };
 
@@ -121,25 +124,29 @@ function dynamicState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | u
 }
 
 /**
- * A training placement's state: `ready` once every base's seat stands by on
- * its node and the node has verified the inputs of its config now (its
- * weights and the trainer: `verified`, which a seat's status alone never
- * says); `starting` while one is fetched or not yet verified; `stopped` when
- * one is not coming. It serves none.
+ * A training placement's state, its one seat's (it serves none): `ready`
+ * while the seat stands by, idle (no base: only its trainer fetched) or
+ * keeping its last run's base, or is down on a base it could not fetch (a
+ * job's base, given it, is fetched again); `starting` while its node
+ * fetches its trainer or a job's base, and how far; `stopped` when it is
+ * not coming.
  */
 function trainingState(p: PlacementSeats, seatAt: (ref: string) => SeatReport | undefined, now: number): PlacementState {
-  const seats = (p.models ?? []).map((m) => ({ ref: m.seat, s: seatAt(m.seat) }));
-  const stopped = seats.filter((x) => !x.s || (!COMING.has(x.s.status) && x.s.status !== 'standby'));
-  if (stopped.length > 0) {
-    return { state: 'stopped', label: 'not ready', detail: stopped.map((x) => whyStopped(x.ref, x.s, now)).join('; ') };
+  const ref = p.seat ?? '';
+  const s = seatAt(ref);
+  if (s && s.status === 'standby') {
+    return { state: 'standby', label: 'ready', detail: s.base ? `keeps base ${s.base}, fetched` : 'idle: no base fetched until a job is given it' };
   }
-  const ready = (s: SeatReport) => s.status === 'standby' && s.verified === true;
-  const coming = seats.filter((x) => !ready(x.s!));
-  if (coming.length > 0) {
-    const words = (s: SeatReport) => (s.status === 'standby' ? held(`${s.node} verifying its inputs`, s, now) : comingUp(s, now));
-    return { state: 'starting', label: 'starting', detail: `${seats.length - coming.length} of ${seats.length} bases ready · ${coming.map((x) => words(x.s!)).join(', ')}` };
+  if (s && s.status === 'down') {
+    return { state: 'standby', label: 'ready', detail: held(`base ${s.base ?? ''} not fetched${s.reason ? `: ${s.reason}` : ''}; a job's base is fetched again`, s, now) };
   }
-  return { state: 'standby', label: 'ready', detail: `${seats.length} ${seats.length === 1 ? 'base' : 'bases'} ready to train` };
+  if (s && COMING.has(s.status)) {
+    const p = s.progress;
+    const of = p && p.total_bytes > 0 ? `: ${fetched(p.done_bytes, p.total_bytes)}` : '';
+    const what = s.status === 'fetching' ? `${s.node} fetching ${s.base ? `base ${s.base}` : 'its trainer'}${of}` : comingWords(s);
+    return { state: 'starting', label: 'starting', detail: held(what, s, now) };
+  }
+  return { state: 'stopped', label: 'not ready', detail: whyStopped(ref, s, now) };
 }
 
 /** A seat on its way up, in words, and for how long: "node-a fetching 42 of 167 GiB · 3 m", "node-a loading the model · 1 h 12 m". */

@@ -134,4 +134,8 @@ test("a training placement is one block, its bases said as training, holding its
   ]);
   assert.equal(block.model, 'small, medium (training)');
   assert.equal(block.heldBytes, 42.1e9);
+  const [any] = placedBlocks([
+    { id: 'any', kind: 'training', models: [], nodes: ['node-a'], leader: 'node-a', held_bytes: 42.1e9, reserved_bytes: 40e9 },
+  ]);
+  assert.equal(any.model, 'any trainable base (training)', 'one that lists no base takes any voice trains');
 });

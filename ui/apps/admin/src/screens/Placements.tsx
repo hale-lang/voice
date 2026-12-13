@@ -7,7 +7,7 @@ import { go, href } from '../route';
 import { readout } from '../readout';
 import { NodeMemory } from '../FleetMemory';
 import { isDynamic, isTraining, placementSeatRefs, placementState, type SeatReport } from './placement-state';
-import { EMPTY_FORM, MODELS_MAX, TENURE_MINUTES, kindOf, notReady, pick, placementBody, placementRow, trainableModels, type PlaceForm } from './place-form';
+import { EMPTY_FORM, MODELS_MAX, TENURE_MINUTES, kindOf, notReady, pick, placementBody, placementRow, trainableModels, trainerRuntimes, type PlaceForm } from './place-form';
 import { sinceExact } from '../seat-since';
 import { ScheduleGlance, SchedulePanels, ScheduleSummary, useSchedules } from './PlacementSchedule';
 import { jobLine, jobTone, placementQueue } from './fine-tuning';
@@ -20,8 +20,9 @@ type PlacementModel = Schemas['PlacementModel'];
  * leader; across two nodes, a seat on the follower runs the other half.
  * A dynamic placement hands a node several models, a seat on standby each,
  * and voice's scheduler runs one at a time. A training placement hands a
- * node the base models voice's jobs train there, a training seat on standby
- * each, one run at a time; it serves none. Each placement's seats are
+ * node to the jobs voice trains, one run at a time, on the bases it lists
+ * (or any trainable base), its one seat idle until a job's base is fetched
+ * for its run; it serves none. Each placement's seats are
  * shown as their nodes report them: up, starting and how far, on standby,
  * or why no seat serves it. A dynamic one says the model it runs (or
  * idle) and how many callers wait for its models; opened, its schedule:
@@ -103,15 +104,15 @@ export function Seats({ p, seatAt, ready = true }: { p: Placement; seatAt: (ref:
 /**
  * A placement's model column: its models; a dynamic one's active model, or
  * idle until its scheduler starts one, and how many callers wait; a
- * training one's bases said so.
+ * training one's bases said so, or any trainable base when it lists none.
  */
 function ModelsCell({ p, schedules }: { p: Placement; schedules: ReturnType<typeof useSchedules> }) {
   const row = placementRow(p);
   return (
     <>
-      <Mono>{row.models.join(', ')}</Mono>
+      {row.anyBase ? <span>any trainable base</span> : <Mono>{row.models.join(', ')}</Mono>}
       {row.dynamic && <ScheduleGlance p={p} schedules={schedules} />}
-      {row.training && <span className="muted"> · bases its jobs train</span>}
+      {row.training && <span className="muted"> · {row.anyBase ? 'its jobs train' : 'bases its jobs train'}</span>}
     </>
   );
 }
@@ -135,9 +136,15 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
     { k: 'kind', v: <>dynamic <span className="muted">· voice's scheduler runs one of its models at a time</span></> },
     ...models.map((m) => ({ k: m.model, v: <><Mono>{m.variant}</Mono> under <a href={href('runtimes', m.runtime)}><Mono>{m.runtime}</Mono></a> <span className="muted">· {bytes(m.held_bytes)} · seat </span>{seatLink(m.seat)}</> })),
   ];
+  // a training placement's seat's base now: the run's, or the last run's kept
+  const base = training && p.seat ? seatAt(p.seat)?.base : undefined;
   const trainingRows = !training ? [] : [
     { k: 'kind', v: <>training <span className="muted">· voice's jobs train its bases, one run at a time; it serves none of them</span></> },
-    ...models.map((m) => ({ k: m.model, v: <><Mono>{m.variant}</Mono> under <a href={href('runtimes', m.runtime)}><Mono>{m.runtime}</Mono></a> <span className="muted">· {bytes(m.held_bytes)} to train · seat </span>{seatLink(m.seat)}</> })),
+    { k: 'trainer', v: <a href={href('runtimes', p.runtime ?? '')}><Mono>{p.runtime}</Mono></a> },
+    ...(models.length === 0
+      ? [{ k: 'bases', v: <>any trainable base <span className="muted">· a catalog model voice trains whose training figure it holds the memory for</span></> }]
+      : models.map((m) => ({ k: m.model, v: <><Mono>{m.variant}</Mono> <span className="muted">· {bytes(m.held_bytes)} to train</span></> }))),
+    { k: 'base now', v: base ? <><Mono>{base}</Mono> <span className="muted">· fetched for its run, kept after it</span></> : <span className="faint">none: idle, fetched when a job is given it</span> },
   ];
   return (
     <>
@@ -158,7 +165,7 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
           ...(p.follower_seat ? [{ k: 'follower', v: <>{seatLink(p.follower_seat)} <span className="muted">· runs the other half, serves nothing itself</span></> }] : []),
           { k: 'account', v: <><Mono>{p.account}</Mono>{training && <span className="muted"> · what its runs spend</span>}</> },
           ...(several ? [] : [{ k: 'cache', v: p.cache_tokens ? `${p.cache_tokens.toLocaleString()} tokens, shared by the conversations it holds` : <span className="faint">32k, placed before voice sized it</span> }]),
-          { k: 'holds', v: p.held_bytes ? <>{bytes(p.held_bytes)} of {p.nodes.length > 1 ? `each of ${p.nodes.join(' and ')}'s` : `${p.leader}'s`} memory for models{dynamic ? <span className="muted"> · its largest model's, one running at a time</span> : training ? <span className="muted"> · its largest base's training figure, one run at a time</span> : p.reserved_bytes ? <span className="muted"> · {bytes(p.reserved_bytes)} reserved, the rest its server's</span> : null}</> : '–' },
+          { k: 'holds', v: p.held_bytes ? <>{bytes(p.held_bytes)} of {p.nodes.length > 1 ? `each of ${p.nodes.join(' and ')}'s` : `${p.leader}'s`} memory for models{dynamic ? <span className="muted"> · its largest model's, one running at a time</span> : training ? <span className="muted"> · the largest training figure it allows, one run at a time</span> : p.reserved_bytes ? <span className="muted"> · {bytes(p.reserved_bytes)} reserved, the rest its server's</span> : null}</> : '–' },
           { k: 'placed', v: when(p.created_at) },
         ]}
       />
@@ -171,7 +178,7 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
         </>
       )}
       <p style={{ marginTop: 'var(--space-4)' }}>
-        <Confirm label="remove" confirm={several ? `remove: its ${models.length} seats stop` : p.follower_seat ? 'remove: both its seats stop' : 'remove: its seat stops serving'} onConfirm={async () => { const x = await w.write('delete', '/admin/v1/placements/{placement}', { params: { path: { placement: p.id } } }); if (x) go('placements'); }} />
+        <Confirm label="remove" confirm={training ? 'remove: its seat stops, and a job it runs fails' : several ? `remove: its ${models.length} seats stop` : p.follower_seat ? 'remove: both its seats stop' : 'remove: its seat stops serving'} onConfirm={async () => { const x = await w.write('delete', '/admin/v1/placements/{placement}', { params: { path: { placement: p.id } } }); if (x) go('placements'); }} />
       </p>
       {w.pending && <p className="c-wait">Proposed, pending review: {w.pending}</p>}
       {w.error && <p className="c-fail">{w.error}</p>}
@@ -180,8 +187,9 @@ function PlacementInspector({ placement: p }: { placement: Placement }) {
 }
 
 /**
- * A training placement's jobs: the one it runs, and those waiting for one of
- * its bases, the oldest first, each saying what it waits for.
+ * A training placement's jobs: the one it runs (and, while its node fetches
+ * its base, how far), and those waiting for one of its bases (any, when it
+ * lists none), the oldest first, each saying what it waits for.
  */
 function TrainingQueue({ placement, models }: { placement: string; models: string[] }) {
   const q = useGet('/admin/v1/fine-tuning/jobs', { params: { query: { limit: 100 } } });
@@ -193,7 +201,7 @@ function TrainingQueue({ placement, models }: { placement: string; models: strin
       <h3 style={{ margin: 'var(--space-4) 0 var(--space-2)' }}>Jobs</h3>
       <Kv
         rows={[
-          { k: 'running', v: running ? <>{job(running.id)} <Status tone={jobTone(running.status)} label={running.status} /> <span className="muted">· {jobLine(running)}</span></> : <span className="faint">none: its seats stand by</span> },
+          { k: 'running', v: running ? <>{job(running.id)} <Mono>{running.model}</Mono> <Status tone={jobTone(running.status)} label={running.status} /> <span className="muted">· {jobLine(running)}</span></> : <span className="faint">none: its seat stands by</span> },
           ...(waiting.length === 0
             ? [{ k: 'waiting', v: <span className="faint">none</span> }]
             : waiting.map((j, i) => ({ k: i === 0 ? 'waiting' : '', v: <>{job(j.id)} <Mono>{j.model}</Mono> <span className="muted">· {jobLine(j)}</span></> }))),
@@ -223,6 +231,8 @@ function PlacementForm() {
   // a training placement's bases: catalog models whose recipe has a variant that carries a training figure
   const trainable = trainableModels(placeable, recipes.data?.data ?? []);
   const offered = training ? trainable : placeable;
+  // and its trainer: voice's, a runtime whose server is unsloth
+  const trainers = trainerRuntimes(runtimes.data?.data ?? []);
   return (
     <>
       <h2 style={{ marginBottom: 'var(--space-3)' }}>Place a model</h2>
@@ -240,20 +250,20 @@ function PlacementForm() {
           </>
         }
       >
-        <Field label="kind" help="pinned: one model, always running; dynamic: voice's scheduler runs one of several on a node, by what callers ask for; training: voice's jobs train the base models you name on a node, one run at a time">
+        <Field label="kind" help="pinned: one model, always running; dynamic: voice's scheduler runs one of several on a node, by what callers ask for; training: voice's jobs train on a node, one run at a time, each fetching its base as it starts">
           <Select value={f.kind} onChange={(v) => set({ kind: kindOf(v), models: [] })} options={[{ value: 'pinned' }, { value: 'dynamic' }, { value: 'training' }]} />
         </Field>
-        <Field label="id" required help={several ? 'its seats are named <id>-1, <id>-2, … on the node' : "the seat's name on the node, too"}>
+        <Field label="id" required help={training ? 'its one seat is named <id>-1 on the node' : several ? 'its seats are named <id>-1, <id>-2, … on the node' : "the seat's name on the node, too"}>
           <TextInput mono value={f.id} onChange={(v) => set({ id: v })} required pattern={several ? '^[a-z0-9][a-z0-9-]{0,60}$' : '^[a-z0-9][a-z0-9-]{0,62}$'} placeholder={training ? 'training-on-node-a' : dynamic ? 'models-on-node-a' : 'qwen-on-node-a'} />
         </Field>
         {several ? (
           <>
             <Field
               label={training ? 'bases' : 'models'}
-              required
+              required={!training}
               help={
                 training
-                  ? `catalog models whose recipe carries a training figure, at most ${MODELS_MAX}: each fitted to the node by that figure and fetched, one run at a time`
+                  ? `catalog models whose recipe carries a training figure, at most ${MODELS_MAX}, each fitted to the node by that figure; none for any trainable base that fits the node. A base is fetched when a job of it runs`
                   : `catalog models that name a recipe, at most ${MODELS_MAX}: each fitted to the node and fetched, one running at a time`
               }
             >
@@ -285,7 +295,11 @@ function PlacementForm() {
         <Field label="account" required help={training ? 'what its runs spend' : dynamic ? 'what its seats spend' : 'what the seat spends'}>
           <Select value={f.account} onChange={(v) => set({ account: v })} options={(accounts.data?.data ?? []).filter((a) => a.status === 'active').map((a) => ({ value: a.id, label: `${a.id} · ${a.billing}` }))} required empty="" />
         </Field>
-        {training ? null : dynamic ? (
+        {training ? (
+          <Field label="trainer" help="the runtime its jobs train under, pinned; empty lets voice pick one the node runs">
+            <Select value={f.trainer} onChange={(v) => set({ trainer: v })} options={trainers.map((r) => ({ value: r.id }))} empty="voice picks" />
+          </Field>
+        ) : dynamic ? (
           <Field label="tenure" help="minutes a model the scheduler starts holds the node before it chooses again: 15 to 1440, an hour unless you say">
             <NumberInput value={f.tenureMinutes} onChange={(v) => set({ tenureMinutes: v })} min={TENURE_MINUTES.min} max={TENURE_MINUTES.max} step={1} />
           </Field>

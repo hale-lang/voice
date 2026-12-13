@@ -5,12 +5,15 @@
 // hyperparameters, the account, a placement for its base), and answered
 // as OpenAI's object with voice's own. Queued, it says what it waits for:
 // a placement, its file (scp it into a training node's inbox), its file
-// taken in from an inbox, the base fetched. A free training placement takes
-// the oldest job it may take, its seat verified and its node holding the
-// job's files, never held back by one it may not, on each trigger: a job
-// made, a placement made, a node registered, its store holding a file it
-// did not, its seat's verified inputs, and a run ended; with everything on
-// disk already, the seat's first verified report alone hands the job out.
+// taken in from an inbox, the placement's seat. A free training placement
+// takes the oldest job it may take, its seat standing by and its node
+// holding the job's files, never held back by one it may not, on each
+// trigger: a job made, a placement made, a node registered, its store
+// holding a file it did not, its seat's state, and a run ended; with its
+// file on disk already, the seat's first report alone hands the job out.
+// Taken, its base is written into the seat with its run, and the job says
+// how far its node has fetched the base, until it is there; a job of the
+// same base after it, the base in the node's store, waits for no fetch.
 // Its run's reports move it on: the count validated, the budget reserved
 // (or refused), the stage set to train, progress as events and
 // checkpoints, the adapter trained as a trained recipe and a catalog
@@ -100,7 +103,7 @@ const GB10: String = "[{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_
 
 /// A registration of a training node with an inbox.
 fn registration() -> String {
-    return "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\", \"training\"], \"capabilities\": {\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": "
+    return "{\"protocol\": 3, \"version\": \"0.1.0\", \"features\": [\"standby\", \"training\", \"training-on-demand\"], \"capabilities\": {\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"models\": null, \"config_schema\": {\"type\": \"object\"}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": 128000000000, \"accelerators\": "
         + GB10
         + ", \"disk_free_bytes\": 3500000000000}, \"sources\": [{\"name\": \"drop\", \"kind\": \"inbox\"}]}, \"local\": {\"paused\": false, \"paused_seats\": [], \"reason\": null}}";
 }
@@ -212,6 +215,25 @@ fn verified(e: api::DataPlane, token: String, seat: String) {
         ),
         204,
         "seat " + seat + " reported verified",
+    );
+}
+
+/// The node's report that seat `seat` fetches what its config names, `done`
+/// of `total` bytes.
+fn fetching(e: api::DataPlane, token: String, seat: String, done: Int, total: Int) {
+    let version = (e.store.node("node-a") or st::NodeRow { }).assignment_version;
+    expect(
+        call(
+            e,
+            "POST",
+            "/node/v1/seats",
+            token,
+            "{\"assignment_version\": " + to_string(version) + ", \"seats\": [{\"id\": \"" + seat
+                + "\", \"status\": \"fetching\", \"in_flight\": 0, \"progress\": {\"done_bytes\": "
+                + to_string(done) + ", \"total_bytes\": " + to_string(total) + "}}]}",
+        ),
+        204,
+        "seat " + seat + " reported fetching",
     );
 }
 
@@ -403,7 +425,7 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
 
     // ---- refused for what the api can judge without the bytes
     let refusals = [
-        ask("small", chat, "") + "|400|no training placement lists base small",
+        ask("small", chat, "") + "|400|no training placement takes base small",
         ask("none", chat, "") + "|400|no model none in the catalog",
         ask("plain", chat, "") + "|400|carries no training figure",
         ask("small", theirs, "") + "|400|no dataset " + theirs + " in this project",
@@ -483,7 +505,7 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         let status = std::str::parse_int(rest[0..bar2]) or 0;
         let said = rest[(bar2 + 1)..len(rest)];
         let got = call(e, "POST", "/v1/fine_tuning/jobs", work, r[0..bar]);
-        if said == "no training placement lists base small" {
+        if said == "no training placement takes base small" {
             expect(got, status, "refused: " + said);
             std::test::assert(std::str::contains(error_of(got), said), said + ": " + got.body);
             placements.create(training("tune", "node-a", "small")) or {
@@ -590,7 +612,7 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         "adopting",
         "taken in from the inbox: " + job_of(store, first).waiting,
     );
-    // adopted: its file is on the node, its base still being fetched
+    // adopted: its file is on the node, the placement's seat not reported yet
     let assigned_before = link.assigned;
     expect(
         call(e, "PUT", "/node/v1/inventory", token, inventory(file + "\n", "")),
@@ -600,7 +622,7 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
     std::test::assert(
         job_of(store, first).status == "queued"
             && std::json::find_string_field(job_of(store, first).waiting, "reason") == "busy",
-        "held, the job waits for the base: " + job_of(store, first).waiting,
+        "held, the job waits for the placement's seat: " + job_of(store, first).waiting,
     );
     // a second job of the same base, after it, and one whose file no node
     // holds, after that
@@ -614,12 +636,13 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         "id",
     );
 
-    // ---- the base verified: the oldest job it may take is claimed
+    // ---- its seat free, its node reporting it idle: the oldest job it may
+    // take is claimed, its base written into the seat with its run
     verified(e, token, "tune-1");
     let taken = job_of(store, first);
     std::test::assert(
         taken.status == "validating_files" && taken.placement == "tune" && taken.node == "node-a"
-            && taken.seat == "tune-1" && taken.waiting == "",
+            && taken.seat == "tune-1",
         "the oldest job is claimed: " + taken.status + " " + taken.waiting,
     );
     std::test::assert(link.assigned > assigned_before, "and its node told");
@@ -638,6 +661,65 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
             && work::inputs_key(seat.config) != ""
             && std::json::find_string_field(run, "method") == "supervised",
         "the run in its seat's config: " + seat.config,
+    );
+    std::test::assert(
+        std::json::find_string_field(seat.config, "model") == "small"
+            && std::json::find_string_field(std::json::find_field_raw(seat.config, "variant"), "id")
+            == "bf16"
+            && std::json::find_int_field(seat.config, "reserved_bytes") == 6000000000
+            && !work::seat_idle(seat.config),
+        "and its base, its figure reserved: " + seat.config,
+    );
+    // its base not in the node's store: the job says it is fetched, and how
+    // far as its node reports
+    std::test::assert(
+        std::json::find_string_field(taken.waiting, "reason") == "fetching"
+            && std::json::find_int_field(
+                std::json::find_field_raw(taken.waiting, "progress"),
+                "total_bytes",
+            )
+            == 1500000000,
+        "its base fetched before it runs: " + taken.waiting,
+    );
+    fetching(e, token, "tune-1", 750000000, 1500000000);
+    let half = job_of(store, first);
+    std::test::assert(
+        std::json::find_int_field(std::json::find_field_raw(half.waiting, "progress"), "done_bytes")
+            == 750000000
+            && std::str::contains(
+                std::json::find_string_field(half.waiting, "message"),
+                "node node-a fetches its base small: 750.0 MB of 1.5 GB",
+            ),
+        "how far, as its node says: " + half.waiting,
+    );
+    let in_voice = call(e, "GET", "/v1/fine_tuning/jobs/" + first, work, "");
+    std::test::assert(
+        std::json::find_string_field(
+            std::json::find_field_raw(std::json::find_field_raw(in_voice.body, "voice"), "waiting"),
+            "reason",
+        ) == "fetching",
+        "a caller sees it: " + in_voice.body,
+    );
+    // fetched: its node's store holds it, and its seat stands by on it
+    let base_file = std::str::repeat("a", 64) + " 1500000000";
+    expect(
+        call(
+            e,
+            "PUT",
+            "/node/v1/inventory",
+            token,
+            inventory(file + "\n" + base_file + "\n", ""),
+        ),
+        204,
+        "the store holds the base",
+    );
+    verified(e, token, "tune-1");
+    std::test::assert_eq_str(job_of(store, first).waiting, "", "the base there, it waits no more");
+    let fetched = call(e, "GET", "/v1/fine_tuning/jobs/" + first + "/events", work, "");
+    std::test::assert(
+        std::str::contains(fetched.body, "Fetching base small on node node-a")
+            && std::str::contains(fetched.body, "Base small is on node node-a"),
+        "its fetch in its events: " + fetched.body,
     );
     std::test::assert(
         job_of(store, second).status == "queued"
@@ -897,6 +979,11 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         "the run's end hands its placement the next job: " + next.status,
     );
     std::test::assert(
+        next.waiting == "" && work::inputs_key(seat_now.config) == work::inputs_key(seat.config),
+        "of the same base, held: the seat's inputs as they were, nothing to fetch: "
+            + next.waiting,
+    );
+    std::test::assert(
         job_of(store, third).status == "queued"
             && std::str::contains(job_of(store, third).waiting, "scp it"),
         "the job no node holds the file of still waits: " + job_of(store, third).waiting,
@@ -1064,6 +1151,7 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         api::end_job(
             store,
             link,
+            "",
             stale,
             api::JobEnd { status: "cancelled", message: "Fine-tuning job cancelled" },
         ) or false,
@@ -1150,8 +1238,8 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
     );
 
     // ---- everything on disk already: a placement made where the base and
-    // the file are, its seat's first verified report hands the job out
-    // with no inventory report
+    // the file are, its seat's first report hands the job out with no
+    // inventory report, and the job waits for no fetch
     placements.create(training("again", "node-a", "small")) or discard;
     let on_disk = std::json::find_string_field(
         call(e, "POST", "/v1/fine_tuning/jobs", work, ask("small", chat, "")).body,
@@ -1166,8 +1254,9 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
     std::test::assert_eq_str(
         job_of(store, on_disk).status,
         "validating_files",
-        "its seat's verified report alone hands the job out: " + job_of(store, on_disk).waiting,
+        "its seat's report alone hands the job out: " + job_of(store, on_disk).waiting,
     );
+    std::test::assert_eq_str(job_of(store, on_disk).waiting, "", "its base held, none fetched");
 
     // ---- dpo: a job of OpenAI's dpo method on a preference dataset, its
     // method and beta as OpenAI says them, its run carrying both, its
@@ -1283,9 +1372,9 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
         account: "local",
     };
     beside.nodes.push("node-a") or discard;
-    beside.models.push(
-        api::PlacementModelCreate { model: "small", has_runtime: true, runtime: "trainer-dpo" },
-    ) or discard;
+    beside.has_runtime = true;
+    beside.runtime = "trainer-dpo";
+    beside.models.push(api::PlacementModelCreate { model: "small" }) or discard;
     placements.create(beside) or {
         std::test::assert(false, "the dpo placement: " + api::ctl_problem(err).message);
         api::Placement { }
@@ -1414,8 +1503,8 @@ fn exercise(store: st::Store, label: String, pg: st::PgStore) {
 
     // ---- a node that comes back on a plain heartbeat starts the queued
     // job: the only eligible node is judged down while a job waits for it,
-    // and comes back with the same assignment version, its base verified
-    // and the file in its inventory, and nothing else new
+    // and comes back with the same assignment version, its seat standing
+    // by and the file in its inventory, and nothing else new
     call(e, "POST", "/v1/fine_tuning/jobs/" + on_disk + "/cancel", work, "");
     verified(e, token, "again-1");
     if label == "postgres" {

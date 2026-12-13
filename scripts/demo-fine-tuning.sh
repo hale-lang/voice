@@ -14,9 +14,10 @@ Fine-tune a base model on a running voice, end to end:
   1. copy DATASET (default: demo/fine-tuning/style.jsonl) into NODE's inbox
   2. declare it (POST /v1/datasets) and wait until NODE holds it
   3. hand NODE to training (a training placement for the base), unless a
-     training placement there already lists the base
-  4. start a job (POST /v1/fine_tuning/jobs) and print its events until it
-     ends
+     training placement there already takes the base (lists it, or lists
+     no base and so takes any voice trains)
+  4. start a job (POST /v1/fine_tuning/jobs) and print its events, and how
+     far NODE has fetched the base while it does, until the job ends
   5. print how to place the fine-tuned model and ask it and its base the
      same question
 
@@ -139,17 +140,36 @@ say "held by $NODE"
 # ---- 3. a training placement on the node for the base
 
 placements=$(call admin GET /admin/v1/placements)
+# one that lists the base; or one that lists none (any base voice trains),
+# but only when the memory it holds covers a training figure of the base's
+# that its trainer reads: it was sized as it was made, and voice refuses it
+# a base it cannot hold
 placement=$(jq -r --arg n "$NODE" --arg b "$base" \
   '[.data[] | select(.kind == "training" and .leader == $n and any(.models[]?; .model == $b))][0].id // empty' <<<"$placements")
+if [ -z "$placement" ]; then
+  recipe_id=$(call admin GET "/admin/v1/models/$base" | jq -r '.recipe // empty')
+  recipe=$([ -z "$recipe_id" ] || call admin GET "/admin/v1/recipes/$recipe_id")
+  while read -r candidate runtime reserved; do
+    [ -n "$candidate" ] && [ -n "$recipe" ] || continue
+    formats=$(call admin GET "/admin/v1/runtimes/$runtime" | jq -c '.formats // []')
+    if jq -e --argjson f "$formats" --argjson r "$reserved" \
+      'any(.variants[]?; (.format as $x | $f | index($x)) and (.training.memory_bytes // 0) > 0 and .training.memory_bytes <= $r)' \
+      <<<"$recipe" >/dev/null; then
+      placement=$candidate
+      break
+    fi
+  done < <(jq -r --arg n "$NODE" \
+    '.data[] | select(.kind == "training" and .leader == $n and ((.models // []) | length) == 0) | "\(.id) \(.runtime // "") \(.reserved_bytes // 0)"' <<<"$placements")
+fi
 if [ -n "$placement" ]; then
-  say "training placement $placement already lists $base on $NODE"
+  say "training placement $placement already takes $base on $NODE"
 else
   need VOICE_ACCOUNT "the account the training placement spends"
   # a fresh id each time: a removed placement's id stays taken
   placement="ft-demo-${NODE:0:42}-$(date +%s)"
   call admin POST /admin/v1/placements "$(jq -nc --arg id "$placement" --arg n "$NODE" --arg a "$VOICE_ACCOUNT" --arg b "$base" \
     '{id: $id, kind: "training", nodes: [$n], account: $a, models: [{model: $b}]}')" >/dev/null
-  say "training placement $placement: $NODE trains $base (its first run fetches the base and the trainer)"
+  say "training placement $placement: $NODE trains $base (its one seat pulls the trainer now; a job's base is fetched when the job runs)"
 fi
 
 # ---- 4. the job, watched until it ends
@@ -186,12 +206,18 @@ print_events() {
 }
 
 status=""
+waiting=""
 while :; do
   job=$(call caller GET "/v1/fine_tuning/jobs/$job_id")
   print_events
   now=$(jq -r .status <<<"$job")
   [ "$now" = "$status" ] || say "status: $now"
   status=$now
+  # what it waits for: a placement, its file, or its base while NODE
+  # fetches it, how far
+  w=$(jq -r '.voice.waiting.message // empty' <<<"$job")
+  [ -z "$w" ] || [ "$w" = "$waiting" ] || echo "    $w"
+  waiting=$w
   case "$status" in succeeded|failed|cancelled) break ;; esac
   sleep 5
 done

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EMPTY_FORM, kindOf, notReady, pick, placementBody, placementRow, trainableModels } from './place-form.ts';
+import { EMPTY_FORM, kindOf, notReady, pick, placementBody, placementRow, trainableModels, trainerRuntimes } from './place-form.ts';
 
 const pinned = { ...EMPTY_FORM, id: 'qwen-on-node-a', account: 'local', model: 'qwen', nodes: ['node-a'] };
 const dynamic = { ...EMPTY_FORM, kind: 'dynamic', id: 'flex', account: 'local', models: ['small', 'medium'], node: 'node-a' };
@@ -41,26 +41,38 @@ test('models are picked in order, each once', () => {
 });
 
 test('the table lists a dynamic placement by its models and active model, none yet', () => {
-  assert.deepEqual(placementRow({ model: 'qwen', variant: 'q4', runtime: 'llama' }), { kind: 'pinned', dynamic: false, training: false, models: ['qwen'], active: null, form: 'q4 · llama' });
+  assert.deepEqual(placementRow({ model: 'qwen', variant: 'q4', runtime: 'llama' }), { kind: 'pinned', dynamic: false, training: false, models: ['qwen'], anyBase: false, active: null, form: 'q4 · llama' });
   const flex = { kind: 'dynamic', models: [{ model: 'small' }, { model: 'medium' }], active: null };
-  assert.deepEqual(placementRow(flex), { kind: 'dynamic', dynamic: true, training: false, models: ['small', 'medium'], active: null, form: 'each its own' });
+  assert.deepEqual(placementRow(flex), { kind: 'dynamic', dynamic: true, training: false, models: ['small', 'medium'], anyBase: false, active: null, form: 'each its own' });
   assert.equal(placementRow({ ...flex, active: { model: 'medium' } }).active, 'medium');
 });
 
-test('a training placement: its kind, its bases in the order picked, its one node, and no tenure', () => {
+test('a training placement: its kind, its bases in the order picked (or none), its one node, its trainer when picked, and no tenure', () => {
   assert.deepEqual(placementBody(training), { id: 'tune', kind: 'training', account: 'local', nodes: ['node-a'], models: [{ model: 'small' }, { model: 'medium' }] });
   assert.equal(placementBody({ ...training, tenureMinutes: 90 }).tenure, undefined, "a tenure is a dynamic placement's");
+  assert.deepEqual(placementBody({ ...training, models: [] }).models, [], 'none picked: any base voice trains');
+  assert.equal(placementBody({ ...training, trainer: 'unsloth-0.2.0-cuda' }).runtime, 'unsloth-0.2.0-cuda', 'its trainer, when picked');
+  assert.equal(placementBody(training).runtime, undefined, 'else voice picks it');
+  assert.equal(placementBody({ ...dynamic, trainer: 'unsloth-0.2.0-cuda' }).runtime, undefined, "a trainer is a training placement's");
   assert.equal(notReady(training), '');
-  assert.equal(notReady({ ...training, models: [] }), 'pick its bases');
+  assert.equal(notReady({ ...training, models: [] }), '', 'a training placement may pick no base');
   assert.equal(notReady({ ...training, node: '' }), 'pick its node');
   assert.equal(notReady({ ...training, tenureMinutes: 1 }), '', 'whatever the tenure field holds');
   assert.equal(kindOf('training'), 'training');
   assert.equal(kindOf('anything'), 'pinned');
 });
 
-test('the table lists a training placement by its bases, with no active model', () => {
-  const tune = { kind: 'training', models: [{ model: 'small' }, { model: 'medium' }] };
-  assert.deepEqual(placementRow(tune), { kind: 'training', dynamic: false, training: true, models: ['small', 'medium'], active: null, form: 'each its own' });
+test('the table lists a training placement by its bases, or as taking any, with its trainer and no active model', () => {
+  const tune = { kind: 'training', runtime: 'unsloth-0.1.0-cuda', models: [{ model: 'small' }, { model: 'medium' }] };
+  assert.deepEqual(placementRow(tune), { kind: 'training', dynamic: false, training: true, models: ['small', 'medium'], anyBase: false, active: null, form: 'each its own · unsloth-0.1.0-cuda' });
+  const any = placementRow({ ...tune, models: [] });
+  assert.equal(any.anyBase, true);
+  assert.deepEqual(any.models, []);
+});
+
+test("a training placement's trainer is one of voice's trainers", () => {
+  const runtimes = [{ id: 'llama', server: 'llama-server' }, { id: 'unsloth-0.1.0-cuda', server: 'unsloth' }, { id: 'vllm', server: 'vllm' }];
+  assert.deepEqual(trainerRuntimes(runtimes).map((r) => r.id), ['unsloth-0.1.0-cuda']);
 });
 
 test('a training placement offers only the models whose recipe carries a training figure', () => {

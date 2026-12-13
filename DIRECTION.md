@@ -145,9 +145,15 @@ code conforms to them.
   stream as a placement change.
 - `axiom` **Training runs only where the operator hands a node to it.** A
   training placement ([`fine-tuning.md`](./docs/design/fine-tuning.md))
-  names a node and the base models it may train, each a recipe whose
+  names a node and the base models it may train (or none, for any base
+  voice trains whose figure its memory holds), each a recipe whose
   variant carries a training figure (`RecipeVariant.training`), trained
   under the pinned trainer runtime. A job never names a node.
+- `derived` **A base is fetched for the run that trains it.** A training
+  placement fetches no base as it is made: its one seat is given a job's
+  base with the job's run, and its node fetches it then, as any seat's
+  weights, unless its store holds it already. The job waits, saying how
+  far, and its run starts once the base is verified.
 - `axiom` **Training data is pinned by digest.** A dataset is a sha256.
   Where its bytes come from is a source the node declares
   ([`protocol.yaml`](./spec/protocol.yaml): `Capabilities.sources`), and

@@ -3847,9 +3847,14 @@ locus PgStore {
         return job_page_of(all, JOB_PAGE);
     }
 
-    fn claim_job(row: JobRow, seat: SeatRow, event: JobEventRow) -> Bool fallible(StoreError) {
+    fn claim_job(
+        row: JobRow,
+        seat: SeatRow,
+        event: JobEventRow,
+        disk: JobDisk
+    ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.claim_job_locked(row, seat, event) or {
+        let taken = self.claim_job_locked(row, seat, event, disk) or {
             self.lock.leave();
             fail err;
         };
@@ -3857,20 +3862,29 @@ locus PgStore {
         return taken;
     }
 
-    /// One transaction: the placement's lock (`placements/<id>`, as `hold`
-    /// takes it), then no seat of it carrying a run, then the job claimed by
-    /// a conditional transition that answers the row only to the one whose
-    /// `WHERE status = 'queued'` held, then the seat's run and its node's
-    /// assignment moved on, then the event. Two instances each holding a
-    /// different placement's lock both reach the `UPDATE`: the second waits
-    /// on the first's row lock and, once it commits, finds the job no
-    /// longer queued and gets no row back.
+    /// One transaction: the node's lock (`nodes/<node>`) and the
+    /// placement's (`placements/<id>`, as `hold` takes it), always in that
+    /// order, then no seat of the placement carrying a run, then, when the
+    /// disk is checked, the runs on the node holding no more of its disk
+    /// with this one's than its room leaves, then the job claimed by a
+    /// conditional transition that answers the row only to the one whose
+    /// `WHERE status = 'queued'` held, then the seat's base and run, its
+    /// node's assignment moved on and the seat stamped with it, then the
+    /// event. Two instances each holding a different placement's lock both
+    /// reach the `UPDATE`: the second waits on the first's row lock and,
+    /// once it commits, finds the job no longer queued and gets no row
+    /// back. Two claims on one node's placements take turns at its lock, so
+    /// the second counts the first's run on its disk.
     fn claim_job_locked(
         row: JobRow,
         seat: SeatRow,
-        event: JobEventRow
+        event: JobEventRow,
+        disk: JobDisk
     ) -> Bool fallible(StoreError) {
         self.begin() or raise;
+        let node_lock = db::Args { };
+        node_lock.add("nodes/" + row.node);
+        self.step("SELECT pg_advisory_xact_lock(7204, hashtext($1))", node_lock) or raise;
         let lock = db::Args { };
         lock.add("placements/" + row.placement);
         self.step("SELECT pg_advisory_xact_lock(7204, hashtext($1))", lock) or raise;
@@ -3888,6 +3902,23 @@ locus PgStore {
         if (std::str::parse_int(std::str::trim(busy.csv)) or 1) > 0 {
             self.rollback();
             return false;
+        }
+        if disk.checked {
+            let on = db::Args { };
+            on.add(row.node);
+            let held = self.conn.query_params(
+                "SELECT coalesce(sum((config->'run'->>'disk_bytes')::bigint), 0) FROM seat WHERE node = $1 AND jsonb_typeof(config->'run') = 'object'",
+                on,
+            );
+            if !held.ok {
+                self.rollback();
+                fail StoreError { message: held.err.kind + ": " + held.err.detail };
+            }
+            let runs = std::str::parse_int(std::str::trim(held.csv)) or 0;
+            if runs + disk.disk_bytes > disk.room_bytes {
+                self.rollback();
+                return false;
+            }
         }
         let c = db::Args { };
         c.add(row.id);
@@ -3921,6 +3952,7 @@ locus PgStore {
             return false;
         }
         self.bump(seat.node) or raise;
+        self.stamp(seat.node, seat.id) or raise;
         self.insert_job_events(row.id, "[" + job_event_json(event) + "]") or raise;
         self.commit_plain() or raise;
         return true;
@@ -4165,11 +4197,12 @@ locus PgStore {
 
     fn put_job_waiting(
         id: String,
+        status: String,
         waiting: String,
         event: JobEventRow
     ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.put_job_waiting_locked(id, waiting, event) or {
+        let taken = self.put_job_waiting_locked(id, status, waiting, event) or {
             self.lock.leave();
             fail err;
         };
@@ -4179,6 +4212,7 @@ locus PgStore {
 
     fn put_job_waiting_locked(
         id: String,
+        status: String,
         waiting: String,
         event: JobEventRow
     ) -> Bool fallible(StoreError) {
@@ -4186,8 +4220,9 @@ locus PgStore {
         let a = db::Args { };
         a.add(id);
         add_json(a, waiting);
+        a.add(status);
         let n = self.step(
-            "UPDATE fine_tuning_job SET waiting = $2::jsonb WHERE id = $1 AND status = 'queued' AND waiting IS DISTINCT FROM $2::jsonb",
+            "UPDATE fine_tuning_job SET waiting = $2::jsonb WHERE id = $1 AND status = $3 AND waiting IS DISTINCT FROM $2::jsonb",
             a,
         ) or raise;
         if n == 0 {

@@ -2783,6 +2783,171 @@ fn main() {
     trained_rollup(pg, "postgres");
     job_budgets(pg, "postgres");
     job_finishes(pg, "postgres");
+    training_before(pg);
+}
+
+/// A seat of training placement `placement` from before migration 62, on
+/// `node-a`: base `model`'s, carrying run `run` ("" for none).
+fn seat_before(pg: st::PgStore, placement: String, id: String, model: String, run: String) {
+    pg.insert_seat(
+        st::SeatRow {
+            node: "node-a",
+            id: id,
+            engine: "managed",
+            account: "local",
+            config: "{\"placement\": \"" + placement + "\", \"model\": \"" + model
+                + "\", \"contract\": \"training\", \"reserved_bytes\": 6000000000, \"variant\": {\"id\": \"bf16\", \"files\": [{\"path\": \"model.safetensors\", \"bytes\": 32000000000}]}, \"runtime\": {\"id\": \"fixture-unsloth\"}, "
+                + (
+                    if len(run) > 0 {
+                        "\"standby\": false, \"run\": {\"id\": \"" + run
+                            + "\", \"stage\": \"train\"}}"
+                    } else {
+                        "\"standby\": true}"
+                    }
+                ),
+        },
+        ch("create", "nodes/node-a/seats/" + id),
+    ) or discard;
+}
+
+/// A training placement's body from before migration 62: a seat per base
+/// (`bases`, `<model>:<seat>` a line), its trainer each base's.
+fn body_before(id: String, bases: String) -> String {
+    let models = st::JsonList { };
+    let mut rest = bases;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let line = rest[0..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        let colon = std::str::index_of(line, ":");
+        models.add(
+            "{\"model\": \"" + line[0..colon]
+                + "\", \"variant\": \"bf16\", \"runtime\": \"fixture-unsloth\", \"seat\": \"node-a/"
+                + line[(colon + 1)..len(line)] + "\"}",
+        );
+    }
+    return "{\"id\": \"" + id
+        + "\", \"kind\": \"training\", \"account\": \"local\", \"nodes\": [\"node-a\"], \"leader\": \"node-a\", \"models\": ["
+        + models.text() + "], \"reserved_bytes\": 40000000000, \"revision\": 1}";
+}
+
+/// Migration 62 over training placements from before it, a seat per base:
+/// each keeps one seat, the one that carries a run, else its first base's,
+/// which its body names with its trainer, as each base it lists does; its
+/// other seats and their states go, and its node's assignment moves on.
+/// The seat it keeps is as it was, its base and run with it. A placement
+/// in the shape it makes is left as it is, so it migrates once.
+fn training_before(pg: st::PgStore) {
+    let file = "store/migrations/0062_training_seat.sql";
+    let at = if std::io::fs::file_exists(file) { file } else { "../" + file };
+    let sql = std::io::fs::read_file(at) or "";
+    std::test::assert(len(sql) > 0, "postgres: migration 62 is read from " + at);
+    pg.conn.exec(
+        "TRUNCATE placement_claim, placement, seat_state, seat, node, account RESTART IDENTITY CASCADE",
+    );
+    let made = t("2026-12-12T00:00:00Z");
+    pg.insert_account(
+        st::AccountRow { id: "local", name: "Local", billing: "none", created_at: made },
+        ch("create", "accounts/local"),
+    ) or discard;
+    pg.insert_node(
+        st::NodeRow { id: "node-a", name: "A", token_digest: "abcd", created_at: made },
+        ch("create", "nodes/node-a"),
+    ) or discard;
+    seat_before(pg, "tune", "tune-1", "small", "");
+    seat_before(pg, "tune", "tune-2", "medium", "ftjob-1");
+    seat_before(pg, "solo", "solo-1", "small", "");
+    seat_before(pg, "solo", "solo-2", "medium", "");
+    pg.put_seat_state(
+        st::SeatStateRow {
+            ref: "node-a/tune-1",
+            node: "node-a",
+            seat: "tune-1",
+            status: "standby",
+        },
+    ) or discard;
+    for p in ["tune", "solo"] {
+        pg.insert_placement(
+            st::PlacementRow {
+                id: p,
+                model: "",
+                body: body_before(p, "small:" + p + "-1\nmedium:" + p + "-2\n"),
+                created_at: made,
+            },
+            ch("create", "placements/" + p),
+        ) or discard;
+    }
+    let now = "{\"id\": \"now\", \"kind\": \"training\", \"account\": \"local\", \"nodes\": [\"node-a\"], \"leader\": \"node-a\", \"models\": [], \"runtime\": \"fixture-unsloth\", \"seat\": \"node-a/now-1\", \"reserved_bytes\": 6000000000, \"revision\": 1}";
+    pg.insert_placement(
+        st::PlacementRow { id: "now", model: "", body: now, created_at: made },
+        ch("create", "placements/now"),
+    ) or discard;
+    let version = (pg.node("node-a") or st::NodeRow { }).assignment_version;
+    let ran = pg.conn.exec(sql);
+    std::test::assert(ran.ok, "postgres: migration 62 runs: " + ran.err.detail);
+    let tune = (pg.placement("tune") or st::PlacementRow { }).body;
+    let models = std::json::find_field_raw(tune, "models");
+    std::test::assert(
+        std::json::find_string_field(tune, "seat") == "node-a/tune-2"
+            && std::json::find_string_field(tune, "runtime") == "fixture-unsloth"
+            && std::json::find_string_field(std::json::array_first(models).element, "seat")
+            == "node-a/tune-2"
+            && std::json::find_string_field(std::json::array_first(models).element, "model")
+            == "small"
+            && std::json::find_string_field(std::json::array_first(models).element, "variant")
+            == "bf16",
+        "postgres: a placement keeps the seat that carries its run, which it and its bases name: "
+            + tune,
+    );
+    let kept = pg.seat("node-a", "tune-2") or st::SeatRow { };
+    std::test::assert(
+        kept.present && st::run_of(kept.config) == "ftjob-1"
+            && std::json::find_string_field(kept.config, "model") == "medium",
+        "postgres: that seat as it was, its base and its run: " + kept.config,
+    );
+    std::test::assert_eq_int(
+        st::run_disk_bytes(kept.config),
+        2000000000,
+        "postgres: its run given what it holds of the node's disk, its output as voice counts it: "
+            + kept.config,
+    );
+    std::test::assert(
+        len(
+            std::json::find_field_raw(
+                std::json::find_field_raw(
+                    (pg.seat("node-a", "solo-1") or st::SeatRow { }).config,
+                    "run",
+                ),
+                "disk_bytes",
+            ),
+        ) == 0,
+        "postgres: and a seat with no run nothing",
+    );
+    std::test::assert(
+        !(pg.seat("node-a", "tune-1") or st::SeatRow { }).present
+            && (pg.seat_states("node-a") or st::SeatStateRows { }).rows.count() == 0,
+        "postgres: its other seat goes, with its state",
+    );
+    let solo = (pg.placement("solo") or st::PlacementRow { }).body;
+    std::test::assert(
+        std::json::find_string_field(solo, "seat") == "node-a/solo-1"
+            && (pg.seat("node-a", "solo-1") or st::SeatRow { }).present
+            && !(pg.seat("node-a", "solo-2") or st::SeatRow { }).present,
+        "postgres: one with no run keeps its first base's seat: " + solo,
+    );
+    std::test::assert(
+        std::json::find_string_field((pg.placement("now") or st::PlacementRow { }).body, "seat")
+            == "node-a/now-1",
+        "postgres: one made since is left as it is",
+    );
+    let moved = (pg.node("node-a") or st::NodeRow { }).assignment_version;
+    std::test::assert(moved > version, "postgres: its node's assignment moves on");
+    let again = pg.conn.exec(sql);
+    std::test::assert(
+        again.ok && (pg.node("node-a") or st::NodeRow { }).assignment_version == moved
+            && (pg.placement("tune") or st::PlacementRow { }).body == tune,
+        "postgres: run again, it changes nothing",
+    );
 }
 
 /// Migration 56 over placements two api instances placed at once before
@@ -5368,6 +5533,7 @@ fn job_claim(s: st::Store, id: String, placement: String, node: String, seat_id:
         job_claimed(id, placement, node, seat_id),
         st::SeatRow { node: node, id: seat_id, config: run_config(placement, id), present: true },
         job_said("taken by " + placement),
+        st::JobDisk { },
     ) or false;
 }
 
@@ -5696,19 +5862,44 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
         label + ": paged by step",
     );
 
-    // what a queued job waits for, once
+    // what a job waits for, once, and only at the status its writer read
     std::test::assert(
-        s.put_job_waiting("ftjob-3", "{\"reason\": \"dataset\"}", job_said("waits for its file"))
-        or false,
+        s.put_job_waiting(
+            "ftjob-3",
+            "queued",
+            "{\"reason\": \"dataset\"}",
+            job_said("waits for its file"),
+        ) or false,
         label + ": a queued job says what it waits for",
     );
     std::test::assert(
-        !(s.put_job_waiting("ftjob-3", "{\"reason\": \"dataset\"}", job_said("again")) or true),
+        !(
+            s.put_job_waiting("ftjob-3", "queued", "{\"reason\": \"dataset\"}", job_said("again"))
+            or true
+        ),
         label + ": once",
     );
     std::test::assert(
-        !(s.put_job_waiting("ftjob-1", "{\"reason\": \"x\"}", job_said("no")) or true),
-        label + ": a job with a run waits for nothing",
+        !(s.put_job_waiting("ftjob-1", "queued", "{\"reason\": \"x\"}", job_said("no")) or true),
+        label + ": a job a placement took since its writer read it queued says nothing of it",
+    );
+    std::test::assert(
+        s.put_job_waiting(
+            "ftjob-1",
+            "running",
+            "{\"reason\": \"fetching\"}",
+            job_said("its base fetched"),
+        ) or false,
+        label + ": a job at the status its writer read says what it waits for",
+    );
+    std::test::assert(
+        s.put_job_waiting("ftjob-1", "running", "", job_said("")) or false,
+        label + ": and waits for nothing again",
+    );
+    std::test::assert_eq_str(
+        (s.job("ftjob-1") or st::JobRow { }).waiting,
+        "",
+        label + ": its wait cleared",
     );
     std::test::assert_eq_str(
         (s.job("ftjob-3") or st::JobRow { }).waiting,
@@ -5771,6 +5962,66 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
         "ftjob-3",
         label + ": and leaves another job's run where it is",
     );
+
+    // a claim stamps its seat with the assignment that carries its run, so
+    // a report of an assignment before it is no word of the run
+    job_seat(s, "node-a", "disk-1", "disk");
+    job_seat(s, "node-a", "disk2-1", "disk2");
+    std::test::assert(
+        job_claim_disk(s, "ftjob-4", "disk", "disk-1", 1000, 1500),
+        label + ": a run that fits the room its claimer judged is claimed",
+    );
+    let stamped = s.seat("node-a", "disk-1") or st::SeatRow { };
+    std::test::assert_eq_int(
+        stamped.config_version,
+        (s.node("node-a") or st::NodeRow { }).assignment_version,
+        label + ": its seat stamped with the assignment that carries it",
+    );
+    // two placements on one node claim at once, each having judged the
+    // node's room without the other's run: the second finds the first's
+    // run on the disk, and takes nothing
+    s.insert_job(job_row("ftjob-5", "work", "2026-12-12T09:00:05Z"), job_said("created"))
+    or discard;
+    std::test::assert(
+        !job_claim_disk(other, "ftjob-5", "disk2", "disk2-1", 600, 1500),
+        label + ": a run the node's runs leave no room for is not claimed",
+    );
+    std::test::assert(
+        (s.job("ftjob-5") or st::JobRow { }).status == "queued"
+            && !st::carries_run((s.seat("node-a", "disk2-1") or st::SeatRow { }).config),
+        label + ": still queued, its seat with no run",
+    );
+    std::test::assert(
+        job_claim_disk(other, "ftjob-5", "disk2", "disk2-1", 500, 1500),
+        label + ": one that fits beside them is",
+    );
+}
+
+/// Job `id` claimed for placement `placement`'s seat `seat_id` on node-a,
+/// its run holding `disk_bytes` of the node's disk, the claimer having
+/// judged the node's room for runs `room`.
+fn job_claim_disk(
+    s: st::Store,
+    id: String,
+    placement: String,
+    seat_id: String,
+    disk_bytes: Int,
+    room: Int
+) -> Bool {
+    return s.claim_job(
+        job_claimed(id, placement, "node-a", seat_id),
+        st::SeatRow {
+            node: "node-a",
+            id: seat_id,
+            config: "{\"placement\": \"" + placement
+                + "\", \"model\": \"base\", \"contract\": \"training\", \"standby\": false, \"run\": {\"id\": \""
+                + id + "\", \"stage\": \"validate\", \"disk_bytes\": " + to_string(disk_bytes)
+                + "}}",
+            present: true,
+        },
+        job_said("taken by " + placement),
+        st::JobDisk { checked: true, room_bytes: room, disk_bytes: disk_bytes },
+    ) or false;
 }
 
 /// A job's usage row: its trained tokens counted in the ledger, summed

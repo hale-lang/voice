@@ -6,11 +6,13 @@
 // into the job's events, status, trained tokens and checkpoints.
 //
 // A job is admitted on what the api can judge without the bytes: its base a
-// catalog model a training placement lists, whose recipe carries a training
-// figure; its datasets the project's, of the format its method takes; an
-// account it may spend that such a placement spends. It is `queued` until a
-// training placement takes it (training.hl `assign_runs`), then
-// `validating_files` while its node runs the `validate` stage, and
+// catalog model a training placement takes (training.hl `placement_base`),
+// whose recipe carries a training figure; its datasets the project's, of
+// the format its method takes; an account it may spend that such a
+// placement spends. It is `queued` until a training placement takes it
+// (training.hl `assign_runs`), then `validating_files` while its node
+// fetches its base (unless its store holds it) and runs the `validate`
+// stage, and
 // `running` once the api has reserved its budget on the count the node
 // reported (its tokens times its epochs) and set the stage to `train`; it
 // ends `succeeded`, with a trained recipe and a catalog model made for it
@@ -352,7 +354,7 @@ locus Jobs {
     /// a placement take a job; a store that fails it is logged, and the
     /// write that caused it stands: the next try takes it up.
     fn assign() {
-        assign_runs(self.store, self.link) or {
+        assign_runs(self.store, self.link, self.recipes.shipped) or {
             log_warn("handing out training runs failed", std::log::kv("detail", err.message));
             0
         };
@@ -408,8 +410,8 @@ locus Jobs {
             st::DatasetRow { }
         };
         // the account it names, which the key and the project may spend;
-        // and a training placement that lists the base and spends an
-        // account the job may
+        // and a training placement that takes the base (training.hl
+        // `placement_base`) and spends an account the job may
         if len(a.account) > 0 {
             let acc = self.store.account(a.account) or fail metering_failed(err);
             if !acc.present || acc.archived || !allows(p.accounts, a.account)
@@ -422,8 +424,15 @@ locus Jobs {
         let placed = self.store.placements() or fail metering_failed(err);
         let mut listing = "";
         let mut spendable = false;
+        let mut why = "";
         for r in placed.rows {
-            if r.removed || !training_kind(r.body) || len(base_seat(r, a.model)) == 0 { continue; }
+            if r.removed || !training_kind(r.body) { continue; }
+            let b = placement_base(self.store, self.recipes.shipped, r, a.model)
+            or fail metering_failed(err);
+            if len(b.why) > 0 {
+                if len(why) == 0 { why = b.why; }
+                continue;
+            }
             let acc = text_of(r.body, "account");
             listing = with_line(listing, acc);
             if (len(a.account) > 0 && acc == a.account)
@@ -434,14 +443,15 @@ locus Jobs {
         }
         if len(listing) == 0 {
             fail invalid(
-                "no training placement lists base " + a.model
-                    + ": a job runs on a training placement the operator makes for its base",
+                "no training placement takes base " + a.model
+                    + ": a job runs on a training placement the operator makes that lists its base, or that lists none on a node with the memory to train it"
+                    + (if len(why) > 0 { " (" + why + ")" } else { "" }),
                 "model",
             );
         }
         if !spendable {
             fail refused(
-                "no training placement for base " + a.model
+                "no training placement that takes base " + a.model
                     + " spends an account this key may spend (they spend " + and_said(listing)
                     + ")",
                 "voice.account",
@@ -632,6 +642,7 @@ locus Jobs {
             if end_job(
                 self.store,
                 self.link,
+                self.recipes.shipped,
                 j,
                 JobEnd { status: "cancelled", message: "Fine-tuning job cancelled" },
             ) or fail metering_failed(err) {
@@ -727,6 +738,7 @@ locus Jobs {
             end_job(
                 self.store,
                 self.link,
+                self.recipes.shipped,
                 row,
                 JobEnd {
                     status: "failed",
@@ -821,6 +833,7 @@ locus Jobs {
             end_job(
                 self.store,
                 self.link,
+                self.recipes.shipped,
                 failed,
                 JobEnd {
                     status: "failed",
@@ -855,6 +868,7 @@ locus Jobs {
             let outcome = end_with(
                 self.store,
                 self.link,
+                self.recipes.shipped,
                 j,
                 JobEnd {
                     status: "succeeded",
@@ -882,6 +896,7 @@ locus Jobs {
         end_job(
             self.store,
             self.link,
+            self.recipes.shipped,
             j,
             JobEnd {
                 status: "failed",

@@ -8,15 +8,21 @@ datasets on the api [#306](https://github.com/hale-lang/voice/pull/306)
 [#304](https://github.com/hale-lang/voice/pull/304), its runtime
 `unsloth-0.1.0-cuda` shipped with the training placement
 [#307](https://github.com/hale-lang/voice/pull/307); trained recipes and
-their serving [#303](https://github.com/hale-lang/voice/pull/303). Not
-built yet: jobs (slice 6), and so runs, `/v1/fine_tuning/jobs`, billing
-and `RuntimeCreate.methods`; DPO (slice 8). No recipe voice ships carries
-a training figure yet. Notes marked "As built" say where what shipped
-differs from what follows.
+their serving [#303](https://github.com/hale-lang/voice/pull/303); jobs
+[#309](https://github.com/hale-lang/voice/pull/309) (migration 61), and
+so runs, `/v1/fine_tuning/jobs` and billing; DPO and
+`RuntimeCreate.methods` [#310](https://github.com/hale-lang/voice/pull/310);
+bases on demand [#319](https://github.com/hale-lang/voice/pull/319)
+(migration 62). `qwen3-0.6b` carries a training figure
+([#316](https://github.com/hale-lang/voice/pull/316), with the demo,
+[`demo-fine-tuning.md`](../demo-fine-tuning.md)). Notes marked "As built"
+say where what shipped differs from what follows.
 
 Proposed, 2026-12-11. Decided with the operator the same day
 ([hale-lang/voice#295](https://github.com/hale-lang/voice/issues/295)); the
-first iteration's data rule was approved the same day.
+first iteration's data rule was approved the same day. Amended 2026-12-12:
+a training placement fetches a base only for the job it runs (bases on
+demand, slice 9).
 
 A caller starts a **job**: a base model, a dataset, a method. The job runs
 on a **training placement**, a kind of placement the operator hands to
@@ -44,6 +50,14 @@ provider's model outputs (no distillation): a standing rule of the operator.
   operator's scp into a node's `inbox` source. The node adopts a file into
   its store only for a digest a dataset declares. A job names its dataset,
   never a node, and runs only where the dataset's digest is held.
+- **Bases on demand** (2026-12-12). "I scp data somewhere, I create a data
+  source record, I create the job, which says which model I need as the
+  base. When a placement actually runs training, it downloads on the fly,
+  just like placements already do." A training placement fetches no base
+  as it is made: its one seat is given the job's base with the job's run,
+  and its node fetches it then, as any seat's weights. Listing its bases is
+  optional: one that lists none takes any base voice trains that its
+  node's memory holds.
 
 ## Data
 
@@ -230,15 +244,18 @@ the job runs is decided when it is assigned:
   are eligible:** the training file's and, when the job names one, the
   validation file's.
 - **A job no holder can take stays `queued`, and says why**
-  (`voice.waiting.reason`): `placement`, no training placement lists its
-  base under an account it may spend; `method`, no such placement's
-  trainer trains the job's method ("no training placement's trainer runs
-  dpo: place one on unsloth-0.2.0 or later"); `busy`, the placements whose node
-  holds its files are not free (each saying why: another job, its base
-  still fetched, its node down); `adopting`, its file is in a node's inbox
-  and being taken into the store; `dataset`, no training node holds it,
-  with the nodes that do (`held_by`) and the training nodes to scp it into
-  the inbox of (`scp_to`). Each change of it is an event.
+  (`voice.waiting.reason`): `placement`, no training placement takes its
+  base (lists it, or lists none and holds the memory for its figure)
+  under an account it may spend; `method`, no such placement's trainer
+  trains the job's method ("no training placement's trainer runs dpo:
+  place one on unsloth-0.2.0 or later"); `busy`, the placements whose node
+  holds its files are not free (each saying why: another job, its seat
+  not standing by, its node down); `disk`, every such placement is free,
+  and its node's disk has no room for what of the base its store does not
+  hold and the run's output; `adopting`, its file is in a node's inbox and
+  being taken into the store; `dataset`, no training node holds it, with
+  the nodes that do (`held_by`) and the training nodes to scp it into the
+  inbox of (`scp_to`). Each change of it is an event.
 - A dataset's `held_by` is read from the inventories when it is read: the
   nodes whose last report lists its sha256 at its size in `blobs`, after
   adoption. A candidate is never held; the nodes whose inbox holds it are
@@ -259,7 +276,12 @@ and `dynamic` ([`dynamic-placement.md`](./dynamic-placement.md), the `kind`
 its slice 4 adds). A training placement names:
 
 - one node;
-- `models`: the base catalog models it may train;
+- `models`, optional: the base catalog models it allows. Listing none, it
+  allows any catalog model voice trains whose training figure the memory
+  it holds covers;
+- `runtime`, optional: its trainer, one for all its bases. Left out, voice
+  picks the trainer that runs on the node, as it picks a runtime for a
+  safetensors variant there. A base names no runtime of its own;
 - `account`: what its runs spend.
 
 **Fit.**
@@ -268,42 +290,48 @@ its slice 4 adds). A training placement names:
   be a base: `{memory_bytes, max_seq_len}` (`RecipeVariant.training`). It is
   one hand-measured figure for voice's fixed method (QLoRA, rank 16, a fixed
   sequence length), so the "one figure" rule holds.
-- The placement holds the **largest** training figure among its bases, as a
+- Each base it lists is fitted to the node by that figure under its
+  trainer, beside what the node's other placements hold, and the placement
+  is refused, naming the base, when one does not fit.
+- Listing none, every catalog model voice trains (one that answers text,
+  made from a published recipe, never a fine-tuned one) is judged so as
+  the placement is made, and the placement is refused when none fits.
+- The placement holds the **largest** training figure among the bases it
+  allows (those it lists, or those that fitted as it was made), as a
   dynamic placement holds its largest model's footprint: one run at a time.
-- Disk is checked for every base together, as a dynamic placement's models
-  are.
+- No base is fetched as it is made, so its bases' files need not fit the
+  disk together: the disk is judged when a job is assigned (below).
 
-As built (#307): `models` takes 1 to 8 bases, each generative and with a
-training figure on some variant; a refusal names the model. Disk counts
-the bases' weights together, and a runtime's archive when its runtime
-declares one (`unheld_runtime`). The trainer declares none: it is a
-container image, and placement counts no image's size, so a node that has
-room for the weights can take the placement and then fail to pull the
+As built (#307, then slice 9): a training placement takes no serving
+claim, so a pinned or dynamic placement of the same base may sit beside it,
+each counting the other's memory. The trainer is a container image, whose
+size no disk judgment counts (a runtime's declared archive alone is,
+`unheld_runtime`): a node that has room for a base can fail to pull the
 trainer, its seat down with Docker's reason (the image is about 7 GB
 unpacked, [`runtimes/README.md`](../../runtimes/README.md)). A documented
-limit; counting a declared image size is a possible follow-up. A training
-placement takes no serving claim, so a pinned or dynamic placement of the
-same base may sit beside it, each counting the other's memory.
+limit; counting a declared image size is a possible follow-up.
 
-**Seats.** Each base gets a seat with `contract: training`, on standby
-(`ManagedConfig.standby`, [`protocol.yaml`](../../spec/protocol.yaml)): the
-node fetches and verifies the base's weights and the trainer's image when
-the placement is made, and starts nothing. Downloads are the placement's,
-never a run's. A base's weights are on the node when its seat's `verified`
-(`SeatState.verified`) is the key of the config the api assigned it, and a
-run is assigned only to such a seat. A training seat consumes no queue: a
+**One seat, idle.** The placement has one seat, `<id>-1`, with `contract:
+training`, on standby (`ManagedConfig.standby`,
+[`protocol.yaml`](../../spec/protocol.yaml)). As the placement makes it,
+it is idle: its config names no base (no `model`, no `variant`), only its
+trainer (`runtime`), which its node fetches, and the memory the placement
+holds (`reserved_bytes`); the node reports it `standby`. Nothing else is
+fetched until a job is assigned it. A training seat consumes no queue: a
 run is no ticket. The api assigns a training placement only to a node that
-registered the `training` feature (`Registration.features`).
+registered the `training` feature (`Registration.features`), which keeps a
+training seat and runs its run, and `training-on-demand`, which takes it
+idle and fetches a base given it: a node with `training` alone refuses an
+idle seat, so it is given no run, and its seat, once idle, is assigned
+disabled, saying to upgrade the node (a run under way there, as the api
+is upgraded under it, goes on to its end).
 
-As built (#307): a training seat is `<placement>-<n>`, the base's variant
-on the trainer runtime, with no `serves`, so eligibility, `/v1/models`
-and queue planning never see it, and the brain holds it, pulling no
-queue. `training` is a seat contract only, never a catalog model's
-(`ModelContract` is unchanged). A node that re-registers without the
-`training` feature is sent its training seats disabled. A seat is ready
-to train only when it stands by with `verified` equal to its config's
-`inputs_key` (lib/work `inputs_verified`; the api's `training_unready`
-says why not).
+As built (slice 9): the training seat has no `serves`, so eligibility,
+`/v1/models` and queue planning never see it, and the brain holds it,
+pulling no queue. `training` is a seat contract only, never a catalog
+model's (`ModelContract` is unchanged). A node that re-registers without
+the `training` feature is sent its training seat disabled. The api's
+`training_unready` says why a seat is not free for a job.
 
 **Runs are durable Postgres rows.** State stays in Postgres. They are not
 tickets on the work queues ([`queue-routing.md`](./queue-routing.md)): no
@@ -315,71 +343,142 @@ api instance holds a caller across a multi-hour run.
 - a training placement is made;
 - a node with one registers;
 - a node's inventory holds a digest it did not (an adoption);
-- a training seat reports a `verified` that newly matches the key of the
-  config it was assigned: a placement made where its base and dataset were
-  already on disk fetches nothing and reports no new inventory, and this is
-  the report that makes it eligible;
+- a training seat's state for its config as it is changes (its node
+  reports it standing by, its trainer fetched; its last base's fetch
+  ended): a placement made where the dataset is on disk already reports
+  no new inventory, and this is the report that makes it eligible;
 - a training seat's node applies an assignment version it had not: a seat
-  whose run ended is ready again only once its node has applied the
+  whose run ended is free again only once its node has applied the
   assignment that took the run away, so that report is what frees it;
 - a node with a training placement comes back up: the api's down→up
   transition, its first heartbeat after it was marked down, whatever its
-  assignment version. A node that returns with the same version, its base
-  verified and the dataset in its inventory reports nothing else new, and
-  this is what lets the job waiting for it start.
+  assignment version. A node that returns with the same version, its seat
+  standing by and the dataset in its inventory reports nothing else new,
+  and this is what lets the job waiting for it start.
 
 Each try runs after the write that caused it commits, so it reads it.
 Jobs are ordered by a monotonic `seq` the store gives each as it is made,
 never by their creation time, which two api instances may stamp out of
-order. For each free training placement it takes the first `queued` job by
-`seq` that placement may take:
+order. For each training placement whose seat is free it takes the first
+`queued` job by `seq` that placement may take:
 
-- the job's base is one of the placement's `models`, and that seat is
-  verified;
+- the placement allows the job's base: it lists it (on the variant chosen
+  for it when the placement was made), or it lists none and the base is a
+  catalog model voice trains with a variant its trainer reads whose figure
+  the memory it holds covers (the largest such);
 - the seat's runtime trains the job's method (`RuntimeCreate.methods`,
   below): a seat that does not is skipped before the claim, so it never
   takes a job its trainer would fail;
 - the placement's account is one the job may spend (its `voice.account`, or
   one of its project's accounts);
 - the node's inventory holds the job's digests;
-- the node is up and not revoked.
+- the node's disk has room: what of the base's files its store does not
+  hold (a held blob takes no disk, as a placement's disk is judged) and
+  the run's output (its adapter and checkpoints, counted as a sixteenth of
+  the base's files, at least 1 GiB) fit what the node declared free less
+  what its other seats still fetch there; else the job waits, `disk`;
+- the seat is free: it carries no run, it is assigned enabled, its node is
+  up, not revoked or draining, has applied its assignment and holds it by
+  no local control, and its node reported it for its config as it is
+  `standby` (idle, or keeping its last run's base) or `down` (idle, its
+  trainer not pulled: the job's base, given it now, is other inputs, which
+  its node fetches with the trainer afresh). A seat its node reports
+  fetching a base no run waits for is given none until that is done.
 
-A job no free placement can take never holds back one behind it.
+A base its node's store holds already is fetched no more: the store is
+the cache. A job no free placement can take never holds back one behind
+it.
 
 **The job is claimed atomically**, in one transaction:
 
 1. take the placement's advisory lock, as a write takes the lock on its
    path;
-2. check that none of the placement's seats carries a run;
+2. check that the placement's seat carries no run;
 3. claim the job by a conditional transition: `UPDATE` it to
    `validating_files` and this placement `WHERE` its status is still
    `queued`, `RETURNING` it;
-4. write the run into its base seat's config (`ManagedConfig.run`, with
-   `standby: false`).
+4. write the job's base and its run into the seat's config: the base's
+   `model`, `variant` (whole), `context_length` and figure
+   (`reserved_bytes`), its trainer as it is, and the run
+   (`ManagedConfig.run`, with `standby: false`, and what it holds of the
+   node's disk, `disk_bytes`), the seat stamped with the node's new
+   assignment version, so a report of an assignment from before the claim
+   is no word of the base and run it is given now.
+
+The claim takes the node's lock too (before the placement's), and holds
+the disk to what the node's runs hold together: its claimer judged the
+node's room for runs (the disk it declared free less what its seats with
+no run still fetch), and the store, with the node's lock held, adds this
+run's `disk_bytes` to every other run's on the node and takes the job
+only when that fits the room. Two placements on one node that claim at
+once take turns, and the second counts the first's run, so they never
+spend one room.
 
 The lock keeps one seat from two runs; the conditional `UPDATE` keeps one
 job from two seats, since two api instances, each holding a different
 placement's lock, could both pick the same job. Only the instance that
 gets the row back writes the run; one that gets nothing lost the job to
 another placement, and takes the next. The memory store makes the same
-compare-and-set. The run reaches the node through the assignment path that
-already exists ([`api/link.hl`](../../api/link.hl) `assign`).
+compare-and-set. The base and the run reach the node through the
+assignment path that already exists ([`api/link.hl`](../../api/link.hl)
+`assign`).
+
+**After a run.** When a run ends (succeeded, failed, cancelled) the seat
+keeps its base, its config less the run, on standby again, when its node
+has the base fetched and verified (its last report `standby` on those
+inputs). A job of the same base after it has its node fetch nothing again
+and verify nothing new: its inputs are the same. A base its node has not
+fetched (its fetch cut off by a cancel, or failed) is none to keep: the
+seat goes idle again, so the next job's base is other inputs, which its
+node fetches afresh and reports anew, never on its word of an attempt
+before. A job of another base replaces the one kept, and the last base's
+files stay in the node's store, as a placement's weights do, so a job of
+it later fetches nothing either.
 
 **A run nobody saw end.** The brain fails a run whose seat no longer
 carries it, or whose node is revoked, with nothing reported of its end
 (`run_lost`). Removing a training placement fails its job the same way.
 
+**A placement from before.** A training placement made before this had a
+seat per base, each fetching its base as the placement was made. Store
+migration 62 ([`store.md`](../../spec/store.md)) keeps one of its seats:
+the one that carries a run, so a job running there runs on, else its first
+base's. The placement and each base it lists name that seat and its
+trainer, the other seats go with their states, and the node's assignment
+moves on. The seat kept keeps its base, as a seat does after a run.
+
 ## A run on the node
 
 The runner ([`node/run.hl`](../../node/run.hl)) runs a training seat's run
-as it runs a server, its steps in a file of their own. A run has two
-stages, which the api sets in the seat's `ManagedConfig.run.stage`, so the
-coordinator decides what runs and a restarted node takes up what its
-assignment says:
+as it runs a server, its steps in a file of their own
+([`node/train.hl`](../../node/train.hl)).
+
+**The base, fetched on assignment.** The run comes in the seat's config
+with its base. The node fetches the base as any seat's weights
+([`node/fetch.hl`](../../node/fetch.hl)): each file into `blobs/<sha256>`,
+kept only when its sha256 matches, a file the store holds not fetched
+again. While it fetches, the seat is `fetching`, with its bytes
+(`SeatState.progress`); once every file and the trainer's image are
+verified, it is `standby`, and the run's first stage starts. The job is
+`validating_files` all the while, and says what it waits for meanwhile:
+`voice.waiting` `fetching`, with `progress` (`done_bytes` of
+`total_bytes`), its message "node N fetches its base M: 1.2 of 16.0 GB";
+an event when the fetch begins ("Fetching base M on node N") and when the
+base is there ("Base M is on node N"), none for the bytes between. A base
+the store holds whole is verified at once, and the job waits for nothing.
+A base the node cannot fetch (unreachable, a file that does not verify, no
+room on its disk) has the seat `down`, saying why, for its config as it
+is: the job fails `base_fetch_failed` with the node's reason, and the
+seat, idle again, is free for the next job, whose own base its node
+fetches afresh.
+
+A run has two stages, which the api sets in the seat's
+`ManagedConfig.run.stage`, so the coordinator decides what runs and a
+restarted node takes up what its assignment says:
 
 1. **`validate`.**
    - Verify the dataset's blob against its digest. The base weights are
-     already there, fetched with the placement.
+     there, fetched and verified once the job was assigned.
    - Check each line against its format's schema, and count its tokens with
      the base model's tokenizer.
    - Report the count. The api resolves the job's epochs on it, reserves
@@ -526,20 +625,25 @@ method to a dataset's format comes with the jobs.
   refused at once: a model that is no base (a catalog model whose recipe's
   variant carries a training figure), a dataset not in the project or of a
   format the method does not take, a hyperparameter out of range, no
-  training placement that lists the base (`400`); a model the key may not
-  use, or no account it may spend that such a placement spends (`403`).
+  training placement that takes the base (`400`: one that lists it, or
+  that lists none and holds the memory for its figure); a model the key
+  may not use, or no account it may spend that such a placement spends
+  (`403`).
   Made, the job is answered `200`, as OpenAI answers it, `queued`.
 - `POST /{id}/cancel` cancels a job not yet ended; one that has ended is
   `400`.
 - `GET /v1/fine_tuning/jobs[/{id}]`, `/{id}/events`, `/{id}/checkpoints`.
-- Statuses: `queued`, then `validating_files` (the node's `validate`
-  stage), `running`, and one of `succeeded | failed | cancelled`. OpenAI
+- Statuses: `queued`, then `validating_files` (its base fetched, unless
+  its node holds it, then the node's `validate` stage), `running`, and one
+  of `succeeded | failed | cancelled`. OpenAI
   validates before it queues; voice validates where the bytes are, once a
   placement takes the job. A client that waits for a terminal status sees
   no difference.
 - A `queued` job's `voice.waiting` says what it waits for (`placement`,
-  `method`, `busy`, `adopting` or `dataset`, above). Each change of it is a
-  `message` event too.
+  `method`, `busy`, `disk`, `adopting` or `dataset`, above); a
+  `validating_files` job's, its base while its node fetches it
+  (`fetching`, with `progress`). Each change of its reason is a `message`
+  event too.
 - `fine_tuned_model` is the catalog model voice creates for the trained
   recipe, `ft:<base>[:<suffix>]:<the first 8 hex digits of the job's id>`
   (all 24 on a clash), priced as its base. It serves once placed, and is
@@ -559,8 +663,9 @@ is charged them, as a request cut off is charged what it generated; a job
 that failed is charged nothing.
 
 **Admin.** `GET /admin/v1/fine-tuning/jobs`, every project's, each job and
-its events. A training placement's inspector shows its run and the jobs
-waiting for it.
+its events. A training placement's inspector shows its seat's base now
+(`SeatSummary.base`: the run's, or the last run's; none while idle), how
+far its node has fetched it, its run and the jobs waiting for it.
 
 ## Trained recipe and serving
 
@@ -608,9 +713,9 @@ as for any recipe. Voice ships none.
 ## Slices
 
 Merged: 1 (#302), 2 (#305), 3 (#306), 4 (#304; its runtime JSON with
-#307, and no shipped recipe carries a training figure yet), 5 (#307), 7
-(#303, ahead of 6: a hand-made trained recipe stands on its own). Open: 6
-and 8. Each a pull request, with its part of the contract (openapi.yaml,
+#307, and `qwen3-0.6b`'s training figure with #316), 5 (#307), 7 (#303,
+ahead of 6: a hand-made trained recipe stands on its own), 6 (#309), 8
+(#310), 9 (#319). Each a pull request, with its part of the contract (openapi.yaml,
 protocol.yaml, node.yaml, store.md) beside its code:
 
 1. This design and DIRECTION.md.
@@ -638,6 +743,13 @@ protocol.yaml, node.yaml, store.md) beside its code:
 8. **DPO:** the `preference` format, `method.type: dpo`, the base as its
    own reference, the trainer image 0.2.0 ([DPO](#dpo)). Done as
    specified, on the same job object.
+9. **Bases on demand** (the operator's decision of 2026-12-12): a training
+   placement's one seat, idle until a job is given it with its base;
+   `models` optional; the trainer pinned as `runtime`; the base fetched on
+   assignment, the job waiting `fetching` with its progress, or `disk`;
+   `base_fetch_failed`; a seat that keeps its last base; store migration
+   62 for the placements of slice 5; the node's idle training seat; the
+   UI's form and inspector.
 
 Slices 2 and 4 start now, in parallel. Slice 3 follows 2. Slice 5 builds on
 dynamic placement's `kind` (its slice 4) and on standby seats and their
@@ -684,8 +796,39 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
     another writes it (slice 2).
   - *Everything already on disk.* A training placement made on a node that
     already holds the base's files and the dataset's blob: its seat's
-    first `verified` report assigns the waiting job, with no inventory
-    report (slice 6).
+    first report, standing by, assigns the waiting job, with no inventory
+    report, and the job waits for no fetch (slices 6, 9).
+  - *A placement with and without its bases listed.* One that lists its
+    bases holds the largest of their figures and takes no other base,
+    however it would fit; one that lists none holds the largest figure
+    among the catalog models voice trains that fit its node, takes any
+    whose figure that covers, and is refused where none fits. Neither
+    fetches a base as it is made: its one seat is idle (slice 9).
+  - *A base fetched for its run.* A job whose base the node's store does
+    not hold: the claim writes the base and the run into the seat; the
+    job is `validating_files`, waiting `fetching`, its progress as the
+    node reports it; once the node reports the seat standing by, its base
+    verified, the wait ends and the run's `validate` stage starts (slice
+    9).
+  - *The same base again.* The next job of that base, its files in the
+    node's store: claimed, its seat's inputs the same, it waits for no
+    fetch (slice 9).
+  - *A base the disk cannot take.* A job whose base's files the node does
+    not hold, with the run's output, past the node's free disk: it waits
+    `disk`, saying how much it needs and has, and is never claimed (slice
+    9).
+  - *A base that cannot be fetched.* The node reports the seat `down` for
+    the config that carries the run: the job fails `base_fetch_failed`
+    with the node's reason; the seat goes idle again, and takes the next
+    job with its own base, fetched afresh (slice 9).
+  - *A base not listed.* A placement that lists its bases, free, never
+    takes a job of another base; that job never holds back one behind it
+    of a base it lists (slice 9).
+  - *A placement from before.* Store migration 62 over a training
+    placement with a seat per base, one of them carrying a run: that seat
+    is kept with its base and run, the placement and its bases name it,
+    the others go with their states, and the node's assignment moves on;
+    run again, it changes nothing (slice 9).
   - *Two placements, one job.* Two training placements free for the same
     oldest job, each assigned by its own api instance at once, over
     Postgres as `scripts/race.sh` runs two instances, and on the memory
@@ -702,15 +845,16 @@ dynamic placement's `kind` (its slice 4) and on standby seats and their
     `method`, while supervised jobs behind it are taken (slice 8).
   - *A node that comes back.* The only eligible node is marked down while
     a job waits for it, and comes back on a plain heartbeat, with the
-    same assignment version, its base verified and the dataset in its
+    same assignment version, its seat standing by and the dataset in its
     inventory: the queued job starts, with no other event (slice 6).
 - **End to end on a DGX Spark, after slice 7:**
   1. scp a small chat JSONL that teaches a distinctive fixed reply style
      into the node's inbox, and see its digest among the inventory's
      candidates.
   2. `POST /v1/datasets` with that digest, and see the node adopt it (its
-     `held_by`); then a training placement for qwen3-0.6b, then
-     `POST /v1/fine_tuning/jobs`.
+     `held_by`); then a training placement (listing qwen3-0.6b, or none),
+     then `POST /v1/fine_tuning/jobs`, and see its node fetch the base
+     (`voice.waiting` `fetching`).
   3. Watch the events and the loss, and the adapter's blobs in the node's
      downloads.
   4. Place the trained recipe and call `/v1/chat/completions` with the

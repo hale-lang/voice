@@ -188,7 +188,7 @@ key = json.loads(call(a, "POST", "/admin/v1/projects/tuning/keys", {"name": "rac
 tokens = {}
 for node, inst in (("ta", a), ("tb", b)):
     tokens[node] = json.loads(call(a, "POST", "/admin/v1/nodes", {"id": node})[1])["enrollment_token"]
-    call(inst, "POST", "/node/v1/register", {"protocol": 3, "version": "race", "features": ["standby", "training"], "capabilities": {"engines": [{"id": "managed", "kind": "managed", "models": None, "config_schema": {"type": "object"}}], "hardware": hardware, "sources": [{"name": "inbox", "kind": "inbox"}]}, "local": {"paused": False, "paused_seats": [], "reason": None}}, tokens[node])
+    call(inst, "POST", "/node/v1/register", {"protocol": 3, "version": "race", "features": ["standby", "training", "training-on-demand"], "capabilities": {"engines": [{"id": "managed", "kind": "managed", "models": None, "config_schema": {"type": "object"}}], "hardware": hardware, "sources": [{"name": "inbox", "kind": "inbox"}]}, "local": {"paused": False, "paused_seats": [], "reason": None}}, tokens[node])
     call(a, "POST", "/admin/v1/placements", {"id": "tune-" + node, "kind": "training", "models": [{"model": "race-base"}], "nodes": [node], "account": "train"})
 ds = json.loads(call(a, "POST", "/v1/datasets", {"format": "chat", "sha256": "e" * 64, "bytes": 4096, "source": {"kind": "inbox"}}, key)[1])["id"]
 

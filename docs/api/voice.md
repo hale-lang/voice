@@ -1134,8 +1134,9 @@ the `voice` object (docs/design/fine-tuning.md). The job trains a
 LoRA adapter over `model`, a base: a catalog model the key sees,
 made from a published recipe whose safetensors variant carries a
 training figure (`RecipeVariant.training`), which a training
-placement lists (`PlacementCreate.kind: training`); never a
-fine-tuned model (a job starts from a base, so DPO does not train
+placement takes (`PlacementCreate.kind: training`: one that lists
+it, or one that lists none whose node holds the memory for its
+figure); never a fine-tuned model (a job starts from a base, so DPO does not train
 on from an earlier job's model). Its method is `supervised` (SFT)
 or `dpo` (direct preference optimization, the base itself its
 reference). Its datasets (`training_file`, `validation_file`) are
@@ -1148,20 +1149,23 @@ the project or of another format than its method's, a
 hyperparameter out of OpenAI's range (`400 invalid_request`,
 naming it); a model the key may not use, or an account it may not
 spend, or no training placement for the base that spends one it
-may (`403`); no training placement that lists the base (`400`).
+may (`403`); no training placement that takes the base (`400`).
 
 Made, it is `queued` and answered as it is (`200`): voice
 validates its files where their bytes are, once a training
 placement takes it, so its status goes `queued`, `validating_files`
-(its node checks each line and counts its tokens: a `dpo` pair's
-its prompt's once and each output's), `running` (the budget
-reserved for its tokens times its epochs), and one of
-`succeeded`, `failed` or `cancelled`. A client that waits for a
-final status sees no difference from OpenAI's order. A queued job
-says what it waits for (`voice.waiting`): a training placement, its
-file on a node (with the nodes to `scp` it into the inbox of), its
-file being taken in from an inbox, or the placement that holds its
-file to be free. Succeeded, `fine_tuned_model` names the catalog
+(its node fetches its base, unless its store holds it, then checks
+each line and counts its tokens: a `dpo` pair's its prompt's once
+and each output's), `running` (the budget reserved for its tokens
+times its epochs), and one of `succeeded`, `failed` or
+`cancelled`. A client that waits for a final status sees no
+difference from OpenAI's order. A queued job says what it waits
+for (`voice.waiting`): a training placement, its file on a node
+(with the nodes to `scp` it into the inbox of), its file being
+taken in from an inbox, the placement that holds its file to be
+free, or room on its node's disk for its base; a job a placement
+took, its base while its node fetches it, and how far.
+Succeeded, `fine_tuned_model` names the catalog
 model voice made of its trained recipe (`ft:<base>[:<suffix>]:<id>`),
 which serves once the operator places it.
 
@@ -2666,27 +2670,37 @@ has not registered that it keeps standby seats
 (`Registration.features`), with nothing made.
 
 A training placement (`kind: training`) hands one node to the jobs
-voice trains (docs/design/fine-tuning.md): it names the base models
-they may train there (`models`), one run at a time, and no tenure.
-Each base is a generative model whose recipe has a safetensors
-variant that carries a training figure (`RecipeVariant.training`),
-fitted to the node by that figure under voice's trainer (a runtime
-whose server is `unsloth`), beside what the node's other placements
-hold; a base with no such variant, one named by a variant that
-carries none, and one that does not fit are refused, naming it.
-What it holds of the node's memory for models is its largest base's
-figure, one run at a time, and its bases' files fit the node's disk
-together, as a dynamic placement's models' do. Each base gets a
-training seat, `<leader>/<id>-<n>` (protocol.yaml
-`ManagedConfig.contract: training`), on standby: its node fetches
-and verifies the base's weights and the trainer's image, and starts
-nothing. A training seat serves no model, so no request reaches it
-and no queue is made for it; nor does the placement keep a model
-off the node: a placement that serves one of its bases there is
-placed beside it, and it beside that one. Refused `409` on a node
-that has not registered that it keeps training seats
-(`Registration.features`), with nothing made. Withdrawing it
-removes its seats.
+voice trains (docs/design/fine-tuning.md), one run at a time, and
+no tenure. Its trainer is pinned as it is made: the runtime
+`runtime` names, which must be voice's trainer (a runtime whose
+server is `unsloth`) running on the node, or else the one voice
+picks there. It allows the bases `models` lists: each a generative
+model whose recipe has a safetensors variant that carries a
+training figure (`RecipeVariant.training`), fitted to the node by
+that figure under the trainer, beside what the node's other
+placements hold; a base with no such variant, one named by a
+variant that carries none, and one that does not fit are refused,
+naming it. A base names no runtime of its own. Listing none, it
+allows any catalog model voice trains whose figure the memory it
+holds covers, and it holds the largest figure among those that fit
+the node now, refused when none does. What it holds of the node's
+memory for models is the largest figure it allows, one run at a
+time. It fetches no base as it is made: its one training seat,
+`<leader>/<id>-1` (protocol.yaml `ManagedConfig.contract:
+training`), is idle on standby, its config naming the trainer
+alone, which its node fetches; a job assigned it is written into
+it with the job's base, which its node then fetches and verifies
+before the run starts, unless its store holds it. A training seat
+serves no model, so no request reaches it and no queue is made for
+it; nor does the placement keep a model off the node: a placement
+that serves one of its bases there is placed beside it, and it
+beside that one. Refused `409` on a node that has not registered
+that it keeps training seats and takes them on demand
+(`Registration.features` `training`, `training-on-demand`), with
+nothing made; such a node it was placed on before is given no run,
+and its seat once idle is assigned disabled (upgrade the node).
+Withdrawing it removes its
+seat.
 
 Request body
 
@@ -2696,15 +2710,15 @@ Schema: [PlacementCreate](#schema-placementcreate)
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic or training placement's is at most 61 long: its seats are `<id>-<n>`. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic or training placement's is at most 61 long: its seats are `<id>-<n>` (a training placement's one `<id>-1`). | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `kind` | [PlacementKind](#schema-placementkind) |  |  |  |
 | `account` | string | yes | The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it; a training placement's runs do. |  |
 | `model` | string |  | A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic or training one names `models` instead. |  |
-| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names it always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. A training placement's too: the base models its jobs may train there, one run at a time, each a generative model whose recipe has a variant that carries a training figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names 1 to 8 always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. A training placement's: the base models its jobs may train there, one run at a time, each once, each a generative model whose recipe has a variant that carries a training figure (`RecipeVariant.training`); none, or left out, for any catalog model voice trains whose figure the memory it holds covers. | items ≤ 8 |
 | `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned or a training placement names none. | ≥ 900; ≤ 86400 |
 | `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic or training placement names one node. | items ≥ 1; items ≤ 2 |
 | `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
-| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
+| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. A training placement's trainer, one for all its bases, which must be voice's trainer (`unsloth`) running on its node; left out, the coordinator picks it as it picks a runtime for a safetensors variant there. |  |
 
 Responses:
 
@@ -2776,7 +2790,7 @@ which no other operation takes; the operator token is refused here
 is the placement's the decision was made on; `asked_through` is the
 last interest in the model the scheduler read there. Only a dynamic
 placement is scheduled: a pinned one, which runs its model always,
-and a training one, whose seats run its jobs' runs, are refused
+and a training one, whose seat runs its jobs' runs, are refused
 `409`, nothing changed.
 
 In one transaction: the revision is compared (a placement changed
@@ -4036,7 +4050,7 @@ Schema: [Registration](#schema-registration)
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
-| `features` | array of string, one of `standby`, `training`, `adapters` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it, and runs the run its config carries (`ManagedConfig.run`); the coordinator assigns one to a node that did not say so disabled. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
+| `features` | array of string, one of `standby`, `training`, `adapters`, `training-on-demand` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`) fetched and ready on standby, starts no server for it, and runs the run its config carries (`ManagedConfig.run`); the coordinator assigns one to a node that did not say so disabled. `training-on-demand`: it takes a training placement's one seat idle, its config naming no base, with its trainer alone fetched, and given a job's base with the job's run it fetches and verifies the base and then runs the run; a node with `training` alone refuses an idle config, so the coordinator places a training placement only on a node that says `training-on-demand`, gives no run to one that last registered without it, and assigns it its seat disabled once the seat is idle (upgrade the node): a run under way there it runs to its end. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 
@@ -5233,7 +5247,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `code` | string | yes | Why it failed: `invalid_training_file` (its node refused the dataset: a line it named), `invalid_base_model`, `invalid_trainer_config`, `training_failed`, `run_failed` (the trainer ended otherwise), `budget_exhausted` (its project's budget does not cover its tokens times its epochs), `run_lost` (its training placement was removed, or its node revoked, while it ran), `trained_recipe_refused` (it trained its adapter, but its trained recipe or catalog model could not be made: its base withdrawn, an id taken, or voice holding as many recipes or models as it may; the message names the node whose store keeps the adapter, and the tokens it trained are charged, as the compute was spent). |  |
+| `code` | string | yes | Why it failed: `invalid_training_file` (its node refused the dataset: a line it named), `invalid_base_model`, `invalid_trainer_config`, `training_failed`, `run_failed` (the trainer ended otherwise), `budget_exhausted` (its project's budget does not cover its tokens times its epochs), `run_lost` (its training placement was removed, or its node revoked, while it ran), `base_fetch_failed` (its node could not fetch its base, saying why: the base unreachable, a file that did not verify, no room), `trained_recipe_refused` (it trained its adapter, but its trained recipe or catalog model could not be made: its base withdrawn, an id taken, or voice holding as many recipes or models as it may; the message names the node whose store keeps the adapter, and the tokens it trained are charged, as the compute was spent). |  |
 | `message` | string | yes |  |  |
 | `param` | string \| null | yes |  |  |
 
@@ -5241,29 +5255,37 @@ Type: object
 
 ### FineTuningJobWaiting
 
-What a queued job waits for: `method`, a training placement for its
-base whose trainer trains its method (every one that lists the base
-runs a trainer that does not: `RuntimeCreate.methods`; for `dpo`,
-place one on unsloth-0.2.0 or later); `placement`, a training
-placement that lists its base and spends an account it may; `busy`, the placements
-whose node holds its files to be free, each saying why it is not
-(running another job, its base being fetched, its node down);
+What a job waits for. Queued: `method`, a training placement for
+its base whose trainer trains its method (every one that takes the
+base runs a trainer that does not: `RuntimeCreate.methods`; for
+`dpo`, place one on unsloth-0.2.0 or later); `placement`, a
+training placement that takes its base (one that lists it, or one
+that lists none whose memory covers its training figure) and spends
+an account it may; `busy`, the placements whose node holds its
+files to be free, each saying why it is not (running another job,
+its seat not standing by, its node down); `disk`, room on the disk
+of the node of every free placement that holds its files, for what
+of its base the node's store does not hold and its run's output;
 `adopting`, its file in a node's inbox, which the node is taking
 into its store; `dataset`, its file on a training node, which none
 holds (`held_by` the nodes that do, `scp_to` the training nodes to
-copy it into the inbox of). Each change of it is an event.
+copy it into the inbox of). Taken by a placement
+(`validating_files`): `fetching`, its base while its node fetches
+it, how far in `progress`, before its files are validated. Each
+change of reason is an event.
 
 Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `reason` | string, one of `method`, `placement`, `busy`, `adopting`, `dataset` | yes |  |  |
+| `reason` | string, one of `method`, `placement`, `busy`, `disk`, `adopting`, `dataset`, `fetching` | yes |  |  |
 | `message` | string | yes |  |  |
 | `file` | string \| null | yes | The dataset it waits for, its training or validation file. |  |
 | `sha256` | string \| null | yes |  |  |
 | `held_by` | array of string | yes |  |  |
 | `inbox` | array of string | yes |  |  |
 | `scp_to` | array of string | yes |  |  |
+| `progress` | [FetchProgress](#schema-fetchprogress) |  | `fetching`'s: how much of its base its node holds, of all of it, in bytes, as the node last said (`total_bytes` 0 before it says); left out for any other reason. |  |
 
 <a id="schema-finetuningjobvoice"></a>
 
@@ -6135,15 +6157,15 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic or training placement's is at most 61 long: its seats are `<id>-<n>`. | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `id` | string | yes | Chosen at creation, stable forever, never reused; the id of the seat it creates on its leader. A dynamic or training placement's is at most 61 long: its seats are `<id>-<n>` (a training placement's one `<id>-1`). | pattern `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `kind` | [PlacementKind](#schema-placementkind) |  |  |  |
 | `account` | string | yes | The account the seat spends, as any seat names one; a local account that bills nothing, for a model on the operator's own machines. A dynamic placement's every seat spends it; a training placement's runs do. |  |
 | `model` | string |  | A local catalog model that names a recipe. A pinned placement's, which names it always; a dynamic or training one names `models` instead. |  |
-| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names it always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. A training placement's too: the base models its jobs may train there, one run at a time, each a generative model whose recipe has a variant that carries a training figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `models` | array of [PlacementModelCreate](#schema-placementmodelcreate) |  | A dynamic placement's, which names 1 to 8 always, in place of `model`: the catalog models the scheduler may run on its node, one at a time, each once, each a local model that names a recipe. Each is fitted to the node and gets a seat on standby, in this order. A training placement's: the base models its jobs may train there, one run at a time, each once, each a generative model whose recipe has a variant that carries a training figure (`RecipeVariant.training`); none, or left out, for any catalog model voice trains whose figure the memory it holds covers. | items ≤ 8 |
 | `tenure` | integer |  | A dynamic placement's: how long, in seconds, a model its scheduler starts holds the node before it chooses again, 15 minutes to 24 hours; an hour when left out. A pinned or a training placement names none. | ≥ 900; ≤ 86400 |
 | `nodes` | array of [NodeIdValue](#schema-nodeidvalue) | yes | The nodes it runs on, the first of them its leader, which holds the seat that serves it. Two, for a model split across them: the second, its follower, holds a seat of the same id that runs the other half and serves nothing itself. Two nodes are placed on only when they have the same platform and accelerator, each has a link to the other (protocol.yaml `Link`, declared or found from its cabled ports), their link passed its latest check (`checkNodeLink`), neither takes part in another placement across nodes, and the runtime spans nodes (`RuntimeCreate.multi_node`). The variant is judged on each: each holds half its weights, its whole cache for the context it is fitted to (vLLM keeps a latent-attention model's cache whole on every rank, so voice counts it whole on each), and its server's own. A dynamic or training placement names one node. | items ≥ 1; items ≤ 2 |
 | `variant` | string |  | The operator's choice of form, taken only if it fits; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
-| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic or training one names each model's in `models`. |  |
+| `runtime` | string |  | The operator's choice of runtime, taken only if it runs the variant on the nodes; left out, the coordinator picks. A pinned placement's; a dynamic one names each model's in `models`. A training placement's trainer, one for all its bases, which must be voice's trainer (`unsloth`) running on its node; left out, the coordinator picks it as it picks a runtime for a safetensors variant there. |  |
 
 <a id="schema-placementkind"></a>
 
@@ -6154,9 +6176,10 @@ always, its seat started as it is placed. `dynamic`: voice's
 scheduler, one of the models it names at a time, from what callers
 ask for (docs/design/dynamic-placement.md); its seats wait on
 standby until the scheduler runs one. `training`: the jobs it is
-given, one run at a time, each on one of the base models it names
-(docs/design/fine-tuning.md); it serves none of them, and its
-seats, a training seat a base, wait on standby. Left out,
+given, one run at a time, each on a base it allows (one it names,
+or any voice trains when it names none: docs/design/fine-tuning.md);
+it serves none of them, and its one seat, a training seat, waits
+idle on standby until a job's base is given it. Left out,
 `pinned`.
 
 Type: string, one of `pinned`, `dynamic`, `training`
@@ -6170,8 +6193,10 @@ Notes: default `"pinned"`
 One model of a dynamic placement, or one base of a training
 placement: a catalog model and, as a pinned placement names them
 for its own, the operator's choice of its form and runtime; a
-base's form one that carries a training figure. One list of these rather than parallel lists, so
-each model's choice is said with it.
+base's form one that carries a training figure, and no runtime of
+its own (a training placement names its trainer once, `runtime`).
+One list of these rather than parallel lists, so each model's
+choice is said with it.
 
 Type: object
 
@@ -6188,10 +6213,10 @@ Type: object
 One model of a dynamic placement, as it was placed: its fit, its
 seat, and what that seat holds of the node's memory for models once
 it runs. A training placement's base alike: its variant one that
-carries a training figure, its runtime voice's trainer, each
-variant's fit judged by that figure (one that carries none said
-not to fit), and its seat a training seat, which reserves the
-figure and keeps no cache.
+carries a training figure, its runtime the placement's trainer,
+each variant's fit judged by that figure (one that carries none
+said not to fit), its seat the placement's one, and what a run of
+it reserves the figure, keeping no cache.
 
 Type: object
 
@@ -6202,7 +6227,7 @@ Type: object
 | `variant` | string | yes | The form chosen. |  |
 | `runtime` | string | yes | The runtime chosen to serve it. |  |
 | `chosen_by` | string, one of `coordinator`, `operator` | yes |  |  |
-| `seat` | string | yes | The seat that serves it, `<leader>/<id>-<n>`, `n` its place in `models` from 1: on standby (protocol.yaml `ManagedConfig.standby`) until the scheduler runs it. A training placement's base's training seat, which serves no model and stands by, its base's weights and the trainer fetched, for the runs it is given. |  |
+| `seat` | string | yes | The seat that serves it, `<leader>/<id>-<n>`, `n` its place in `models` from 1: on standby (protocol.yaml `ManagedConfig.standby`) until the scheduler runs it. A training placement's base's, the placement's one training seat, which serves no model and stands by, given the base with a job's run. |  |
 | `fit` | array of [VariantFit](#schema-variantfit) | yes | Each variant of its recipe, judged against the node as it declared its hardware when the placement was made. |  |
 | `cache_tokens` | integer | yes | The prompt cache its seat keeps, in tokens, as a pinned placement's `cache_tokens`; 0 for one that keeps none (a model that answers no text, a training placement's base). | ≥ 0 |
 | `reserved_bytes` | integer | yes | What is reserved for its seat of the node's memory for models, as a pinned placement's `reserved_bytes`; a training placement's base's, its training figure (`RecipeVariantTraining.memory_bytes`). | ≥ 1 |
@@ -6756,17 +6781,17 @@ Type: [PlacementCreate](#schema-placementcreate) & object
 | `kind` | [PlacementKind](#schema-placementkind) |  |  |  |
 | `recipe` | string |  | The model's recipe. A pinned placement's. |  |
 | `variant` | string |  | The form chosen. A pinned placement's. |  |
-| `runtime` | string |  | The runtime chosen to serve it. A pinned placement's. |  |
+| `runtime` | string |  | The runtime chosen to serve it. A pinned placement's; a training placement's trainer, pinned as it was made. |  |
 | `chosen_by` | string, one of `coordinator`, `operator` |  | Who chose its variant and runtime. A pinned placement's. |  |
 | `leader` | string | yes | The node that holds the seat, the first of `nodes`. |  |
-| `seat` | string |  | The seat it created, `<leader>/<id>`. A pinned placement's. |  |
+| `seat` | string |  | The seat it created, `<leader>/<id>`. A pinned placement's; a training placement's one training seat, `<leader>/<id>-1`, idle until a job's base is given it with the job's run. |  |
 | `follower_seat` | string |  | Across two nodes, the seat it created on its follower, `<follower>/<id>`, which serves nothing itself; left out on one node. |  |
 | `fit` | array of [VariantFit](#schema-variantfit) |  | Each variant of the recipe, judged against the nodes as they declared their hardware when the placement was made. A pinned placement's. |  |
 | `models` | array of [PlacementModel](#schema-placementmodel) |  | A dynamic or training placement's models, each as it was placed, in the order it named them. |  |
 | `active` | [PlacementActive](#schema-placementactive) \| null |  | A dynamic placement's: the model its scheduler runs now, the one of its seats off standby; left out until it starts one. |  |
 | `revision` | integer |  | 1 as it is made, raised on every change to the placement (a dynamic placement's scheduler's), so a change decided from an older one is refused. | ≥ 1 |
 | `cache_tokens` | integer |  | The prompt cache its seat keeps, in tokens, shared by the conversations it holds: room for four of the model's context (at most 128k each) from at most half the memory its variant leaves on the node, and no larger than the variant itself; never less than the 32k its variant's memory provides. Left out of a placement made before voice sized it. A llama-server seat is started with as many slots as it holds requests of that context (32k, or the model's own when it is made for less), one to four, and divides it among them: its concurrency. A pinned placement's; a dynamic one's models each have theirs. | ≥ 1 |
-| `reserved_bytes` | integer |  | What is reserved for it of its node's memory for models: its variant's need and its cache, all of it from when it is placed; across two nodes, what is reserved on each. Its seat holds that and its server's own, 2 GiB (the process, its GPU context and compute buffers; vLLM is given that sum as its share of the GPU). A later placement on the node fits in what the others leave. A dynamic placement's is its largest model's, one running at a time; a training placement's its largest base's training figure, one run at a time, and its trainer's process takes the same 2 GiB. | ≥ 1 |
+| `reserved_bytes` | integer |  | What is reserved for it of its node's memory for models: its variant's need and its cache, all of it from when it is placed; across two nodes, what is reserved on each. Its seat holds that and its server's own, 2 GiB (the process, its GPU context and compute buffers; vLLM is given that sum as its share of the GPU). A later placement on the node fits in what the others leave. A dynamic placement's is its largest model's, one running at a time; a training placement's the largest training figure among the bases it allows (those it lists, or, listing none, the catalog models voice trains that fitted its node as it was made), one run at a time, and its trainer's process takes the same 2 GiB. | ≥ 1 |
 | `held_bytes` | integer |  | What its seat holds of each of its nodes' memory for models once it runs: `reserved_bytes` and its server's own. A node's `model_memory_bytes` less what its placements hold is what a later placement fits in; on a GPU with memory of its own (not `unified`), no more than that GPU's `memory_bytes` less what they hold. Left out with `reserved_bytes`. | ≥ 1 |
 | `created_at` | string (date-time) | yes |  |  |
 
@@ -7064,6 +7089,7 @@ Type: object
 | `load_ms` | [SeatLoadMs](#schema-seatloadms) |  |  |  |
 | `loads` | [SeatLoads](#schema-seatloads) |  |  |  |
 | `verified` | [SeatVerified](#schema-seatverified) |  |  |  |
+| `base` | string |  | A training seat's base (protocol.yaml `ManagedConfig.contract` `training`), the catalog model its config names now, the run's or its last run's; left out while it is idle, as its placement makes it. |  |
 
 <a id="schema-seatverified"></a>
 
@@ -8682,6 +8708,19 @@ Type: object
 
 Type: [ResponseCreatedStreamingEvent](#schema-responsecreatedstreamingevent) \| [ResponseQueuedStreamingEvent](#schema-responsequeuedstreamingevent) \| [ResponseInProgressStreamingEvent](#schema-responseinprogressstreamingevent) \| [ResponseCompletedStreamingEvent](#schema-responsecompletedstreamingevent) \| [ResponseFailedStreamingEvent](#schema-responsefailedstreamingevent) \| [ResponseIncompleteStreamingEvent](#schema-responseincompletestreamingevent) \| [ResponseOutputItemAddedStreamingEvent](#schema-responseoutputitemaddedstreamingevent) \| [ResponseOutputItemDoneStreamingEvent](#schema-responseoutputitemdonestreamingevent) \| [ResponseReasoningSummaryPartAddedStreamingEvent](#schema-responsereasoningsummarypartaddedstreamingevent) \| [ResponseReasoningSummaryPartDoneStreamingEvent](#schema-responsereasoningsummarypartdonestreamingevent) \| [ResponseContentPartAddedStreamingEvent](#schema-responsecontentpartaddedstreamingevent) \| [ResponseContentPartDoneStreamingEvent](#schema-responsecontentpartdonestreamingevent) \| [ResponseOutputTextDeltaStreamingEvent](#schema-responseoutputtextdeltastreamingevent) \| [ResponseOutputTextDoneStreamingEvent](#schema-responseoutputtextdonestreamingevent) \| [ResponseRefusalDeltaStreamingEvent](#schema-responserefusaldeltastreamingevent) \| [ResponseRefusalDoneStreamingEvent](#schema-responserefusaldonestreamingevent) \| [ResponseReasoningDeltaStreamingEvent](#schema-responsereasoningdeltastreamingevent) \| [ResponseReasoningDoneStreamingEvent](#schema-responsereasoningdonestreamingevent) \| [ResponseReasoningSummaryDeltaStreamingEvent](#schema-responsereasoningsummarydeltastreamingevent) \| [ResponseReasoningSummaryDoneStreamingEvent](#schema-responsereasoningsummarydonestreamingevent) \| [ResponseOutputTextAnnotationAddedStreamingEvent](#schema-responseoutputtextannotationaddedstreamingevent) \| [ResponseFunctionCallArgumentsDeltaStreamingEvent](#schema-responsefunctioncallargumentsdeltastreamingevent) \| [ResponseFunctionCallArgumentsDoneStreamingEvent](#schema-responsefunctioncallargumentsdonestreamingevent) \| [ErrorStreamingEvent](#schema-errorstreamingevent)
 
+<a id="schema-fetchprogress"></a>
+
+### FetchProgress
+
+How far a managed seat's fetch is, in bytes, across its files and its runtime's archive.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `done_bytes` | integer | yes |  | ≥ 0 |
+| `total_bytes` | integer | yes |  | ≥ 0 |
+
 <a id="schema-accelerator"></a>
 
 ### Accelerator
@@ -8751,19 +8790,6 @@ Type: object
 |---|---|---|---|---|
 | `model` | string | yes | A catalog model id. |  |
 | `as` | string \| null |  | The engine's own name for it, when that differs, e.g. `qwen3:8b` for `qwen3-8b`. |  |
-
-<a id="schema-fetchprogress"></a>
-
-### FetchProgress
-
-How far a managed seat's fetch is, in bytes, across its files and its runtime's archive.
-
-Type: object
-
-| Field | Type | Required | Description | Notes |
-|---|---|---|---|---|
-| `done_bytes` | integer | yes |  | ≥ 0 |
-| `total_bytes` | integer | yes |  | ≥ 0 |
 
 <a id="schema-seatpull"></a>
 
@@ -9011,7 +9037,7 @@ Type: object
 | `protocol` | integer, one of `3` | yes | This document's version the node speaks: 3, a node that pulls. A node of protocol 2 (voice v0.1.45 and before) is refused (`400`), naming the release it needs. |  |
 | `version` | string | yes | The node software's version. |  |
 | `endpoints` | array of string, one of `responses`, `decision`, `transcription`, `image` |  | The `Serve.endpoint`s the node serves, and so the tickets it can read and dispatch. A node from before sends none and is taken to know `responses` and `decision`; a list names both (every node of protocol 3 serves them; one without either is refused `400`), and the api takes them as known whatever a list says. The api queues a request of any other endpoint only while every seat that could pull its ticket is on a node that declares the endpoint, and refuses it (`503 no_eligible_seat`, naming the seat whose node predates it) otherwise. A node granted a request of an endpoint it reads but does not serve answers `failed`, saying so, and the coordinator moves on. | items ≤ 8 |
-| `features` | array of string, one of `standby`, `training`, `adapters` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`), a training placement's base, fetched and ready on standby, and starts no server for it, and runs the run its config carries (`ManagedConfig.run`); the coordinator assigns one to a node that did not say so disabled. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
+| `features` | array of string, one of `standby`, `training`, `adapters`, `training-on-demand` |  | What the node does beyond serving its endpoints, that the coordinator may ask of it only once it says so. `standby`: it keeps a managed seat whose config says `standby` fetched and ready, and does not start it (`ManagedConfig.standby`). `training`: it keeps a training seat (`ManagedConfig.contract: training`) fetched and ready on standby, starts no server for it, and runs the run its config carries (`ManagedConfig.run`); the coordinator assigns one to a node that did not say so disabled. `training-on-demand`: it takes a training placement's one seat idle, its config naming no base, with its trainer alone fetched, and given a job's base with the job's run it fetches and verifies the base and then runs the run; a node with `training` alone refuses an idle config, so the coordinator places a training placement only on a node that says `training-on-demand`, gives no run to one that last registered without it, and assigns it its seat disabled once the seat is idle (upgrade the node): a run under way there it runs to its end. `adapters`: it serves a trained recipe's variant with its LoRA adapter, taken from its own store (openapi.yaml `RecipeVariant.adapter`); a node from before reads past the adapter and would serve the base weights alone under the trained model's name, so the coordinator places a trained recipe only on a node that says `adapters`, and assigns such a seat disabled to a node that last registered without it. A node from before sends none and does none of them. The coordinator keeps the features it knows and reads past any other, so a node upgraded before its coordinator still registers. | items ≤ 8 |
 | `capabilities` | [schemas-Capabilities](#schema-schemas-capabilities) | yes |  |  |
 | `local` | [LocalControls](#schema-localcontrols) | yes |  |  |
 

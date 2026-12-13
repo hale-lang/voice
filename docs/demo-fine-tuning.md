@@ -16,7 +16,9 @@ is [`scripts/demo-fine-tuning.sh`](../scripts/demo-fine-tuning.sh).
   ([`recipes/README.md`](../recipes/README.md#training-figures)), as a
   catalog model of that id the project's key may use.
 - A node with an NVIDIA GPU the trainer runs on (a DGX Spark's GB10, say)
-  that registered it keeps training seats and serves adapters, and declares
+  that registered it keeps training seats, takes them on demand
+  (`training-on-demand`: install the node at this revision) and serves
+  adapters, and declares
   an `inbox` source you can scp into
   ([An inbox for datasets](adding-a-node.md#an-inbox-for-datasets):
   `~/.voice/node-data/inbox` unless its capabilities file names another).
@@ -53,16 +55,23 @@ It holds the organisation's own writing, as training data must
    into its store once a dataset names its digest. About half a minute.
 2. **The node is handed to training.** A training placement for
    `qwen3-0.6b` on the node (`ft-demo-<node>-<unix time>`: a removed
-   placement's id stays taken), unless one there already lists the base.
-   It reserves the recipe's training figure, 7.0 GB.
+   placement's id stays taken), unless one there already takes the base
+   (lists it, or lists no base and holds the memory for a training figure
+   of the base's that its trainer reads: such a placement was sized as it
+   was made, and a base added since may need more). It reserves
+   the recipe's training figure, 7.0 GB, and has one seat, which pulls the
+   trainer image (about 3.4 GB compressed, once per node) and fetches no
+   base until a job runs.
 3. **The job runs.** `POST /v1/fine_tuning/jobs`, then its events as they
-   come: `queued` while the node fetches what the first run needs (the
-   trainer image, about 3.4 GB compressed, and the base's weights, 1.5 GB;
-   once per node), `validating_files` (the node counts the file: 80
-   examples, 5,674 tokens), `running` with a line a step and its loss (246
-   steps: three epochs of 82 sequences, a batch of one), and `succeeded`.
-   Training takes a few minutes on a GB10; the first run's downloads take
-   what the node's link gives them.
+   come: `queued` until the seat stands by (its trainer pulled), then
+   `validating_files`, first while the node fetches the base's weights
+   (1.5 GB; the script prints how far, from the job's `voice.waiting`;
+   once per node, as the node keeps them in its store), then while it
+   counts the file (80 examples, 5,674 tokens), `running` with a line a
+   step and its loss (246 steps: three epochs of 82 sequences, a batch of
+   one), and `succeeded`. Training takes a few minutes on a GB10; the
+   first run's downloads take what the node's link gives them, and a run
+   of the same base after it fetches nothing.
 4. **The fine-tuned model.** The job names it, `ft:qwen3-0.6b:style:<8 hex>`,
    and the script prints the placement that serves it on the node that
    trained it (the job's `voice.node`: any training node holding the
@@ -79,9 +88,14 @@ admin UI's Fine-tuning screen shows the same job and its loss.
 ## When it waits
 
 A queued job says what it waits for (`voice.waiting`, and an event each
-time that changes): `placement` (no training placement lists the base
-under an account the job may spend), `busy` (the placement's base still
-being fetched, or another job running), `adopting` or `dataset` (the file
-is not in the node's store yet, with the nodes to scp it to). The design's
-[Where a job's data is](design/fine-tuning.md#where-a-jobs-data-is) says
+time that changes): `placement` (no training placement takes the base
+under an account the job may spend), `busy` (the placement's seat not
+standing by yet, its trainer still being pulled, or another job running),
+`disk` (the node's disk cannot hold the base's weights it does not have
+and the run's output), `adopting` or `dataset` (the file is not in the
+node's store yet, with the nodes to scp it to). A job a placement took
+waits `fetching` while the node fetches its base, with how far; a base
+the node cannot fetch fails the job, `base_fetch_failed`, saying why. The
+design's [Where a job's data is](design/fine-tuning.md#where-a-jobs-data-is)
+and [Training placement](design/fine-tuning.md#training-placement) say
 each.

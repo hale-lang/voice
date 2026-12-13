@@ -2385,3 +2385,97 @@ begin
   return null;
 end';
 ```
+
+### Migration 62: a training placement's one seat
+
+A training placement (docs/design/fine-tuning.md, "Training placement")
+has one seat, `<id>-1`, which takes a job's base with the job's run when
+the job is assigned it (`claim_job`, the same transaction as migration 61
+describes): the node fetches that base then, never as the placement is
+made. Its body names the seat (`seat`, `<node>/<seat>`) and its trainer
+(`runtime`, one for every base it allows), and each base it lists names
+both. A placement's `models` may be empty: it then allows any catalog
+model voice trains whose training figure its node holds the memory for.
+Its seat keeps the base of its last run when the run ends (its config less
+the run, on standby) if its node had it fetched and verified, so a job of
+the same base after it has its node fetch nothing again; else it is idle
+again. A job of another base replaces it, and the store's copy of the
+last one stays on the node, as a placement's weights do.
+
+A training placement made before had a seat per base, each fetching its
+base as the placement was made. This migration keeps one of them: the
+seat that carries a run, so a job running there runs on; else its first
+base's. Its body and each base it lists name that seat and its trainer
+(the seat's runtime), the other seats go with their states, and the
+node's assignment moves on, so the node is told. The seat kept is as it
+was: its base, now its last run's, and the run it carries. A placement in
+the new shape names its seat already, and is left as it is, so the
+migration changes nothing run again.
+
+A claim (`claim_job`) takes the node's advisory lock (`nodes/<node>`)
+before the placement's, and holds the node's disk to its runs: each run's
+config says what it holds of the node's disk (`disk_bytes`), and the claim
+takes the job only when every run's on the node with this one's fits the
+room its claimer judged; two claims on one node's placements take turns.
+It stamps the seat with the node's new assignment version
+(`config_version`), so a report of an assignment from before the claim is
+no word of the run it is given.
+
+A run present at this migration was claimed before runs said what they
+hold of their node's disk: each is given it here (`run.disk_bytes`), its
+output as voice counts a run's (a sixteenth of its base's files, at least
+1 GiB; its base was fetched with its placement, so none of it is), so the
+claim's check (`claim_job`) and the api's (`disk_fit`) count it as they
+count a run claimed since. A run keeps what it says through its stages.
+
+`waiting` (migration 61) is also what a job a placement took waits for
+while its node fetches its base (`voice.waiting` `fetching`, with how far),
+written only at the status its writer read (`put_job_waiting`), so a
+queued job's word is never written over a job claimed since.
+
+```sql
+create temporary table training_kept as
+  select p.id as placement, p.body->>'leader' as node,
+         coalesce(
+           (select s.id from seat s
+             where s.node = p.body->>'leader' and s.config->>'placement' = p.id and jsonb_typeof(s.config->'run') = 'object'
+             order by s.id limit 1),
+           (select s.id from seat s
+             where s.node = p.body->>'leader' and s.config->>'placement' = p.id
+               and p.body->>'leader' || '/' || s.id = p.body->'models'->0->>'seat'),
+           (select s.id from seat s
+             where s.node = p.body->>'leader' and s.config->>'placement' = p.id
+             order by s.id limit 1)
+         ) as seat
+    from placement p
+   where p.removed_at is null and p.body->>'kind' = 'training' and p.body->'seat' is null;
+update placement p
+   set body = p.body || jsonb_build_object(
+         'seat', k.node || '/' || k.seat,
+         'runtime', coalesce(s.config->'runtime'->>'id', p.body->'models'->0->>'runtime'),
+         'models', coalesce(
+           (select jsonb_agg(m.model || jsonb_build_object(
+                     'seat', k.node || '/' || k.seat,
+                     'runtime', coalesce(s.config->'runtime'->>'id', m.model->>'runtime'))
+                   order by m.n)
+              from jsonb_array_elements(p.body->'models') with ordinality as m(model, n)),
+           '[]'::jsonb))
+  from training_kept k
+  left join seat s on s.node = k.node and s.id = k.seat
+ where p.id = k.placement and k.seat is not null;
+delete from seat_state st
+ using training_kept k, seat s
+ where k.seat is not null and s.node = k.node and s.config->>'placement' = k.placement and s.id <> k.seat
+   and st.node = s.node and st.seat = s.id;
+delete from seat s
+ using training_kept k
+ where k.seat is not null and s.node = k.node and s.config->>'placement' = k.placement and s.id <> k.seat;
+update node set assignment_version = assignment_version + 1
+ where id in (select node from training_kept where seat is not null);
+update seat
+   set config = jsonb_set(config, '{run,disk_bytes}', to_jsonb(greatest(1073741824::bigint,
+         coalesce((select sum((f->>'bytes')::bigint)::bigint from jsonb_array_elements(config->'variant'->'files') as f), 0) / 16)))
+ where config->>'contract' = 'training' and jsonb_typeof(config->'run') = 'object'
+   and config->'run'->'disk_bytes' is null;
+drop table training_kept;
+```

@@ -260,8 +260,9 @@ The operator decides which weights and which servers may run:
   placement. A `dynamic` one names a node and up to eight models, each
   fetched and held on standby, and runs whichever callers wait for, one at
   a time, holding the largest one's memory. A `training` one holds a node's
-  memory for fine-tuning up to eight bases, each on a standby seat of the
-  trainer;
+  memory for fine-tuning the bases it lists (up to eight, or any voice
+  trains when it lists none) on one seat of the trainer, which fetches a
+  job's base when the job runs;
 - an **arrangement** states what the whole fleet is for: models pinned to
   nodes, and roles to fill (coder, decider, small…, from
   [`catalog/roles.json`](./catalog/roles.json)). Voice proposes a plan, a

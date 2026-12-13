@@ -325,6 +325,9 @@ locus NodePlane {
         // each logged once; forgotten past 64
         read_past: String = "";
         read_past_count: Int = 0;
+        // voice's own recipes, a body a line (recipes.hl `shipped_line`),
+        // which a training run's base may be made from (training.hl)
+        shipped: String = "";
     }
 
     /// `registerNode`: the node's capabilities and local controls replace
@@ -409,9 +412,9 @@ locus NodePlane {
 
     /// Node `node` came back up, its beat committed: when one of its seats
     /// trains, training runs are handed out (training.hl), since a node
-    /// back with the same assignment, its base verified and the dataset in
-    /// its inventory, reports nothing else new, and a job waiting for it
-    /// would wait on. A store that fails it is logged; the beat stands.
+    /// back with the same assignment, its seat free and the dataset in its
+    /// inventory, reports nothing else new, and a job waiting for it would
+    /// wait on. A store that fails it is logged; the beat stands.
     fn back_up(node: String) {
         let seats = self.store.seats() or st::SeatRows { };
         for s in seats.rows {
@@ -512,7 +515,7 @@ locus NodePlane {
     /// report committed (`what` it was); a store that fails it is logged,
     /// and the report stands.
     fn assign_runs_after(what: String) {
-        assign_runs(self.store, self.link) or {
+        assign_runs(self.store, self.link, self.shipped) or {
             log_warn(
                 "handing out training runs after " + what + " failed",
                 std::log::kv("detail", err.message),
@@ -579,35 +582,35 @@ locus NodePlane {
     /// each recorded once by its id. True when its states were taken. Each
     /// keeps the inputs its node says it has verified for it (`verified`),
     /// whatever its status: what a placement's disk is judged by
-    /// (placements.hl `readied_on`).
+    /// (placements.hl `readied_on`). A training seat that carries a run has
+    /// its job told how its base's fetch goes (training.hl `follow_fetch`).
     fn put_states(
         node: String,
         seats: bounded[SeatState; 16],
         version: Int
     ) -> Bool fallible(ApiError) {
         let at = now_seconds();
-        // the inputs each seat's node said it verified, and the assignment
-        // it had applied, before this report: what may let a training
-        // placement take a job (training.hl)
+        // each seat's state, and the assignment its node had applied, before
+        // this report: what may let a training placement take a job
+        // (training.hl)
         let before = self.store.seat_states(node) or fail store_failed(err);
         let applied = (self.store.fleet(node) or fail store_failed(err)).applied_version;
         let mut training = false;
-        let mut newly = false;
+        let mut changed = false;
         let mut rows = st::SeatStateRows { };
         for st in seats {
             let configured = self.store.seat(node, st.id) or fail store_failed(err);
             if !configured.present { continue; }
-            // a training seat whose node now says it verified the inputs of
-            // the config it is assigned, which it did not say before: a
-            // placement made where its base and the dataset were on disk
-            // already fetches nothing, and this is the report that makes it
-            // eligible for a run
+            // a training seat whose node says another status or other inputs
+            // verified than it said before: its seat may be free now (its
+            // trainer fetched, its last base's fetch ended), as a placement
+            // made where its trainer was pulled already reports nothing
+            // else new
             if work::seat_trains(configured.config) {
                 training = true;
-                if work::inputs_verified(st.verified, configured.config)
-                    && verified_before(before, st.id) != st.verified
-                {
-                    newly = true;
+                let was = state_before(before, st.id);
+                if was.status != seat_state_name(st.status) || was.verified != st.verified {
+                    changed = true;
                 }
             }
             rows.rows.push(st::SeatStateRow {
@@ -647,10 +650,29 @@ locus NodePlane {
                 ) or fail store_failed(err);
             }
         }
-        // a training seat's inputs newly verified, or its node now applying
-        // an assignment it had not (a claim, a stage, a run's end): a seat
-        // is ready for a run only on the assignment its node applied
-        if taken && training && (newly || version > applied) {
+        // a training seat's run waits for its base: its job told how the
+        // fetch goes, failed when it cannot be fetched
+        if taken && training {
+            for st in seats {
+                let configured = self.store.seat(node, st.id) or fail store_failed(err);
+                if !configured.present || !st::carries_run(configured.config) { continue; }
+                follow_fetch(
+                    self.store,
+                    self.link,
+                    self.shipped,
+                    configured,
+                    version,
+                    seat_state_name(st.status),
+                    st.reason,
+                    st.progress.done_bytes,
+                    st.progress.total_bytes,
+                ) or fail store_failed(err);
+            }
+        }
+        // a training seat's state changed, or its node now applying an
+        // assignment it had not (a claim, a stage, a run's end): a seat is
+        // given a run only on the assignment its node applied
+        if taken && training && (changed || version > applied) {
             self.assign_runs_after("a training seat's report");
         }
         return taken;
@@ -675,14 +697,13 @@ locus NodePlane {
     }
 }
 
-/// The inputs seat `seat`'s state in `rows` says its node verified, "" for
-/// none or no state.
+/// Seat `seat`'s state in `rows`, an empty row for none.
 @bounded_by(rows)
-fn verified_before(rows: st::SeatStateRows, seat: String) -> String {
+fn state_before(rows: st::SeatStateRows, seat: String) -> st::SeatStateRow {
     for r in rows.rows {
-        if r.seat == seat { return r.verified; }
+        if r.seat == seat { return r; }
     }
-    return "";
+    return st::SeatStateRow { };
 }
 
 fn is_seat_status(s: String) -> Bool {
@@ -746,8 +767,11 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
 /// node no longer declares its managed engine (`engine_unknown`), so it
 /// would refuse it; it stands by on a node that has not registered
 /// `standby` (`standby_unknown`), which would start it; it is a training
-/// seat on a node that has not registered `training` (`training_unknown`);
-/// it serves a trained recipe's adapter on a node that has not registered
+/// seat on a node that has not registered `training` (`training_unknown`),
+/// or an idle one on a node that has not registered `training-on-demand`
+/// (`on_demand_unknown`), which refuses it; it serves a trained recipe's
+/// adapter on a node
+/// that has not registered
 /// `adapters` (`adapter_unknown`), which would serve the base weights under
 /// the trained model's name. The one rule of a seat's effective enablement:
 /// `assignment_of` tells the node by it, and readiness judges by it
@@ -768,6 +792,10 @@ fn assigned_disabled(f: st::FleetRow, s: st::SeatRow) -> String {
     if training_unknown(f, s) {
         return "seat " + s.id + " is a training seat, and node " + s.node
             + " registered without training seats, so it is assigned disabled";
+    }
+    if on_demand_unknown(f, s) {
+        return "seat " + s.id + " is a training seat, and " + predates_on_demand(s.node)
+            + ", so it is assigned disabled";
     }
     if adapter_unknown(f, s) {
         return "seat " + s.id + " serves a trained recipe's adapter, and node " + s.node
@@ -792,6 +820,25 @@ fn standby_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
 /// keeps none, as one from before the field does.
 fn training_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
     return work::seat_trains(s.config) && !work::has_feature(f.features, "training");
+}
+
+/// True when seat `s` is an idle training seat (lib/work `seat_idle`: its
+/// config names no base) and its node, as it last registered (`f`), did
+/// not say it takes training on demand (`Registration.features`
+/// `training-on-demand`): a node from before refuses such a config, and
+/// would report it refused for as long as it is assigned it. A training
+/// seat that names a base, and the run it carries, a node from before runs
+/// as it always did, so it stays enabled: a run under way there goes on to
+/// its end, its checkpoints kept. No new run is claimed there
+/// (training.hl `place_unready`).
+fn on_demand_unknown(f: st::FleetRow, s: st::SeatRow) -> Bool {
+    return work::seat_idle(s.config) && !work::has_feature(f.features, "training-on-demand");
+}
+
+/// What a node that has not registered `training-on-demand` is told: to be
+/// upgraded.
+fn predates_on_demand(node: String) -> String {
+    return "node " + node + " predates training on demand: upgrade its node";
 }
 
 /// True when seat `s` is a placement's (its config names one, so a managed

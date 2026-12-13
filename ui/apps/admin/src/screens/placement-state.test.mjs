@@ -81,23 +81,27 @@ test('a dynamic placement with no model active: standby once its seats are ready
   assert.deepEqual(placementState({ ...flex, active: { model: 'medium' } }, at(seat('node-a/flex-1', 'standby'), seat('node-a/flex-2', 'up'))), { state: 'up', label: 'up', detail: 'medium' });
 });
 
-test('a training placement is ready once each base stands by on inputs its node verified, and serves no model', () => {
-  const tune = { kind: 'training', models: [{ model: 'small', seat: 'node-a/tune-1' }, { model: 'medium', seat: 'node-a/tune-2' }] };
-  const ok = { verified: true };
-  assert.deepEqual(placementSeatRefs(tune), ['node-a/tune-1', 'node-a/tune-2']);
-  assert.deepEqual(placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'standby', ok))), { state: 'standby', label: 'ready', detail: '2 bases ready to train' });
-  // standby is not ready while its node has not verified the inputs of its
-  // config now: it names none (a report with no key, the seat says nothing
-  // of it) or another config's (the api says false)
-  for (const unverified of [{}, { verified: false }]) {
-    const st = placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'standby', unverified)));
-    assert.deepEqual(st, { state: 'starting', label: 'starting', detail: '1 of 2 bases ready · node-a verifying its inputs' }, JSON.stringify(unverified));
-  }
-  const fetching = placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'fetching')));
-  assert.deepEqual(fetching, { state: 'starting', label: 'starting', detail: '1 of 2 bases ready · node-a fetching' });
-  const disabled = placementState(tune, at(seat('node-a/tune-1', 'standby', ok), seat('node-a/tune-2', 'disabled')));
+test("a training placement's state is its one seat's: ready idle or keeping a base, fetching a job's base, and serving no model", () => {
+  const tune = { kind: 'training', seat: 'node-a/tune-1', models: [{ model: 'small', seat: 'node-a/tune-1' }, { model: 'medium', seat: 'node-a/tune-1' }] };
+  assert.deepEqual(placementSeatRefs(tune), ['node-a/tune-1']);
+  assert.deepEqual(placementSeatRefs({ kind: 'training', seat: 'node-a/any-1', models: [] }), ['node-a/any-1'], 'whatever bases it lists');
+  // its node pulls the trainer
+  assert.deepEqual(placementState(tune, at(seat('node-a/tune-1', 'fetching'))), { state: 'starting', label: 'starting', detail: 'node-a fetching its trainer' });
+  // idle, standing by
+  assert.deepEqual(placementState(tune, at(seat('node-a/tune-1', 'standby'))), { state: 'standby', label: 'ready', detail: 'idle: no base fetched until a job is given it' });
+  // a job's base, fetched, and how far
+  const fetching = placementState(tune, at(seat('node-a/tune-1', 'fetching', { base: 'medium', progress: { done_bytes: 4 * GiB, total_bytes: 16 * GiB } })));
+  assert.deepEqual(fetching, { state: 'starting', label: 'starting', detail: 'node-a fetching base medium: 4 of 16 GiB' });
+  // its run's base kept
+  assert.deepEqual(placementState(tune, at(seat('node-a/tune-1', 'standby', { base: 'medium', verified: true }))), { state: 'standby', label: 'ready', detail: 'keeps base medium, fetched' });
+  // a base it could not fetch: still free for the next job
+  const down = placementState(tune, at(seat('node-a/tune-1', 'down', { base: 'medium', reason: 'needs 16 GiB more' })));
+  assert.equal(down.state, 'standby');
+  assert.equal(down.detail, "base medium not fetched: needs 16 GiB more; a job's base is fetched again");
+  const disabled = placementState(tune, at(seat('node-a/tune-1', 'disabled')));
   assert.equal(disabled.state, 'stopped');
-  assert.equal(disabled.detail, 'node-a/tune-2 disabled');
+  assert.equal(disabled.detail, 'node-a/tune-1 disabled');
+  assert.equal(placementState(tune, at()).detail, 'node-a/tune-1 is not on its node');
   // its base is not served by it: the model's state never reads it
   const m = modelState({ id: 'small', available: false, seats: [] }, [tune], at(seat('node-a/tune-1', 'standby')));
   assert.deepEqual(m, { state: 'stopped', label: NO_SEAT, detail: 'none is assigned: place it on a node' });

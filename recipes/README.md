@@ -85,6 +85,30 @@ runs it alone: the fit refuses it beside another seat, and another seat
 beside it. Its server reads DeepSeek's DSML tool calls itself, so its seats
 carry `tools`.
 
+Its variant says the shape its server is started with (`shape`), the
+release's: a window of 7,340,032 positions shared by 32 streams, 32
+requests at once.
+
+`deepseek-v4.1-flash-1214` is hand-made the same way, for
+DeepSeek-V4.1-Flash-1214 on the same runtime: nixlab's EXL3 2.9 bpw quant
+(mul1, integer widths), with the 1214 checkpoint's own Engram shards
+(DeepSeek's card says not to reuse 1017's) and the same kit. Its checkpoint
+is already in the engine's tensor names, so its prepare step
+(`dsv41-tp2-native`) adds the recipe's chat template to the model folder
+and nothing else before the weight file and the token map. Its weight file
+is about 106 GB a rank, 13 GB more than 1017's, so it is served at a
+smaller shape: a window of 2,097,152 positions shared by 16 streams, 16
+requests at once, the shape the TensorFold recipe's v0.7.4 gate passed its
+1M-token prompts at. Its `memory_bytes` gives each node a share of 120 GB,
+as 1017's does. It pins no `prepared` yet: placed, each node makes its
+inputs once and its seat is down saying each file's size and sha256 to
+pin, and it serves only once they are pinned here.
+
+The kit's image routing bias (`vision/gate_bias_vl.safetensors`) is
+1017's; 1214's own is in its checkpoint (`ffn.gate.bias_vl`, F32, copied
+from DeepSeek's). Its pins are added together with that bias made from its
+weights, so it never serves an image routed by 1017's.
+
 `qwen4-35b-a3b` is hand-made too, for now: llmfit's database does not know
 Qwen4-35B-A3B yet, so the simulation cannot pick it, and the resolver's recipe
 replaces this one when it can. Its one variant is ggml-org's Q8_0 GGUF (the
@@ -156,6 +180,7 @@ variant, once a variant may draw its components from a second source.
 | `deepseek-r1-0528-qwen3-8b` | mit | `safetensors-bf16` (16.4 GB) | vLLM, on CUDA |
 | `deepseek-v4-flash-0731` | mit | `gguf-q2_k_s` (98.6 GB), `safetensors-fp8` (166.9 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `deepseek-v4.1-flash-1017` | mit | `exl3-2.5bpw` (388.5 GB) | TensorFold, on CUDA across two nodes |
+| `deepseek-v4.1-flash-1214` | mit | `exl3-2.9bpw` (414.5 GB) | TensorFold, on CUDA across two nodes |
 | `glm-4.7-flash` | mit | `gguf-q8_0` (31.8 GB), `safetensors-bf16` (62.5 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-120b` | apache-2.0 | `gguf-mxfp4` (63.4 GB), `safetensors-mxfp4` (65.3 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-20b` | apache-2.0 | `gguf-mxfp4` (12.1 GB), `safetensors-mxfp4` (13.8 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |

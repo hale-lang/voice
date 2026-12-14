@@ -828,7 +828,7 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     let at = "variants[" + to_string(n - 1) + "]";
     let keys = only_keys(
         v,
-        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,file_sets,prepare,prepared,training,",
+        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,file_sets,prepare,prepared,shape,training,",
     );
     if len(keys) > 0 { return "!variants\t" + at + " has no field " + keys; }
     let id = text_of(v, "id");
@@ -961,14 +961,22 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     }
     // what an EXL3 variant's server needs beside its weights, each pinned:
     // more files from other repositories (`file_sets`), and the inputs its
-    // node readies from them before it starts (`prepare`, `prepared`)
+    // node readies from them before it starts (`prepare`, `prepared`); and
+    // the shape its server is started with (`shape`)
     let sets_given = len(std::json::find_field_raw(v, "file_sets")) > 0;
     let prepare_given = len(std::json::find_field_raw(v, "prepare")) > 0;
     let prepared_given = len(std::json::find_field_raw(v, "prepared")) > 0;
-    if (sets_given || prepare_given || prepared_given) && format != "exl3" {
+    let shape_given = len(std::json::find_field_raw(v, "shape")) > 0;
+    if (sets_given || prepare_given || prepared_given || shape_given) && format != "exl3" {
         return "!variants\t" + at
-            + "'s file_sets, prepare and prepared are an exl3 variant's, which tensorfold serves";
+            + "'s file_sets, prepare, prepared and shape are an exl3 variant's, which tensorfold serves";
     }
+    let shape = if shape_given {
+        shape_body(std::json::find_field_raw(v, "shape"), at + ".shape")
+    } else {
+        ""
+    };
+    if std::str::starts_with(shape, "!") { return shape; }
     let sets = if sets_given {
         file_sets_body(std::json::find_field_raw(v, "file_sets"), at + ".file_sets")
     } else {
@@ -976,11 +984,13 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     };
     if std::str::starts_with(sets, "!") { return sets; }
     let prepare = text_of(v, "prepare");
-    if prepare_given && prepare != "dsv41-tp2" {
-        return "!variants\t" + at + ".prepare is dsv41-tp2";
+    if prepare_given && prepare != "dsv41-tp2" && prepare != "dsv41-tp2-native" {
+        return "!variants\t" + at + ".prepare is dsv41-tp2 or dsv41-tp2-native";
     }
-    if prepare_given != prepared_given {
-        return "!variants\t" + at + " names its prepare step and what it makes (prepared) together";
+    // a step's files are pinned once it has made them: named without them,
+    // its node makes them, says their digests and serves nothing
+    if prepared_given && !prepare_given {
+        return "!variants\t" + at + " names the prepare step that makes what it pins (prepared)";
     }
     let prepared = if prepared_given {
         prepared_body(std::json::find_field_raw(v, "prepared"), at + ".prepared")
@@ -1010,6 +1020,7 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         + (if sets_given { ", \"file_sets\": [" + sets + "]" } else { "" })
         + (if prepare_given { ", \"prepare\": " + jq(prepare) } else { "" })
         + (if prepared_given { ", \"prepared\": [" + prepared + "]" } else { "" })
+        + (if shape_given { ", \"shape\": " + shape } else { "" })
         + (if training_given { ", \"training\": " + training } else { "" }) + "}";
 }
 
@@ -1198,6 +1209,37 @@ fn file_sets_body(sets: String, at: String) -> String {
     }
     if k == 0 { return "!variants\t" + at + " lists at least one set"; }
     return out.text();
+}
+
+/// The most streams a TensorFold pool decodes (the engine's
+/// `draft.max_streams`).
+const SHAPE_STREAMS_MAX: Int = 32;
+
+/// A variant's `shape` (`RecipeVariant.shape`), checked, as the body keeps
+/// it; or `!variants\t<problem>`, `at` naming it: the positions of the
+/// window its streams share (`window`), its streams (`streams`, at most
+/// `SHAPE_STREAMS_MAX`) and the requests its server takes at once
+/// (`parallel`, at most its streams), each a whole number at least 1.
+fn shape_body(shape: String, at: String) -> String {
+    if !std::json::valid_object(std::str::trim(shape)) {
+        return "!variants\t" + at + " is an object: window, streams and parallel";
+    }
+    let keys = only_keys(shape, ",window,streams,parallel,");
+    if len(keys) > 0 { return "!variants\t" + at + " has no field " + keys; }
+    let window = count_of(shape, "window");
+    if window < 1 || window > CONTEXT_MAX * 8 {
+        return "!variants\t" + at + ".window is 1 to 134217728 positions";
+    }
+    let streams = count_of(shape, "streams");
+    if streams < 1 || streams > SHAPE_STREAMS_MAX {
+        return "!variants\t" + at + ".streams is 1 to 32";
+    }
+    let parallel = count_of(shape, "parallel");
+    if parallel < 1 || parallel > streams {
+        return "!variants\t" + at + ".parallel is 1 to its streams";
+    }
+    return "{\"window\": " + to_string(window) + ", \"streams\": " + to_string(streams)
+        + ", \"parallel\": " + to_string(parallel) + "}";
 }
 
 /// A variant's `prepared`, checked, as the members the body keeps; or

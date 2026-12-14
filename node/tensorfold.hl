@@ -30,19 +30,46 @@
 // RDMA ring opens the GID index the link declares (`TF_RDMA_GID_INDEX`,
 // another), as NCCL does.
 
-/// The prepare steps a variant may name (`RecipeVariant.prepare`).
+/// The prepare steps a variant may name (`RecipeVariant.prepare`):
+/// `dsv41-tp2` for a checkpoint in its converter's names, whose model
+/// folder the recipe's serving_1017.py completes; `dsv41-tp2-native` for
+/// one already in the engine's (DSpark's Markov head as
+/// `markov_head.embed`/`head`, Engram's q/k in F32), to which it adds the
+/// chat template alone.
 const PREPARE_DSV41: String = "dsv41-tp2";
+const PREPARE_DSV41_NATIVE: String = "dsv41-tp2-native";
 
-/// The shape both ranks are started with, the recipe's served one (its
-/// release gate's): a request of up to the model's context in a window of
-/// 7,340,032 positions shared by 32 streams, rounds of up to 64 rows, and
-/// rank 0 serving 32 requests at once. The ranks' settings check stops a
-/// launch whose ranks differ.
+/// The shape both ranks are started with (`RecipeVariant.shape`): a request
+/// of up to the model's context in a window of `window` positions shared by
+/// `streams` streams, and rank 0 serving `parallel` requests at once
+/// (lib/concurrency). The ranks' settings check stops a launch whose ranks
+/// differ.
+type TfShape { window: Int = 0; streams: Int = 0; parallel: Int = 0; }
+
+/// The shape of a variant that says none, placed before variants carried
+/// one: DeepSeek-V4.1-Flash-1017's served one (its release gate's), a
+/// window of 7,340,032 positions shared by 32 streams, 32 requests at once.
 const TF_WINDOW: Int = 7340032;
 const TF_STREAMS: Int = 32;
-const TF_ROUND_ROWS: Int = 64;
 // rank 0's `--parallel`, the seat's concurrency (lib/concurrency)
 const TF_PARALLEL: Int = concurrency::TENSORFOLD_PARALLEL;
+
+/// Rounds of up to 64 rows, every shape's: the round table
+/// (`TF_DS_ROUND_MS`) is the release gate's for 64.
+const TF_ROUND_ROWS: Int = 64;
+
+/// A seat's shape, from its config's variant (`RecipeVariant.shape`), each
+/// part it does not say the 1017 recipe's.
+fn shape_of(config: String) -> TfShape {
+    let shape = std::json::find_field_raw(std::json::find_field_raw(config, "variant"), "shape");
+    let window = if len(shape) > 0 { std::json::find_int_field(shape, "window") } else { 0 };
+    let streams = if len(shape) > 0 { std::json::find_int_field(shape, "streams") } else { 0 };
+    return TfShape {
+        window: if window > 0 { window } else { TF_WINDOW },
+        streams: if streams > 0 { streams } else { TF_STREAMS },
+        parallel: concurrency::tensorfold_parallel(concurrency::shape_parallel(config)),
+    };
+}
 
 /// Both ranks' other variables, as the recipe serves them
 /// (`config.env.example`'s `ENGINE_ENV`, the 64-entry round table its
@@ -73,8 +100,8 @@ const TF_SERVER_FLAGS: String = "--thinking\n--max-tokens\n32768\n--temperature\
 /// larger than one of 4k. A pass keeps a few: where the history ends, the
 /// prefix it shares with the prompt before it, a shared block. So the
 /// budget is sized to hold `TF_STATES_PER_CONVERSATION` for each of the
-/// seat's streams (`TF_PARALLEL`), of `TF_STATE_BYTES` each
-/// (`prompt_cache_fits`).
+/// requests a shape may serve at once (`TF_PARALLEL`, the most), of
+/// `TF_STATE_BYTES` each (`prompt_cache_fits`).
 const TF_PROMPT_CACHE_GIB: Int = 2;
 
 /// One kept state, as the served pair measured it: 318 MiB for 50 states.
@@ -211,6 +238,55 @@ fn prepared_problem(work: String, variant: String, rank: Int) -> String {
     return "";
 }
 
+/// What a prepare step whose variant pins nothing made under `work`
+/// (`model/`, `cache/`), as its seat says it: each file a regular file
+/// there (the weights it read are links), by its path, size and sha256,
+/// the rank's weight file named its rank's, for the operator to pin in the
+/// variant's `prepared`.
+@unbounded
+fn made_said(work: String, rank: Int) -> String {
+    let listed = run_out("find\n" + work + "/model\n" + work + "/cache\n-type\nf");
+    let v = std::str::bytes_view(listed);
+    let mut from = 0;
+    let mut out = "";
+    while from < v.n {
+        let nl = line_end(v, from);
+        let p = std::str::trim(std::str::slice(v, from, nl));
+        from = nl + 1;
+        if !std::str::starts_with(p, work + "/") { continue; }
+        let path = p[(len(work) + 1)..len(p)];
+        let bytes = std::io::fs::file_size(p) or - 1;
+        let digest = std::crypto::sha256_file(p) or {
+            return "its prepare step made " + path + ", which could not be read back: "
+                + err.detail;
+        };
+        out = out + (if len(out) > 0 { "; " } else { "" }) + path + " " + to_string(bytes)
+            + " bytes sha256 " + std::hex::encode(digest)
+            + (
+                if std::str::starts_with(path, "cache/rank-cache/") {
+                    " rank " + to_string(rank)
+                } else {
+                    ""
+                }
+            );
+    }
+    if len(out) == 0 { return "its prepare step made no file"; }
+    return "its variant pins none of what its prepare step makes, so it serves nothing: pin these in its prepared and place it again: "
+        + out;
+}
+
+/// The bytes of a variant's own files, together.
+@bounded_by(variant)
+fn weights_bytes(variant: String) -> Int {
+    let mut size = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(variant, "files"));
+    while !it.done {
+        size = size + std::json::find_int_field(it.element, "bytes");
+        it = std::json::array_next(it);
+    }
+    return size;
+}
+
 /// `docker run`, detached, for a prepare step: the runtime's image as the
 /// node's own account, with no network and no GPU, the store and the
 /// engine read-only and the step's work folder (`work`, at /work) its
@@ -237,6 +313,19 @@ fn prepare_argv(
 /// serving_1017.py on the weights linked under /work/model, with its chat
 /// template, both from the engine archive.
 const PREPARE_MODEL_ARGS: String = "python3\n/engine/tools/serving_1017.py\n/work/model\n--template\n/engine/tools/chat_template.jinja";
+
+/// The model folder's one added file for a checkpoint already in the
+/// engine's names (step 1 of `dsv41-tp2-native`): the recipe's chat
+/// template, from the engine archive.
+const PREPARE_NATIVE_MODEL_ARGS: String = "cp\n/engine/tools/chat_template.jinja\n/work/model/chat_template.jinja";
+
+/// Step 1's command for prepare step `step`; "" for a step this node does
+/// not know.
+fn prepare_model_args(step: String) -> String {
+    if step == PREPARE_DSV41 { return PREPARE_MODEL_ARGS; }
+    if step == PREPARE_DSV41_NATIVE { return PREPARE_NATIVE_MODEL_ARGS; }
+    return "";
+}
 
 /// Rank `rank`'s weight file and Engram's token map (step 2): the engine's
 /// node_inputs.sh, its writer and Python named, into /work/cache.
@@ -328,15 +417,16 @@ fn link_hcas(capabilities: String, peer: String) -> String {
     return hcas;
 }
 
-/// Both ranks' shape and served switches, as `-e` lines (`TF_ENGINE_ENV`).
+/// Both ranks' shape (`shape`) and served switches, as `-e` lines
+/// (`TF_ENGINE_ENV`).
 @unbounded
-fn shape_env() -> String {
+fn shape_env(shape: TfShape) -> String {
     let out = std::bytes::BytesBuilder { };
     out.append_str(
-        "-e\nTF_DS_STREAMS=" + to_string(TF_STREAMS) + "\n-e\nTF_DS_ROUND_ROWS="
+        "-e\nTF_DS_STREAMS=" + to_string(shape.streams) + "\n-e\nTF_DS_ROUND_ROWS="
             + to_string(TF_ROUND_ROWS)
             + "\n-e\nTF_DS_WINDOW="
-            + to_string(TF_WINDOW) + "\n",
+            + to_string(shape.window) + "\n",
     );
     let v = std::str::bytes_view(TF_ENGINE_ENV);
     let mut from = 0;
@@ -348,37 +438,47 @@ fn shape_env() -> String {
     return std::str::clone(out.text_view());
 }
 
-/// A rank's own launch: its environment beyond the link's and the shape's
-/// (`-e` lines), and its command, one argument a line.
-type RankLaunch { env: String = ""; command: String = ""; }
+/// A rank's own launch: its shape's environment and its own beyond the
+/// link's (`-e` lines), and its command, one argument a line.
+type RankLaunch { shape: String = ""; env: String = ""; command: String = ""; }
 
-/// Rank `cluster.rank`'s launch for its part (`cluster`), serving `name`
-/// at `port` on loopback (rank 0) a request of up to `context` tokens;
-/// `hcas` the link's RDMA devices. Rank 1 follows rank 0 at its
-/// rendezvous, which rank 0 listens for on its link address.
-fn rank_launch(cluster: String, hcas: String, name: String, port: Int, context: Int) -> RankLaunch {
+/// Rank `cluster.rank`'s launch for its part (`cluster`) at shape `shape`,
+/// serving `name` at `port` on loopback (rank 0) a request of up to
+/// `context` tokens; `hcas` the link's RDMA devices. Rank 1 follows rank 0
+/// at its rendezvous, which rank 0 listens for on its link address.
+fn rank_launch(
+    cluster: String,
+    hcas: String,
+    name: String,
+    port: Int,
+    context: Int,
+    shape: TfShape
+) -> RankLaunch {
     let master = std::json::find_string_field(cluster, "master_addr");
     let tp_port = to_string(std::json::find_int_field(cluster, "master_port"));
     if std::json::find_int_field(cluster, "rank") > 0 {
         return RankLaunch {
+            shape: shape_env(shape),
             env: "-e\nTF_TP_CONNECT_SECONDS=" + to_string(TF_CONNECT_SECONDS) + "\n",
             command: "/engine/bin/tf-dsv41-lanes\n/model\n/cache/rank-cache\n1\n2\n" + master + "\n"
                 + tp_port
                 + "\n/kit\n--pool\n"
-                + to_string(TF_WINDOW) + "\n--context\n" + to_string(context) + "\n--streams\n"
-                + to_string(TF_STREAMS)
+                + to_string(shape.window) + "\n--context\n" + to_string(context)
+                + "\n--streams\n"
+                + to_string(shape.streams)
                 + "\n--round-rows\n" + to_string(TF_ROUND_ROWS)
                 + "\n--engram\n/engram\n--token-map\n/cache/dsv41_token_map.json\n--graphs\n1\n--side\n1\n--prefetch\n1\n--aio\n1\n--rdma\n"
                 + hcas + "\n--rdma-kernels\n/engine/bin/rdma_gather.fatbin",
         };
     }
     return RankLaunch {
+        shape: shape_env(shape),
         env: "-e\nTF_TP_WORLD=2\n-e\nTF_TP_MASTER=" + master + "\n-e\nTF_TP_PORT=" + tp_port
             + "\n-e\nTF_DS_RANK_CACHE=/cache/rank-cache\n-e\nTF_DS_KIT=/kit\n-e\nTENSORFOLD_CUDA_KERNELS=/kit/aot\n-e\nTF_DS_ENGRAM=/engram\n-e\nTF_DS_TOKEN_MAP=/cache/dsv41_token_map.json\n",
         command: "/engine/bin/tensorfold-native\nserve\n/model\n--host\n127.0.0.1\n--port\n"
             + to_string(port) + "\n--name\n" + name + "\n--context\n" + to_string(context)
             + "\n--parallel\n"
-            + to_string(TF_PARALLEL) + "\n" + server_flags() + "--backend\ncuda",
+            + to_string(shape.parallel) + "\n" + server_flags() + "--backend\ncuda",
     };
 }
 
@@ -405,7 +505,7 @@ fn tensorfold_argv(
         name,
         owner,
         env,
-        "--cap-add\nIPC_LOCK\n" + shape_env() + rank.env + "-v\n" + models + ":/model:ro\n-v\n"
+        "--cap-add\nIPC_LOCK\n" + rank.shape + rank.env + "-v\n" + models + ":/model:ro\n-v\n"
             + data
             + "/blobs:"
             + data

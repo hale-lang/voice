@@ -103,7 +103,13 @@ served as that recipe serves it. It is `server: tensorfold`,
 `multi_node: lanes` (rank 0 `tensorfold-native serve`, rank 1
 `tf-dsv41-lanes`), and runs only across two nodes. It reads `exl3` alone,
 from a variant that brings the Engram tables and the kernel kit as file sets
-and names its prepare step (`recipes/deepseek-v4.1-flash-1017.json`).
+and names its prepare step (`recipes/deepseek-v4.1-flash-1017.json`,
+`recipes/deepseek-v4.1-flash-1214.json`). The shape both ranks are started
+with is the variant's (`shape`: the window of positions its streams share,
+its streams, and the requests rank 0 serves at once), since what fits
+beside the weights on a Spark is the weights' to say: 1017's 93 GB weight
+file leaves room for the release's 7,340,032 positions and 32 streams,
+1214's 106 GB one less.
 
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability

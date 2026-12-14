@@ -35,7 +35,9 @@ Voice is written in [Hale](https://github.com/hale-lang/hale).
 
 - **api** serves the caller's endpoints and the admin plane: models,
   accounts, projects, keys, budgets, limits, nodes and seats. Its
-  configuration lives in Postgres.
+  configuration lives in Postgres. The admin plane is also an MCP server
+  (`POST /mcp` on port 8084): each admin operation is a tool, under the
+  same operator token.
 - **node** runs on a machine that can reach a model. It offers that
   machine's engines as **seats**, each pulling requests from its queues:
   - `managed`: a local model voice fetches, verifies and runs, as the
@@ -79,7 +81,7 @@ the habitat provide them instead, and voice's compose then connects to the
 habitat's and starts neither of its own (compose.yaml says how).
 
 This starts Postgres, NATS, the api (on `localhost:8080`, with the admin UI
-at `/`; its live hub on `8085`) and the brain: the coordinator. Nodes serve the models, each on its
+at `/`; its MCP server on `8084`, its live hub on `8085`) and the brain: the coordinator. Nodes serve the models, each on its
 own machine, natively, where its GPU is: in a habitat, `hale habitat organism
 place voice node --host <h>` (`--host local` for the habitat's own machine);
 by hand, [docs/adding-a-node.md](docs/adding-a-node.md), this machine's
@@ -344,9 +346,10 @@ The UI (`ui/`, React) against a running api:
 cd ui && npm ci && VOICE_API=http://127.0.0.1:8080 npm run dev
 ```
 
-The api's own ports: `--port` (8080), the hub's `VOICE_HUB_PORT` (8085) and
-the runtime probes' `VOICE_PROBE_PORT` (9090). Two api processes on one host
-need their own of each.
+The api's own ports: `--port` (8080), the MCP server's `VOICE_MCP_PORT`
+(8084), the hub's `VOICE_HUB_PORT` (8085) and the runtime probes'
+`VOICE_PROBE_PORT` (9090), all on `--host` (127.0.0.1 unless given). Two api
+processes on one host need their own of each.
 
 | Path | What |
 |---|---|

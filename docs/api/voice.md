@@ -158,6 +158,9 @@ The API is the same in every phase; only what stands behind it changes.
   failure is its class's variant (`{"NotFound": {...}}`, with the class
   in `Hale-Error-Class`), and a request the transport cannot decode is
   `{"refusal": {...}}`.
+  The same rows are also MCP tools, on the api's MCP server (hale's
+  `mcp::Rpc`, `POST /mcp` on port 8084 by default) under the same operator
+  token; that wire is not described here.
 - A request body is at most 12 MiB, `413 request_too_large`: the
   transport's cap (`http::Rest` `max_request_bytes`), set so a request,
   wrapped for a node, stays inside the node protocol's 16 MiB message.

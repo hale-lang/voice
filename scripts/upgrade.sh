@@ -61,6 +61,7 @@ cd "$(dirname "$0")/.."
 PORT=${PORT:-18290}
 PROBE_PORT=${PROBE_PORT:-18292}
 HUB_PORT=${HUB_PORT:-18294}
+MCP_PORT=${MCP_PORT:-18296}
 work=$(mktemp -d)
 pid=
 cleanup() {
@@ -121,7 +122,7 @@ test "$(psql -tA "$DATABASE_URL" -c "SELECT count(*) FROM node")" = 2
 test "$(psql -tA "$DATABASE_URL" -c "SELECT string_agg(id || ':' || concurrency, ',' ORDER BY id) FROM seat")" = "dsv4:1,qwen:1,relay:3"
 echo "migrations 33 to $head applied on a store with nodes and seats: $(tail -1 "$work/migrate.log")"
 
-VOICE_PROBE_PORT="$PROBE_PORT" VOICE_HUB_PORT="$HUB_PORT" api/api --port "$PORT" --nats "" --database "$DATABASE_URL" >"$work/api.log" 2>&1 &
+VOICE_PROBE_PORT="$PROBE_PORT" VOICE_HUB_PORT="$HUB_PORT" VOICE_MCP_PORT="$MCP_PORT" api/api --port "$PORT" --nats "" --database "$DATABASE_URL" >"$work/api.log" 2>&1 &
 pid=$!
 for i in $(seq 1 50); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
 api/api admin-token --database "$DATABASE_URL" >"$work/admin.token"
@@ -374,7 +375,7 @@ migrate $((head - 54))
 test "$(q "SELECT config_version || ':' || coalesce(report_version::text, 'none') FROM seat JOIN seat_state ON seat_state.node = seat.node AND seat_state.seat = seat.id")" = "2:none"
 echo "migration 55 stamps each seat with its node's assignment and leaves each state from before with no report version: $(tail -1 "$work/migrate.log")"
 
-VOICE_PROBE_PORT="$PROBE_PORT" VOICE_HUB_PORT="$HUB_PORT" api/api --port "$PORT" --nats "" --database "$DATABASE_URL" >"$work/api.log" 2>&1 &
+VOICE_PROBE_PORT="$PROBE_PORT" VOICE_HUB_PORT="$HUB_PORT" VOICE_MCP_PORT="$MCP_PORT" api/api --port "$PORT" --nats "" --database "$DATABASE_URL" >"$work/api.log" 2>&1 &
 pid=$!
 for i in $(seq 1 50); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
 api/api admin-token --database "$DATABASE_URL" >"$work/admin.token"

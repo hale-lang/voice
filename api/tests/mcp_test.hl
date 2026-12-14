@@ -1,0 +1,242 @@
+// The surface served as an MCP server (front.hl, `mcp::Rpc`), over a real
+// listener: `initialize` answers the operator, and nobody without a bearer
+// the api's tokens name; `tools/list` is the rows the caller may call, the
+// admin plane's for the operator and the schedule row alone for the
+// scheduler; `tools/call` of a read answers its result; an admin tool is
+// refused `unauthorized` to the scheduler; and a project key, which the
+// admin plane does not take, is refused `unauthenticated` on every method.
+import ".." as api;
+import "../../store" as st;
+
+/// The operator token the front's store keeps.
+const OPERATOR: String = "va-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn call(method: String, url: String, headers: String, body: String) -> std::http::ClientResponse {
+    let u = std::http::parse_url(url) or std::http::Url { };
+    let req = std::http::ClientRequest {
+        method: method,
+        url: u,
+        headers: headers,
+        body: std::bytes::from_string(body),
+    };
+    return std::http::request(req) or std::http::ClientResponse {
+        status: -1,
+        headers: "",
+        body: b"",
+    };
+}
+
+fn text(r: std::http::ClientResponse) -> String {
+    return std::str::from_bytes(r.body);
+}
+
+/// A JSON-RPC message to `POST /mcp` under `bearer` ("" for none).
+fn rpc(base: String, bearer: String, body: String) -> std::http::ClientResponse {
+    let mut headers = "Content-Type: application/json";
+    if len(bearer) > 0 { headers = "Authorization: Bearer " + bearer + "\r\n" + headers; }
+    return call("POST", base + "/mcp", headers, body);
+}
+
+/// The JSON-RPC error's code in an answer, 0 when it has none.
+fn code_of(body: String) -> Int {
+    let e = std::json::find_field_raw(body, "error");
+    if len(e) == 0 { return 0; }
+    return std::str::parse_int(std::json::find_field_raw(e, "code")) or 0;
+}
+
+fn lists(body: String, tool: String) -> Bool {
+    return std::str::contains(body, "\"name\":\"" + tool + "\"");
+}
+
+const INITIALIZE: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}";
+const LIST: String = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}";
+const MODELS: String = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"Catalog__list\",\"arguments\":{}}}";
+
+type Done { ok: Bool; }
+type Go { web: String; mcp: String; }
+
+locus Driver {
+    bus {
+        publish "mcp.done" of type Done;
+        subscribe "mcp.go" as on_go of type Go;
+    }
+    fn on_go(g: Go) {
+        let web = "http://" + g.web;
+        let mcp = "http://" + g.mcp;
+        let json = "Content-Type: application/json";
+        let operator = "Authorization: Bearer " + OPERATOR;
+
+        // ---- initialize: the operator, and nobody else
+        let init = rpc(mcp, OPERATOR, INITIALIZE);
+        std::test::assert_eq_int(init.status, 200, "initialize answers: " + text(init));
+        let result = std::json::find_field_raw(text(init), "result");
+        std::test::assert_eq_str(
+            std::json::find_string_field(result, "protocolVersion"),
+            "2025-06-18",
+            "the client's protocol version: " + text(init),
+        );
+        std::test::assert_eq_str(
+            std::json::find_string_field(std::json::find_field_raw(result, "serverInfo"), "name"),
+            "Voice",
+            "the server is the surface: " + text(init),
+        );
+        std::test::assert(
+            len(
+                std::json::find_field_raw(
+                    std::json::find_field_raw(result, "capabilities"),
+                    "tools",
+                ),
+            ) > 0,
+            "it serves tools: " + text(init),
+        );
+        let bare = rpc(mcp, "", INITIALIZE);
+        std::test::assert_eq_int(bare.status, 401, "no bearer: " + text(bare));
+        std::test::assert_eq_int(code_of(text(bare)), -32004, "unauthenticated: " + text(bare));
+        let wrong = rpc(mcp, "va-" + OPERATOR[3..66] + "0", INITIALIZE);
+        std::test::assert_eq_int(wrong.status, 401, "a wrong bearer: " + text(wrong));
+        std::test::assert_eq_int(code_of(text(wrong)), -32004, "unauthenticated: " + text(wrong));
+
+        // ---- tools/list: the admin plane's tools for the operator
+        let all = rpc(mcp, OPERATOR, LIST);
+        std::test::assert_eq_int(all.status, 200, "tools/list answers: " + text(all));
+        std::test::assert(lists(text(all), "Catalog__list"), "the models' list is a tool");
+        std::test::assert(lists(text(all), "Projects__create"), "an admin write is a tool");
+        std::test::assert(
+            !lists(text(all), "Placements__schedule"),
+            "the scheduler's row is not the operator's",
+        );
+
+        // ---- tools/call: a read answers its result
+        let models = rpc(mcp, OPERATOR, MODELS);
+        std::test::assert_eq_int(models.status, 200, "tools/call answers: " + text(models));
+        let answered = std::json::find_field_raw(text(models), "result");
+        std::test::assert_eq_str(
+            std::json::find_field_raw(answered, "isError"),
+            "false",
+            "a result: " + text(models),
+        );
+        std::test::assert_eq_str(
+            std::json::find_field_raw(
+                std::json::find_field_raw(answered, "structuredContent"),
+                "data",
+            ),
+            "[]",
+            "the catalog, empty: " + text(models),
+        );
+        let unknown = rpc(
+            mcp,
+            OPERATOR,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"Nowhere__x\",\"arguments\":{}}}",
+        );
+        std::test::assert_eq_int(code_of(text(unknown)), -32602, "no such tool: " + text(unknown));
+
+        // ---- the scheduler: its one tool, and refused the admin plane's
+        let issued = call(
+            "POST",
+            web + "/admin/v1/scheduler/token",
+            operator + "\r\n" + json,
+            "{}",
+        );
+        std::test::assert_eq_int(issued.status, 200, "a scheduler token: " + text(issued));
+        let scheduler = std::json::find_string_field(text(issued), "token");
+        let its = rpc(mcp, scheduler, LIST);
+        std::test::assert_eq_int(its.status, 200, "the scheduler lists: " + text(its));
+        std::test::assert(lists(text(its), "Placements__schedule"), "its one row: " + text(its));
+        std::test::assert(!lists(text(its), "Catalog__list"), "and no admin tool: " + text(its));
+        let refused = rpc(mcp, scheduler, MODELS);
+        std::test::assert_eq_int(refused.status, 200, "a refusal is an answer: " + text(refused));
+        std::test::assert_eq_int(code_of(text(refused)), -32005, "unauthorized: " + text(refused));
+        let refusal = std::json::find_field_raw(
+            std::json::find_field_raw(text(refused), "error"),
+            "data",
+        );
+        std::test::assert_eq_str(
+            std::json::find_string_field(refusal, "kind"),
+            "unauthorized",
+            "its kind: " + text(refused),
+        );
+
+        // ---- a project key: the caller plane's, not the admin plane's
+        let made = call(
+            "POST",
+            web + "/admin/v1/projects",
+            operator + "\r\n" + json,
+            "{\"id\": \"work\", \"name\": \"Work\"}",
+        );
+        std::test::assert_eq_int(made.status, 201, "a project: " + text(made));
+        let key = call(
+            "POST",
+            web + "/admin/v1/projects/work/keys",
+            operator + "\r\n" + json,
+            "{\"name\": \"agent\"}",
+        );
+        std::test::assert_eq_int(key.status, 201, "a key: " + text(key));
+        let secret = std::json::find_string_field(text(key), "secret");
+        std::test::assert(len(secret) > 0, "its secret: " + text(key));
+        let listed = rpc(mcp, secret, LIST);
+        std::test::assert_eq_int(
+            listed.status,
+            401,
+            "a project key lists nothing: " + text(listed),
+        );
+        std::test::assert_eq_int(code_of(text(listed)), -32004, "unauthenticated: " + text(listed));
+        std::test::assert(!lists(text(listed), "Catalog__list"), "no admin tool: " + text(listed));
+        let called = rpc(mcp, secret, MODELS);
+        std::test::assert_eq_int(
+            called.status,
+            401,
+            "a project key calls nothing: " + text(called),
+        );
+        std::test::assert_eq_int(code_of(text(called)), -32004, "unauthenticated: " + text(called));
+        "mcp.done" <- Done { ok: true };
+    }
+}
+
+main locus App {
+    params {
+        front: api::Front = api::Front {
+            bind: "127.0.0.1:0",
+            mcp_bind: "127.0.0.1:0",
+            store: st::MemoryStore { operator: OPERATOR },
+        };
+        driver: Driver = Driver { };
+        finished: Bool = false;
+    }
+    bus {
+        subscribe "mcp.done" as on_done of type Done;
+        publish "mcp.go" of type Go;
+    }
+    placement {
+        front: cooperative(pool = edge) where async_io;
+        driver: cooperative(pool = client) where async_io;
+    }
+    run() {
+        let mut i = 0;
+        while (
+            std::str::ends_with(self.front.web.address, ":0")
+                || std::str::ends_with(self.front.mcp.address, ":0")
+        )
+            && i < 3000
+        {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        "mcp.go" <- Go {
+            web: std::str::clone(self.front.web.address),
+            mcp: std::str::clone(self.front.mcp.address),
+        };
+        i = 0;
+        while !self.finished && i < 3000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.finished, "the client ran to its end");
+    }
+    fn on_done(d: Done) {
+        self.finished = d.ok;
+    }
+}
+
+fn main() {
+    App { };
+}

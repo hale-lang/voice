@@ -6,7 +6,9 @@
 // the schema's `uniqueItems` and `maxLength` cannot say, and the api
 // refuses), each such id whole as its text in the file says it (JSON.parse
 // rounds 248044.00000000001 to 248044 and 1e-400 to 0 before the schema
-// sees them; the api reads the text, `whole_number` in api/recipes.hl), and
+// sees them; the api reads the text, `whole_number` in api/recipes.hl), a
+// variant's shape's numbers whole as their text says and its `parallel` at
+// most its `streams` (a limit across two fields the schema cannot say), and
 // no trained recipe (voice ships none). With --refused, every file
 // must be refused instead: the fixtures in recipes/refused and
 // runtimes/refused say what curation keeps out.
@@ -37,7 +39,7 @@ const TRAINED = ['origin', 'base', 'adapter', 'trained'];
 // 2.48044e5); -1 when it is not (a fraction, however small, a negative,
 // out of range).
 const TOKEN_ID_MAX = 2147483647;
-function wholeNumber(text) {
+function wholeNumber(text, max = TOKEN_ID_MAX) {
   const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
   if (!m) return -1;
   const digits = m[2] + (m[3] || '');
@@ -53,7 +55,7 @@ function wholeNumber(text) {
   const significant = last - first + 1;
   if (scale < 0 || significant + scale > 10) return -1;
   const n = Number(digits.slice(first, last + 1) + '0'.repeat(scale));
-  return n > TOKEN_ID_MAX ? -1 : n;
+  return n > max ? -1 : n;
 }
 
 // A file's JSON, and the text each number in it was written as, by the
@@ -91,6 +93,17 @@ function problems(file) {
         if (text === undefined) out.push(`variant ${v.id} suppresses a token whose id's text cannot be read`);
         else if (wholeNumber(text) < 0) out.push(`variant ${v.id} suppresses token ${text}, which is no whole number 0 to ${TOKEN_ID_MAX}`);
         if (Buffer.byteLength(t.piece, 'utf8') > 64) out.push(`variant ${v.id} suppresses token ${t.id}, its piece over 64 bytes as UTF-8`);
+      }
+      // its shape as the api reads it (api/recipes.hl `shape_body`)
+      const shape = v && v.shape;
+      if (shape) {
+        const texts = sources.get(shape) || {};
+        const read = {};
+        for (const [k, max] of [['window', 134217728], ['streams', 32], ['parallel', 32]]) {
+          read[k] = texts[k] === undefined ? -1 : wholeNumber(texts[k], max);
+          if (read[k] < 1) out.push(`variant ${v.id}'s shape.${k} ${texts[k]} is no whole number 1 to ${max}`);
+        }
+        if (read.parallel > read.streams) out.push(`variant ${v.id}'s shape.parallel ${read.parallel} is more than its streams ${read.streams}`);
       }
     }
   }

@@ -238,17 +238,29 @@ fn prepared_problem(work: String, variant: String, rank: Int) -> String {
     return "";
 }
 
+/// What a prepare step whose variant pins nothing made, read back: the
+/// seat's down reason listing every file (`inventory`, `MEASURED_SAID`
+/// first) when each one could be read, or why not (`failure`); exactly one
+/// is set.
+type Measured { inventory: String = ""; failure: String = ""; }
+
+/// How a measured inventory starts, so a kept one is told from anything
+/// else in its place (`measured_kept`).
+const MEASURED_SAID: String = "its variant pins none of what its prepare step makes, so it serves nothing: pin these in its prepared and place it again: ";
+
 /// What a prepare step whose variant pins nothing made under `work`
-/// (`model/`, `cache/`), as its seat says it: each file a regular file
-/// there (the weights it read are links), by its path, size and sha256,
-/// the rank's weight file named its rank's, for the operator to pin in the
-/// variant's `prepared`.
+/// (`model/`, `cache/`): each file a regular file there (the weights it read
+/// are links), by its path, size and sha256, the rank's weight file named
+/// its rank's, for the operator to pin in the variant's `prepared`. Complete
+/// only when every file was read back and the rank's weight file is among
+/// them; else a failure, which is never kept.
 @unbounded
-fn made_said(work: String, rank: Int) -> String {
+fn made_said(work: String, rank: Int) -> Measured {
     let listed = run_out("find\n" + work + "/model\n" + work + "/cache\n-type\nf");
     let v = std::str::bytes_view(listed);
     let mut from = 0;
     let mut out = "";
+    let mut weights = false;
     while from < v.n {
         let nl = line_end(v, from);
         let p = std::str::trim(std::str::slice(v, from, nl));
@@ -256,23 +268,58 @@ fn made_said(work: String, rank: Int) -> String {
         if !std::str::starts_with(p, work + "/") { continue; }
         let path = p[(len(work) + 1)..len(p)];
         let bytes = std::io::fs::file_size(p) or - 1;
+        if bytes < 0 {
+            return Measured {
+                failure: "its prepare step made " + path + ", whose size could not be read",
+            };
+        }
         let digest = std::crypto::sha256_file(p) or {
-            return "its prepare step made " + path + ", which could not be read back: "
-                + err.detail;
+            return Measured {
+                failure: "its prepare step made " + path + ", which could not be read back: "
+                    + err.detail,
+            };
         };
+        let ranked = std::str::starts_with(path, "cache/rank-cache/");
+        weights = weights || ranked;
         out = out + (if len(out) > 0 { "; " } else { "" }) + path + " " + to_string(bytes)
             + " bytes sha256 " + std::hex::encode(digest)
-            + (
-                if std::str::starts_with(path, "cache/rank-cache/") {
-                    " rank " + to_string(rank)
-                } else {
-                    ""
-                }
-            );
+            + (if ranked { " rank " + to_string(rank) } else { "" });
     }
-    if len(out) == 0 { return "its prepare step made no file"; }
-    return "its variant pins none of what its prepare step makes, so it serves nothing: pin these in its prepared and place it again: "
-        + out;
+    if !weights {
+        return Measured {
+            failure: "its prepare step made no weight file for rank " + to_string(rank),
+        };
+    }
+    return Measured { inventory: MEASURED_SAID + out };
+}
+
+/// The inventory kept at `marker` (`prepared/<key>.measured`), "" when there
+/// is none to say: absent, empty, or anything but a complete inventory,
+/// which is measured again. A kept inventory is only ever a down reason,
+/// never inputs readied.
+fn measured_kept(marker: String) -> String {
+    if !std::io::fs::file_exists(marker) { return ""; }
+    let text = std::io::fs::read_file(marker) or "";
+    if !std::str::starts_with(text, MEASURED_SAID)
+        || !std::str::contains(text, " rank ")
+        || len(text) <= len(MEASURED_SAID)
+    {
+        return "";
+    }
+    return text;
+}
+
+/// Keeps a complete inventory at `marker`, whole or not at all: written
+/// beside it, then renamed over it. False when it could not be kept.
+fn keep_measured(marker: String, inventory: String) -> Bool {
+    if !std::str::starts_with(inventory, MEASURED_SAID) { return false; }
+    let draft = marker + ".part";
+    std::io::fs::write_file(draft, inventory) or { return false; };
+    std::io::fs::rename(draft, marker) or {
+        run_out("rm\n-f\n" + draft);
+        return false;
+    };
+    return true;
 }
 
 /// The bytes of a variant's own files, together.

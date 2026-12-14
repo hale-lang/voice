@@ -1100,37 +1100,51 @@ fn token_id_of(obj: String, name: String) -> Int {
 /// `max` (at most ten digits), however it is spelled: its significant
 /// digits, leading and trailing zeros apart, scaled by the power of ten its
 /// fraction and exponent say; -1 when it is not (a fraction, a negative,
-/// over `max`, or no number's text). Zero is 0 however it is spelled.
+/// over `max`, or no number's text). Zero is 0 however it is spelled. One
+/// pass over the text, keeping indices and counts alone, then the at most
+/// ten digits that can make an id parsed: a number written with thousands
+/// of zeros costs no more than its text.
 @bounded_by(raw)
 fn whole_number(raw: String, max: Int) -> Int {
     let v = std::str::bytes_view(raw);
     let mut i = 0;
     let negative = v.n > 0 && std::str::byte_at(v, 0) == 45;
     if negative { i = 1; }
-    // the significant digits, leading zeros dropped, and the power of ten
-    // they are scaled by
-    let mut digits = "";
-    let mut scale = 0;
-    let mut fraction = false;
-    let mut seen = false;
+    // the digits read (`k`), how many came before the point (`point`, -1
+    // until one is read), and where the first and the last nonzero digit
+    // are: in the text (`first`, `last`) and among the digits
+    let mut k = 0;
+    let mut point = -1;
+    let mut first = -1;
+    let mut last = -1;
+    let mut k_first = 0;
+    let mut k_last = 0;
     while i < v.n {
         let b = std::str::byte_at(v, i);
         if b == 101 || b == 69 { break; }
         if b == 46 {
-            if fraction { return -1; }
-            fraction = true;
+            if point >= 0 { return -1; }
+            point = k;
         } else if b >= 48 && b <= 57 {
-            seen = true;
-            if len(digits) > 0 || b != 48 { digits = digits + raw[i..(i + 1)]; }
-            if fraction { scale = scale - 1; }
+            if b != 48 {
+                if first < 0 {
+                    first = i;
+                    k_first = k;
+                }
+                last = i;
+                k_last = k;
+            }
+            k = k + 1;
         } else {
             return -1;
         }
         i = i + 1;
     }
-    if !seen { return -1; }
-    // an exponent, its sign and its digits; one past any id's reach is
-    // held at that, so it cannot overflow
+    if k == 0 { return -1; }
+    if point < 0 { point = k; }
+    // an exponent, its sign and its digits; one far past any id's reach is
+    // held there, so it cannot overflow
+    let mut exp = 0;
     if i < v.n {
         i = i + 1;
         let mut down = false;
@@ -1139,23 +1153,22 @@ fn whole_number(raw: String, max: Int) -> Int {
             i = i + 1;
         }
         if i >= v.n { return -1; }
-        let mut exp = 0;
         while i < v.n {
             let b = std::str::byte_at(v, i);
             if b < 48 || b > 57 { return -1; }
-            if exp < 1000000 { exp = exp * 10 + (b - 48); }
+            if exp < 1000000000 { exp = exp * 10 + (b - 48); }
             i = i + 1;
         }
-        scale = scale + (if down { 0 - exp } else { exp });
+        if down { exp = 0 - exp; }
     }
-    if len(digits) == 0 { return 0; }
+    if first < 0 { return 0; }
     if negative { return -1; }
-    // trailing zeros are the scale's
-    while std::str::ends_with(digits, "0") {
-        digits = digits[0..(len(digits) - 1)];
-        scale = scale + 1;
-    }
-    if scale < 0 || len(digits) + scale > 10 { return -1; }
+    // the power of ten of the last nonzero digit: below 0, a fraction
+    let scale = point - 1 - k_last + exp;
+    let significant = k_last - k_first + 1;
+    if scale < 0 || significant + scale > 10 { return -1; }
+    // at most ten digits, and the point between them when it is
+    let digits = std::str::replace(raw[first..(last + 1)], ".", "");
     let n = std::str::parse_int(digits + std::str::repeat("0", scale)) or { return -1; };
     return if n > max { -1 } else { n };
 }

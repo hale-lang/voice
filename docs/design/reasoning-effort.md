@@ -45,9 +45,10 @@ Settled in review of #326 the same day:
   turn's total thinking or about room left for the answer. The doc names
   each engine's rule; the implementation's tests against the pinned engines
   decide its exact edges.
-- **The half cap stays, as sizing only.** Under a caller's `max_tokens`,
-  the budget is at most half of it, so a turn that thinks once (the common
-  case) cannot spend the whole cap thinking.
+- **The half cap stays, as a sizing rule only.** Under a caller's
+  `max_tokens`, the budget is at most half of it. It promises nothing about
+  the answer: the forced closing sequence is output too, so a small cap can
+  still end `length` with no visible answer.
 - **gpt-oss on vLLM.** A level that Harmony refuses is mapped to the
   nearest one it takes: `none` and `minimal` become `low`, and `xhigh` and
   `max` become `high`. gpt-oss cannot stop thinking.
@@ -323,12 +324,14 @@ These rules apply on top of the table:
   cap.
   Voice makes no promise about a turn's total thinking, or about room left
   for the answer.
-  - **The half cap is sizing only.** When the caller sets a cap, a budgeted
-    level's budget is at most half of it. Example: `max_tokens: 2000` at
-    `medium` gives a budget of 1,000. A turn that thinks once, the common
-    case, then always leaves room to answer instead of ending `length`
-    with nothing said, which is the failure this design is for. A turn
-    that thinks more than once may still use the whole cap.
+  - **The half cap is a sizing rule, not a promise.** When the caller sets
+    a cap, a budgeted level's budget is at most half of it. Example:
+    `max_tokens: 2000` at `medium` gives a budget of 1,000. Nothing is
+    promised about room for the answer. The forced closing sequence (the
+    end tag, and on llama-server any budget message) counts against the
+    cap. So does every further thinking block. With `max_tokens: 2` and a
+    budget of 1, one thinking token and the end tag use the whole cap, and
+    the turn ends `length` with no visible answer.
   - The levels with no budget have the caller's cap as their only ceiling.
 - **A hosted provider that refuses a level fails the request, not the
   seat.** The level is the caller's own field, and another seat would
@@ -450,9 +453,13 @@ The implementation is a follow-up PR.
       per-block assertion below uses that same allowance, never a bare
       `length ≤ budget`. On vLLM the per-block bound is its tracker's
       count, checked the same way from the emitted ids.
-    - **Bounded levels.** At `low` and `medium`, each block ends where the
-      rule says, and the turn still answers. This also settles what
+    - **Bounded levels.** At `low` and `medium` with a cap large enough
+      for the closing sequence and an answer, each block ends where the
+      rule says, and the turn answers visibly. This also settles what
       happens when a budget is spent.
+    - **A cap the closing sequence fills.** With a tiny cap (for example
+      `max_tokens: 2` at a budget of 1), the test expects the turn to end
+      `length` with an empty answer, not a failure.
     - **Two blocks, on both engines.** A response with two thinking blocks
       (a tool-call turn) shows each block within the rule on its own, and
       more than the budget in total.

@@ -51,11 +51,17 @@ refused `unauthorized` (`-32005`) and a handler's failure is `-32001` with
 the `CtlError` variant as its `data`. It has no fallback: what the data plane
 serves (above: the inference wire, the caller plane, the node link, the
 event stream, the board, the admin lists, the hosted tools' settings, the
-probes, the app) is no row,
-so none of it is a tool. There is no session, no
-event stream (`GET /mcp` is 405) and no resource subscription. A request
-body is at most hale's default (1 MiB), and 64 requests wait at most
-(`bound`), past which one is refused `full`.
+probes, the app) is no row, so none of it is a tool. There is no session,
+no event stream (`GET /mcp` is 405) and no resource subscription.
+`initialize` answers the one protocol version the transport speaks,
+`2025-06-18`, whatever the client proposes, and a later message whose
+`MCP-Protocol-Version` names another is refused `400`. A request that
+carries an `Origin` is served only from the app's own origins (`origins`,
+the REST surface's `cors`) and refused `forbidden` (`-32009`, 403) from any
+other before its bearer is read; one with none, a client that is not a
+browser, is served. A request body is at most 12 MiB, as the REST rows'
+(`max_request_bytes`), and 64 requests wait at most (`bound`), past which
+one is refused `full`.
 
 The admin plane takes the **operator token**
 ([`api/operator.hl`](../api/operator.hl)): the exposure's bearer source,
@@ -2624,11 +2630,9 @@ that dies with its api instance is recorded as abandoned by the brain.
   and role grants, on the api's host (loopback unless `--host` says
   otherwise). Every message needs a bearer the api names, `initialize`
   included, so a project key or no credential is refused `401` and sees no
-  tool. hale's `mcp::Rpc` at voice's pin does not check a request's
-  `Origin`, which MCP's Streamable HTTP transport asks a server to, against
-  DNS rebinding; the mandatory bearer stands in for it: a browser attaches
-  no credential of its own to the request, and a page cannot send a token
-  it does not hold.
+  tool. Against DNS rebinding, a request from a browser is served only
+  from the app's own origins, the REST surface's `cors`: any other
+  `Origin` is refused `403` before its bearer is read.
 - **The scheduler** presents its own token (`vs-...`) on the one row it
   may call, a placement's schedule; every other admin row refuses it
   `403`, the event stream, the board and the caller plane `401`, and the

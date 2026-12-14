@@ -5,6 +5,10 @@
 // scheduler; `tools/call` of a read answers its result; an admin tool is
 // refused `unauthorized` to the scheduler; and a project key, which the
 // admin plane does not take, is refused `unauthenticated` on every method.
+// A browser's `Origin` is the app's own or the request is refused
+// `forbidden` (one with none is served); `initialize` answers the one
+// protocol version the transport speaks, whatever the client proposes, and
+// a later message naming another is refused 400.
 import ".." as api;
 import "../../store" as st;
 
@@ -32,8 +36,14 @@ fn text(r: std::http::ClientResponse) -> String {
 
 /// A JSON-RPC message to `POST /mcp` under `bearer` ("" for none).
 fn rpc(base: String, bearer: String, body: String) -> std::http::ClientResponse {
+    return rpc_with(base, bearer, "", body);
+}
+
+/// The same, with `more` headers ("" for none).
+fn rpc_with(base: String, bearer: String, more: String, body: String) -> std::http::ClientResponse {
     let mut headers = "Content-Type: application/json";
     if len(bearer) > 0 { headers = "Authorization: Bearer " + bearer + "\r\n" + headers; }
+    if len(more) > 0 { headers = headers + "\r\n" + more; }
     return call("POST", base + "/mcp", headers, body);
 }
 
@@ -49,6 +59,8 @@ fn lists(body: String, tool: String) -> Bool {
 }
 
 const INITIALIZE: String = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}";
+/// The app's own origin, which the test's front lists as REST's `cors`.
+const APP: String = "http://127.0.0.1:8080";
 const LIST: String = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}";
 const MODELS: String = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"Catalog__list\",\"arguments\":{}}}";
 
@@ -96,6 +108,52 @@ locus Driver {
         std::test::assert_eq_int(wrong.status, 401, "a wrong bearer: " + text(wrong));
         std::test::assert_eq_int(code_of(text(wrong)), -32004, "unauthenticated: " + text(wrong));
 
+        // ---- the protocol version: the one the transport speaks
+        let later = rpc(
+            mcp,
+            OPERATOR,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}",
+        );
+        std::test::assert_eq_int(later.status, 200, "a later version proposed: " + text(later));
+        std::test::assert_eq_str(
+            std::json::find_string_field(
+                std::json::find_field_raw(text(later), "result"),
+                "protocolVersion",
+            ),
+            "2025-06-18",
+            "answered with the one it speaks: " + text(later),
+        );
+        let unspoken = rpc_with(mcp, OPERATOR, "MCP-Protocol-Version: 2099-01-01", LIST);
+        std::test::assert_eq_int(unspoken.status, 400, "another version named: " + text(unspoken));
+        std::test::assert_eq_int(
+            code_of(text(unspoken)),
+                -32600,
+            "invalid request: " + text(unspoken),
+        );
+        let spoken = rpc_with(mcp, OPERATOR, "MCP-Protocol-Version: 2025-06-18", LIST);
+        std::test::assert_eq_int(spoken.status, 200, "its own version named: " + text(spoken));
+
+        // ---- Origin: the app's own, or none
+        let foreign = rpc_with(mcp, OPERATOR, "Origin: http://evil.example", INITIALIZE);
+        std::test::assert_eq_int(foreign.status, 403, "another origin: " + text(foreign));
+        std::test::assert_eq_int(code_of(text(foreign)), -32009, "forbidden: " + text(foreign));
+        std::test::assert_eq_str(
+            std::json::find_string_field(
+                std::json::find_field_raw(text(foreign), "error"),
+                "message",
+            ),
+            "forbidden",
+            "its kind: " + text(foreign),
+        );
+        let unnamed = rpc_with(mcp, "", "Origin: http://evil.example", INITIALIZE);
+        std::test::assert_eq_int(
+            unnamed.status,
+            403,
+            "refused before the bearer is read: " + text(unnamed),
+        );
+        let own = rpc_with(mcp, OPERATOR, "Origin: " + APP, INITIALIZE);
+        std::test::assert_eq_int(own.status, 200, "the app's own origin: " + text(own));
+
         // ---- tools/list: the admin plane's tools for the operator
         let all = rpc(mcp, OPERATOR, LIST);
         std::test::assert_eq_int(all.status, 200, "tools/list answers: " + text(all));
@@ -104,6 +162,13 @@ locus Driver {
         std::test::assert(
             !lists(text(all), "Placements__schedule"),
             "the scheduler's row is not the operator's",
+        );
+        std::test::assert(
+            std::str::contains(
+                text(all),
+                "rpc Keys::create of Voice: returns Key; its failure is the handler error CtlError.",
+            ),
+            "a tool's description names its failure",
         );
 
         // ---- tools/call: a read answers its result
@@ -197,6 +262,7 @@ main locus App {
         front: api::Front = api::Front {
             bind: "127.0.0.1:0",
             mcp_bind: "127.0.0.1:0",
+            cors: APP,
             store: st::MemoryStore { operator: OPERATOR },
         };
         driver: Driver = Driver { };

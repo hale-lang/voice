@@ -113,7 +113,8 @@ accounts, nodes and seats, the change log, usage and peeks. Every message,
 `initialize` included, needs `Authorization: Bearer` with the operator token
 (or the scheduler's), and a call is held to the same roles as over REST: the
 operator sees every tool but the schedule, the scheduler token that one
-alone, and a project key or no token is refused (401). Inference, the caller
+alone, and a project key or no token is refused (401); a browser's request
+from any origin but the app's is refused (403). Inference, the caller
 plane (`/v1`), the node plane, the admin event stream, the hub, the board
 (`/admin/v1/queues`), the hosted tools' settings (`/admin/v1/tools`) and the
 admin lists of interests, datasets and fine-tuning jobs are not tools.

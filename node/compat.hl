@@ -399,10 +399,10 @@ fn sse_data(block: String) -> String {
 /// the stream, or why it failed.
 type Datum {
     data: String = "";
+    // the end of the stream, by `[DONE]` or by the body closing: an end
+    // only when the model said how it finished (a finish reason), else a
+    // failure
     ended: Bool = false;
-    // ended by the body closing, not by `[DONE]`: an end only when the
-    // model said it finished (a finish reason), else a failure
-    closed: Bool = false;
     // nothing arrived within the read window: the stream is open and quiet
     idle: Bool = false;
     // bytes arrived that are not an event yet: a keep-alive comment, or
@@ -561,7 +561,7 @@ locus HttpSse {
         let piece = self.rd.chunk_within(COMPAT_READ_MS) or {
             if err.kind == "idle" { return Datum { idle: true }; }
             // an unfinished last event is dropped, as a reader of SSE does
-            if err.kind == "end" { return Datum { ended: true, closed: true }; }
+            if err.kind == "end" { return Datum { ended: true }; }
             return Datum { failure: "the upstream ended its stream early" };
         };
         self.rx.append(piece);
@@ -642,9 +642,33 @@ locus CannedSse {
         let d = sse_data(self.body);
         self.body = "";
         if d == "[DONE]" { return Datum { ended: true }; }
-        if len(d) == 0 { return Datum { ended: true, closed: true }; }
+        if len(d) == 0 { return Datum { ended: true }; }
         return Datum { data: d };
     }
+}
+
+/// A finish reason that is the model's word on how its answer ended, the
+/// chat wire's standard ones: it stopped (`stop`), called a tool
+/// (`tool_calls`, or the older `function_call`), reached its token cap
+/// (`length`), or a provider withheld the rest (`content_filter`); and
+/// vLLM's `repetition`, the engine cutting off an answer caught in a loop
+/// (`answer_cut`). Any other (vLLM's `abort`, or a reason unknown) is the
+/// upstream ending the run, not the model finishing it.
+fn finish_said(reason: String) -> Bool {
+    return reason == "stop" || reason == "tool_calls" || reason == "function_call"
+        || reason == "content_filter" || answer_cut(reason);
+}
+
+/// A finish reason that leaves the answer cut short, the run `incomplete`:
+/// the token cap reached (`length`), or vLLM's `repetition`, an answer the
+/// engine stopped once it caught it repeating itself (another seat would
+/// most likely loop again, so it is not failed over). Either is
+/// `incomplete_details.reason: max_output_tokens` on the response, the
+/// closest of the reasons OpenAI's Responses API allows
+/// (`max_output_tokens`, `content_filter`): the output cut short, not
+/// withheld; the chat wire says `length`.
+fn answer_cut(reason: String) -> Bool {
+    return reason == "length" || reason == "repetition";
 }
 
 /// One run on an upstream: the source of its events, the
@@ -740,10 +764,16 @@ locus Upstream {
         }
         if d.ended {
             self.done = true;
-            // a body that closed before the model finished is a failed
-            // stream, however cleanly the HTTP framing ended
-            if d.closed && len(self.finish_reason) == 0 {
-                self.failure = "the upstream closed its stream before the model finished";
+            // a stream that ended, by `[DONE]` or by the body closing,
+            // before the model said how it finished is a failed stream,
+            // however cleanly it ended: an answer cut off is never one the
+            // model finished
+            if len(self.finish_reason) == 0 {
+                self.failure = "the upstream ended its stream before the model finished";
+            } else if !finish_said(self.finish_reason) {
+                // a reason that is not the model's word (vLLM's `abort`,
+                // anything unknown): the run did not finish
+                self.failure = "the upstream ended the run: " + self.finish_reason;
             }
             return "";
         }
@@ -1173,8 +1203,8 @@ locus Upstream {
     /// coding agent's prompt, and, its sampling keyed to the prompt,
     /// answered the same to every retry of it (hale-lang/voice#269). Any
     /// other finish is the upstream's word and is not asked again: `length`
-    /// is the caller's cap, `content_filter` a provider withholding the
-    /// output.
+    /// is the caller's cap, `repetition` an answer the engine cut off,
+    /// `content_filter` a provider withholding the output.
     fn answered_nothing() -> Bool {
         return self.done && len(self.failure) == 0 && !self.began
             && self.finish_reason == "stop";
@@ -1198,7 +1228,7 @@ locus Upstream {
         let served = self.cfg.model;
         if len(self.failure) > 0 { return compat_failed(self.cfg, served, self.failure); }
         if !self.began { return compat_failed(self.cfg, served, "the upstream sent no output"); }
-        let complete = self.finish_reason != "length";
+        let complete = !answer_cut(self.finish_reason);
         let state = if complete { "completed" } else { "incomplete" };
         // a call still open is whole now, and is checked: its arguments may
         // fail the run (a call open means the message and the thinking are

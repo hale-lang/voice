@@ -2344,6 +2344,46 @@ fn garbled_calls(e: api::DataPlane, key: String, nodes: Nodes) {
     nodes.failing = "";
 }
 
+/// An upstream's tool call cut off mid-arguments, its stream ending with
+/// `finish`: the run is incomplete, its call unfinished.
+fn cut_call(finish: String) -> String {
+    return "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_6\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}]}}]}\n\n"
+        + "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n"
+        + "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+        + finish + "\"}]}\n\ndata: [DONE]\n\n";
+}
+
+/// A tool call the engine cut off (its token cap, `length`, or vLLM's
+/// `repetition`) is never `tool_calls` on the chat wire, which tells a
+/// client its calls are ready to run: the request is incomplete, and its
+/// finish `length`, whole or streamed.
+fn cut_calls(e: api::DataPlane, key: String, nodes: Nodes) {
+    cut_call_finishes(e, key, nodes, "length");
+    cut_call_finishes(e, key, nodes, "repetition");
+}
+
+/// One cut call, ended by `finish`, asked whole and streamed.
+fn cut_call_finishes(e: api::DataPlane, key: String, nodes: Nodes, finish: String) {
+    nodes.compat_sse = cut_call(finish);
+    let ask_call = "{\"model\": \"echo-1\", \"messages\": [{\"role\": \"user\", \"content\": \"weather?\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"lookup\"}}]";
+    let whole = ask(e, "/v1/chat/completions", key, ask_call + "}");
+    expect(whole, 200, finish + ": a cut call is answered");
+    let choice = std::json::array_first(std::json::find_field_raw(whole.body, "choices")).element;
+    std::test::assert_eq_str(
+        std::json::find_string_field(choice, "finish_reason"),
+        "length",
+        finish + ": whole, a cut call ends length, not tool_calls: " + whole.body,
+    );
+    let streamed = ask(e, "/v1/chat/completions", key, ask_call + ", \"stream\": true}");
+    expect(streamed, 200, finish + ": a cut call streams");
+    std::test::assert(
+        std::str::contains(streamed.body, "\"finish_reason\": \"length\"")
+            && !std::str::contains(streamed.body, "\"finish_reason\": \"tool_calls\""),
+        finish + ": streamed, a cut call ends length, not tool_calls: " + streamed.body,
+    );
+    nodes.compat_sse = "";
+}
+
 /// An engine's call whose arguments a double cannot read (`58e595`): the
 /// caller is given them repaired, in the done events, the response and the
 /// chat message, and the ledger says so; a project that peeks has what the
@@ -2739,6 +2779,7 @@ fn main() {
         "each of the six requests streamed_with_sse served, streamed or not, is a row",
     );
     repaired_arguments(e, key, nodes);
+    cut_calls(e, key, nodes);
     streamed_failures(e, key, nodes, laptop);
     first_output_span(e, key, nodes, laptop);
     quiet_at_work(e, key, nodes, laptop);

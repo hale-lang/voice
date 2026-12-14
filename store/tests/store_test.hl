@@ -2784,6 +2784,193 @@ fn main() {
     job_budgets(pg, "postgres");
     job_finishes(pg, "postgres");
     training_before(pg);
+    suppressed_before(pg);
+}
+
+/// A seat on `node-a` placed before migration 63, on a variant of
+/// `repo` at `revision` (`format`), its variant naming `extra` beside them.
+fn qwen4_seat(
+    pg: st::PgStore,
+    id: String,
+    format: String,
+    repo: String,
+    revision: String,
+    extra: String
+) {
+    pg.insert_seat(
+        st::SeatRow {
+            node: "node-a",
+            id: id,
+            engine: "managed",
+            account: "local",
+            config: "{\"placement\": \"p\", \"model\": \"qwen4\", \"variant\": {\"id\": \"gguf-q8_0\", \"format\": \""
+                + format + "\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"" + repo
+                + "\", \"revision\": \"" + revision + "\"}" + extra
+                + "}, \"runtime\": {\"id\": \"llama-server-b12977-cuda\", \"server\": \"llama-server\"}}",
+        },
+        ch("create", "nodes/node-a/seats/" + id),
+    ) or discard;
+}
+
+/// node-a/`seat`'s status as readiness counts it (`status_for`).
+fn ready_on_a(pg: st::PgStore, seat: String) -> String {
+    let rows = pg.seat_states("node-a") or st::SeatStateRows { };
+    let row = pg.seat("node-a", seat) or st::SeatRow { };
+    for r in rows.rows {
+        if r.seat == seat { return st::status_for(r, row); }
+    }
+    return "";
+}
+
+/// Migration 63 over seats placed before it: a seat on the shipped Qwen 4
+/// GGUF (its repo and revision) has its variant suppress its end of text,
+/// and its node's assignment moves on, the seat stamped with it, so its
+/// node's word that it was up under the old config no longer counts; a
+/// seat on another revision of the same repo, or one that names its tokens
+/// already, is left as it is, ready as it was, and another model's node's
+/// assignment too. Run again, it changes nothing.
+fn suppressed_before(pg: st::PgStore) {
+    let file = "store/migrations/0063_suppressed_tokens.sql";
+    let at = if std::io::fs::file_exists(file) { file } else { "../" + file };
+    let sql = std::io::fs::read_file(at) or "";
+    std::test::assert(len(sql) > 0, "postgres: migration 63 is read from " + at);
+    pg.conn.exec(
+        "TRUNCATE placement_claim, placement, seat_state, seat, node, account RESTART IDENTITY CASCADE",
+    );
+    let made = t("2026-12-14T00:00:00Z");
+    pg.insert_account(
+        st::AccountRow { id: "local", name: "Local", billing: "none", created_at: made },
+        ch("create", "accounts/local"),
+    ) or discard;
+    for n in ["node-a", "node-b"] {
+        pg.insert_node(
+            st::NodeRow { id: n, name: n, token_digest: "abcd", created_at: made },
+            ch("create", "nodes/" + n),
+        ) or discard;
+    }
+    let repo = "ggml-org/Qwen4-35B-A3B-GGUF";
+    let pinned = "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e";
+    qwen4_seat(pg, "qwen4-1", "gguf", repo, pinned, "");
+    qwen4_seat(pg, "older-1", "gguf", repo, std::str::repeat("0", 40), "");
+    qwen4_seat(
+        pg,
+        "named-1",
+        "gguf",
+        repo,
+        pinned,
+        ", \"suppressed_tokens\": [{\"id\": 7, \"piece\": \"<x>\"}]",
+    );
+    // another node, holding only a seat of another model
+    pg.insert_seat(
+        st::SeatRow {
+            node: "node-b",
+            id: "other-1",
+            engine: "managed",
+            account: "local",
+            config: "{\"placement\": \"q\", \"model\": \"other\", \"variant\": {\"id\": \"gguf-q8_0\", \"format\": \"gguf\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/m\", \"revision\": \""
+                + pinned
+                + "\"}}, \"runtime\": {\"id\": \"llama-server-b12977-cuda\", \"server\": \"llama-server\"}}",
+        },
+        ch("create", "nodes/node-b/seats/other-1"),
+    ) or discard;
+    let version_a = (pg.node("node-a") or st::NodeRow { }).assignment_version;
+    let version_b = (pg.node("node-b") or st::NodeRow { }).assignment_version;
+    // each of node-a's seats up, as its node last reported under the
+    // assignment that carries it
+    for seat in ["qwen4-1", "older-1", "named-1"] {
+        pg.put_seat_state(
+            st::SeatStateRow {
+                ref: "node-a/" + seat,
+                node: "node-a",
+                seat: seat,
+                status: "up",
+                since: made,
+                report_version: version_a,
+            },
+        ) or discard;
+        std::test::assert_eq_str(
+            ready_on_a(pg, seat),
+            "up",
+            "postgres: before migration 63, " + seat + " is up",
+        );
+    }
+    let ran = pg.conn.exec(sql);
+    std::test::assert(ran.ok, "postgres: migration 63 runs: " + ran.err.detail);
+    // the seat it changed is stamped with its node's new assignment: its
+    // report under the old config no longer counts, while a seat beside it
+    // the migration left as it was stays ready
+    let changed = pg.seat("node-a", "qwen4-1") or st::SeatRow { };
+    std::test::assert_eq_int(
+        changed.config_version,
+        (pg.node("node-a") or st::NodeRow { }).assignment_version,
+        "postgres: the changed seat is stamped with its node's new assignment version",
+    );
+    std::test::assert_eq_str(
+        ready_on_a(pg, "qwen4-1"),
+        "",
+        "postgres: its up from before the token is stale: not ready until its node reports it under the new assignment",
+    );
+    for seat in ["older-1", "named-1"] {
+        std::test::assert_eq_str(
+            ready_on_a(pg, seat),
+            "up",
+            "postgres: a seat beside it the migration left alone stays up: " + seat,
+        );
+    }
+    let variant = std::json::find_field_raw(
+        (pg.seat("node-a", "qwen4-1") or st::SeatRow { }).config,
+        "variant",
+    );
+    let tokens = std::json::find_field_raw(variant, "suppressed_tokens");
+    let first = std::json::array_first(tokens);
+    std::test::assert(
+        !first.done && std::json::find_int_field(first.element, "id") == 248044
+            && std::json::find_string_field(first.element, "piece") == "<|endoftext|>"
+            && std::json::array_next(first).done
+            && std::json::find_string_field(variant, "id") == "gguf-q8_0",
+        "postgres: a seat on the shipped Qwen 4 GGUF suppresses its end of text, its variant otherwise as it was: "
+            + variant,
+    );
+    std::test::assert(
+        len(
+            std::json::find_field_raw(
+                std::json::find_field_raw(
+                    (pg.seat("node-a", "older-1") or st::SeatRow { }).config,
+                    "variant",
+                ),
+                "suppressed_tokens",
+            ),
+        ) == 0
+            && std::str::contains(
+                (pg.seat("node-a", "named-1") or st::SeatRow { }).config,
+                "\"piece\": \"<x>\"",
+            )
+            && !std::str::contains(
+                (pg.seat("node-a", "named-1") or st::SeatRow { }).config,
+                "248044",
+            )
+            && !std::str::contains(
+                (pg.seat("node-b", "other-1") or st::SeatRow { }).config,
+                "suppressed_tokens",
+            ),
+        "postgres: another revision, a seat that names its own, and another model are left as they were",
+    );
+    let moved = (pg.node("node-a") or st::NodeRow { }).assignment_version;
+    std::test::assert(moved > version_a, "postgres: its node's assignment moves on");
+    std::test::assert_eq_int(
+        (pg.node("node-b") or st::NodeRow { }).assignment_version,
+        version_b,
+        "postgres: and no other node's",
+    );
+    let again = pg.conn.exec(sql);
+    std::test::assert(
+        again.ok && (pg.node("node-a") or st::NodeRow { }).assignment_version == moved
+            && std::json::find_field_raw(
+                (pg.seat("node-a", "qwen4-1") or st::SeatRow { }).config,
+                "variant",
+            ) == variant,
+        "postgres: run again, it changes nothing",
+    );
 }
 
 /// A seat of training placement `placement` from before migration 62, on

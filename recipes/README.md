@@ -134,6 +134,24 @@ same cell count. It fits a 128 GB DGX Spark beside anything under about
 (`runtimes/`): the build before it knows the GGUF's architecture name,
 `qwen4exp`, from Qwen3.8-Flash-Next, but not this model.
 
+Qwen 4 at times samples `<|endoftext|>`, its end of a document, inside its
+thinking while it drafts code, and llama.cpp counts that token as an end
+of generation: a long agent turn ends `stop` mid-thought, with no answer.
+Replayed from one such cut, the model put 96 % on that token. A chat
+turn's own end is `<|im_end|>`, another token. So the variant names the
+one it must never sample (`suppressed_tokens`: its id in the pinned GGUF,
+248044, and its piece, `<|endoftext|>`), and its seats' servers are sent
+every request with that id at -100 in `logit_bias` (`node/compat.hl`):
+the turn ends on `<|im_end|>` as before, and never on the stray end. A
+variant's suppressed tokens are a fact of the weights it pins, which voice
+fixes and no caller sets; the bias is -100 and not a ban, which llama.cpp
+refuses for an end of generation in a request with tools. The piece is
+the check: before a seat is up its node tokenizes it on the seat's server
+and refuses the seat unless it reads as that one id
+([`docs/internals.md`](../docs/internals.md)). Only a gguf or safetensors
+variant (llama-server or vLLM) of a generative recipe names any, at most
+eight. The resolver's recipe, when it replaces this one, must carry it.
+
 `whisper-large-v3-turbo` is hand-made, and the first transcription recipe:
 a model that answers `POST /v1/audio/transcriptions`, which vLLM serves (the
 node asks it for `verbose_json`, so an answer carries its segments and their

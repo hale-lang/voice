@@ -36,6 +36,21 @@ than no cap.
   most half of `max_tokens` when the caller sets it (see
   [The mapping](#the-mapping)).
 
+Settled in review of #326 the same day:
+
+- **On llama-server the budget is per thinking block.** Each block is held
+  to the budget, and the whole turn is held to the caller's `max_tokens`.
+  Voice makes no promise about total thinking on that engine.
+- **gpt-oss on vLLM.** A level that Harmony refuses is mapped to the
+  nearest one it takes: `minimal` becomes `low`, and `xhigh` and `max`
+  become `high`.
+- **The Responses enum is widened.** `spec/openapi.yaml` gives the request's
+  and the response's `reasoning.effort` the full set voice accepts.
+- **A provider's refusal of a level is the caller's error,** never a
+  failover.
+- **The acceptance test counts the thinking span's tokens.** It never
+  compares the reported `reasoning_tokens`.
+
 ## What voice does today
 
 Evidence at main `3cd0ca5f`. The first two findings are bugs, which the
@@ -94,7 +109,12 @@ DeepSeek V4's
 
 Voice accepts all seven, `null` and an absent field. Any other value is
 `400 invalid_request_error`, with `param` set to `reasoning_effort` or
-`reasoning.effort`. Voice never refuses a valid level because a model or
+`reasoning.effort`.
+
+`CreateResponseRequest` and `Response` take their `reasoning` from the
+vendored schema, whose enum lacks `minimal` and `max`. So
+`spec/openapi.yaml` overrides `reasoning.effort` on both with the seven
+levels, as part of the implementation PR. The vendored file is not edited. Voice never refuses a valid level because a model or
 engine cannot honour it: the standard expects that case, and the
 [reporting](#reporting) says what was applied.
 
@@ -111,9 +131,12 @@ On a chat request it does three things:
   not declare these kwargs has them filtered out
   ([protocol.py#L570-L588](https://github.com/vllm-project/vllm/blob/v0.29.0/vllm/entrypoints/openai/chat_completion/protocol.py#L570-L588);
   [reasoning_outputs.md, "Automatic `enable_thinking` Activation"](https://github.com/vllm-project/vllm/blob/v0.29.0/docs/features/reasoning_outputs.md#automatic-enable_thinking-activation)).
-  Templates with native levels read the effort itself. gpt-oss's harmony
-  renderer is one, and it refuses `none` with an error
-  ([online_renderer.py#L248-L255](https://github.com/vllm-project/vllm/blob/v0.29.0/vllm/renderers/online_renderer.py#L248-L255)).
+  Templates with native levels read the effort itself. gpt-oss's Harmony
+  renderer is one. It refuses `none`
+  ([online_renderer.py#L248-L255](https://github.com/vllm-project/vllm/blob/v0.29.0/vllm/renderers/online_renderer.py#L248-L255))
+  and every level other than `low`, `medium` and `high`
+  ([harmony_utils.py#L67-L71](https://github.com/vllm-project/vllm/blob/v0.29.0/vllm/entrypoints/openai/parser/harmony_utils.py#L67-L71),
+  [#L123-L132](https://github.com/vllm-project/vllm/blob/v0.29.0/vllm/entrypoints/openai/parser/harmony_utils.py#L123-L132)).
 - **A hard per-request thinking cap.** `thinking_token_budget` is a
   per-request sampling parameter: a non-negative integer, or `-1` for
   unlimited
@@ -169,6 +192,23 @@ message when one is given, and the model goes on to answer. The
 implementation confirms this with a test on a seat (Qwen 4 at `low`) before
 it lands.
 
+**The budget is per thinking block.** The sampler starts its count again at
+each new thinking start tag
+([common/reasoning-budget.cpp#L151-L165](https://github.com/ggml-org/llama.cpp/blob/b12977/common/reasoning-budget.cpp#L151-L165);
+llama.cpp's own test,
+[tests/test-reasoning-budget.cpp#L454-L474](https://github.com/ggml-org/llama.cpp/blob/b12977/tests/test-reasoning-budget.cpp#L454-L474),
+found in review). A turn that thinks twice, for example around a tool call,
+can therefore think twice the budget, and more than half of `max_tokens`.
+On llama-server, voice's guarantee is: each block is at most the budget,
+and the whole turn is at most the caller's `max_tokens`. There is no
+promise about total thinking.
+
+**Reported thinking tokens are an estimate.** b12977's usage has only the
+total completion tokens, so voice estimates the thinking share from the
+text's length
+([node/compat.hl#L1186-L1197](https://github.com/hale-lang/voice/blob/3cd0ca5f/node/compat.hl#L1186-L1197)).
+That figure cannot show whether a budget held.
+
 ### TensorFold 0.7.5 (`tensorfold-0.7.5`)
 
 The node starts TensorFold with `--thinking`
@@ -209,11 +249,17 @@ engine, because only the node knows which server a seat runs
 These rules apply on top of the table:
 
 - **vLLM: `none` stays a template kwarg.** Sent as
-  `reasoning_effort: "none"`, it would be refused by gpt-oss's harmony
+  `reasoning_effort: "none"`, it would be refused by gpt-oss's Harmony
   renderer. Other levels go as `reasoning_effort`, so a template with native
   levels follows them, and the budget is the backstop. The budget is sent
   only for a variant that names a `reasoning_parser`: without a parser,
   vLLM has no reasoning boundary to cut at.
+- **vLLM, gpt-oss: the nearest level Harmony takes.** Harmony takes only
+  `low`, `medium` and `high`. So on a gpt-oss seat, voice sends `minimal` as
+  `low`, and `xhigh` and `max` as `high`. `voice.served.reasoning` reports
+  both the level asked and the level applied. The node knows a gpt-oss seat
+  the way vLLM does, by the weights' `config.json` `model_type: gpt_oss`,
+  read when the seat starts, so no recipe field is needed.
 - **llama-server: only `none` goes as a level.** Voice cannot see a
   template's `reasoning_effort_rejected` list before the call, and a
   rejected level is a 400. So voice forwards no level that a template might
@@ -224,15 +270,27 @@ These rules apply on top of the table:
   (`max_tokens`, `max_completion_tokens`) still caps thinking and answer
   together, and still ends the turn `length`, as it does today. When the
   caller sets a cap, a budgeted level's budget is held to at most half of
-  that cap, so the answer always has room. Example: `max_tokens: 2000` at
-  `medium` thinks at most 1,000 tokens. The levels with no budget have the
-  caller's cap as their only ceiling.
-- **When an engine can't honour a level**, voice does what the engine can
-  and says so in its [reporting](#reporting): no 400, and no failover (the
-  level is not a routing input, and a seat is not avoided for it). Examples:
-  a model that does not think, a template with no thinking tags, or an
-  engine with on/off only. A model that thinks with no switch at all may
-  still think at `none`; usage shows it.
+  that cap. Example: `max_tokens: 2000` at `medium` gives a budget of 1,000
+  tokens. On vLLM the budget counts all of a turn's thinking, so the answer
+  always has room. On llama-server it counts one thinking block, so a turn
+  that thinks more than once may spend more than half of the cap; the cap
+  itself still holds (see [llama-server](#llama-server-b12977)). The levels
+  with no budget have the caller's cap as their only ceiling.
+- **A hosted provider that refuses a level fails the request, not the
+  seat.** The level is the caller's own field, and another seat would
+  refuse it too. A provider's 400 that names `reasoning` or `effort` comes
+  back to the caller as `400 invalid_request_error`, with `param` set to
+  `reasoning_effort` (or `reasoning.effort`) and the provider's message.
+  The node marks this failure non-retryable, so the coordinator does not
+  fail over. Today every engine failure is marked retryable
+  ([node/serve.hl#L576-L579](https://github.com/hale-lang/voice/blob/3cd0ca5f/node/serve.hl#L576-L579)),
+  and the implementation adds this case.
+- **When a managed engine can't honour a level**, voice does what the
+  engine can and says so in its [reporting](#reporting): no 400, and no
+  failover (the level is not a routing input, and a seat is not avoided for
+  it). Examples: a model that does not think, a template with no thinking
+  tags, or an engine with on/off only. A model that thinks with no switch
+  at all may still think at `none`; the thinking in its answer shows it.
 - **No recipe field.** Sending the budget to a model that does not think is
   harmless on both servers: vLLM has no parser to cut at, and llama-server
   arms the budget only when the template has thinking tags.
@@ -241,16 +299,23 @@ These rules apply on top of the table:
 
 - **`Response.reasoning`** echoes `{"effort": <as asked>, "summary": null}`
   when the request names a level, and stays `null` otherwise. This is the
-  standard's own place for it, and today it is always `null`.
+  standard's own place for it, and today it is always `null`. The enum it
+  is checked against is voice's widened one.
 - **`voice.served.reasoning`** is new: what was applied on the seat that
-  served, either `{"thinking": "off"}`, `{"thinking": "on"}` or
-  `{"thinking": "on", "budget": 4096}`. It is absent when the request named
-  no level or the seat is hosted. Like the rest of `served`, it is evidence,
-  not a choice, and it is what answers "why did low still think 6K tokens".
+  served. For example `{"asked": "xhigh", "applied": "high",
+  "thinking": "on"}`, or `{"asked": "low", "applied": "low",
+  "thinking": "on", "budget": 1024}`. `applied` is the level the engine was
+  sent, or the one whose budget voice applied. `thinking` is `on` or `off`.
+  `budget` is present only when one was sent, and on llama-server it is per
+  thinking block. The object is absent when the request named no level or
+  the seat is hosted. Like the rest of `served`, it is evidence, not a
+  choice, and it is what answers "why did low still think 6K tokens".
 - **Usage.** Responses already carries
   `output_tokens_details.reasoning_tokens`. Chat usage gains the standard
   `completion_tokens_details.reasoning_tokens`, from the same count, on the
-  whole answer and on the last streamed chunk.
+  whole answer and on the last streamed chunk. The figure is the engine's
+  where it reports one (vLLM), and voice's estimate from text length where
+  it does not (llama-server b12977).
 
 ## What it needs
 
@@ -262,32 +327,52 @@ The implementation is a follow-up PR.
 - **api**:
   - `chat_body` carries `reasoning_effort` across as `reasoning.effort`
     (bug 1).
-  - Both surfaces validate the level.
+  - Both surfaces validate the level against the seven.
   - `Response.reasoning` is echoed in `engine.hl`, `stream.hl` and
     `decision.hl`.
   - Chat usage gains `completion_tokens_details`.
+  - A non-retryable reasoning refusal from a seat becomes the caller's
+    `400` with its `param`.
 - **node**:
   - The level table, and `compat_request` writing per server kind as the
-    table says.
+    table says, with gpt-oss's nearest-level map.
   - Hosted seats are sent `reasoning_effort` alone, never
     `chat_template_kwargs` (bug 2).
+  - A hosted 400 naming `reasoning` or `effort` is classified
+    non-retryable in `serve.hl`.
   - The applied setting goes back on the run's result for
     `voice.served.reasoning` (one more field in protocol.yaml's result).
 - **Tests**:
   - api: Chat `reasoning_effort` reaches the standard request; a bad level
     is a 400 that names its param; `Response.reasoning` is echoed; Chat
-    usage carries the reasoning tokens.
+    usage carries the reasoning tokens; a provider's reasoning refusal is a
+    400 with its param and no second attempt.
   - node, per server kind: each level's request; the budget halved under a
-    small cap; no budget for a vLLM variant without a parser; a hosted seat
-    never sent `chat_template_kwargs`.
-  - A live check on a Spark: Qwen 4 under llama-server at `low`, `medium`
-    and `high` keeps `reasoning_tokens` at or under the budget and still
-    answers. This also settles what happens when a budget is spent.
+    small cap; no budget for a vLLM variant without a parser; gpt-oss's
+    `minimal`, `xhigh` and `max` sent as `low`, `high` and `high`; a hosted
+    seat never sent `chat_template_kwargs`. For `high`, the relay test checks
+    that the request sent to the engine has no budget field
+    (`reasoning_budget_tokens` on llama-server, `thinking_token_budget` on
+    vLLM).
+  - Acceptance, live on a Spark with Qwen 4 under llama-server. It never
+    compares the reported `reasoning_tokens` to the budget: b12977 reports
+    only total completion tokens, and voice's figure is an estimate. It
+    counts the thinking span's tokens instead, either by passing each
+    returned thinking block to the seat's `/tokenize`, or from the token ids
+    of a non-streamed call with `n_probs`.
+    - At `low` and `medium`, each thinking block is at most the budget, and
+      the turn still answers. This also settles what happens when a budget
+      is spent.
+    - One response with two thinking blocks (a tool-call turn) shows each
+      block within the budget on its own, as the per-block guarantee says.
 - **Docs**:
-  - `spec/openapi.yaml`: `ChatCompletionRequest.reasoning_effort`, with
-    voice's mapping in its description; a note on `CreateResponseRequest`;
-    `ChatUsage.completion_tokens_details`; `Served.reasoning`; the
-    pass-through sentence corrected. Then regenerate `api/bundle` and
-    `docs/api`.
+  - `spec/openapi.yaml`:
+    - `ChatCompletionRequest.reasoning_effort`, with voice's mapping in its
+      description.
+    - `reasoning.effort` on `CreateResponseRequest` and `Response`, widened
+      to the seven levels over the vendored enum.
+    - `ChatUsage.completion_tokens_details` and `Served.reasoning`.
+    - The pass-through sentence corrected.
+    - Then regenerate `api/bundle` and `docs/api`.
   - The README: what voice honours.
   - `docs/internals.md`: the conversion and relay sections.

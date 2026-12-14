@@ -1,8 +1,10 @@
 // Call every operation on a running api and validate status, content type,
 // headers and body against the bundled spec.  usage: node live.mjs <bundled.json> <base-url> <token-file> [mcp-url]
 //
-// Then the same surface over MCP (api/front.hl, `mcp::Rpc`): `mcp-url`, by
-// default the base's host on the api's default MCP port (8084), `/mcp`.
+// Then the same surface over MCP (api/front.hl, `mcp::Rpc`) at `mcp-url`,
+// the api's MCP endpoint (`http://host:8084/mcp` by default). It is never
+// inferred from the base: the operator token goes only where it is told, so
+// with no `mcp-url` the MCP probes are skipped, and the run says so.
 //
 // The api starts empty, so the sample world is made first, through the
 // admin plane under the operator token (read from `token-file`, which
@@ -14,7 +16,7 @@ import fs from 'fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 const [bundlePath, base, tokenFile, mcpArg] = process.argv.slice(2);
-const mcpUrl = mcpArg || (() => { const u = new URL(base); u.port = '8084'; u.pathname = '/mcp'; return u.href; })();
+const mcpUrl = mcpArg || '';
 const operator = { authorization: `Bearer ${fs.readFileSync(tokenFile, 'utf8').trim()}` };
 const spec = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
 const ajv = new Ajv2020({ strict: false, allErrors: true }); addFormats(ajv); ajv.addKeyword('discriminator');
@@ -137,7 +139,8 @@ const mcp = async (headers, message) => {
   return { status: r.status, body: await r.json().catch(() => null) };
 };
 const tools = r => (r.body?.result?.tools || []).map(t => t.name);
-{
+if (!mcpUrl) console.log('SKIP the MCP probes: no mcp-url given (the 4th argument)');
+else {
   const init = await mcp(operator, { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live', version: '1' } } });
   if (init.status !== 200 || init.body?.result?.serverInfo?.name !== 'Voice' || !init.body?.result?.capabilities?.tools) fail('mcp initialize', `${init.status} ${JSON.stringify(init.body).slice(0, 200)}`);
   // no anonymous caller: every method needs a bearer the api's tokens name

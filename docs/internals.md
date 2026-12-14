@@ -48,9 +48,11 @@ the scheduler the schedule's alone, and anything else is refused
 included: MCP has no anonymous caller, and a project key, which the admin
 plane does not take, lists nothing. A row the caller may not call is
 refused `unauthorized` (`-32005`) and a handler's failure is `-32001` with
-the `CtlError` variant as its `data`. It has no fallback: the inference
-wire, the caller plane, the node link, the event stream and the probes are
-the data plane's, not rows, so none is a tool. There is no session, no
+the `CtlError` variant as its `data`. It has no fallback: what the data plane
+serves (above: the inference wire, the caller plane, the node link, the
+event stream, the board, the admin lists, the hosted tools' settings, the
+probes, the app) is no row,
+so none of it is a tool. There is no session, no
 event stream (`GET /mcp` is 405) and no resource subscription. A request
 body is at most hale's default (1 MiB), and 64 requests wait at most
 (`bound`), past which one is refused `full`.

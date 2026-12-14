@@ -35,9 +35,8 @@ Voice is written in [Hale](https://github.com/hale-lang/hale).
 
 - **api** serves the caller's endpoints and the admin plane: models,
   accounts, projects, keys, budgets, limits, nodes and seats. Its
-  configuration lives in Postgres. The admin plane is also an MCP server
-  (`POST /mcp` on port 8084): each admin operation is a tool, under the
-  same operator token.
+  configuration lives in Postgres. Most of the admin plane's operations are
+  also MCP tools, on an MCP server of the api's own (below).
 - **node** runs on a machine that can reach a model. It offers that
   machine's engines as **seats**, each pulling requests from its queues:
   - `managed`: a local model voice fetches, verifies and runs, as the
@@ -104,6 +103,20 @@ it is written into the vault the brain reads, never printed.
 ```sh
 docker compose exec api voice-api scheduler-token
 ```
+
+The api is also an **MCP server**, at `POST /mcp` on port 8084
+(`VOICE_MCP_PORT`), on the api's host. Its tools are the admin plane's
+operations that are rows of the api's surface (`Catalog__list`,
+`Projects__create`, `Keys__create`, ...): the catalog, recipes, runtimes,
+placements and arrangements, projects with their budgets, limits and keys,
+accounts, nodes and seats, the change log, usage and peeks. Every message,
+`initialize` included, needs `Authorization: Bearer` with the operator token
+(or the scheduler's), and a call is held to the same roles as over REST: the
+operator sees every tool but the schedule, the scheduler token that one
+alone, and a project key or no token is refused (401). Inference, the caller
+plane (`/v1`), the node plane, the admin event stream, the hub, the board
+(`/admin/v1/queues`), the hosted tools' settings (`/admin/v1/tools`) and the
+admin lists of interests, datasets and fine-tuning jobs are not tools.
 
 ## Nightly builds
 

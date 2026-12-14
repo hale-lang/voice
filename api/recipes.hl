@@ -828,7 +828,7 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     let at = "variants[" + to_string(n - 1) + "]";
     let keys = only_keys(
         v,
-        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,file_sets,prepare,prepared,training,",
+        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,suppressed_tokens,file_sets,prepare,prepared,training,",
     );
     if len(keys) > 0 { return "!variants\t" + at + " has no field " + keys; }
     let id = text_of(v, "id");
@@ -924,6 +924,28 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         return "!variants\t" + at
             + ".tool_call_parser is a safetensors variant's, which vLLM serves";
     }
+    // the tokens its engine is kept from sampling, a fact of the weights
+    // (Qwen 4 samples its end of text inside its thinking, which ends the
+    // turn): each id set to -100 in the `logit_bias` of every request its
+    // seat's server is sent (node/compat.hl `suppressed_bias`), and its
+    // piece read back as that one id before the seat is up (node/smoke.hl)
+    let suppressed_given = len(std::json::find_field_raw(v, "suppressed_tokens")) > 0;
+    if suppressed_given && contract != "generative" {
+        return "!variants\t" + at + ".suppressed_tokens is a generative variant's";
+    }
+    if suppressed_given && format != "gguf" && format != "safetensors" {
+        return "!variants\t" + at
+            + ".suppressed_tokens is a gguf or safetensors variant's, which llama-server or vLLM serves";
+    }
+    let suppressed = if suppressed_given {
+        suppressed_body(
+            std::json::find_field_raw(v, "suppressed_tokens"),
+            at + ".suppressed_tokens",
+        )
+    } else {
+        ""
+    };
+    if std::str::starts_with(suppressed, "!") { return suppressed; }
     let files = files_body(std::json::find_field_raw(v, "files"), at + ".files", true);
     if std::str::starts_with(files, "!") { return files; }
     let components = if comps_given {
@@ -1007,10 +1029,148 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         + (if parser_given { ", \"reasoning_parser\": " + jq(parser) } else { "" })
         + (if tools_given { ", \"tool_call_parser\": " + jq(tools) } else { "" })
         + (if class_given { ", \"tokenizer_class\": " + jq(class) } else { "" })
+        + (if suppressed_given { ", \"suppressed_tokens\": [" + suppressed + "]" } else { "" })
         + (if sets_given { ", \"file_sets\": [" + sets + "]" } else { "" })
         + (if prepare_given { ", \"prepare\": " + jq(prepare) } else { "" })
         + (if prepared_given { ", \"prepared\": [" + prepared + "]" } else { "" })
         + (if training_given { ", \"training\": " + training } else { "" }) + "}";
+}
+
+/// The most tokens a variant suppresses: a model's stray ends are a few.
+const SUPPRESSED_MAX: Int = 8;
+
+/// The highest token id a variant may name: an engine's token is a 32-bit
+/// integer.
+const TOKEN_ID_MAX: Int = 2147483647;
+
+/// A variant's `suppressed_tokens` (`RecipeVariant.suppressed_tokens`),
+/// checked, as the body keeps them; or `!variants\t<problem>`, `at` naming
+/// it: 1 to 8 tokens, each its id (a whole number 0 to 2147483647) and its
+/// piece (the text its engine reads as that one token, 1 to 64 bytes), no
+/// id twice.
+fn suppressed_body(list: String, at: String) -> String {
+    if std::json::string_field("{\"v\": " + list + "}", "v").kind != "array" {
+        return "!variants\t" + at + " is a list";
+    }
+    let out = st::JsonList { };
+    let mut seen = "\n";
+    let mut k = 0;
+    let mut it = std::json::array_first(list);
+    while !it.done {
+        k = k + 1;
+        if k > SUPPRESSED_MAX {
+            return "!variants\t" + at + " lists at most " + to_string(SUPPRESSED_MAX) + " tokens";
+        }
+        let t = it.element;
+        let tat = at + "[" + to_string(k - 1) + "]";
+        if !std::json::valid_object(t) { return "!variants\t" + tat + " is an object"; }
+        let keys = only_keys(t, ",id,piece,");
+        if len(keys) > 0 { return "!variants\t" + tat + " has no field " + keys; }
+        let id = token_id_of(t, "id");
+        if id < 0 {
+            return "!variants\t" + tat + ".id is a token id, a whole number 0 to "
+                + to_string(TOKEN_ID_MAX);
+        }
+        let piece = text_of(t, "piece");
+        if len(piece) < 1 || len(piece) > 64 {
+            return "!variants\t" + tat + ".piece is the token's text, 1 to 64 bytes";
+        }
+        if std::str::contains(seen, "\n" + to_string(id) + "\n") {
+            return "!variants\t" + at + " names token " + to_string(id) + " twice";
+        }
+        seen = seen + to_string(id) + "\n";
+        out.add("{\"id\": " + to_string(id) + ", \"piece\": " + jq(piece) + "}");
+        it = std::json::array_next(it);
+    }
+    if k == 0 { return "!variants\t" + at + " lists at least one token"; }
+    return out.text();
+}
+
+/// A member that is a token id: a JSON number whose value is a whole number
+/// 0 to `TOKEN_ID_MAX`, however JSON spells it (`248044`, `248044.0`,
+/// `2.48044e5` are one number, as JSON Schema's `integer` and the curation
+/// of the recipes voice ships read it); -1 when it is anything else (a
+/// string, a fraction, a negative, out of range).
+fn token_id_of(obj: String, name: String) -> Int {
+    if std::json::string_field(obj, name).kind != "number" { return -1; }
+    return whole_number(std::str::trim(std::json::find_field_raw(obj, name)), TOKEN_ID_MAX);
+}
+
+/// The value of `raw`, a JSON number's text, when it is a whole number 0 to
+/// `max` (at most ten digits), however it is spelled: its significant
+/// digits, leading and trailing zeros apart, scaled by the power of ten its
+/// fraction and exponent say; -1 when it is not (a fraction, a negative,
+/// over `max`, or no number's text). Zero is 0 however it is spelled. One
+/// pass over the text, keeping indices and counts alone, then the at most
+/// ten digits that can make an id parsed: a number written with thousands
+/// of zeros costs no more than its text.
+@bounded_by(raw)
+fn whole_number(raw: String, max: Int) -> Int {
+    let v = std::str::bytes_view(raw);
+    let mut i = 0;
+    let negative = v.n > 0 && std::str::byte_at(v, 0) == 45;
+    if negative { i = 1; }
+    // the digits read (`k`), how many came before the point (`point`, -1
+    // until one is read), and where the first and the last nonzero digit
+    // are: in the text (`first`, `last`) and among the digits
+    let mut k = 0;
+    let mut point = -1;
+    let mut first = -1;
+    let mut last = -1;
+    let mut k_first = 0;
+    let mut k_last = 0;
+    while i < v.n {
+        let b = std::str::byte_at(v, i);
+        if b == 101 || b == 69 { break; }
+        if b == 46 {
+            if point >= 0 { return -1; }
+            point = k;
+        } else if b >= 48 && b <= 57 {
+            if b != 48 {
+                if first < 0 {
+                    first = i;
+                    k_first = k;
+                }
+                last = i;
+                k_last = k;
+            }
+            k = k + 1;
+        } else {
+            return -1;
+        }
+        i = i + 1;
+    }
+    if k == 0 { return -1; }
+    if point < 0 { point = k; }
+    // an exponent, its sign and its digits; one far past any id's reach is
+    // held there, so it cannot overflow
+    let mut exp = 0;
+    if i < v.n {
+        i = i + 1;
+        let mut down = false;
+        if i < v.n && (std::str::byte_at(v, i) == 43 || std::str::byte_at(v, i) == 45) {
+            down = std::str::byte_at(v, i) == 45;
+            i = i + 1;
+        }
+        if i >= v.n { return -1; }
+        while i < v.n {
+            let b = std::str::byte_at(v, i);
+            if b < 48 || b > 57 { return -1; }
+            if exp < 1000000000 { exp = exp * 10 + (b - 48); }
+            i = i + 1;
+        }
+        if down { exp = 0 - exp; }
+    }
+    if first < 0 { return 0; }
+    if negative { return -1; }
+    // the power of ten of the last nonzero digit: below 0, a fraction
+    let scale = point - 1 - k_last + exp;
+    let significant = k_last - k_first + 1;
+    if scale < 0 || significant + scale > 10 { return -1; }
+    // at most ten digits, and the point between them when it is
+    let digits = std::str::replace(raw[first..(last + 1)], ".", "");
+    let n = std::str::parse_int(digits + std::str::repeat("0", scale)) or { return -1; };
+    return if n > max { -1 } else { n };
 }
 
 /// A variant's `training` block (`RecipeVariant.training`), checked, as the

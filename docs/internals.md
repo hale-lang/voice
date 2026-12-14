@@ -410,6 +410,22 @@ recording of a request that peeks keeps what the engine wrote as
 `tool_arguments_original` beside the response. The caller is never sent
 the original.
 
+A managed seat whose variant suppresses tokens (`suppressed_tokens`,
+recipes/README.md), under llama-server or vLLM, sends its server every
+request with each of them at -100 in `logit_bias`, keyed by id
+([`node/compat.hl`](../node/compat.hl), `suppressed_bias`): a fact of the
+weights the recipe pins, which voice fixes and no caller sets. No request
+voice sends an engine carries a caller's `logit_bias` (Chat's is not taken
+into the standard request, and the chat request a seat sends is built from
+the members it names), so the seat's is the only one, and a hosted seat is
+sent none. It is -100 and not a ban: llama.cpp refuses a ban (`-inf`,
+`false`) of an end-of-generation token in any request with a grammar, as
+one with tools is ("EOG tokens cannot be banned when a grammar is set"),
+and vLLM clamps a bias to -100..100. Nor is it llama-server's
+`--logit-bias`: a request that sends its own `logit_bias` replaces the
+server's default rather than adding to it. The retry of an empty answer
+below is the same request, its bias with it.
+
 An answer with nothing in it is asked once more. When the engine's stream
 ends cleanly, the model stopping of its own accord (`stop`), with no text,
 thinking or call (nothing has
@@ -895,7 +911,15 @@ for a few seconds' work it can judge ([`node/smoke.hl`](../node/smoke.hl)):
 a fixed text with spaces, a newline and a letter outside ASCII made tokens
 and back must come back as it went (llama-server's `/tokenize` and
 `/detokenize`; vLLM's, which TensorFold's leader answers too; a server that
-does not route `/tokenize` is not asked), and a raw completion of a fixed
+does not route `/tokenize` is not asked); each token the seat's variant
+suppresses (`RecipeVariant.suppressed_tokens`), under llama-server or vLLM,
+must be its piece in the weights the server loaded: the piece tokenized
+with special tokens read as such and none added (llama-server's
+`/tokenize` with `parse_special`, vLLM's, which reads them so already)
+must come back as exactly its one id, or the seat is `down` ("its variant
+suppresses token 248044 as <|endoftext|>, but the engine reads
+<|endoftext|> as […]"), since a bias on the wrong id would push down
+another token and leave the one meant as it was; and a raw completion of a fixed
 prompt, greedy and four tokens long (no chat template, so no thinking),
 must be text with no raw byte-level piece and no replacement character. A
 decision server generates no text: it answers one yes-or-no question,

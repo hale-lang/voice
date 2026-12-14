@@ -1,18 +1,23 @@
 // A seat is up only once its server's first answers are right (smoke.hl):
-// a text seat's tokenizer gives a fixed text back as it was and a tiny
-// completion is plain text; an image seat's first image is a PNG; a
+// a text seat's tokenizer gives a fixed text back as it was, reads each
+// token its variant suppresses as that token's id, and a tiny completion
+// is plain text; an image seat's first image is a PNG; a
 // transcription seat's first transcription answers. Stub servers here
 // answer as llama-server, vLLM (and TensorFold, which answers as vLLM
 // does), the decision server, sd-server and vLLM serving a transcription
 // model do, each with a key, some right and some wrong: a broken
-// detokenize, a completion in raw byte-level pieces, a decision with no
-// answer, an image that is no PNG, a server that fails its job. Then a
-// runner looks at two seats starting, one served right and one with a
-// broken detokenize: the first goes up, the second down with why, its
-// server stopped.
+// detokenize, a completion in raw byte-level pieces, a tokenizer that holds
+// no special token, a decision with no answer, an image that is no PNG, a
+// server that fails its job. Then a runner looks at seats starting, one
+// served right, one with a broken detokenize and one whose variant
+// suppresses a token its server does not read as its id: the first goes
+// up, the others down with why, their servers stopped.
 import ".." as node;
 
 const TEXT: String = "Hello world,\nsecond line: café";
+
+/// The tokens Qwen 4's variant suppresses: its end of a document.
+const EOT: String = "[{\"id\": 248044, \"piece\": \"<|endoftext|>\"}]";
 
 /// A PNG of 256 by 256 as sd-server draws one (8-bit RGB, all black: one
 /// IDAT of 256 rows, each a filter byte of 0 and 768 zero bytes, deflated;
@@ -116,7 +121,8 @@ fn form_problem(content_type: String, body: Bytes) -> String {
 /// image as a 256 by 256 PNG), `held` (the same, answered only once the
 /// file `hold` is there: a server loading its weights for minutes),
 /// `tiny` (a PNG of one pixel), `cut` (a PNG cut short in its header),
-/// `blank` (an image that is no PNG), `whisper` (vLLM serving a
+/// `blank` (an image that is no PNG), `misread` (vLLM's tokenizer, which
+/// reads a special token's text as plain text), `whisper` (vLLM serving a
 /// transcription model, which checks the form it is sent), `deaf` (a
 /// server that fails its job). Its health is open; every other route
 /// needs a key of `key`'s.
@@ -196,6 +202,28 @@ fn engine_conn(s: std::io::tcp::Stream, key: String, hold: String) {
     if std::str::starts_with(req, "POST /tokenize ") && mode != "notok" {
         let field = if llama { "content" } else { "prompt" };
         let special = if llama { "add_special" } else { "add_special_tokens" };
+        // a suppressed token's piece, none added and (llama-server's flag)
+        // special tokens parsed: Qwen 4's ids for its two ends, or, from a
+        // tokenizer that holds no such token (`misread`), its text in pieces
+        let asked = std::json::string_field(body, field).text;
+        if std::str::starts_with(asked, "<|") {
+            if std::str::trim(std::json::find_field_raw(body, special)) != "false"
+                || llama
+                && std::str::trim(std::json::find_field_raw(body, "parse_special")) != "true"
+                || !llama && std::json::find_string_field(body, "model") != "m"
+            {
+                answer(s, "400 Bad Request", "{\"error\":{\"message\":\"unexpected\"}}");
+            } else if mode == "misread" {
+                answer(s, "200 OK", "{\"tokens\": [27, 91, 8691, 91, 29]}");
+            } else if asked == "<|endoftext|>" {
+                answer(s, "200 OK", "{\"tokens\":[248044]}");
+            } else if asked == "<|im_end|>" {
+                answer(s, "200 OK", "{\"tokens\":[248046]}");
+            } else {
+                answer(s, "200 OK", "{\"tokens\":[]}");
+            }
+            return;
+        }
         // the text it is asked for, without its special tokens
         if std::json::string_field(body, field).text != TEXT
             || std::str::trim(std::json::find_field_raw(body, special)) != "false"
@@ -303,6 +331,7 @@ main locus App {
         key: String = "";
         data: String = "";
         broken_pid: Int = 0;
+        misread_pid: Int = 0;
         gone_pid: Int = 0;
     }
     placement {
@@ -319,40 +348,40 @@ main locus App {
 
         // ---- each server's first answers --------------------------------------------
         std::test::assert_eq_str(
-            node::smoke_problem("llama-server", port, key + ".llama", "m", "generative"),
+            node::smoke_problem("llama-server", port, key + ".llama", "m", "generative", ""),
             "",
             "llama-server's: its tokenizer gives the text back (a SentencePiece start's one space is no change) and it completes in plain text",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("vllm", port, key + ".vllm", "m", "generative"),
+            node::smoke_problem("vllm", port, key + ".vllm", "m", "generative", ""),
             "",
             "vLLM's",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("tensorfold", port, key + ".vllm", "m", "generative"),
+            node::smoke_problem("tensorfold", port, key + ".vllm", "m", "generative", ""),
             "",
             "TensorFold's, which answers as vLLM does",
         );
-        let broken = node::smoke_problem("vllm", port, key + ".broken", "m", "generative");
+        let broken = node::smoke_problem("vllm", port, key + ".broken", "m", "generative", "");
         std::test::assert(
             std::str::starts_with(broken, "its tokenizer does not round-trip: ")
                 && std::str::contains(broken, "Helloworld,secondline:café"),
             "a detokenize that loses spaces and newlines is a tokenizer that does not round-trip: "
                 + broken,
         );
-        let garbled = node::smoke_problem("vllm", port, key + ".garbled", "m", "generative");
+        let garbled = node::smoke_problem("vllm", port, key + ".garbled", "m", "generative", "");
         std::test::assert(
             std::str::starts_with(garbled, "its first generation is garbled: ")
                 && std::str::contains(garbled, "ĠParis"),
             "a completion in raw byte-level pieces is garbled: " + garbled,
         );
         std::test::assert_eq_str(
-            node::smoke_problem("vllm", port, key + ".notok", "m", "generative"),
+            node::smoke_problem("vllm", port, key + ".notok", "m", "generative", ""),
             "",
             "a server with no tokenizer routes is checked by its completion alone",
         );
         std::test::assert_eq_str(
-            node::smoke_problem("decision", port, key + ".decision", "jev", "decision"),
+            node::smoke_problem("decision", port, key + ".decision", "jev", "decision", ""),
             "",
             "a decision server answers its question",
         );
@@ -362,12 +391,13 @@ main locus App {
             key + ".undecided",
             "jev",
             "decision",
+            "",
         );
         std::test::assert(
             std::str::starts_with(undecided, "its first decision is wrong: "),
             "one that does not answer it is wrong: " + undecided,
         );
-        let unkeyed = node::smoke_problem("vllm", port, "another.vllm", "m", "generative");
+        let unkeyed = node::smoke_problem("vllm", port, "another.vllm", "m", "generative", "");
         std::test::assert(
             std::str::contains(unkeyed, "answered 401"),
             "every call presents the seat's key: " + unkeyed,
@@ -379,8 +409,58 @@ main locus App {
             key + ".vllm",
             "m",
             "generative",
+            "",
         );
         std::test::assert(len(gone) > 0, "a server that does not answer fails: " + gone);
+
+        // ---- the tokens a seat's variant suppresses ----------------------------------
+        std::test::assert_eq_str(
+            node::smoke_problem("llama-server", port, key + ".llama", "m", "generative", EOT),
+            "",
+            "llama-server reads a suppressed token's piece as its one id",
+        );
+        std::test::assert_eq_str(
+            node::smoke_problem("vllm", port, key + ".vllm", "m", "generative", EOT),
+            "",
+            "so does vLLM",
+        );
+        std::test::assert_eq_str(
+            node::smoke_problem(
+                "llama-server",
+                port,
+                key + ".llama",
+                "m",
+                "generative",
+                "[{\"id\": 248046, \"piece\": \"<|endoftext|>\"}]",
+            ),
+            "its variant suppresses token 248046 as <|endoftext|>, but the engine reads <|endoftext|> as [248044]",
+            "an id that is not its piece in the weights refuses the seat: the bias would push down another token",
+        );
+        std::test::assert_eq_str(
+            node::smoke_problem(
+                "llama-server",
+                port,
+                key + ".llama",
+                "m",
+                "generative",
+                "[{\"id\": 248046, \"piece\": \"<|im_end|>\"}, {\"id\": 248045, \"piece\": \"<|endoftext|>\"}]",
+            ),
+            "its variant suppresses token 248045 as <|endoftext|>, but the engine reads <|endoftext|> as [248044]",
+            "every token is checked, not the first alone",
+        );
+        std::test::assert_eq_str(
+            node::smoke_problem("vllm", port, key + ".misread", "m", "generative", EOT),
+            "its variant suppresses token 248044 as <|endoftext|>, but the engine reads <|endoftext|> as [27,91,8691,91,29]",
+            "a tokenizer that holds no such token refuses the seat",
+        );
+        let unchecked = node::smoke_problem("vllm", port, key + ".notok", "m", "generative", EOT);
+        std::test::assert(
+            std::str::starts_with(
+                unchecked,
+                "its variant suppresses token 248044 as <|endoftext|>, and the engine's /tokenize answered 404",
+            ),
+            "a server with no tokenizer cannot say, and its seat is refused: " + unchecked,
+        );
         std::test::assert(
             node::garbled("aĊb") && node::garbled("a�b"),
             "a newline's raw piece, a replacement character",
@@ -389,23 +469,23 @@ main locus App {
 
         // ---- an image seat's, and a transcription seat's ------------------------------
         std::test::assert_eq_str(
-            node::smoke_problem("sd-server", port, key + ".sd", "m", "image"),
+            node::smoke_problem("sd-server", port, key + ".sd", "m", "image", ""),
             "",
             "an image seat's first image comes back as a PNG",
         );
-        let blank = node::smoke_problem("sd-server", port, key + ".blank", "m", "image");
+        let blank = node::smoke_problem("sd-server", port, key + ".blank", "m", "image", "");
         std::test::assert(
             std::str::starts_with(blank, "its first image is not a 256×256 PNG")
                 && std::str::contains(blank, "no PNG"),
             "one whose image is no PNG is wrong: " + blank,
         );
-        let tiny = node::smoke_problem("sd-server", port, key + ".tiny", "m", "image");
+        let tiny = node::smoke_problem("sd-server", port, key + ".tiny", "m", "image", "");
         std::test::assert(
             std::str::starts_with(tiny, "its first image is not a 256×256 PNG")
                 && std::str::contains(tiny, "it is 1×1"),
             "a PNG of another size is not the image asked for: " + tiny,
         );
-        let cut = node::smoke_problem("sd-server", port, key + ".cut", "m", "image");
+        let cut = node::smoke_problem("sd-server", port, key + ".cut", "m", "image", "");
         std::test::assert(
             std::str::starts_with(cut, "its first image is not a 256×256 PNG")
                 && std::str::contains(cut, "cut short"),
@@ -486,23 +566,23 @@ main locus App {
                 && !node::stepped("decision"),
             "an image or transcription seat's first answer is probed in steps, a text or decision seat's in one call",
         );
-        let unmade = node::smoke_problem("sd-server", port, key + ".deaf", "m", "image");
+        let unmade = node::smoke_problem("sd-server", port, key + ".deaf", "m", "image", "");
         std::test::assert(
             std::str::starts_with(unmade, "it made no image: ")
                 && std::str::contains(unmade, "answered 500"),
             "a job that fails made no image, with what the server said: " + unmade,
         );
-        let unkeyed_image = node::smoke_problem("sd-server", port, "another.sd", "m", "image");
+        let unkeyed_image = node::smoke_problem("sd-server", port, "another.sd", "m", "image", "");
         std::test::assert(
             std::str::contains(unkeyed_image, "answered 401"),
             "an image is asked for with the seat's key: " + unkeyed_image,
         );
         std::test::assert_eq_str(
-            node::smoke_problem("vllm", port, key + ".whisper", "m", "transcription"),
+            node::smoke_problem("vllm", port, key + ".whisper", "m", "transcription", ""),
             "",
             "a transcription seat's silence is transcribed, the form as the server expects it",
         );
-        let deaf = node::smoke_problem("vllm", port, key + ".deaf", "m", "transcription");
+        let deaf = node::smoke_problem("vllm", port, key + ".deaf", "m", "transcription", "");
         std::test::assert(
             std::str::starts_with(deaf, "it transcribed nothing: ")
                 && std::str::contains(deaf, "answered 500"),
@@ -541,6 +621,15 @@ main locus App {
             "one whose detokenize is broken goes down with why, never up: " + told,
         );
         std::test::assert(!node::alive(self.broken_pid), "its server is stopped");
+        std::test::assert(
+            std::str::contains(
+                told,
+                "misread\tdown\tits variant suppresses token 248044 as <|endoftext|>, but the engine reads <|endoftext|> as [27,91,8691,91,29]",
+            ) && !std::str::contains(told, "misread\tup"),
+            "one whose server does not read a suppressed token's piece as its id goes down with why: "
+                + told,
+        );
+        std::test::assert(!node::alive(self.misread_pid), "its server is stopped too");
         std::test::assert(!std::str::contains(told, key), "no key is told");
 
         // ---- a cold image seat holds up no other seat -----------------------------------
@@ -594,6 +683,7 @@ fn main() {
     let bad_pid = stand_in(data);
     let img_pid = stand_in(data);
     let gone_pid = stand_in(data);
+    let misread_pid = stand_in(data);
     // the image seat's server, on a port of its own; and a port nobody
     // serves, for a seat whose server never answers its health
     let image_port = listen_from(port + 1);
@@ -621,6 +711,22 @@ fn main() {
         server: "vllm",
         key: key + ".broken",
         model: "m",
+    })
+    or discard;
+    // a seat whose variant suppresses a token its server's tokenizer does
+    // not hold: the runner checks what its config says
+    runs.items.push(node::Run {
+        seat: "misread",
+        port: port,
+        health: "http://127.0.0.1:" + to_string(port) + "/health",
+        endpoint: "http://127.0.0.1:" + to_string(port) + "/v1",
+        pid: misread_pid,
+        log: data + "/stand-in.log",
+        server: "vllm",
+        key: key + ".misread",
+        model: "m",
+        config: "{\"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"suppressed_tokens\": " + EOT
+            + "}}",
     })
     or discard;
     runs.items.push(node::Run {
@@ -660,6 +766,7 @@ fn main() {
         key: key,
         data: data,
         broken_pid: bad_pid,
+        misread_pid: misread_pid,
         gone_pid: gone_pid,
     };
     node::end_process(good_pid);

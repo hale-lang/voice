@@ -33,6 +33,113 @@ fn chunk(s: String) -> String {
     return hex(len(s)) + "\r\n" + s + "\r\n";
 }
 
+/// A managed seat's config under `server`, its variant suppressing
+/// `tokens` (a list's JSON; "" for none).
+fn seat_config(server: String, tokens: String) -> String {
+    return "{\"model\": \"qwen4\", \"runtime\": {\"server\": " + node::q(server)
+        + "}, \"variant\": {\"id\": \"gguf-q8_0\""
+        + (if len(tokens) > 0 { ", \"suppressed_tokens\": " + tokens } else { "" }) + "}}";
+}
+
+/// The tokens a managed seat's variant suppresses are pushed down in every
+/// request its server is sent (`logit_bias`, each id at -100), under
+/// llama-server and vLLM alone; a caller's `logit_bias` reaches no engine,
+/// in either of its forms, so the seat's is the only one; and a hosted
+/// seat (`hosted`) is sent none.
+fn suppressed_tokens(hosted: node::CompatConfig) {
+    let eot = "[{\"id\": 248044, \"piece\": \"<|endoftext|>\"}]";
+    let ask = "{\"model\": \"voice-1\", \"input\": \"hi\"}";
+    for server in ["llama-server", "vllm"] {
+        let c = node::managed_seat("http://127.0.0.1:1/v1", seat_config(server, eot), "k");
+        std::test::assert(
+            c.managed && c.model == "qwen4" && c.engine_key == "k",
+            "a managed seat, its catalog model and its key",
+        );
+        let req = node::compat_request(ask, c);
+        std::test::assert(
+            std::str::contains(req, ",\"logit_bias\":{\"248044\":-100}")
+                && std::str::ends_with(req, "}"),
+            server + "'s requests push its variant's token down: " + req,
+        );
+    }
+    let llama = node::managed_seat(
+        "http://127.0.0.1:1/v1",
+        seat_config("llama-server", eot),
+        "k",
+    );
+    // a caller's own bias, as an object, as a list of pairs, or on the very
+    // token the seat suppresses: none of it reaches the engine
+    for caller in [
+        "{\"7\": 5}",
+        "[[7, 5], [\"<|im_end|>\", -100]]",
+        "{\"248044\": 100}",
+        "[[248044, false]]",
+    ] {
+        let req = node::compat_request(
+            "{\"model\": \"voice-1\", \"input\": \"hi\", \"logit_bias\": " + caller + "}",
+            llama,
+        );
+        std::test::assert(
+            std::str::contains(req, ",\"logit_bias\":{\"248044\":-100}")
+                && len(std::str::replace(req, "logit_bias", "")) == len(req) - 10
+                && !std::str::contains(req, "im_end")
+                && !std::str::contains(req, "\"7\""),
+            "the seat's bias is the only one, the caller's " + caller + " reaching no engine: "
+                + req,
+        );
+        std::test::assert(
+            !std::str::contains(node::compat_request(caller_body(caller), hosted), "logit_bias"),
+            "nor a hosted seat",
+        );
+    }
+    // several tokens, each at -100; one the config holds wrongly reaches no
+    // request
+    let several = node::managed_seat(
+        "http://127.0.0.1:1/v1",
+        seat_config(
+            "vllm",
+            "[{\"id\": 0, \"piece\": \"</s>\"}, {\"id\": \"9\", \"piece\": \"x\"}, {\"id\": -1, \"piece\": \"y\"}, {\"id\": 1.5, \"piece\": \"z\"}, {\"id\": 248044, \"piece\": \"<|endoftext|>\"}]",
+        ),
+        "k",
+    );
+    std::test::assert_eq_str(
+        several.suppressed,
+        "\"0\":-100,\"248044\":-100",
+        "each well-formed id, at -100",
+    );
+    // the retry of an empty answer is the same request, seeded: its bias kept
+    let again = node::compat_again(node::compat_request(ask, llama), llama);
+    std::test::assert(
+        std::str::contains(again, "\"logit_bias\":{\"248044\":-100}")
+            && std::str::contains(again, "\"seed\":"),
+        "an empty answer asked again keeps the bias: " + again,
+    );
+    // no suppressed tokens, another server, a hosted seat: no bias at all
+    for config in [
+        seat_config("llama-server", ""),
+        seat_config("tensorfold", eot),
+        seat_config("decision", eot),
+    ] {
+        std::test::assert(
+            !std::str::contains(
+                node::compat_request(ask, node::managed_seat("http://127.0.0.1:1/v1", config, "k")),
+                "logit_bias",
+            ),
+            "a seat whose variant suppresses nothing, or whose server is not llama-server or vLLM, is sent none: "
+                + config,
+        );
+    }
+    std::test::assert(
+        !std::str::contains(node::compat_request(ask, hosted), "logit_bias"),
+        "nor is a hosted seat",
+    );
+}
+
+/// A request body carrying a caller's `logit_bias`.
+fn caller_body(bias: String) -> String {
+    return "{\"model\": \"voice-1\", \"input\": \"hi\", \"logit_bias\": " + bias + "}";
+}
+
 fn last_write_file() -> String {
     return "/tmp/voice-compat-" + to_string(std::process::pid()) + ".last";
 }
@@ -109,6 +216,22 @@ fn stub_conn(s: std::io::tcp::Stream) {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
                 + sse(HELLO, "", "length"),
         ) or discard;
+        return;
+    }
+    if std::str::starts_with(req, "POST /suppress/chat/completions ") {
+        // a managed seat's server, whose variant suppresses Qwen 4's end of
+        // text: it answers only a request that pushes that token down, and
+        // presents the seat's own key
+        if std::str::contains(req, "\"logit_bias\":{\"248044\":-100}")
+            && std::str::contains(req, "Authorization: Bearer engine-key")
+        {
+            s.send(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    + sse(HELLO, "", "stop"),
+            ) or discard;
+        } else {
+            answer(s, "400 Bad Request", "{\"error\":{\"message\":\"no bias\"}}");
+        }
         return;
     }
     if std::str::starts_with(req, "POST /nohead/chat/completions ") {
@@ -422,6 +545,23 @@ main locus App {
             ),
         );
         std::test::assert_eq_str(local.outcome, "incomplete", "finish_reason length is incomplete");
+        // a managed seat whose variant suppresses a token: every request its
+        // server is sent pushes it down, over the wire
+        let quieted = node::run_compat(
+            "resp_s1",
+            "voice-1",
+            ask,
+            node::managed_seat(
+                self.base + "/suppress",
+                "{\"model\": \"qwen4\", \"runtime\": {\"server\": \"llama-server\"}, \"variant\": {\"suppressed_tokens\": [{\"id\": 248044, \"piece\": \"<|endoftext|>\"}]}}",
+                "engine-key",
+            ),
+        );
+        std::test::assert_eq_str(
+            quieted.outcome,
+            "served",
+            "the seat's server is sent its variant's bias: " + quieted.failure,
+        );
         std::test::assert_eq_int(local.cost_micros, 0, "a local seat costs nothing");
         std::test::assert_eq_int(
             local.output_tokens,
@@ -891,6 +1031,7 @@ fn main() {
         "the sampling asked reaches the upstream: " + sampled,
     );
     std::test::assert(!std::str::contains(plain, "top_p"), "and none when none is asked");
+    suppressed_tokens(c);
 
     // the request sent
     let req = node::compat_request(

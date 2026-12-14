@@ -2479,3 +2479,30 @@ update seat
    and config->'run'->'disk_bytes' is null;
 drop table training_kept;
 ```
+
+### Migration 63: the tokens a variant suppresses
+
+A gguf or safetensors variant of a generative recipe may name the tokens
+its model must never sample (`RecipeVariant.suppressed_tokens`), which
+its node pushes down in every request its seat's server is sent; the
+shipped Qwen 4 recipe now names its end of a document (`<|endoftext|>`,
+248044 in the GGUF it pins). A placed seat's config holds its variant
+whole, as it was when the placement was made, so a seat whose variant is
+that GGUF, at the same repo and revision, and names none, has it added,
+and each node holding such a seat has its assignment's version moved on.
+Each seat changed is stamped with that new version (`config_version`), as
+any seat change is, in the same transaction: a ready status its node
+reported under the old config no longer counts (`status_for`), so the seat
+is not ready on the word of a server that neither checked the token nor
+pushes it down, until its node reports it under the new assignment. The
+api sends the node its new assignment when the node next reports; the
+node, seeing its seat assigned another variant, replaces its server, whose
+first answers are checked again, the token's piece among them, and every
+request it is sent from then on suppresses the token. A seat that names
+its tokens already is left as it is, so the migration changes nothing run
+again.
+
+```sql
+update node set assignment_version = assignment_version + 1 where id in (select seat.node from seat where seat.config->'variant'->>'format' = 'gguf' and seat.config->'variant'->'source'->>'repo' = 'ggml-org/Qwen4-35B-A3B-GGUF' and seat.config->'variant'->'source'->>'revision' = 'd41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e' and seat.config->'variant'->'suppressed_tokens' is null);
+update seat set config = jsonb_set(seat.config, '{variant,suppressed_tokens}', '[{"id": 248044, "piece": "<|endoftext|>"}]'::jsonb), config_version = node.assignment_version from node where node.id = seat.node and seat.config->'variant'->>'format' = 'gguf' and seat.config->'variant'->'source'->>'repo' = 'ggml-org/Qwen4-35B-A3B-GGUF' and seat.config->'variant'->'source'->>'revision' = 'd41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e' and seat.config->'variant'->'suppressed_tokens' is null;
+```

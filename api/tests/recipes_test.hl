@@ -41,6 +41,7 @@ fn main() {
     kv_cache();
     tool_call_parser();
     tokenizer_class();
+    suppressed_tokens();
     // what follows holds one shipped recipe, fixture-1
     let shipped = line_with(every, "\"id\": \"fixture-1\"");
     std::test::assert(
@@ -573,6 +574,163 @@ fn kv_cache() {
             "a variant's cost a token out of range is refused: " + bad,
         );
     }
+}
+
+/// A variant names the tokens its model must never sample
+/// (`suppressed_tokens`): each an id and its piece, 1 to 8 of them, no id
+/// twice, on a gguf or safetensors variant of a generative recipe; one that
+/// names none has none. The shipped Qwen 4 suppresses its end of text.
+fn suppressed_tokens() {
+    let head = "[{\"id\": \"q8\", \"format\": \"FORMAT\", \"quantization\": \"q8_0\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/m\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"m.gguf\", \"bytes\": 1, \"sha256\": \""
+        + std::str::repeat("a", 64) + "\"}], \"memory_bytes\": 2";
+    let gguf = std::str::replace(head, "FORMAT", "gguf");
+    let eot = "{\"id\": 248044, \"piece\": \"<|endoftext|>\"}";
+    let kept = api::recipe_body(
+        "quiet",
+        license(),
+        0,
+        0,
+        "",
+        gguf + ", \"suppressed_tokens\": [" + eot + "]}]",
+    );
+    std::test::assert(
+        std::str::contains(
+            kept,
+            "\"memory_bytes\": 2, \"suppressed_tokens\": [{\"id\": 248044, \"piece\": \"<|endoftext|>\"}]}]",
+        ),
+        "a GGUF variant keeps the tokens it suppresses: " + kept,
+    );
+    let st = std::str::replace(
+        std::str::replace(head, "FORMAT", "safetensors"),
+        "m.gguf",
+        "m.safetensors",
+    );
+    let both = api::recipe_body(
+        "quiet",
+        license(),
+        0,
+        0,
+        "generative",
+        st + ", \"suppressed_tokens\": [{\"piece\": \"</s>\", \"id\": 0}, " + eot + "]}]",
+    );
+    std::test::assert(
+        std::str::contains(
+            both,
+            "\"suppressed_tokens\": [{\"id\": 0, \"piece\": \"</s>\"}, {\"id\": 248044, \"piece\": \"<|endoftext|>\"}]",
+        ),
+        "a safetensors variant too, id 0 among them, each as id then piece: " + both,
+    );
+    std::test::assert(
+        !std::str::contains(
+            api::recipe_body("quiet", license(), 0, 0, "", gguf + "}]"),
+            "suppressed",
+        ),
+        "a variant that names none has none",
+    );
+    let mut eight = "";
+    let mut i = 0;
+    while i < 8 {
+        eight = eight + (if i > 0 { ", " } else { "" }) + "{\"id\": " + to_string(i)
+            + ", \"piece\": \"<t" + to_string(i) + ">\"}";
+        i = i + 1;
+    }
+    std::test::assert(
+        !std::str::starts_with(
+            api::recipe_body(
+                "quiet",
+                license(),
+                0,
+                0,
+                "",
+                gguf + ", \"suppressed_tokens\": [" + eight + "]}]",
+            ),
+            "!",
+        ),
+        "eight tokens are taken",
+    );
+    for bad in [
+        "[" + eight
+            + ", {\"id\": 8, \"piece\": \"<t8>\"}]\tvariants[0].suppressed_tokens lists at most 8 tokens",
+        "[]\tvariants[0].suppressed_tokens lists at least one token",
+        "{\"id\": 1}\tvariants[0].suppressed_tokens is a list",
+        "[" + eot
+            + ", {\"id\": 248044, \"piece\": \"<|im_end|>\"}]\tvariants[0].suppressed_tokens names token 248044 twice",
+        "[{\"id\": -1, \"piece\": \"x\"}]\tvariants[0].suppressed_tokens[0].id is a token id, a whole number 0 to 2147483647",
+        "[{\"id\": 2147483648, \"piece\": \"x\"}]\tvariants[0].suppressed_tokens[0].id is a token id, a whole number 0 to 2147483647",
+        "[{\"id\": 1.5, \"piece\": \"x\"}]\tvariants[0].suppressed_tokens[0].id is a token id, a whole number 0 to 2147483647",
+        "[{\"id\": 1e3, \"piece\": \"x\"}]\tvariants[0].suppressed_tokens[0].id is a token id, a whole number 0 to 2147483647",
+        "[{\"id\": \"248044\", \"piece\": \"x\"}]\tvariants[0].suppressed_tokens[0].id is a token id, a whole number 0 to 2147483647",
+        "[{\"piece\": \"x\"}]\tvariants[0].suppressed_tokens[0].id is a token id, a whole number 0 to 2147483647",
+        "[{\"id\": 1, \"piece\": \"\"}]\tvariants[0].suppressed_tokens[0].piece is the token's text, 1 to 64 bytes",
+        "[{\"id\": 1}]\tvariants[0].suppressed_tokens[0].piece is the token's text, 1 to 64 bytes",
+        "[{\"id\": 1, \"piece\": 7}]\tvariants[0].suppressed_tokens[0].piece is the token's text, 1 to 64 bytes",
+        "[{\"id\": 1, \"piece\": \"" + std::str::repeat("x", 65)
+            + "\"}]\tvariants[0].suppressed_tokens[0].piece is the token's text, 1 to 64 bytes",
+        "[{\"id\": 1, \"piece\": \"x\", \"bias\": -100}]\tvariants[0].suppressed_tokens[0] has no field bias",
+        "[248044]\tvariants[0].suppressed_tokens[0] is an object",
+    ] {
+        let tab = std::str::index_of(bad, "\t");
+        std::test::assert_eq_str(
+            api::recipe_body(
+                "quiet",
+                license(),
+                0,
+                0,
+                "",
+                gguf + ", \"suppressed_tokens\": " + bad[0..tab] + "}]",
+            ),
+            "!variants\t" + bad[(tab + 1)..len(bad)],
+            "a list of tokens to suppress is refused: " + bad[0..tab],
+        );
+    }
+    // the engines that take a request's `logit_bias`, for a model that
+    // answers text: no other variant names any
+    for wrong in [
+        "mlx\tgenerative\tvariants[0].suppressed_tokens is a gguf or safetensors variant's, which llama-server or vLLM serves",
+        "exl3\tgenerative\tvariants[0].suppressed_tokens is a gguf or safetensors variant's, which llama-server or vLLM serves",
+        "gguf\tdecision\tvariants[0].suppressed_tokens is a generative variant's",
+    ] {
+        let t1 = std::str::index_of(wrong, "\t");
+        let rest = wrong[(t1 + 1)..len(wrong)];
+        let t2 = std::str::index_of(rest, "\t");
+        std::test::assert_eq_str(
+            api::recipe_body(
+                "quiet",
+                license(),
+                0,
+                0,
+                rest[0..t2],
+                std::str::replace(head, "FORMAT", wrong[0..t1]) + ", \"suppressed_tokens\": ["
+                    + eot + "]}]",
+            ),
+            "!variants\t" + rest[(t2 + 1)..len(rest)],
+            "a " + wrong[0..t1] + " variant of a " + rest[0..t2] + " recipe suppresses none",
+        );
+    }
+    std::test::assert_eq_str(
+        api::recipe_body(
+            "quiet",
+            license(),
+            0,
+            0,
+            "transcription",
+            st + ", \"suppressed_tokens\": [" + eot + "]}]",
+        ),
+        "!variants\tvariants[0].suppressed_tokens is a generative variant's",
+        "nor does a transcription variant",
+    );
+    // the shipped Qwen 4: its end of a document, never its end of a turn
+    let qwen4 = line_with(
+        api::shipped_recipes(fixtures("../../../recipes")),
+        "{\"id\": \"qwen4-35b-a3b\"",
+    );
+    std::test::assert(
+        std::str::contains(
+            qwen4,
+            "\"suppressed_tokens\": [{\"id\": 248044, \"piece\": \"<|endoftext|>\"}]",
+        ) && !std::str::contains(qwen4, "im_end"),
+        "the shipped Qwen 4 is taken suppressing its end of text alone: " + qwen4,
+    );
 }
 
 /// A variant names the parser vLLM reads its model's tool calls with

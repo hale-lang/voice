@@ -447,7 +447,7 @@ Schema: [ChatCompletionRequest](#schema-chatcompletionrequest)
 | `stream` | boolean |  |  | default `false` |
 | `stream_options` | object |  |  |  |
 | `stream_options.include_usage` | boolean |  |  |  |
-| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`. |  |
+| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`; a call cut short, the answer incomplete, ends `length`, never `tool_calls`. |  |
 | `tool_choice` | any |  |  |  |
 | `response_format` | object |  |  |  |
 | `metadata` | [Metadata](#schema-metadata) |  |  |  |
@@ -4766,7 +4766,7 @@ Type: object
 | `stream` | boolean |  |  | default `false` |
 | `stream_options` | object |  |  |  |
 | `stream_options.include_usage` | boolean |  |  |  |
-| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`. |  |
+| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`; a call cut short, the answer incomplete, ends `length`, never `tool_calls`. |  |
 | `tool_choice` | any |  |  |  |
 | `response_format` | object |  |  |  |
 | `metadata` | [Metadata](#schema-metadata) |  |  |  |

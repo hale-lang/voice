@@ -2766,11 +2766,15 @@ already there.
   http upstream (a local server) is spoken to over `std::io::tcp`: the
   node writes the POST, reads the status and headers, de-chunks the body as
   it arrives and publishes each chunk's event as soon as its `data:` line is
-  complete (the stream ends when `[DONE]` arrives, the terminal chunk of a chunked body does, or Content-Length bytes have been read; a connection that ends or stays silent for 120 s before that fails the run, and so does a stream that ends, by `[DONE]` or otherwise, before the model said how it finished, with no `finish_reason` in any chunk, or with one that is not the model's word: only `stop`, `tool_calls`, `function_call`, `content_filter`, `length` and vLLM's `repetition` are (the last two leave the run `incomplete`, `incomplete_details.reason: max_output_tokens`, `length` on the chat wire: an answer cut short, which another seat would most likely cut again); any other, such as vLLM's `abort`, fails the run as "the upstream ended the run: <reason>". An answer cut off is never reported as one the model finished). An https
+  complete (the stream ends when `[DONE]` arrives, the terminal chunk of a chunked body does, or Content-Length bytes have been read; a connection that ends or stays silent for 120 s before that fails the run, and so does a stream that ends, by `[DONE]` or otherwise, before the model said how it finished, with no `finish_reason` in any chunk, or with one that is not the model's word: only `stop`, `tool_calls`, `function_call`, `content_filter`, `length` and vLLM's `repetition` are (the last two leave the run `incomplete`, `incomplete_details.reason: max_output_tokens`, `length` on the chat wire, never `tool_calls` even when a call was under way, its arguments perhaps unfinished: an answer cut short, which another seat would most likely cut again); any other, such as vLLM's `abort`, fails the run as "the upstream ended the run: <reason>". An answer cut off is never reported as one the model finished). An https
   upstream goes through the stdlib client, which reads a response whole, so
   it is relayed after it ends until hale's client streams. An unreachable
   or refusing upstream, an error status or an empty stream fails the seat
   before any event is published, and the coordinator fails the request over.
+  A run that fails once its output has been published (a stream cut off,
+  or ended before the model finished, after its first delta) is not failed
+  over: the request ends `upstream_failed` with the evidence, as any seat
+  that fails once its stream has begun does.
   Tools go through it: a request's `tools`, `tool_choice` and
   `parallel_tool_calls` go upstream as the chat wire names them (the
   schemas byte for byte), a `function_call` item as an assistant message's

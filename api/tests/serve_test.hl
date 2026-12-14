@@ -71,6 +71,13 @@ locus Nodes {
         // a node whose seat's upstream sends a tool call whole, its
         // arguments not JSON (`GARBLED_CALL`)
         garbled: String = "";
+        // the nodes whose seat's provider refuses the request's reasoning
+        // level (`EFFORT_REFUSAL`), separated by spaces
+        effort_refused: String = "";
+        // with `compat_sse`, the seat a managed one of this config (its
+        // JSON; "" for a hosted one), whose result says what voice sent it
+        // for the request's reasoning level
+        seat_config: String = "";
         offers: Int = 0;
         last_body: String = "";
         // offers finished before their result came (the link sends cancel):
@@ -213,9 +220,31 @@ locus Nodes {
         }
         let model = std::json::find_string_field(body, "model");
         let named = std::json::string_field(body, "engine_model");
-        let cfg = node::compat_config(
-            "{\"base_url\": \"http://upstream.test/v1\", \"model\": \"stub-7b\"}",
-        );
+        let cfg = if len(self.seat_config) > 0 {
+            node::managed_seat("http://upstream.test/v1", self.seat_config, "k")
+        } else {
+            node::compat_config(
+                "{\"base_url\": \"http://upstream.test/v1\", \"model\": \"stub-7b\"}",
+            )
+        };
+        if std::str::contains(" " + self.effort_refused + " ", " " + to + " ") {
+            let refused = node::compat_play(
+                id,
+                model,
+                "stub-7b",
+                std::str::trim(std::json::find_field_raw(body, "body")),
+                cfg,
+                400,
+                EFFORT_REFUSAL,
+            );
+            return Scripted {
+                tally: self.tally,
+                script: "",
+                result: node::run_failed_result(id, refused),
+                hold: hold,
+                ended: false,
+            };
+        }
         let sse = if to == self.garbled { GARBLED_CALL } else { self.compat_sse };
         let run = if len(sse) > 0 {
             node::compat_play(
@@ -245,7 +274,7 @@ locus Nodes {
         };
         script = run.script;
         result = if run.outcome == "failed" {
-            node::failed_result(id, "engine_failed", run.failure, true)
+            node::run_failed_result(id, run)
         } else {
             node::result_message(id, run, 0, 0)
         };
@@ -2344,6 +2373,199 @@ fn garbled_calls(e: api::DataPlane, key: String, nodes: Nodes) {
     nodes.failing = "";
 }
 
+/// A provider's refusal of a reasoning level, as OpenAI words one.
+const EFFORT_REFUSAL: String = "{\"error\":{\"message\":\"Unsupported value: 'reasoning_effort' does not support 'minimal' with this model.\",\"type\":\"invalid_request_error\",\"param\":\"reasoning_effort\",\"code\":\"unsupported_value\"}}";
+
+/// A thinking model's answer as llama-server streams it.
+const THOUGHT_SSE: String = "data: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Think.\"}}]}\n\ndata: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello from voice\"}}]}\n\ndata: {\"model\":\"stub-7b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":12,\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\ndata: [DONE]\n\n";
+
+fn error_of(r: std::http::Response, member: String) -> String {
+    return std::json::find_string_field(std::json::find_field_raw(r.body, "error"), member);
+}
+
+/// The standard's reasoning level (docs/design/reasoning-effort.md): Chat's
+/// `reasoning_effort` reaches the standard request the node is sent; a
+/// level outside the seven is refused naming its member; the response
+/// echoes the level asked, says what voice sent a managed seat, and Chat
+/// usage counts the thinking; a provider's refusal of a level is the
+/// caller's 400, and no other seat is asked.
+fn reasoning_effort(e: api::DataPlane, key: String, nodes: Nodes) {
+    nodes.refusing = "";
+    nodes.failing = "";
+    let chat = ask(
+        e,
+        "/v1/chat/completions",
+        key,
+        "{\"model\": \"echo-1\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"reasoning_effort\": \"low\"}",
+    );
+    expect(chat, 200, "a chat completion at low");
+    std::test::assert(
+        std::str::contains(nodes.last_body, "\"reasoning\": {\"effort\": \"low\"}"),
+        "Chat's level reaches the standard request: " + nodes.last_body,
+    );
+    std::test::assert(
+        std::str::contains(chat.body, "\"completion_tokens_details\": {\"reasoning_tokens\": 0}"),
+        "Chat usage carries the thinking tokens: " + chat.body,
+    );
+    let resp = ask(
+        e,
+        "/v1/responses",
+        key,
+        "{\"model\": \"echo-1\", \"input\": \"hi\", \"reasoning\": {\"effort\": \"max\"}}",
+    );
+    expect(resp, 200, "a response at max");
+    std::test::assert(
+        std::str::contains(resp.body, "\"reasoning\":{\"effort\":\"max\",\"summary\":null}"),
+        "the response echoes the level asked: " + resp.body,
+    );
+    std::test::assert(
+        !std::str::contains(std::json::find_field_raw(resp.body, "voice"), "\"reasoning\""),
+        "a seat voice does not run reports nothing of it",
+    );
+    let streamed = ask(
+        e,
+        "/v1/responses",
+        key,
+        "{\"model\": \"echo-1\", \"input\": \"hi\", \"reasoning\": {\"effort\": \"minimal\"}, \"stream\": true}",
+    );
+    expect(streamed, 200, "streamed");
+    std::test::assert(
+        std::str::contains(
+            streamed.body,
+            "\"reasoning\":{\"effort\":\"minimal\",\"summary\":null}",
+        ),
+        "streamed, it echoes it too: " + streamed.body,
+    );
+
+    // a level outside the seven, or not a string, is refused naming it
+    let offered = nodes.offers;
+    for bad in ["\"extreme\"", "3", "\"LOW\""] {
+        let c = ask(
+            e,
+            "/v1/chat/completions",
+            key,
+            "{\"model\": \"echo-1\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"reasoning_effort\": "
+                + bad + "}",
+        );
+        expect(c, 400, "chat reasoning_effort " + bad);
+        std::test::assert_eq_str(error_of(c, "param"), "reasoning_effort", "named: " + c.body);
+        std::test::assert_eq_str(error_of(c, "code"), "invalid_request", "invalid_request");
+        let r = ask(
+            e,
+            "/v1/responses",
+            key,
+            "{\"model\": \"echo-1\", \"input\": \"hi\", \"reasoning\": {\"effort\": " + bad + "}}",
+        );
+        expect(r, 400, "responses reasoning.effort " + bad);
+        std::test::assert_eq_str(error_of(r, "param"), "reasoning.effort", "named: " + r.body);
+    }
+    let not_object = ask(
+        e,
+        "/v1/responses",
+        key,
+        "{\"model\": \"echo-1\", \"input\": \"hi\", \"reasoning\": \"low\"}",
+    );
+    expect(not_object, 400, "reasoning is an object");
+    std::test::assert_eq_str(error_of(not_object, "param"), "reasoning", "named");
+    std::test::assert_eq_int(nodes.offers, offered, "no seat was asked");
+    for fine in ["null", "{\"effort\": null}", "{\"summary\": \"auto\"}"] {
+        expect(
+            ask(
+                e,
+                "/v1/responses",
+                key,
+                "{\"model\": \"echo-1\", \"input\": \"hi\", \"reasoning\": " + fine + "}",
+            ),
+            200,
+            "no level named: " + fine,
+        );
+    }
+
+    // a managed seat: what voice sent it is reported, and the thinking
+    // counted on Chat as on Responses
+    nodes.compat_sse = THOUGHT_SSE;
+    nodes.seat_config = "{\"model\": \"stub-7b\", \"runtime\": {\"server\": \"llama-server\"}}";
+    let managed = ask(
+        e,
+        "/v1/chat/completions",
+        key,
+        "{\"model\": \"echo-1\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"reasoning_effort\": \"medium\", \"max_tokens\": 2000}",
+    );
+    expect(managed, 200, "a managed seat at medium");
+    std::test::assert(
+        std::str::contains(
+            managed.body,
+            "\"reasoning\": {\"asked\": \"medium\", \"applied\": \"medium\", \"thinking\": \"default\", \"budget\": 1000}",
+        ),
+        "voice.served.reasoning says what was sent, the budget half the cap: " + managed.body,
+    );
+    std::test::assert(
+        std::str::contains(
+            managed.body,
+            "\"completion_tokens_details\": {\"reasoning_tokens\": 5}",
+        ),
+        "and Chat usage the engine's thinking tokens: " + managed.body,
+    );
+    let managed_stream = ask(
+        e,
+        "/v1/chat/completions",
+        key,
+        "{\"model\": \"echo-1\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"reasoning_effort\": \"xhigh\", \"stream\": true}",
+    );
+    expect(managed_stream, 200, "streamed at xhigh");
+    std::test::assert(
+        std::str::contains(
+            managed_stream.body,
+            "\"completion_tokens_details\": {\"reasoning_tokens\": 5}",
+        )
+            && std::str::contains(
+                managed_stream.body,
+                "\"reasoning\": {\"asked\": \"xhigh\", \"thinking\": \"default\"}",
+            ),
+        "the last chunk counts the thinking and says what was sent: " + managed_stream.body,
+    );
+    nodes.compat_sse = "";
+    nodes.seat_config = "";
+
+    // a provider that refuses the level: the caller's 400, the second seat
+    // never asked
+    nodes.effort_refused = "laptop desktop";
+    nodes.order = "laptop/static\ndesktop/static\n";
+    let before = nodes.offers;
+    let refused_chat = ask(
+        e,
+        "/v1/chat/completions",
+        key,
+        "{\"model\": \"echo-1\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"reasoning_effort\": \"minimal\"}",
+    );
+    expect(refused_chat, 400, "a refused level is the caller's error");
+    std::test::assert_eq_str(
+        error_of(refused_chat, "param"),
+        "reasoning_effort",
+        "named as Chat names it",
+    );
+    std::test::assert_eq_str(error_of(refused_chat, "code"), "invalid_request", "invalid_request");
+    std::test::assert(
+        std::str::contains(error_of(refused_chat, "message"), "does not support 'minimal'"),
+        "with the provider's message: " + refused_chat.body,
+    );
+    std::test::assert_eq_int(nodes.offers, before + 1, "the second seat received no request");
+    let refused_resp = ask(
+        e,
+        "/v1/responses",
+        key,
+        "{\"model\": \"echo-1\", \"input\": \"hi\", \"reasoning\": {\"effort\": \"minimal\"}, \"stream\": true}",
+    );
+    expect(refused_resp, 400, "streamed, refused before any output");
+    std::test::assert_eq_str(
+        error_of(refused_resp, "param"),
+        "reasoning.effort",
+        "named as Responses names it",
+    );
+    std::test::assert_eq_int(nodes.offers, before + 2, "and again no second seat");
+    nodes.effort_refused = "";
+}
+
 /// An upstream's tool call cut off mid-arguments, its stream ending with
 /// `finish`: the run is incomplete, its call unfinished.
 fn cut_call(finish: String) -> String {
@@ -2907,6 +3129,7 @@ fn main() {
         "the engine exited",
     );
     garbled_calls(e, key, nodes);
+    reasoning_effort(e, key, nodes);
     nodes.refusing = "";
     nodes.failing = "";
     busy_seats(e, key, nodes);

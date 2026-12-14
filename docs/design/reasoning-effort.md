@@ -7,7 +7,7 @@ the implementation is a follow-up PR.
 Voice honours the **standard** reasoning-effort field and nothing else:
 Chat Completions `reasoning_effort` and Responses `reasoning.effort`. Voice
 maps the level to each engine's own control: a thinking-token budget where
-the engine has one, thinking on or off where it has only that. It then says
+the engine has one, its off switch where it has only that. It then says
 what it applied. There is no voice-specific knob: no budget field, no
 per-key or per-project setting. Voice picks the budgets.
 
@@ -40,19 +40,22 @@ Settled in review of #326 the same day:
 
 - **The budget is per thinking block, on every engine.** Both llama-server
   and vLLM start the count again at each thinking block. So each block is
-  held to the budget, the whole turn is held to the caller's `max_tokens`,
-  and voice makes no promise about a turn's total thinking or about room
-  left for the answer. On llama-server a block may run a few tokens past
-  the budget to finish a character.
+  ended where the pinned engine's forcing rule ends it, the whole turn is
+  held to the caller's `max_tokens`, and voice makes no promise about a
+  turn's total thinking or about room left for the answer. The doc names
+  each engine's rule; the implementation's tests against the pinned engines
+  decide its exact edges.
 - **The half cap stays, as sizing only.** Under a caller's `max_tokens`,
   the budget is at most half of it, so a turn that thinks once (the common
   case) cannot spend the whole cap thinking.
 - **gpt-oss on vLLM.** A level that Harmony refuses is mapped to the
   nearest one it takes: `none` and `minimal` become `low`, and `xhigh` and
   `max` become `high`. gpt-oss cannot stop thinking.
-- **Reporting.** `voice.served.reasoning` gives the level asked and the
-  level applied. Where voice sent the engine nothing, `applied` is absent
-  and `thinking` is `default`.
+- **Reporting.** `voice.served.reasoning` says what voice sent, never what
+  state the engine was in: the level asked, the level applied, whether
+  voice sent the off switch (`thinking: "off"`) or no switch
+  (`thinking: "default"`), and the budget it sent. A budget does not turn
+  thinking on: on llama-server, thinking follows the model's default.
 - **The Responses enum is widened** in the one vendored `ReasoningEffortEnum`,
   as a recorded local amendment. Both the request and the response
   reference that enum, and `allOf` cannot widen it.
@@ -227,13 +230,22 @@ llama.cpp's own test,
 found in review). This is the same as on vLLM. A turn that thinks twice,
 for example around a tool call, can therefore think twice the budget.
 
-**A block can run a little past the budget.** If the last budgeted token
-ends partway through a UTF-8 character, the sampler lets the character
-finish before it forces the end tag
-([common/reasoning-budget.cpp#L108-L133](https://github.com/ggml-org/llama.cpp/blob/b12977/common/reasoning-budget.cpp#L108-L133),
-[#L171-L177](https://github.com/ggml-org/llama.cpp/blob/b12977/common/reasoning-budget.cpp#L171-L177),
-found in review). So on llama-server a block is at most the budget, plus
-the few tokens that finish a character split at the threshold.
+**A block ends by the pinned sampler's forcing rule, not exactly at the
+budget.** When the budget runs out partway through a UTF-8 character, the
+sampler does not force the end tag until its own UTF-8 check passes. That
+can be a token or more past the threshold
+([common/reasoning-budget.cpp#L108-L132](https://github.com/ggml-org/llama.cpp/blob/b12977/common/reasoning-budget.cpp#L108-L132),
+found in review). The doc does not restate that rule byte by byte. Voice's
+guarantee on llama-server is the rule b12977 implements, and the acceptance
+test checks it against the token pieces the seat emits.
+
+**A budget does not turn thinking on.** The server sets `enable_thinking`
+from its default and any explicit switch, and renders the prompt, before it
+reads the budget. It then ignores the budget if the rendered template has
+no thinking end tag
+([server-common.cpp#L1625-L1697](https://github.com/ggml-org/llama.cpp/blob/b12977/tools/server/server-common.cpp#L1625-L1697)).
+So at a budgeted level, thinking on llama-server follows the model's
+default, and the budget bounds it only when the model thinks.
 
 **Reported thinking tokens are an estimate.** b12977's usage has only the
 total completion tokens, so voice estimates the thinking share from the
@@ -250,8 +262,9 @@ Its final chunk echoes `enable_thinking` and `reasoning_effort` in a
 ([node/tests/turns_test.hl#L164](https://github.com/hale-lang/voice/blob/3cd0ca5f/node/tests/turns_test.hl#L164)),
 which suggests it reads both per request. Its source is not in this
 repository. Until the implementation reads it, TensorFold is treated as
-having thinking on or off only, with no budget: `none` turns thinking off,
-and every other level leaves it on.
+having only an off switch, with no budget: `none` sends
+`enable_thinking: false`, and every other level sends nothing, leaving
+TensorFold at its `--thinking` default.
 
 ### Hosted (`openai-compatible`)
 
@@ -273,10 +286,10 @@ engine, because only the node knows which server a seat runs
 |---|---|---|---|---|
 | absent / `null` | nothing sent (today) | nothing sent | nothing sent | nothing sent |
 | `none` | `chat_template_kwargs.enable_thinking: false` (gpt-oss: `low`) | `reasoning_effort: "none"` | `enable_thinking: false` | `reasoning_effort: "none"` |
-| `minimal` | `reasoning_effort` + `thinking_token_budget: 256` (gpt-oss: `low`) | `reasoning_budget_tokens: 256` | thinking on | passed as is |
-| `low` | as `minimal`, budget 1,024 | `reasoning_budget_tokens: 1024` | thinking on | passed as is |
-| `medium` | as `minimal`, budget 4,096 | `reasoning_budget_tokens: 4096` | thinking on | passed as is |
-| `high`, `xhigh`, `max` | `reasoning_effort` alone (gpt-oss: `high`) | nothing sent | thinking on | passed as is |
+| `minimal` | `reasoning_effort` + `thinking_token_budget: 256` (gpt-oss: `low`) | `reasoning_budget_tokens: 256` | nothing sent | passed as is |
+| `low` | as `minimal`, budget 1,024 | `reasoning_budget_tokens: 1024` | nothing sent | passed as is |
+| `medium` | as `minimal`, budget 4,096 | `reasoning_budget_tokens: 4096` | nothing sent | passed as is |
+| `high`, `xhigh`, `max` | `reasoning_effort` alone (gpt-oss: `high`) | nothing sent | nothing sent | passed as is |
 
 These rules apply on top of the table:
 
@@ -297,14 +310,17 @@ These rules apply on top of the table:
   rejected level is a 400. So voice forwards no level that a template might
   reject; it applies the budget instead, and no 400 from this reaches the
   caller. `none` is never rejected: llama-server handles it before it looks
-  at the template's list.
+  at the template's list. Voice sends no `enable_thinking: true` with a
+  budget, so at a budgeted level thinking follows the model's default.
 - **Budgets and `max_tokens`.** On every engine the budget bounds each
   thinking block, not the turn: both servers start counting again at each
   block. Thinking is output, so `max_output_tokens` (`max_tokens`,
   `max_completion_tokens`) caps the whole turn, thinking and answer
   together, and still ends it `length`, as it does today. That is the whole
-  guarantee: each block is at most the budget (on llama-server, plus what
-  finishes a split character), and the turn is at most the caller's cap.
+  guarantee: each block ends where the pinned engine's forcing rule ends it
+  for that budget (on llama-server that can be a little past the budget,
+  as [above](#llama-server-b12977)), and the turn is at most the caller's
+  cap.
   Voice makes no promise about a turn's total thinking, or about room left
   for the answer.
   - **The half cap is sizing only.** When the caller sets a cap, a budgeted
@@ -341,20 +357,23 @@ These rules apply on top of the table:
   when the request names a level, and stays `null` otherwise. This is the
   standard's own place for it, and today it is always `null`. Its enum is
   the amended one, so all seven levels validate.
-- **`voice.served.reasoning`** is new: what was applied on the seat that
-  served. It has four fields:
+- **`voice.served.reasoning`** is new. It reports what voice sent the seat
+  that served, read from the request voice built, never a claim about the
+  engine's or the model's state. It has four fields:
   - `asked`: the level the request named.
   - `applied`: the level voice sent the engine, or the level whose budget
-    it applied. It is absent when voice sent neither, and left the engine
-    at its default.
-  - `thinking`: `on` or `off` when voice set it, or `default` when it left
-    it to the engine.
+    it sent. It is absent when voice sent neither, and left the engine at
+    its default.
+  - `thinking`: `off` when voice sent the off switch (`reasoning_effort:
+    "none"` or `enable_thinking: false`), and `default` when it sent none.
+    Voice never sends a switch that turns thinking on.
   - `budget`: present only when voice sent one. It is per thinking block.
 
   Examples:
-  - gpt-oss at `xhigh`: `{"asked": "xhigh", "applied": "high", "thinking": "on"}`.
-  - gpt-oss at `none`: `{"asked": "none", "applied": "low", "thinking": "on"}`.
-  - llama-server at `low`: `{"asked": "low", "applied": "low", "thinking": "on", "budget": 1024}`.
+  - gpt-oss at `xhigh`: `{"asked": "xhigh", "applied": "high", "thinking": "default"}`.
+  - gpt-oss at `none`: `{"asked": "none", "applied": "low", "thinking": "default"}`.
+  - llama-server at `none`: `{"asked": "none", "applied": "none", "thinking": "off"}`.
+  - llama-server at `low`: `{"asked": "low", "applied": "low", "thinking": "default", "budget": 1024}`.
   - llama-server at `xhigh`: `{"asked": "xhigh", "thinking": "default"}`.
 
   The object is absent when the request named no level, or when the seat is
@@ -406,6 +425,10 @@ The implementation is a follow-up PR.
     - gpt-oss's `none`, `minimal`, `xhigh` and `max` sent as `low`, `low`,
       `high` and `high`, with `served.reasoning` reporting each.
     - llama-server at `xhigh` reports `{"asked": "xhigh", "thinking": "default"}`.
+    - On a llama-server seat whose thinking is off by default, `low` sends
+      the budget and no switch, and reports `thinking: "default"` with the
+      budget: the report matches the request sent, whatever the model
+      then does.
     - A hosted seat is never sent `chat_template_kwargs`.
     - For `high`, the relay test checks that the request sent to the engine
       has no budget field (`reasoning_budget_tokens` on llama-server,
@@ -418,16 +441,26 @@ The implementation is a follow-up PR.
       thinking block's tokens instead, from the generated token ids (a
       non-streamed call with `n_probs` on llama-server, logprobs on vLLM),
       or by passing the block's text to the seat's `/tokenize`.
-    - **Bounded levels.** At `low` and `medium`, each block is at most the
-      budget, and the turn still answers. This also settles what happens
-      when a budget is spent.
+    - **The pinned forcing rule, from the emitted pieces.** On llama-server
+      the test takes the token pieces the seat emitted, and replays
+      b12977's forcing rule over them
+      ([reasoning-budget.cpp#L108-L132](https://github.com/ggml-org/llama.cpp/blob/b12977/common/reasoning-budget.cpp#L108-L132),
+      with llama.cpp's own UTF-8 check) to find the token where forcing
+      must start. It checks that the forced end begins there. Every
+      per-block assertion below uses that same allowance, never a bare
+      `length ≤ budget`. On vLLM the per-block bound is its tracker's
+      count, checked the same way from the emitted ids.
+    - **Bounded levels.** At `low` and `medium`, each block ends where the
+      rule says, and the turn still answers. This also settles what
+      happens when a budget is spent.
     - **Two blocks, on both engines.** A response with two thinking blocks
-      (a tool-call turn) shows each block within the budget on its own,
-      and more than the budget in total.
+      (a tool-call turn) shows each block within the rule on its own, and
+      more than the budget in total.
     - **llama-server, a split character.** A prompt that thinks in a
       multi-byte script, with a budget chosen so that a character splits at
-      the threshold. In the token sequence, the end tag follows the
-      character's last token, and comes no later.
+      the threshold. Forcing starts where the replayed rule says, which may
+      be after the token that completes the character and the token after
+      it.
 - **Docs**:
   - `spec/openapi.yaml`:
     - `ChatCompletionRequest.reasoning_effort`, with voice's mapping in its

@@ -2490,7 +2490,12 @@ shipped Qwen 4 recipe now names its end of a document (`<|endoftext|>`,
 whole, as it was when the placement was made, so a seat whose variant is
 that GGUF, at the same repo and revision, and names none, has it added,
 and each node holding such a seat has its assignment's version moved on.
-The api sends the node its new assignment when the node next reports; the
+Each seat changed is stamped with that new version (`config_version`), as
+any seat change is, in the same transaction: a ready status its node
+reported under the old config no longer counts (`status_for`), so the seat
+is not ready on the word of a server that neither checked the token nor
+pushes it down, until its node reports it under the new assignment. The
+api sends the node its new assignment when the node next reports; the
 node, seeing its seat assigned another variant, replaces its server, whose
 first answers are checked again, the token's piece among them, and every
 request it is sent from then on suppresses the token. A seat that names
@@ -2499,5 +2504,5 @@ again.
 
 ```sql
 update node set assignment_version = assignment_version + 1 where id in (select seat.node from seat where seat.config->'variant'->>'format' = 'gguf' and seat.config->'variant'->'source'->>'repo' = 'ggml-org/Qwen4-35B-A3B-GGUF' and seat.config->'variant'->'source'->>'revision' = 'd41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e' and seat.config->'variant'->'suppressed_tokens' is null);
-update seat set config = jsonb_set(config, '{variant,suppressed_tokens}', '[{"id": 248044, "piece": "<|endoftext|>"}]'::jsonb) where seat.config->'variant'->>'format' = 'gguf' and seat.config->'variant'->'source'->>'repo' = 'ggml-org/Qwen4-35B-A3B-GGUF' and seat.config->'variant'->'source'->>'revision' = 'd41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e' and seat.config->'variant'->'suppressed_tokens' is null;
+update seat set config = jsonb_set(seat.config, '{variant,suppressed_tokens}', '[{"id": 248044, "piece": "<|endoftext|>"}]'::jsonb), config_version = node.assignment_version from node where node.id = seat.node and seat.config->'variant'->>'format' = 'gguf' and seat.config->'variant'->'source'->>'repo' = 'ggml-org/Qwen4-35B-A3B-GGUF' and seat.config->'variant'->'source'->>'revision' = 'd41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e' and seat.config->'variant'->'suppressed_tokens' is null;
 ```

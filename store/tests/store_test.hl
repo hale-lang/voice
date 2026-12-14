@@ -2812,11 +2812,23 @@ fn qwen4_seat(
     ) or discard;
 }
 
+/// node-a/`seat`'s status as readiness counts it (`status_for`).
+fn ready_on_a(pg: st::PgStore, seat: String) -> String {
+    let rows = pg.seat_states("node-a") or st::SeatStateRows { };
+    let row = pg.seat("node-a", seat) or st::SeatRow { };
+    for r in rows.rows {
+        if r.seat == seat { return st::status_for(r, row); }
+    }
+    return "";
+}
+
 /// Migration 63 over seats placed before it: a seat on the shipped Qwen 4
 /// GGUF (its repo and revision) has its variant suppress its end of text,
-/// and its node's assignment moves on; a seat on another variant, another
-/// revision of the same repo, or one that names its tokens already, is left
-/// as it is, its node's assignment too. Run again, it changes nothing.
+/// and its node's assignment moves on, the seat stamped with it, so its
+/// node's word that it was up under the old config no longer counts; a
+/// seat on another revision of the same repo, or one that names its tokens
+/// already, is left as it is, ready as it was, and another model's node's
+/// assignment too. Run again, it changes nothing.
 fn suppressed_before(pg: st::PgStore) {
     let file = "store/migrations/0063_suppressed_tokens.sql";
     let at = if std::io::fs::file_exists(file) { file } else { "../" + file };
@@ -2863,8 +2875,48 @@ fn suppressed_before(pg: st::PgStore) {
     ) or discard;
     let version_a = (pg.node("node-a") or st::NodeRow { }).assignment_version;
     let version_b = (pg.node("node-b") or st::NodeRow { }).assignment_version;
+    // each of node-a's seats up, as its node last reported under the
+    // assignment that carries it
+    for seat in ["qwen4-1", "older-1", "named-1"] {
+        pg.put_seat_state(
+            st::SeatStateRow {
+                ref: "node-a/" + seat,
+                node: "node-a",
+                seat: seat,
+                status: "up",
+                since: made,
+                report_version: version_a,
+            },
+        ) or discard;
+        std::test::assert_eq_str(
+            ready_on_a(pg, seat),
+            "up",
+            "postgres: before migration 63, " + seat + " is up",
+        );
+    }
     let ran = pg.conn.exec(sql);
     std::test::assert(ran.ok, "postgres: migration 63 runs: " + ran.err.detail);
+    // the seat it changed is stamped with its node's new assignment: its
+    // report under the old config no longer counts, while a seat beside it
+    // the migration left as it was stays ready
+    let changed = pg.seat("node-a", "qwen4-1") or st::SeatRow { };
+    std::test::assert_eq_int(
+        changed.config_version,
+        (pg.node("node-a") or st::NodeRow { }).assignment_version,
+        "postgres: the changed seat is stamped with its node's new assignment version",
+    );
+    std::test::assert_eq_str(
+        ready_on_a(pg, "qwen4-1"),
+        "",
+        "postgres: its up from before the token is stale: not ready until its node reports it under the new assignment",
+    );
+    for seat in ["older-1", "named-1"] {
+        std::test::assert_eq_str(
+            ready_on_a(pg, seat),
+            "up",
+            "postgres: a seat beside it the migration left alone stays up: " + seat,
+        );
+    }
     let variant = std::json::find_field_raw(
         (pg.seat("node-a", "qwen4-1") or st::SeatRow { }).config,
         "variant",

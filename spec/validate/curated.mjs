@@ -1,8 +1,10 @@
 // Hold every curated file in a directory to the contract: each a recipe
 // (`RecipeCreate`) or a runtime (`RuntimeCreate`), spec/openapi.yaml,
 // bundled. Its schema, no field the schema does not name, its id the file's
-// name, a recipe's variants' ids distinct, and no trained recipe (voice
-// ships none). With --refused, every file
+// name, a recipe's variants' ids distinct, each variant's suppressed
+// tokens' ids distinct and their pieces at most 64 bytes as UTF-8 (which
+// the schema's `uniqueItems` and `maxLength` cannot say, and the api
+// refuses), and no trained recipe (voice ships none). With --refused, every file
 // must be refused instead: the fixtures in recipes/refused and
 // runtimes/refused say what curation keeps out.
 //
@@ -37,6 +39,14 @@ function problems(file) {
     const ids = r.variants.map(v => v.id);
     if (new Set(ids).size !== ids.length) out.push('two variants share an id');
     if (r.variants.some(v => v && v.adapter)) out.push("a variant's adapter is a trained recipe's, which voice derives");
+    for (const v of r.variants) {
+      const tokens = (v && v.suppressed_tokens) || [];
+      const tids = tokens.map(t => t.id);
+      if (new Set(tids).size !== tids.length) out.push(`variant ${v.id} suppresses a token id twice`);
+      for (const t of tokens) {
+        if (Buffer.byteLength(t.piece, 'utf8') > 64) out.push(`variant ${v.id} suppresses token ${t.id}, its piece over 64 bytes as UTF-8`);
+      }
+    }
   }
   if (schemaName === 'RecipeCreate' && TRAINED.some(k => k in r)) out.push('voice ships no trained recipe');
   return out;

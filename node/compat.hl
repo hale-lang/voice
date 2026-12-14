@@ -399,10 +399,10 @@ fn sse_data(block: String) -> String {
 /// the stream, or why it failed.
 type Datum {
     data: String = "";
+    // the end of the stream, by `[DONE]` or by the body closing: an end
+    // only when the model said how it finished (a finish reason), else a
+    // failure
     ended: Bool = false;
-    // ended by the body closing, not by `[DONE]`: an end only when the
-    // model said it finished (a finish reason), else a failure
-    closed: Bool = false;
     // nothing arrived within the read window: the stream is open and quiet
     idle: Bool = false;
     // bytes arrived that are not an event yet: a keep-alive comment, or
@@ -561,7 +561,7 @@ locus HttpSse {
         let piece = self.rd.chunk_within(COMPAT_READ_MS) or {
             if err.kind == "idle" { return Datum { idle: true }; }
             // an unfinished last event is dropped, as a reader of SSE does
-            if err.kind == "end" { return Datum { ended: true, closed: true }; }
+            if err.kind == "end" { return Datum { ended: true }; }
             return Datum { failure: "the upstream ended its stream early" };
         };
         self.rx.append(piece);
@@ -642,7 +642,7 @@ locus CannedSse {
         let d = sse_data(self.body);
         self.body = "";
         if d == "[DONE]" { return Datum { ended: true }; }
-        if len(d) == 0 { return Datum { ended: true, closed: true }; }
+        if len(d) == 0 { return Datum { ended: true }; }
         return Datum { data: d };
     }
 }
@@ -740,10 +740,12 @@ locus Upstream {
         }
         if d.ended {
             self.done = true;
-            // a body that closed before the model finished is a failed
-            // stream, however cleanly the HTTP framing ended
-            if d.closed && len(self.finish_reason) == 0 {
-                self.failure = "the upstream closed its stream before the model finished";
+            // a stream that ended, by `[DONE]` or by the body closing,
+            // before the model said how it finished is a failed stream,
+            // however cleanly it ended: an answer cut off is never one the
+            // model finished
+            if len(self.finish_reason) == 0 {
+                self.failure = "the upstream ended its stream before the model finished";
             }
             return "";
         }

@@ -2766,7 +2766,7 @@ already there.
   http upstream (a local server) is spoken to over `std::io::tcp`: the
   node writes the POST, reads the status and headers, de-chunks the body as
   it arrives and publishes each chunk's event as soon as its `data:` line is
-  complete (the stream ends when `[DONE]` arrives, the terminal chunk of a chunked body does, or Content-Length bytes have been read; a connection that ends or stays silent for 120 s before that fails the run, and so does a stream that ends, by `[DONE]` or otherwise, before the model said how it finished, with no `finish_reason` in any chunk: an answer cut off is never reported as one the model finished). An https
+  complete (the stream ends when `[DONE]` arrives, the terminal chunk of a chunked body does, or Content-Length bytes have been read; a connection that ends or stays silent for 120 s before that fails the run, and so does a stream that ends, by `[DONE]` or otherwise, before the model said how it finished, with no `finish_reason` in any chunk, or with one that is not the model's word: only `stop`, `tool_calls`, `function_call`, `length` (the run `incomplete`) and `content_filter` are; any other, such as vLLM's `abort` or `repetition`, fails the run as "the upstream ended the run: <reason>". An answer cut off is never reported as one the model finished). An https
   upstream goes through the stdlib client, which reads a response whole, so
   it is relayed after it ends until hale's client streams. An unreachable
   or refusing upstream, an error status or an empty stream fails the seat

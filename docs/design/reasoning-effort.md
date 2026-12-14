@@ -1,8 +1,9 @@
 # Reasoning effort
 
-Status: accepted, 2026-12-14. Proposed and decided with the operator the
-same day ([#326](https://github.com/hale-lang/voice/pull/326)). Design only:
-the implementation is a follow-up PR.
+Status: built, 2026-12-14. Proposed and decided with the operator the
+same day ([#326](https://github.com/hale-lang/voice/pull/326)), and built
+in the follow-up PR (`api/reasoning-effort`). The live acceptance runs on
+a Spark are still to be made: [Running the acceptance](#running-the-acceptance).
 
 Voice honours the **standard** reasoning-effort field and nothing else:
 Chat Completions `reasoning_effort` and Responses `reasoning.effort`. Voice
@@ -480,3 +481,60 @@ The implementation is a follow-up PR.
   - Then regenerate `api/bundle` and `docs/api`.
   - The README: what voice honours.
   - `docs/internals.md`: the conversion and relay sections.
+
+## As built
+
+- The table is `reasoning_sent` in `node/compat.hl`; the request
+  (`compat_request`) and the result's `served.reasoning`
+  (`reasoning_report`) both read it. gpt-oss is known by
+  `weights_model_type` (`node/run.hl`) when a vLLM seat starts.
+- TensorFold's off switch is sent as voice sent it before,
+  `chat_template_kwargs.enable_thinking: false`.
+- The refusal is `Result.error.param: reasoning.effort` on an
+  `invalid_request` failure (protocol.yaml); the api answers it
+  `400 invalid_request`, voice's envelope type for a caller's error.
+- `voice.served.reasoning` is `ServedReasoning` in `spec/openapi.yaml`, on
+  the answer's `served` only: `Served`, which usage records share, does
+  not carry it, as a record does not keep it.
+- The vendored enum's check is `spec/validate/amended.mjs`, in CI.
+- The node tests (`node/tests/reasoning_effort_test.hl`) replay each
+  pinned engine's forcing rule over fixtures: two blocks on both
+  engines, a block past its budget caught, a split character on
+  llama-server, and a cap the closing sequence fills. The api's are in
+  `api/tests/serve_test.hl` (`reasoning_effort`).
+
+## Running the acceptance
+
+Not yet run: it needs a Spark with the seats below, and is run by hand.
+`spec/validate/reasoning-live.mjs` asks a managed seat's own server, on
+its node, the request voice sends it at a budgeted level, with every
+generated token's piece back (`logprobs`), and replays the pinned
+engine's forcing rule over those pieces, block by block, as the node
+tests replay it over fixtures. It checks `low` and `medium` (each block
+ends where the rule says, and the turn answers visibly), a cap the
+closing sequence fills (`max_tokens: 2` at a budget of 1 ends `length`,
+empty), two blocks in a tool-call turn (each within the rule, more than
+the budget in all; a model that thought once is reported as skipped, not
+failed), and on llama-server a split character (a budget swept until the
+threshold falls inside a character of a Chinese prompt's thinking).
+
+On the Spark's node, for each seat (Qwen 4 under llama-server; a vLLM
+variant with a reasoning parser):
+
+```sh
+# the seat's server listens on loopback from port 47100 up, one a seat
+# (`ss -ltnp` on the node shows which); its key is in the node's data
+# directory while the server runs
+cd spec/validate
+node reasoning-live.mjs llama-server http://127.0.0.1:<port>/v1 <data>/run/<seat>.key <model> --open
+node reasoning-live.mjs vllm http://127.0.0.1:<port>/v1 <data>/run/<seat>.key <model> --open
+```
+
+`--open` is for a template that opens the thinking block in the prompt
+(Qwen's and DeepSeek's do); `--start` and `--end` name other thinking
+tags. Then through voice, for the report: a request at each level to
+the seat's model shows `voice.served.reasoning` as the table says, and
+a Chat answer's `usage.completion_tokens_details.reasoning_tokens`.
+Should a run show a block ending other than where the replayed rule
+says, the rule voice states is wrong for the pinned engine: the budgets
+and this doc are corrected from the run, and shipped as a release.

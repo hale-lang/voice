@@ -26,6 +26,10 @@ type CompatConfig {
     // engines, whose chat templates take an assistant turn's thinking back
     // (`reasoning_content`), as a hosted upstream's may not
     managed: Bool = false;
+    // a managed seat's: the members of the `logit_bias` its server is sent
+    // with every request, a token its variant suppresses each
+    // (`suppressed_bias`); "" for none
+    suppressed: String = "";
     // micros per million tokens, as a catalog model's price; 0 for local
     input_per_mtok_micros: Int = 0;
     output_per_mtok_micros: Int = 0;
@@ -78,6 +82,86 @@ fn managed_compat(endpoint: String, model: String, key: String) -> CompatConfig 
     c.engine_key = key;
     c.managed = true;
     return c;
+}
+
+/// A managed seat's config as its assignment's `config` says it: its own
+/// server at `endpoint`, asked with `key` (`managed_compat`), serving the
+/// catalog model the config names, every request sent with the tokens its
+/// variant suppresses (`suppressed_bias`).
+fn managed_seat(endpoint: String, config: String, key: String) -> CompatConfig {
+    let mut c = managed_compat(endpoint, std::json::find_string_field(config, "model"), key);
+    c.suppressed = suppressed_bias(config);
+    return c;
+}
+
+/// The bias a suppressed token is given, added to its logit: vLLM's least
+/// (it clamps a bias to -100..100), and on llama-server a token as good as
+/// never drawn, as a live seat showed. Not a ban (`-inf`, `false`):
+/// llama.cpp refuses a ban of an end of generation in any request with a
+/// grammar, as a request with tools is.
+const SUPPRESSED_BIAS: String = "-100";
+
+/// The most tokens a variant suppresses (api recipes.hl `SUPPRESSED_MAX`).
+const SUPPRESSED_MAX: Int = 8;
+
+/// The tokens a managed seat's variant suppresses
+/// (`RecipeVariant.suppressed_tokens`), the list as its config holds it,
+/// under llama-server or vLLM, whose requests take a `logit_bias` keyed by
+/// token id; "" for none, and under any other server, which is never sent
+/// one.
+fn suppressed_tokens(config: String) -> String {
+    let server = std::json::find_string_field(
+        std::json::find_field_raw(config, "runtime"),
+        "server",
+    );
+    if server != "llama-server" && server != "vllm" { return ""; }
+    let list = std::str::trim(
+        std::json::find_field_raw(
+            std::json::find_field_raw(config, "variant"),
+            "suppressed_tokens",
+        ),
+    );
+    return if std::str::starts_with(list, "[") { list } else { "" };
+}
+
+/// A suppressed token's id (`RecipeVariant.suppressed_tokens[].id`): a
+/// whole number 0 to 2147483647, written in digits alone; -1 for anything
+/// else, which reaches no request.
+fn suppressed_id(token: String) -> Int {
+    if std::json::string_field(token, "id").kind != "number" { return -1; }
+    let raw = std::str::trim(std::json::find_field_raw(token, "id"));
+    if len(raw) < 1 || len(raw) > 10 { return -1; }
+    let v = std::str::bytes_view(raw);
+    let mut i = 0;
+    while i < v.n {
+        let b = std::str::byte_at(v, i);
+        if b < 48 || b > 57 { return -1; }
+        i = i + 1;
+    }
+    let n = std::str::parse_int(raw) or { return -1; };
+    return if n > 2147483647 { -1 } else { n };
+}
+
+/// The members of the `logit_bias` a managed seat's server is sent with
+/// every request (`compat_request`): each token its variant suppresses
+/// (`suppressed_tokens`), keyed by its id as both servers read one, at
+/// `SUPPRESSED_BIAS`; "" for none. Every other token is left as the model
+/// weighs it: Qwen 4's end of a turn (`<|im_end|>`) is not its end of a
+/// document (`<|endoftext|>`), which it suppresses.
+fn suppressed_bias(config: String) -> String {
+    let mut out = "";
+    let mut k = 0;
+    let mut it = std::json::array_first(suppressed_tokens(config));
+    while !it.done && k < SUPPRESSED_MAX {
+        k = k + 1;
+        let id = suppressed_id(it.element);
+        if id >= 0 {
+            out = out + (if len(out) > 0 { "," } else { "" }) + q(to_string(id)) + ":"
+                + SUPPRESSED_BIAS;
+        }
+        it = std::json::array_next(it);
+    }
+    return out;
 }
 
 /// The text of a message's content: a string as it is, a list of parts as
@@ -208,7 +292,9 @@ fn assistant_turn(
 /// The chat-completions request for a standard request body: its
 /// `instructions` as a system message, its `input` (a text, or items with a
 /// role and content, calls and their outputs) as the rest, its tools, and
-/// the output cap. An assistant's turn is one message, as a chat template
+/// the output cap; on a managed seat whose variant suppresses tokens, those
+/// tokens' `logit_bias` (`suppressed_bias`), the only one an engine is
+/// sent. An assistant's turn is one message, as a chat template
 /// renders one turn: its `reasoning` item, its message and the
 /// `function_call`s after it together, the message's text as `content`,
 /// the calls as `tool_calls`. Sent apart, a template that closes each
@@ -328,6 +414,9 @@ fn compat_request(body: String, c: CompatConfig) -> String {
     if std::json::string_field(body, "top_p").kind == "number" {
         out = out + ",\"top_p\":" + member_or(body, "top_p", "1");
     }
+    // the tokens the seat's variant suppresses, voice's own: no caller's
+    // `logit_bias` reaches an engine, so there is none to merge
+    if len(c.suppressed) > 0 { out = out + ",\"logit_bias\":{" + c.suppressed + "}"; }
     // no reasoning asked (`reasoning.effort` `none`): a reasoning model's
     // template told not to think, as llama-server's and vLLM's take it
     if std::json::find_string_field(

@@ -31,10 +31,15 @@
 import fs from 'fs';
 import { pathToFileURL } from 'url';
 
-// The budget members voice sends `engine` (node/compat.hl).
+// The budget members voice sends `engine` (node/compat.hl). On
+// llama-server the validator also pins `reasoning_budget_message` empty:
+// b12977 forces the message before the end tag, and a request that omits
+// it inherits the server's (`--reasoning-budget-message`), whose tokens
+// the replay would count as thinking. Pinned, the forced closing sequence
+// is the end tag alone.
 export function budgeted(engine, level, budget) {
   return engine === 'llama-server'
-    ? { reasoning_budget_tokens: budget }
+    ? { reasoning_budget_tokens: budget, reasoning_budget_message: '' }
     : { reasoning_effort: level, thinking_token_budget: budget };
 }
 

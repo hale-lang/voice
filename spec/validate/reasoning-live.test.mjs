@@ -7,7 +7,7 @@
 // exactly only where their boundaries cannot change the verdict: else
 // inconclusive, and a failure only for an overrun on any reading.
 //   usage: node reasoning-live.test.mjs
-import { run, request, trace } from './reasoning-live.mjs';
+import { run, request, trace, budgeted } from './reasoning-live.mjs';
 
 const piece = text => ({ token: Buffer.from(text, 'hex').toString('latin1'), bytes: [...Buffer.from(text, 'hex')] });
 const t = text => piece(Buffer.from(text, 'utf8').toString('hex'));
@@ -37,10 +37,13 @@ async function expect(what, engine, ask, verdict, said = '') {
   const bodies = [];
   const got = await run({ engine, model: 'm', ask: async b => { bodies.push(b); return ask(b); }, log: l => lines.push(l) });
   const asked = bodies.every(b => b.logprobs === true && b.top_logprobs > 0);
+  // every llama-server request pins the budget message empty, so the forced
+  // closing sequence is the end tag alone, whatever the server's default
+  const pinned = engine !== 'llama-server' || bodies.every(b => b.reasoning_budget_message === '');
   const told = !said || lines.some(l => l.includes(said));
-  if (got !== verdict || !asked || !told) {
+  if (got !== verdict || !asked || !pinned || !told) {
     fails++;
-    console.log(`FAIL ${what}: ${got}, wanted ${verdict}${asked ? '' : ' (a request asked no token trace)'}${told ? '' : ` (nothing said "${said}")`}\n  ${lines.join('\n  ')}`);
+    console.log(`FAIL ${what}: ${got}, wanted ${verdict}${asked ? '' : ' (a request asked no token trace)'}${pinned ? '' : ' (a llama-server request left reasoning_budget_message to the server)'}${told ? '' : ` (nothing said "${said}")`}\n  ${lines.join('\n  ')}`);
   } else {
     console.log(`ok   ${what}: ${got}`);
   }
@@ -122,6 +125,18 @@ await expect('llama-server, the cap ran out before an answer', 'llama-server', c
 // two blocks, the second left open among hidden boundaries: a failure
 const twoOpen = b => b.tools ? reply([S, ...words(40), E, t('call'), S, ...words(60), hidden, ...words(5)], '', 'length') : good(b);
 await expect('llama-server, two blocks, the second left open', 'llama-server', twoOpen, 'fail', 'never ended');
+// a server whose own budget message is forced before the end tag when a
+// request leaves it unpinned: the validator pins it empty, so the server
+// forces the end tag alone and the trace keeps the rule
+const withMessage = b => {
+  const message = b.reasoning_budget_message === undefined ? [t(' Budget spent.')] : [];
+  if (b.max_tokens === 2 || b.tools) return good(b);
+  return reply([S, ...words(b.reasoning_budget_tokens), ...message, E, t('3')], '3');
+};
+await expect('llama-server, a server budget message, pinned empty by the request', 'llama-server', withMessage, 'pass');
+if (budgeted('llama-server', 'low', 1024).reasoning_budget_message !== '' || 'reasoning_budget_message' in budgeted('vllm', 'low', 1024)) {
+  fails++; console.log('FAIL the budget message is pinned empty on llama-server alone');
+} else console.log('ok   the budget message is pinned empty on llama-server alone');
 // a split character is not checked live on llama-server, and it says so
 await expect('llama-server says the split character is not observable', 'llama-server', good, 'pass', "split character: not observable through llama-server's API; covered by the node replay of the pinned rule");
 // two blocks that hold no more than one budget between them cannot tell a

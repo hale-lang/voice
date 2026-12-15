@@ -566,9 +566,13 @@ A check passes only on evidence: the generated tokens' trace (the script
 asks `top_logprobs: 1`; llama-server reads it as `n_probs`, and 0 gives
 no trace) and a thinking block that ended. A reply with no trace, or a
 required case the model never produced (two blocks), is INCONCLUSIVE and
-exits 2; a failure exits 1.
-`spec/validate/reasoning-live.test.mjs` runs it over canned replies in
-CI.
+exits 2; a failure exits 1. On llama-server the live run pins
+`reasoning_budget_message: ""` on every request, so the forced closing
+sequence is the end tag alone: b12977 forces the message before the end
+tag, and a request that omits it inherits the server's
+`--reasoning-budget-message`, whose tokens the replay would count as
+thinking. `spec/validate/reasoning-live.test.mjs` runs it over canned
+replies in CI.
 
 `--open` is for a template that opens the thinking block in the prompt
 (Qwen's and DeepSeek's do); `--start` and `--end` name other thinking

@@ -3,8 +3,9 @@
 // thinking block that never ends fails, a trace that keeps the pinned
 // rule passes, and every request asks for a token trace llama-server
 // gives (a positive `top_logprobs`). llama-server's entries as b12977
-// sends a character split across tokens, merged into one, are counted as
-// what they are: an entry, a lower bound on the tokens.
+// sends a character split across tokens, merged into one, are judged
+// exactly only where their boundaries cannot change the verdict: else
+// inconclusive, and a failure only for an overrun on any reading.
 //   usage: node reasoning-live.test.mjs
 import { run, request, trace } from './reasoning-live.mjs';
 
@@ -62,13 +63,13 @@ await expect('a block past its budget', 'vllm', b => b.max_tokens === 2 || b.too
 const mergedEntry = { id: 7, token: '思', bytes: [0xe6, 0x80, 0x9d], logprob: -0.1, top_logprobs: [{ id: 7, token: '', bytes: [0x9d], logprob: -0.1 }] };
 const [m] = trace(reply([mergedEntry], ''));
 const [plain] = trace(reply([{ ...mergedEntry, top_logprobs: [{ id: 9, token: 'x', bytes: [0x78] }] }], ''));
-if (!m || !m.merged || m.length !== 3 || plain.merged) { fails++; console.log('FAIL a merged entry is known by its own top_logprobs, and only so'); }
-else console.log('ok   a merged entry is known by its own top_logprobs, and only so');
+if (!m || m.atLeast !== 2 || m.length !== 3 || plain.atLeast !== 1) { fails++; console.log('FAIL a merged entry is known for two tokens by its own top_logprobs, and only so'); }
+else console.log('ok   a merged entry is known for two tokens by its own top_logprobs, and only so');
 // a block of 1,024 tokens, two of them one entry: 1,023 entries, the rule
-// kept, its count told as a lower bound
+// kept, but where the end was due hangs on its boundaries: inconclusive
 const mergedKept = b => b.max_tokens === 2 || b.tools ? good(b)
   : reply([S, ...words(b.reasoning_budget_tokens - 2), mergedEntry, E, t('3')], '3');
-await expect('llama-server, a merged entry in a block that kept the rule', 'llama-server', mergedKept, 'pass', 'lower bound');
+await expect('llama-server, a merged entry in a block that kept the rule', 'llama-server', mergedKept, 'inconclusive', 'boundaries decide');
 // entries alone past the budget: a failure, however the tokens merged
 const mergedOver = b => b.max_tokens === 2 || b.tools ? good(b)
   : reply([S, ...words(b.reasoning_budget_tokens), mergedEntry, E, t('3')], '3');
@@ -83,7 +84,19 @@ await expect('llama-server, a merged entry then 1,023 entries at 1,024', 'llama-
 // inconclusive, never a failure
 const mergedAmbiguous = b => b.max_tokens === 2 || b.tools ? good(b)
   : reply([S, ...words(b.reasoning_budget_tokens - 4), mergedEntry, ...words(2), E, t('3')], '3');
-await expect('llama-server, an overrun only at a merged entry\'s most tokens', 'llama-server', mergedAmbiguous, 'inconclusive', 'only if a merged entry stood for more');
+await expect('llama-server, an overrun only at a merged entry\'s most tokens', 'llama-server', mergedAmbiguous, 'inconclusive', 'boundaries decide');
+// the reviewer's: 1,023 ASCII, 思 split e6 80|9d in one entry whose sampled
+// token is not among its top_logprobs, one ASCII, the end, at 1,024: a
+// conforming server (the split leaves the sampler waiting for a whole
+// token), whose boundaries the trace hides: inconclusive, never a failure
+const hidden = { ...mergedEntry, top_logprobs: [{ id: 9, token: 'x', bytes: [0x78], logprob: -0.5 }] };
+const reviewers = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(b.reasoning_budget_tokens - 1), hidden, t('a'), E, t('3')], '3');
+await expect('llama-server, a split character merged unrecognised at the budget', 'llama-server', reviewers, 'inconclusive', 'boundaries decide');
+// a block of other bytes that could not reach the budget on any reading
+const short = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, hidden, ...words(10), E, t('3')], '3');
+await expect('llama-server, a non-ASCII block short of its budget on any reading', 'llama-server', short, 'pass');
 // a split character is not checked live on llama-server, and it says so
 await expect('llama-server says the split character is not observable', 'llama-server', good, 'pass', "split character: not observable through llama-server's API; covered by the node replay of the pinned rule");
 // two blocks that hold no more than one budget between them cannot tell a

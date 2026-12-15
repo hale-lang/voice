@@ -174,19 +174,3 @@ as 4096 in a local; the memory store keeps interests in a
 closed up in place, so no frame holds them (store.hl `InterestTable`).
 `objdump -d` of a Linux build, looking for `sub sp, sp, #N, lsl #12`,
 shows the frames: none of the api's methods passes the base's 24 KiB.
-
-## `mcp::Rpc`'s `tools/list` carries every schema in every tool
-
-**Status (2026-12-14, hale v0.43.0 and main at `062c289b4`):** OPEN, not
-yet filed. Served over `mcp::Rpc`, the operator's `tools/list` is 1.5 to 1.6
-MB for 69 tools: each tool's `inputSchema.$defs` holds every schema the
-caller's description reaches (151 of them, about 92 kB), not the types its
-own request reaches, as spec/api.md § The MCP transport says ("a type it
-reaches under `$defs`"). The static form `hale api export` writes
-(`api/bundle/Voice.mcp.json`) is 114 kB for the same tools; `Keys__create`
-is 1.7 kB there and 93 kB served. Each answer also logs `hale: bus: a
-payload on __api.http.out is 1501284 bytes on the wire, past the
-65536-byte frame a remote transport carries` (it is delivered: the
-subscriber is local).
-
-**Working shape:** none in voice; the tools are served as hale serves them.

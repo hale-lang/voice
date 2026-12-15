@@ -1,0 +1,181 @@
+// Image input: a request that carries an image goes only to a seat that
+// takes one, and a model none of whose seats does (their variant's
+// `no_image_input`) refuses it where it is admitted, `400
+// invalid_request` on the image's place, on /v1/responses and
+// /v1/chat/completions alike; the same request with text alone is not
+// refused, and a model whose seats say nothing is as before.
+import ".." as api;
+import "../../store" as st;
+
+fn ask(e: api::DataPlane, path: String, key: String, body: String) -> std::http::Response {
+    return e.handle(
+        std::http::Request {
+            method: "POST",
+            path: path,
+            headers: "Authorization: Bearer " + key,
+            body: body,
+        },
+    );
+}
+
+/// The error of a refused request: `code param message`.
+fn refusal(r: std::http::Response) -> String {
+    let e = std::json::find_field_raw(r.body, "error");
+    return std::json::find_string_field(e, "code") + " " + std::json::find_string_field(e, "param")
+        + " " + std::json::find_string_field(e, "message");
+}
+
+/// A Responses request to `model`: some text, then an image when `image`.
+fn responses(model: String, image: Bool) -> String {
+    return "{\"model\": \"" + model
+        + "\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"what is this?\"}"
+        + (
+            if image {
+                ", {\"type\": \"input_image\", \"image_url\": \"https://example.test/a.png\"}"
+            } else {
+                ""
+            }
+        ) + "]}]}";
+}
+
+/// A Chat Completions request to `model`: some text, then an image when
+/// `image`.
+fn chat(model: String, image: Bool) -> String {
+    return "{\"model\": \"" + model
+        + "\", \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"what is this?\"}"
+        + (
+            if image {
+                ", {\"type\": \"image_url\", \"image_url\": {\"url\": \"https://example.test/a.png\"}}"
+            } else {
+                ""
+            }
+        ) + "]}]}";
+}
+
+fn seat(seats: api::Seats, id: String, model: String, config: String) {
+    let mut s = api::SeatCreate {
+        node: "laptop",
+        id: id,
+        engine: "static",
+        account: "static",
+        config: std::json::Value::parse(config) or std::json::Value::null(),
+    };
+    s.serves.push(st::SeatModel { model: model }) or discard;
+    let made = seats.create(s) or {
+        std::test::assert(false, "seat " + id);
+        return;
+    };
+    std::test::assert_eq_str(made.id, id, "seat " + id);
+}
+
+const BLIND: String = "{\"text\": \"hi\", \"variant\": {\"id\": \"exl3\", \"no_image_input\": true}}";
+const SEEING: String = "{\"text\": \"hi\", \"variant\": {\"id\": \"exl3\"}}";
+
+fn main() {
+    // where a request's first image is, as its refusal names it
+    std::test::assert_eq_str(
+        api::image_at(responses("m", true), "responses"),
+        "input[0].content[1]",
+        "a Responses image part",
+    );
+    std::test::assert_eq_str(
+        api::image_at(chat("m", true), "chat"),
+        "messages[0].content[1]",
+        "a Chat image part",
+    );
+    std::test::assert_eq_str(
+        api::image_at(
+            "{\"input\": [{\"type\": \"function_call_output\", \"call_id\": \"c\", \"output\": [{\"type\": \"input_image\", \"image_url\": \"x\"}]}]}",
+            "responses",
+        ),
+        "input[0].output[0]",
+        "an image a tool's output carries",
+    );
+    std::test::assert_eq_str(
+        api::image_at(
+            "{\"input\": [{\"type\": \"input_image\", \"image_url\": \"x\"}]}",
+            "responses",
+        ),
+        "input[0]",
+        "an image as an input item",
+    );
+    std::test::assert_eq_str(
+        api::image_at("{\"input\": \"what is this?\"}", "responses"),
+        "",
+        "text alone carries none",
+    );
+    std::test::assert_eq_str(
+        api::image_at(responses("m", false), "responses"),
+        "",
+        "nor parts of text",
+    );
+    std::test::assert(!api::takes_images(BLIND), "a variant that says no_image_input takes none");
+    std::test::assert(api::takes_images(SEEING), "one that says nothing takes images");
+
+    let e = api::DataPlane { };
+    let catalog = api::Catalog { store: e.store };
+    let accounts = api::Accounts { store: e.store };
+    let projects = api::Projects { store: e.store };
+    let keys = api::Keys { store: e.store };
+    let nodes = api::Nodes { store: e.store, link: e.link };
+    let seats = api::Seats { store: e.store, link: e.link };
+    for id in ["blind-1", "seer-1", "mixed-1"] {
+        catalog.create(api::CatalogModelCreate { id: id }) or discard;
+    }
+    accounts.create(api::AccountCreate { id: "static", name: "Static" }) or discard;
+    nodes.create(api::NodeCreate { id: "laptop" }) or discard;
+    seat(seats, "s1", "blind-1", BLIND);
+    seat(seats, "s2", "seer-1", SEEING);
+    seat(seats, "s3", "mixed-1", BLIND);
+    seat(seats, "s4", "mixed-1", SEEING);
+    let mut p = api::ProjectCreate { id: "work", name: "Work", has_accounts: true };
+    p.accounts.push("static") or discard;
+    projects.create(p) or discard;
+    let made = keys.create(
+        api::KeyCreate { project: "work", name: "ci" },
+    ) or api::Key { status: api::KeyStatus::revoked };
+    let key = made.secret;
+
+    // an image to a model none of whose seats takes one: refused, on it
+    let r = ask(e, "/v1/responses", key, responses("blind-1", true));
+    std::test::assert_eq_int(r.status, 400, "an image refused on responses: " + r.body);
+    std::test::assert_eq_str(
+        refusal(r),
+        "invalid_request input[0].content[1] model blind-1 takes no image input: send it text alone, or send the image to a model that takes images",
+        "naming the image's place",
+    );
+    let c = ask(e, "/v1/chat/completions", key, chat("blind-1", true));
+    std::test::assert_eq_int(c.status, 400, "an image refused on chat: " + c.body);
+    std::test::assert_eq_str(
+        refusal(c),
+        "invalid_request messages[0].content[1] model blind-1 takes no image input: send it text alone, or send the image to a model that takes images",
+        "naming the image's place among the messages",
+    );
+
+    // the same with text alone is not refused for it: its one seat's node
+    // is not up, as any request's would be
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/responses", key, responses("blind-1", false))),
+        "no_eligible_seat null the node of seat s1 (laptop) is pending",
+        "text alone goes on to its seats, on responses",
+    );
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/chat/completions", key, chat("blind-1", false))),
+        "no_eligible_seat null the node of seat s1 (laptop) is pending",
+        "and on chat",
+    );
+
+    // a model whose seats say nothing takes the image as before
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/responses", key, responses("seer-1", true))),
+        "no_eligible_seat null the node of seat s2 (laptop) is pending",
+        "an image to a model whose seats take one, as before",
+    );
+    // with seats of both kinds it is not refused: offered only the seat
+    // that takes it
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/chat/completions", key, chat("mixed-1", true))),
+        "no_eligible_seat null the node of seat s4 (laptop) is pending",
+        "an image to a model one of whose seats takes it, that seat alone",
+    );
+}

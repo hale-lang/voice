@@ -335,6 +335,14 @@ the seat byte for byte. A repair is recorded: the request's usage
 record says `tool_arguments_repaired`, and a recording (`Peek`)
 keeps what the engine wrote.
 
+**Images.** A request that carries an image (an `input_image`
+content part) goes only to a seat that takes image input. A model
+none of whose seats does (their variant says
+`RecipeVariant.no_image_input`) refuses it `400 invalid_request`,
+its `param` the image's place in `input` (`input[0].content[1]`),
+and is never asked to answer without the image; the same request
+with text alone is served.
+
 **Reasoning effort.** The standard's level, `reasoning.effort` (on
 `/v1/chat/completions`, `reasoning_effort`), is the one reasoning
 control voice takes: `none`, `minimal`, `low`, `medium`, `high`,
@@ -451,7 +459,10 @@ Authentication: projectKey, or operatorToken
 
 OpenAI Chat Completions, for clients that do not speak Open Responses.
 Routing, retries, limits and the `voice` extension behave exactly as on
-`/v1/responses`. With `stream: true` the final chunk before
+`/v1/responses`, and so do images (*Images*): an `image_url` content
+part to a model that takes no image input is refused `400
+invalid_request`, its `param` its place in `messages`
+(`messages[0].content[1]`). With `stream: true` the final chunk before
 `data: [DONE]` carries `usage` and `voice`. A stream whose seat fails
 once it has begun ends with a final chunk whose `finish_reason` is
 `error`, carrying an `error` object, `usage: null` and `voice`, then
@@ -2421,7 +2432,7 @@ Schema: [RecipeCreate](#schema-recipecreate)
 |---|---|---|---|---|
 | … | all of [RecipeFields](#schema-recipefields) |  |  |  |
 | `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`) or suppressed tokens (`RecipeVariant.suppressed_tokens`). | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`), suppressed tokens (`RecipeVariant.suppressed_tokens`) or `no_image_input`. | items ≥ 1; items ≤ 8 |
 | `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
 | `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only (pinned, or among a dynamic placement's `models`) on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
 | `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
@@ -6012,7 +6023,7 @@ Type: [RecipeFields](#schema-recipefields) & object
 |---|---|---|---|---|
 | … | all of [RecipeFields](#schema-recipefields) |  |  |  |
 | `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`) or suppressed tokens (`RecipeVariant.suppressed_tokens`). | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`), suppressed tokens (`RecipeVariant.suppressed_tokens`) or `no_image_input`. | items ≥ 1; items ≤ 8 |
 | `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
 | `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only (pinned, or among a dynamic placement's `models`) on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
 | `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
@@ -6074,7 +6085,7 @@ Type: [RecipeFields](#schema-recipefields) & object
 |---|---|---|---|---|
 | … | all of [RecipeFields](#schema-recipefields) |  |  |  |
 | `license` | [RecipeLicense](#schema-recipelicense) | yes |  |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`) or suppressed tokens (`RecipeVariant.suppressed_tokens`). | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`), suppressed tokens (`RecipeVariant.suppressed_tokens`) or `no_image_input`. | items ≥ 1; items ≤ 8 |
 | `origin` | string, one of `shipped`, `operator`, `trained` | yes | `shipped`: in voice's `recipes/`, read-only. `operator`: published weights allowed through `createRecipe`. `trained`: a LoRA adapter over its `base`, kept as the operator's are. |  |
 | `created_at` | string (date-time) |  | When the operator allowed it; left out for a shipped recipe. |  |
 
@@ -6158,6 +6169,7 @@ Type: object
 | `suppressed_tokens` | array of object |  | Tokens the model must never sample, which these weights sample where they should not: a fact of the weights, not a setting. Qwen 4 samples `<\|endoftext\|>`, its end of a document, inside its thinking at times (while it drafts code), and the engine ends the turn there with no answer; a turn's own end, `<\|im_end\|>`, is another token and is left as it is. Each is its id in the variant's tokenizer and its piece, the text that tokenizer reads as that one token. A node relaying a request to a seat of the variant (under llama-server or vLLM) sets each id's bias to -100 in the request's `logit_bias`: voice's alone, as no request voice sends an engine carries a caller's `logit_bias`. -100, not a ban: llama.cpp refuses a ban of an end-of-generation token in a request that carries tools. Before the seat is up, its node asks its server to tokenize each piece (special tokens parsed) and refuses the seat, saying so, unless it reads as that one id: a mismatched id would push down another token. Only a gguf or safetensors variant of a `generative` recipe names any, no id twice (`uniqueItems` holds whole entries alike; the api, and the curation of the recipes voice ships, hold the ids). | items ≥ 1; items ≤ 8 |
 | `suppressed_tokens[].id` | integer | yes | The token's id, a JSON number whose value is whole: `248044`, `248044.0` and `2.48044e5` are one id, kept as `248044`; `248044.5` is none, nor is a fraction a double rounds away (`248044.00000000001`, `1e-400`): the api, and the curation of the recipes voice ships, read the number's text. | ≥ 0; ≤ 2147483647 |
 | `suppressed_tokens[].piece` | string | yes | 1 to 64 bytes as UTF-8; `maxLength` bounds its characters, and the api, and the curation of the recipes voice ships, its bytes. | length ≥ 1; length ≤ 64 |
+| `no_image_input` | `true` |  | Its seats take no image input: a fact of what serves the weights, not a setting. A request that carries an image (an `input_image` content part on `/v1/responses`, an `image_url` part on `/v1/chat/completions`) is never offered a seat of the variant, and when no seat serving the model takes images it is refused `400 invalid_request`, its `param` the image's place (`input[0].content[1]`, `messages[0].content[1]`), rather than answered without the image or with its tokens routed wrong. DeepSeek-V4.1-Flash-1214 carries it while its TensorFold kit's image routing bias is 1017's; the variant that brings 1214's own leaves it out. Only a variant of a `generative` recipe says it; `true`, or left out. |  |
 | `file_sets` | array of any \| any |  | What its server reads beside the weights, from other repositories, each pinned as the weights are: a set is fetched from its own source at its own revision, and a file is used only when its digest matches. Each set is named for where its server reads it, once. Only an `exl3` variant names sets. A set lists its files (`files`), or names one file of its source that lists them (`manifest`), pinned by its sha256, with the bytes of every file it lists together (`bytes`): the node fetches the manifest, then each file it lists at the path it gives beside the manifest, held to the sha256 and size it gives, and refuses a manifest whose files are not `bytes` together. A manifest says a file a line, its sha256 first, its size second and its path last, apart by spaces; a line that starts with `#` says nothing. A kit of hundreds of kernel files is pinned so in a variant small enough for a seat's config. | items ≥ 1; items ≤ 4 |
 | `file_sets[].name` | string, one of `engram`, `kit` | yes | `engram`: a DeepSeek-V4.1 checkpoint's Engram tables, which TensorFold reads at /engram. `kit`: TensorFold's kernel kit for the model, which it reads at /kit. |  |
 | `file_sets[].source` | object | yes |  |  |

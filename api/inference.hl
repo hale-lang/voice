@@ -71,6 +71,12 @@ type InferenceRequest {
     // its `tools` lists the hosted `web_fetch` (web_fetch.hl): the
     // operator's alone
     web_fetch: Bool = false;
+    // where the first image it carries is, as a refusal's `param` names it
+    // (`image_at`); "" for a request of no image. Read once, when the
+    // request is read: a seat whose variant takes no image input is not
+    // offered it (`allowed`), and a model none of whose seats takes one
+    // refuses it (`refuse_images`)
+    image_at: String = "";
 }
 
 /// `Served`: what actually served a request.
@@ -1928,6 +1934,7 @@ locus Inference {
         admissible(self.store, p, k, r) or raise;
 
         let seats = self.store.seats() or fail metering_failed(err);
+        refuse_images(seats, r) or raise;
         let peeking = peeks(self.store, p.peek_set, p.peek, p.parent) or fail metering_failed(err);
         // a project's system key's requests, voice's own for it, are never
         // recorded whole
@@ -2437,10 +2444,11 @@ fn allowed_but_enabled(
 }
 
 /// True when `r` may be offered to `s`: enabled, carrying its data class,
-/// spending an account the key may spend (the one it names, if it names
-/// one).
+/// taking its images if it carries any (`takes_images`), spending an
+/// account the key may spend (the one it names, if it names one).
 fn allowed(s: st::SeatRow, p: st::ProjectRow, k: st::KeyRow, r: InferenceRequest) -> Bool {
     if !s.enabled || !has_name(s.data_classes.items, r.data_class) { return false; }
+    if len(r.image_at) > 0 && !takes_images(s.config) { return false; }
     if len(r.account) > 0 && s.account != r.account { return false; }
     return allows(p.accounts, s.account) && allows(k.accounts, s.account);
 }
@@ -3294,7 +3302,43 @@ fn read_inference(raw: String, endpoint: String) -> InferenceRequest fallible(Ap
         body: standard,
         conversation: conversation_in(body),
         web_fetch: endpoint == "responses" && asks_web_fetch(body),
+        image_at: image_at(body, endpoint),
     };
+}
+
+/// Where the first image request `body` (as it came in on `endpoint`,
+/// `chat` or `responses`) carries is, as a refusal's `param` names it: a
+/// Chat message's `image_url` content part (`messages[i].content[j]`), or a
+/// Responses input item's `input_image` part (`input[i].content[j]`; of a
+/// tool's output, `input[i].output[j]`) or the item itself (`input[i]`).
+/// "" for a request that carries none.
+fn image_at(body: String, endpoint: String) -> String {
+    let list = if endpoint == "chat" { "messages" } else { "input" };
+    let part = if endpoint == "chat" { "image_url" } else { "input_image" };
+    if kind_of(body, list) != "array" { return ""; }
+    let mut i = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, list));
+    while !it.done {
+        let item = std::str::trim(it.element);
+        let at = list + "[" + to_string(i) + "]";
+        if std::json::find_string_field(item, "type") == part { return at; }
+        for member in ["content", "output"] {
+            if kind_of(item, member) == "array" {
+                let mut j = 0;
+                let mut p = std::json::array_first(std::json::find_field_raw(item, member));
+                while !p.done {
+                    if std::json::find_string_field(std::str::trim(p.element), "type") == part {
+                        return at + "." + member + "[" + to_string(j) + "]";
+                    }
+                    j = j + 1;
+                    p = std::json::array_next(p);
+                }
+            }
+        }
+        i = i + 1;
+        it = std::json::array_next(it);
+    }
+    return "";
 }
 
 /// A reasoning level the standard names: voice takes all seven, and maps
@@ -3345,6 +3389,37 @@ fn refused_param(o: ServeOutcome, endpoint: String) -> String {
         return if endpoint == "chat" { "reasoning_effort" } else { "reasoning.effort" };
     }
     return "";
+}
+
+/// Whether a seat of config `config` takes a request's images: unless its
+/// variant says it takes no image input (`RecipeVariant.no_image_input`).
+fn takes_images(config: String) -> Bool {
+    let v = std::json::find_field_raw(config, "variant");
+    return std::str::trim(std::json::find_field_raw(v, "no_image_input")) != "true";
+}
+
+/// Refuses `r`, which carries an image (`r.image_at`), when seats serve its
+/// model and none of them takes one (`takes_images`): `400
+/// invalid_request`, its `param` the image's place, rather than the model
+/// answering without it or the image's tokens routed wrong. With seats of
+/// both kinds it is not refused: it is offered only those that take it
+/// (`allowed`).
+@bounded_by(seats)
+fn refuse_images(seats: st::SeatRows, r: InferenceRequest) -> Bool fallible(ApiError) {
+    if len(r.image_at) == 0 { return true; }
+    let mut serving = 0;
+    for s in seats.rows {
+        if seat_serves(s, r.model) {
+            if takes_images(s.config) { return true; }
+            serving = serving + 1;
+        }
+    }
+    if serving == 0 { return true; }
+    fail invalid(
+        "model " + r.model
+            + " takes no image input: send it text alone, or send the image to a model that takes images",
+        r.image_at
+    );
 }
 
 /// A level the seat's provider refused: the caller's error, which another

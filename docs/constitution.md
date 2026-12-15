@@ -217,7 +217,15 @@ witness `std::http::BodyReader::__start` ->
 declares the reader joins the program that uses it (below), so its code
 counts as the brain's own, whoever calls it. The library being a driver
 also keeps it from voice-decide (`decide_never_reaches_nats`) and from the
-hosted fetch (`fetch_reaches_no_driver`).
+hosted fetch (`fetch_reaches_no_driver`). Standalone with no token in the
+vault, the library also issues the brain its own (internals.md, "The
+scheduler's credential"): it mints it, keeps its digest in the store over
+the brain's session, and holds the token in a sealed locus of its own
+(`OwnToken`), whose methods alone read it and put it in the request's
+header, so the brain's code never holds that one either. A claim cannot
+say so: a plain `String` minted from the kernel's randomness is no
+`secret_use`, and claims track no data flow; the library being a driver,
+and the locus sealed, are what keep it there.
 
 ## What claims can say on v0.39.0
 

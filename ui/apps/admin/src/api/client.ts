@@ -5,9 +5,10 @@ import { useQuery, useQueries } from '@tanstack/react-query';
 import type { paths, components } from './schema';
 import { operatorToken, forgetOperatorToken } from './token';
 import { clockOffset } from '../screens/dynamic-schedule';
+import { QUERY_STYLE } from './query-style';
 
-/** The one way the UI reaches voice: spec/openapi.yaml, typed. */
-export const api = createClient<paths>({ baseUrl: '' });
+/** The one way the UI reaches voice: spec/openapi.yaml, typed, its query arrays as the contract writes them (query-style.ts). */
+export const api = createClient<paths>({ baseUrl: '', querySerializer: QUERY_STYLE });
 
 // Every admin request carries the operator token the admin plane takes
 // (token.ts); a token it refuses (401) is forgotten, and the UI asks for it

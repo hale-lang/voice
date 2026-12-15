@@ -111,12 +111,10 @@ docker compose exec api voice-api admin-token
 The UI asks for it once and keeps it in the browser.
 
 A dynamic placement's models are run by the brain's scheduler, which calls
-the api with a token of its own. Issue it once (and again to rotate it):
-it is written into the vault the brain reads, never printed.
-
-```sh
-docker compose exec api voice-api scheduler-token
-```
+the api with a token of its own. Nothing to do: the brain issues it
+itself, holds it in memory alone, and issues another each time it
+restarts. (`voice-api scheduler-token` is no longer needed; a token it
+writes into the vault the brain reads is used in its place.)
 
 ## Nightly builds
 
@@ -323,7 +321,9 @@ screens in layers:
   oldest wait, each seat's plan), **Requests** (the ledger,
   each request, filtered by project, key, model, status and time, paged,
   the filters kept in the URL; one opened shows its recording, for a
-  project or key that **peeks**: kept seven days) and
+  project or key that **peeks**: kept seven days; or its **analytics**,
+  the same requests summed by project, node, seat, model or account, each
+  with its tokens, spend and requests over the range) and
   **Live** (the fleet as a graph, lit while each request runs, the api
   instances live over the hub);
 - **Projects** (subprojects, keys, limits, budgets, peek; each project's

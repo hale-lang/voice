@@ -288,13 +288,14 @@ and another when the api refuses its own (`401`, at most one a minute).
 A token in the vault, the habitat's grafted or one `voice-api
 scheduler-token` wrote standalone, is presented in place of it, and the
 brain issues none while it is there; the entry is read at each pass, so
-one staged while the brain runs is taken from its next pass. Grafted
-where the habitat never drew the token (a secret declared after it
-grafted voice: the deployment this was found on), both sides fall back
-to the standalone path: the brain issues its own, and the api checks the
-store's row; once the habitat fills its entry, its token alone is taken
-and the store's admits nothing. No migration: the row and the digest are
-migration 58's.
+one filled while the brain runs is taken from its next pass. Grafted, the
+habitat's token alone authenticates the scheduler and the brain never
+issues one; a habitat that grafted voice before the secret was declared
+draws it from hale #2465 (hale v0.45.x), on the organism's upgrade.
+`voice-api scheduler-token` and the brain's own issue take one Postgres
+advisory lock, and the brain reads the vault again under it, so the
+brain never issues over a token the command kept and has not published.
+No migration: the row and the digest are migration 58's.
 
 ### Load times and the estimate
 

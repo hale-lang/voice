@@ -1514,23 +1514,22 @@ has the store take the new digest only while the token it read is still
 the one in force (`replace_scheduler_token`, compared in the write, so
 an endpoint's rotation meanwhile refuses it), and if the file cannot be
 put in the entry's place puts the digest before back, only while its own
-is still the one in force (`rotate_into_vault`). The one before stops admitting at once, on every api instance, since each check of a
+is still the one in force (`rotate_into_vault`). From reading the token
+in force to publishing the new one it also holds the scheduler token's
+lock, a Postgres advisory lock of its own key on a session of its own
+(`SCHEDULER_TOKEN_LOCK`), which the brain takes to issue its own token
+(see "The brain"), so the brain never issues one over a token the command
+kept and has not yet published, which would leave the vault holding a
+token the store no longer admits. The one before stops admitting at once, on every api instance, since each check of a
 `vs-` bearer reads the digest kept. The exposure's principal source
 (`AdminBearer`) names its holder `scheduler`, and `AdminRoles` gives it the
 role `scheduler`, which the schedule row alone requires: every other admin
 row is `403` for it, the event stream and the board (which admit the
 operator alone) `401`, the caller plane `401`; and the operator is `403` on
 the schedule row. Grafted, the habitat draws the token (hale.toml
-`[dna.secrets.scheduler-token]`, readers the api and the brain): while
-its entry is filled, the api compares a bearer with it on the sealed side
-(`Credential.matches`) and with nothing else (the store's row admits
-nothing), and both the endpoint and the command refuse to issue one.
-While the entry is empty or unnamed (a habitat that grafted voice before
-the secret was declared and never drew it since), the api checks the
-store's row as standalone does, so the brain's own token is taken
-(`habitat_holds_scheduler_token`). The entry is read fresh at each check,
-so a habitat that fills it later is taken from then, with no restart;
-the api says which it checks against, once each time that changes.
+`[dna.secrets.scheduler-token]`, readers the api and the brain), the api
+compares a bearer with it on the sealed side (`Credential.matches`), and
+both the endpoint and the command refuse to issue one.
 
 A training placement (`PlacementCreate.kind: training`,
 [`design/fine-tuning.md`](./design/fine-tuning.md)) is made by a gate of
@@ -1944,15 +1943,19 @@ Each second the one that works:
   it holds one (the brain's `HALE_VAULT_DIR`, entry `--scheduler-token`,
   else the habitat's `HALE_SECRET_SCHEDULER_TOKEN`, else
   `scheduler-token`), read fresh for each call and revealed in the
-  library alone; the entry is read at each pass and before each call, not
-  once at the start, so one filled or staged in place while the brain runs
-  is presented from its next pass, and the brain's own let go. Grafted,
-  the habitat draws it there, and the brain issues none while it holds
-  one. With the vault holding none, standalone (as on every install and
-  upgrade unless an operator put one there) and grafted alike (a habitat
-  that never drew the secret, declared after it grafted voice; the api
-  then checks the store's row, as standalone), the brain issues its own,
-  so no step is needed for dynamic placements to run: at the first pass of
+  library alone. The entry is read at each pass and before each call,
+  never once at the start, so one filled or staged in place while the
+  brain runs is presented from its next pass (after a `401` too), with no
+  restart. Grafted, the habitat draws it there, only the habitat's token
+  authenticates the scheduler (the api never takes the store's row), and
+  the brain issues none: while the habitat's entry is empty, dynamic
+  placements wait, said once, and the brain presents the token from the
+  pass after the habitat fills it. (A habitat that grafted voice before
+  the secret was declared drew it only from hale #2465, in hale v0.45.x,
+  which draws a newly declared secret on an organism's upgrade.)
+  Standalone with the vault holding none, as on every install and
+  upgrade unless an operator put one there, the brain issues its own, so
+  no step is needed for dynamic placements to run: at the first pass of
   each term it works (each time it takes the lock), the library mints a
   token (`vs-` and 64 hex digits from the kernel's randomness) and keeps
   its sha256 in `scheduler_token` in place of the one in force, exactly
@@ -1977,9 +1980,20 @@ Each second the one that works:
   while it is there (once it is removed, the brain issues its own again
   within a minute). A token from `POST /admin/v1/scheduler/token` serves only once
   written there: else the brain's next call is refused and it issues
-  itself another, which revokes the endpoint's. The brain says which token
-  it presents (the vault's, the habitat's, or its own), once each time
-  that changes;
+  itself another, which revokes the endpoint's. The brain issues its own
+  in a transaction that first tries the scheduler token's lock
+  (`TOKEN_LOCK`, never waited on), which `voice-api scheduler-token` holds
+  from keeping its token to publishing it, and reads the vault again under
+  it: while a rotation holds it the brain issues nothing that pass, and it
+  never issues over a token published meanwhile, so a rotation at once
+  with a brain's first pass leaves the published token in force.
+  Standalone, the store is the only authority: a vault the brain cannot
+  read (missing, unreadable or denied alike: hale's vault answers empty
+  bytes for each) is a vault holding none, so the brain issues its own and
+  the api takes it, which is the standalone path as designed; grafted, an
+  unreadable vault moves nothing, since only the habitat's token is taken.
+  The brain says which token it presents, the vault's, the habitat's or
+  its own, once each time that changes;
 - fails each fine-tuning job whose run no api instance saw end
   ([`brain/runs.hl`](../brain/runs.hl)): a job with a run whose seat no
   longer carries it, or whose node was revoked, fails (`run_lost`), with

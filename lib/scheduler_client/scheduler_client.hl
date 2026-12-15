@@ -8,9 +8,10 @@
 // into the request's `Authorization` header, as pond's Postgres driver
 // reveals its password into its startup message. Grafted, the habitat
 // draws it there; standalone, an operator may put one there (`voice-api
-// scheduler-token`), and it is presented in place of any other. With the
-// vault holding none (standalone, or grafted where the habitat never drew
-// it), the brain issues its own (`OwnToken`):
+// scheduler-token`), and it is presented in place of any other. The entry
+// is read at each pass and before each call, so one filled while the brain
+// runs is presented from then. Standalone with the vault holding none, the
+// brain issues its own (`OwnToken`):
 // minted here, kept in the api's store as its digest, as the api keeps one
 // it issues (migration 58), held in this process's memory alone, in a
 // sealed locus, and issued again at each term the brain works and whenever
@@ -55,6 +56,13 @@ const ISSUE_EVERY_S: Int = 60;
 /// digest). It answers the number kept: 1, or 0 when the session holds no
 /// lock.
 const ISSUE: String = "WITH held AS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND objid::bigint = (hashtext('voice.brain')::bigint & 4294967295) AND pid = pg_backend_pid()), before AS (SELECT issued_at FROM scheduler_token), kept AS (INSERT INTO scheduler_token (digest, issued_at) SELECT $1::text, date_trunc('second', now()) FROM held ON CONFLICT (id) DO UPDATE SET digest = EXCLUDED.digest, issued_at = EXCLUDED.issued_at RETURNING issued_at), logged AS (INSERT INTO change (at, principal, action, target, before, after) SELECT k.issued_at, 'scheduler', CASE WHEN b.issued_at IS NULL THEN 'create' ELSE 'rotate' END, 'scheduler/token', CASE WHEN b.issued_at IS NULL THEN NULL ELSE jsonb_build_object('issued_at', to_char(b.issued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) END, jsonb_build_object('issued_at', to_char(k.issued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) FROM kept k LEFT JOIN before b ON true RETURNING 1) SELECT count(*) FROM kept";
+
+/// The scheduler token's lock, for the transaction that issues the brain's
+/// own: the key `voice-api scheduler-token` holds from keeping a token to
+/// publishing it in the vault (api/scheduler.hl `SCHEDULER_TOKEN_LOCK`).
+/// Tried, never waited on: while a rotation holds it, the brain issues
+/// nothing that pass.
+const TOKEN_LOCK: String = "SELECT pg_try_advisory_xact_lock(hashtext('voice.scheduler_token'))";
 
 /// The schedule endpoint's URL for `placement` under the api's base URL
 /// (`http://host:port`, a trailing slash or not).
@@ -161,11 +169,15 @@ type Issued {
 }
 
 /// The api at `api` (its base URL), called with the scheduler token the
-/// vault keeps under `vault`, else the one the brain issued itself.
+/// vault keeps under `vault`, else, when it `issues` (standalone), the one
+/// the brain issued itself.
 locus SchedulerClient {
     params {
         api: String = "";
         vault: String = "";
+        // standalone: with the vault holding no token, the brain issues its
+        // own; grafted, the habitat draws it, and the brain issues none
+        issues: Bool = false;
         own: OwnToken = OwnToken { };
     }
 
@@ -176,20 +188,64 @@ locus SchedulerClient {
 
     /// Whether there is a token to present: the vault's, or the brain's own.
     fn ready() -> Bool {
-        return self.vault_ready() || self.own.held();
+        return self.vault_ready() || (self.issues && self.own.held());
     }
 
     /// Before a pass, on `conn`, the brain's session, which holds its lock,
-    /// at `now` (Unix seconds): with the vault holding a token, the brain's
-    /// own let go and none issued; with none there and none held, its own
-    /// issued, at most one each `ISSUE_EVERY_S` but the first of a term.
+    /// at `now` (Unix seconds): the vault read again, and with it holding a
+    /// token, the brain's own let go and none issued; standalone with none
+    /// there and none held, its own issued, at most one each
+    /// `ISSUE_EVERY_S` but the first of a term, in a transaction that holds
+    /// the scheduler token's lock (`TOKEN_LOCK`) and reads the vault again
+    /// under it: none is issued while a rotation into the vault holds the
+    /// lock, nor over a token it published meanwhile.
     fn provision(conn: pq::PgConn, now: Int) -> Issued {
         if self.vault_ready() {
             self.own.drop();
             return Issued { from_vault: true };
         }
-        if self.own.held() || !self.own.due(now) { return Issued { }; }
-        return self.own.issue(conn, now);
+        if !self.issues || self.own.held() || !self.own.due(now) { return Issued { }; }
+        let begun = conn.begin();
+        if !begun.ok {
+            return Issued {
+                failure: "beginning its transaction: " + begun.err.detail,
+                lost: begun.err.kind == "io",
+            };
+        }
+        let lock = conn.query_one(TOKEN_LOCK);
+        if !lock.ok {
+            conn.rollback();
+            return Issued {
+                failure: "the scheduler token's lock: " + lock.err.detail,
+                lost: lock.err.kind == "io",
+            };
+        }
+        if std::str::trim(lock.data) != "t" {
+            // a rotation into the vault holds it: the next pass reads what
+            // it published
+            conn.rollback();
+            return Issued { };
+        }
+        if self.vault_ready() {
+            conn.rollback();
+            self.own.drop();
+            return Issued { from_vault: true };
+        }
+        let issued = self.own.issue(conn, now);
+        if !issued.issued {
+            conn.rollback();
+            return issued;
+        }
+        let done = conn.commit();
+        if !done.ok {
+            conn.rollback();
+            self.own.drop();
+            return Issued {
+                failure: "committing it: " + done.err.detail,
+                lost: done.err.kind == "io",
+            };
+        }
+        return issued;
     }
 
     /// The brain lost its lock: its own token let go, and the next term
@@ -207,7 +263,7 @@ locus SchedulerClient {
         };
         let credential = std::secret::Credential { vault: self.vault };
         if !credential.ready() {
-            if !self.own.held() {
+            if !self.issues || !self.own.held() {
                 return Answer { failure: "the vault holds no scheduler token under " + self.vault };
             }
             let a = self.own.post(url, body);

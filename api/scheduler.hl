@@ -14,9 +14,7 @@
 // another stops the one before at once. Grafted, the habitat draws it
 // (hale.toml `[dna.secrets.scheduler-token]`) into the vault the api and
 // the brain both read, and the api compares it there, sealed, and issues
-// none; while that entry is empty (a habitat that never drew a secret
-// declared after it grafted voice), the token is the store's, as
-// standalone (`habitat_holds_scheduler_token`).
+// none.
 
 /// What a scheduler token starts with.
 const SCHEDULER_PREFIX: String = "vs-";
@@ -30,16 +28,6 @@ const SCHEDULER_ENTRY: String = "scheduler-token";
 fn granted_scheduler_entry() -> String {
     if !std::env::var_exists("HALE_SECRET_SCHEDULER_TOKEN") { return ""; }
     return std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"));
-}
-
-/// Grafted, whether the habitat holds the scheduler token: its entry named
-/// (`entry`) and filled, read fresh. A habitat that never drew it (one that
-/// grafted voice before the secret was declared, and never drew it since)
-/// leaves the entry empty or unnamed; the scheduler's credential is then
-/// the store's, as standalone: the brain issues its own, and the api checks
-/// it against the store. Once the habitat fills it, it alone is taken.
-fn habitat_holds_scheduler_token(entry: String) -> Bool {
-    return len(entry) > 0 && std::secret::Credential { vault: entry }.ready();
 }
 
 /// `SchedulerToken`: the scheduler token, answered once as it is issued,
@@ -98,11 +86,11 @@ locus SchedulerTokens {
         return self.keep(token, before) or raise;
     }
 
-    /// A new scheduler token, kept nowhere yet. Refused while the habitat
-    /// holds the token. Once a request or a run, as `issue`.
+    /// A new scheduler token, kept nowhere yet. Grafted, refused. Once a
+    /// request or a run, as `issue`.
     @unbounded
     fn mint() -> String fallible(CtlError) {
-        if habitat_holds_scheduler_token(granted_scheduler_entry()) {
+        if len(granted_scheduler_entry()) > 0 {
             fail clash(
                 "the habitat holds the scheduler token (hale.toml [dna.secrets.scheduler-token]): rotate it there",
             );
@@ -161,9 +149,9 @@ locus SchedulerTokens {
 /// vault directory `DIR` (`--vault`, else `VOICE_SCHEDULER_VAULT`) as entry
 /// `NAME` (`scheduler-token` by default), mode 600, replacing the one
 /// before, where the brain reads it (`--scheduler-token NAME`). It prints
-/// no secret. Refused while the habitat holds the token.
+/// no secret. Grafted, refused: the habitat draws the token.
 fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
-    if habitat_holds_scheduler_token(granted_scheduler_entry()) {
+    if len(granted_scheduler_entry()) > 0 {
         log_error(
             "scheduler-token: the habitat holds the scheduler token (hale.toml [dna.secrets.scheduler-token])",
             "",
@@ -192,7 +180,31 @@ fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
         return 2;
     }
     let tokens = SchedulerTokens { store: st::PgStore { url: database } };
+    // the scheduler token's lock, held from reading the token in force to
+    // publishing the new one, which the brain takes to issue its own: it
+    // never issues over one this run keeps and has not published yet
+    let lock = token_lock(database);
+    let opened = lock.open();
+    if !opened.ok {
+        log_error(
+            "scheduler-token: the database is unreachable for the scheduler token's lock: "
+                + opened.err.detail,
+            "",
+        );
+        return 1;
+    }
+    let held = lock.query_one(SCHEDULER_TOKEN_LOCK);
+    if !held.ok {
+        lock.close();
+        log_error(
+            "scheduler-token: the scheduler token's lock could not be taken: " + held.err.detail,
+            "",
+        );
+        return 1;
+    }
     let failed = rotate_into_vault(tokens, vault, entry);
+    lock.query_one(SCHEDULER_TOKEN_UNLOCK);
+    lock.close();
     if len(failed) > 0 {
         log_error("scheduler-token: " + failed, std::log::kv("vault", vault));
         return 1;
@@ -202,6 +214,33 @@ fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
         fields2(std::log::kv("vault", vault), std::log::kv("entry", entry)),
     );
     return 0;
+}
+
+/// The scheduler token's lock (a Postgres advisory lock, its own key):
+/// `voice-api scheduler-token` holds it on a session of its own from
+/// reading the token in force to publishing the new one in the vault, and
+/// the brain takes it for each token it issues itself, reading its vault
+/// again under it (lib/scheduler_client `TOKEN_LOCK`, the same key), so it
+/// never issues one over a token kept and not yet published, which would
+/// leave the vault holding a token the store no longer admits.
+const SCHEDULER_TOKEN_LOCK: String = "SELECT pg_advisory_lock(hashtext('voice.scheduler_token'))";
+const SCHEDULER_TOKEN_UNLOCK: String = "SELECT pg_advisory_unlock(hashtext('voice.scheduler_token'))";
+
+/// A session of its own on `database` for the scheduler token's lock, not
+/// yet opened.
+fn token_lock(database: String) -> pq::PgConn {
+    let d = st::parse_dsn(database);
+    let conn = pq::PgConn {
+        host: d.host,
+        port: d.port,
+        user: d.user,
+        password: d.password,
+        vault: d.vault,
+        database: d.database,
+        sslmode: d.sslmode,
+        tls_options: st::dsn_tls_options(d),
+    };
+    return conn;
 }
 
 /// Rotate the scheduler token into vault directory `vault` as `entry`, the

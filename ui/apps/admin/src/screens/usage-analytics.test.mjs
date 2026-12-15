@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { byOf, bucketOf, analyticsRows, mediaShown, minutesSaid, seriesOf, rowTarget, valueSaid, SUMMARY_GROUPS, SERIES_MAX } from './usage-analytics.ts';
+import { byOf, bucketOf, analyticsRows, oneCurrency, mediaShown, minutesSaid, seriesOf, rowTarget, valueSaid, SUMMARY_GROUPS, SERIES_MAX } from './usage-analytics.ts';
 
 /** A summary group as `summarizeUsage` answers it. */
 const g = (group, over = {}) => ({
@@ -68,6 +68,22 @@ test('rows: the most spent first, then the most tokens, then the most requests, 
   assert.deepEqual(rows.map((r) => r.value), ['node-b', 'node-c', 'node-a', '', 'node-d']);
 });
 
+test('spend in several currencies does not add up: the rows rank by tokens, then requests', () => {
+  const groups = [
+    g({ account: 'paid-eur' }, { price_micros: 9_000, currency: 'EUR', input_tokens: 10 }),
+    g({ account: 'paid-usd' }, { price_micros: 1_000, currency: 'USD', input_tokens: 500 }),
+    g({ account: 'local' }, { input_tokens: 500, requests: 3 }),
+  ];
+  const rows = analyticsRows(groups, 'account');
+  assert.equal(oneCurrency(rows), false);
+  assert.deepEqual(rows.map((r) => r.value), ['local', 'paid-usd', 'paid-eur']);
+  // in one currency, spend ranks them
+  const one = analyticsRows([groups[1], groups[2], g({ account: 'paid-b' }, { price_micros: 2_000, currency: 'USD' })], 'account');
+  assert.equal(oneCurrency(one), true);
+  assert.deepEqual(one.map((r) => r.value), ['paid-b', 'paid-usd', 'local']);
+  assert.equal(oneCurrency([]), true);
+});
+
 test('audio, images and trained tokens are columns only when a row has any', () => {
   const plain = analyticsRows([g({ model: 'chat-1' }, { input_tokens: 5 })], 'model');
   assert.deepEqual(mediaShown(plain), { audio: false, images: false, trained: false });
@@ -120,6 +136,14 @@ test('an answer as long as one can be may be short at its earliest bucket: the s
   assert.equal(s.cut, true);
   assert.equal(s.start, '2026-12-15T00:00:00.000Z');
   assert.deepEqual(s.values.get('node-a/s-0'), [1]);
+});
+
+test('at the limit with every pair in the current bucket, no whole bucket is left: no series, cut', () => {
+  const groups = Array.from({ length: SUMMARY_GROUPS }, (_, i) => g({ project: `p-${i}`, hour: '2026-12-15T10:00:00Z' }));
+  const s = seriesOf(groups, 'project', 'hour', '2026-12-15T09:30:00Z', Date.parse('2026-12-15T10:40:00Z'));
+  assert.equal(s.cut, true);
+  assert.equal(s.count, 0);
+  assert.equal(s.values.size, 0);
 });
 
 test('a range longer than the most buckets a series draws shows its latest', () => {

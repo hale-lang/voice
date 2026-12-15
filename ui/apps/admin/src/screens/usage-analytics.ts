@@ -53,7 +53,9 @@ export type AnalyticsRow = {
 /**
  * The summary's groups as a row each by `by` (a group in several
  * currencies is one row): the most spent first, then the most tokens,
- * then the most requests, then by value.
+ * then the most requests, then by value. Spend in several currencies
+ * does not add up, so when the rows spent in more than one
+ * (`oneCurrency`), they rank by tokens, then requests, then value.
  */
 export function analyticsRows(groups: readonly SummaryGroup[], by: AnalyticsBy): AnalyticsRow[] {
   const rows = new Map<string, AnalyticsRow>();
@@ -74,10 +76,17 @@ export function analyticsRows(groups: readonly SummaryGroup[], by: AnalyticsBy):
     if (g.last_at > r.lastAt) r.lastAt = g.last_at;
     rows.set(value, r);
   }
-  const spent = (r: AnalyticsRow) => r.spend.reduce((n, s) => n + s.micros, 0);
+  const all = [...rows.values()];
+  const bySpend = oneCurrency(all);
+  const spent = (r: AnalyticsRow) => (bySpend ? r.spend.reduce((n, s) => n + s.micros, 0) : 0);
   const tokens = (r: AnalyticsRow) => r.input + r.output;
-  for (const r of rows.values()) r.spend.sort((a, b) => b.micros - a.micros || a.currency.localeCompare(b.currency));
-  return [...rows.values()].sort((a, b) => spent(b) - spent(a) || tokens(b) - tokens(a) || b.requests - a.requests || a.value.localeCompare(b.value));
+  for (const r of all) r.spend.sort((a, b) => b.micros - a.micros || a.currency.localeCompare(b.currency));
+  return all.sort((a, b) => spent(b) - spent(a) || tokens(b) - tokens(a) || b.requests - a.requests || a.value.localeCompare(b.value));
+}
+
+/** True when the rows spent in one currency at most: their spend ranks them. */
+export function oneCurrency(rows: readonly AnalyticsRow[]): boolean {
+  return new Set(rows.flatMap((r) => r.spend.map((s) => s.currency))).size <= 1;
 }
 
 /** The columns only some ledgers have: shown when a row has any. */
@@ -105,6 +114,9 @@ export const SERIES_MAX = 400;
  * have left out the least recently active (group, bucket) pairs, so the
  * earliest bucket it has may be short: the series then starts after it,
  * and says it is `cut`; so too a range longer than `SERIES_MAX` buckets.
+ * When the short bucket is the latest (every pair the answer holds is in
+ * the current one), no whole bucket is left: the series is none, `count`
+ * 0 and no values, and `cut`.
  */
 export function seriesOf(
   groups: readonly SummaryGroup[],
@@ -123,6 +135,7 @@ export function seriesOf(
   if (groups.length >= SUMMARY_GROUPS && at.length && earliest + step > start) {
     start = earliest + step;
     cut = true;
+    if (start > end) return { start: new Date(start).toISOString(), bucket, count: 0, values: new Map(), cut };
   }
   if (end - start >= SERIES_MAX * step) {
     start = end - (SERIES_MAX - 1) * step;

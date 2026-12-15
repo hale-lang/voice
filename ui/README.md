@@ -136,7 +136,8 @@ the overview, its Tools under Conversations.
 - **Requests** and **Conversations:** the ledger, each a live table filtered and paged in the URL; a row opens the request or the conversation.
   Requests' **analytics** (`?by=`) sum the same filters and range by
   project, node, seat, model or account (`summarizeUsage`): a row per
-  group, the most spent first, with its requests, tokens in and out,
+  group, the most spent first (the most tokens, when the rows spent in
+  several currencies), with its requests, tokens in and out,
   audio minutes and images where there are any, and spend per currency,
   and a sparkline of its requests by the hour (a range of two days or
   less) or the day, from a second summary grouped by the bucket too. A

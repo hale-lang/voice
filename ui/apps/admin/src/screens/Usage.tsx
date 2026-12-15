@@ -22,6 +22,7 @@ import {
   bucketOf,
   mediaShown,
   minutesSaid,
+  oneCurrency,
   rowTarget,
   seriesOf,
   valueSaid,
@@ -262,6 +263,7 @@ function Analytics({ view, by, from, set }: { view: UsageView; by: AnalyticsBy; 
   const rows = useMemo(() => (totals.data ? analyticsRows(totals.data.data, by) : null), [totals.data, by]);
   const series = useMemo(() => (over.data ? seriesOf(over.data.data, by, bucket, from, over.dataUpdatedAt) : null), [over.data, over.dataUpdatedAt, by, bucket, from]);
   const shown = mediaShown(rows ?? []);
+  const bySpend = oneCurrency(rows ?? []);
   const lead = (r: AnalyticsRow) => rowTarget(by, r.value);
   const seriesSaid = series ? `requests by the ${bucket}, ${count(series.count)} from ${when(series.start)}` : '';
   return (
@@ -302,13 +304,19 @@ function Analytics({ view, by, from, set }: { view: UsageView; by: AnalyticsBy; 
               ...(shown.audio ? [{ key: 'audio', header: 'Audio', num: true, render: (r: AnalyticsRow) => (r.audioMs ? minutesSaid(r.audioMs) : <span className="faint">–</span>) }] : []),
               ...(shown.images ? [{ key: 'images', header: 'Images', num: true, render: (r: AnalyticsRow) => (r.images ? count(r.images) : <span className="faint">–</span>) }] : []),
               ...(shown.trained ? [{ key: 'trained', header: 'Trained', num: true, render: (r: AnalyticsRow) => <Tokens n={r.trained} /> }] : []),
-              { key: 'spend', header: 'Spend', num: true, render: (r) => (r.spend.length ? r.spend.map((x) => micros(x.micros, x.currency)).join(' + ') : <span className="faint">–</span>) },
+              {
+                key: 'spend',
+                header: bySpend ? 'Spend' : <span title="spent in several currencies, which do not add up: the rows rank by tokens, then requests">Spend</span>,
+                num: true,
+                render: (r) => (r.spend.length ? r.spend.map((x) => micros(x.micros, x.currency)).join(' + ') : <span className="faint">–</span>),
+              },
               {
                 key: 'series',
                 header: `By ${bucket}`,
                 render: (r) => {
                   const values = series?.values.get(r.value);
                   if (!series) return over.isError ? <span className="faint" title={over.error.message}>–</span> : <span className="faint">…</span>;
+                  if (series.count === 0) return <span className="faint" title={`no whole ${bucket} to draw`}>–</span>;
                   const line = values ?? new Array<number>(series.count).fill(0);
                   return (
                     <span title={`${seriesSaid}; at most ${count(Math.max(...line))} in one`}>
@@ -321,7 +329,9 @@ function Analytics({ view, by, from, set }: { view: UsageView; by: AnalyticsBy; 
             ]}
             empty={filtered(view) ? 'No request matches these filters: nothing to sum.' : 'No requests yet: nothing to sum.'}
           />
-          {series?.cut && <p className="c-wait" style={{ marginBottom: 0 }}>the series start at {when(series.start)}: what came before is more than one summary holds</p>}
+          {!bySpend && <p className="faint" style={{ marginBottom: 0 }}>spent in several currencies, which do not add up: the rows rank by tokens, then requests</p>}
+          {series?.cut && series.count > 0 && <p className="c-wait" style={{ marginBottom: 0 }}>the series start at {when(series.start)}: what came before is more than one summary holds</p>}
+          {series?.cut && series.count === 0 && <p className="c-wait" style={{ marginBottom: 0 }}>no series: the summary by the {bucket} held more than one answer does, and its only {bucket}, this one, may be short</p>}
           {totals.data && totals.data.data.length >= SUMMARY_GROUPS && (
             <p className="c-wait" style={{ marginBottom: 0 }}>only the {count(SUMMARY_GROUPS)} most recently active {by}s are summed</p>
           )}

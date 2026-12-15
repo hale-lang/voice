@@ -73,6 +73,17 @@ await expect('llama-server, a merged entry in a block that kept the rule', 'llam
 const mergedOver = b => b.max_tokens === 2 || b.tools ? good(b)
   : reply([S, ...words(b.reasoning_budget_tokens), mergedEntry, E, t('3')], '3');
 await expect('llama-server, entries past the budget with a merged one', 'llama-server', mergedOver, 'fail');
+// a merged entry first, then 1,023 ASCII entries at 1,024: at least 1,025
+// tokens, a provable overrun, however many tokens the entry stood for
+const mergedFirst = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, mergedEntry, ...words(b.reasoning_budget_tokens - 1), E, t('3')], '3');
+await expect('llama-server, a merged entry then 1,023 entries at 1,024', 'llama-server', mergedFirst, 'fail', 'should begin the forced end');
+// the rule breaks only if the merged entry stood for three tokens, not the
+// two it proves (1,020 + 2 + 2 keeps it; 1,020 + 3 + 2 does not):
+// inconclusive, never a failure
+const mergedAmbiguous = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(b.reasoning_budget_tokens - 4), mergedEntry, ...words(2), E, t('3')], '3');
+await expect('llama-server, an overrun only at a merged entry\'s most tokens', 'llama-server', mergedAmbiguous, 'inconclusive', 'only if a merged entry stood for more');
 // a split character is not checked live on llama-server, and it says so
 await expect('llama-server says the split character is not observable', 'llama-server', good, 'pass', "split character: not observable through llama-server's API; covered by the node replay of the pinned rule");
 // two blocks that hold no more than one budget between them cannot tell a

@@ -538,15 +538,22 @@ b12977's rule, its UTF-8 check with it, over a split-character fixture,
 and that is where it is verified. The design's live split-character case
 above is replaced by it.
 
-**What a count is on llama-server.** For the same reason a block's count
-there is of entries, a lower bound on its tokens. The replay never fails
-a block that kept the rule on that count (a merged entry is a whole
-character, and fewer entries than tokens only move the rule's mark
-later), but a block may run past its budget unseen by as many tokens as
-its merged entries hid. The script tells its counts as entries, and the
-merged entries it could recognise (an entry whose own `top_logprobs`
-show the sampled token's piece shorter than the entry's bytes). vLLM
-sends a token an entry, and its counts are exact.
+**What a count is on llama-server.** For the same reason an entry there
+may stand for several tokens. One the script recognises as merged (its
+own `top_logprobs` show the sampled token's piece shorter than the
+entry's bytes) proves at least two tokens and at most one a byte before
+that last piece and the last piece itself; every token but the last
+left a character unfinished, so none of them was whole by the sampler's
+UTF-8 check, and the last was whole as its own piece says. The replay
+runs b12977's rule over the tokens twice, each merged entry at its
+fewest and at its most: a trace that breaks the rule at the fewest is a
+provable overrun and fails (a merged character, then 1,023 more entries
+at a budget of 1,024, is at least 1,025 tokens); one that breaks it only
+at the most is ambiguous, and inconclusive. A block's count takes each
+merged entry at its two, a lower bound on its tokens. An entry merged but
+not recognised (its sampled token not among its `top_logprobs`) counts
+one, and an overrun may hide behind the tokens it held. vLLM sends a
+token an entry, and its counts are exact.
 
 On the Spark's node, for each seat (Qwen 4 under llama-server; a vLLM
 variant with a reasoning parser):

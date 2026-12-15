@@ -52,8 +52,11 @@ export function request(model, messages, extra) {
 // server-task.cpp `probs_vector_to_json`), its bytes all of theirs, its
 // `id` the last token's alone. Such an entry is marked `merged` when its
 // own `top_logprobs` show the sampled token's piece (the entry's `id`)
-// shorter than the entry's bytes; it stands for at least two tokens, and
-// how many the API does not say. vLLM sends a token an entry.
+// shorter than the entry's bytes. It stands for at least two tokens and
+// at most one a byte before that last piece and the last piece itself
+// (`kMax`); every one but the last left a character unfinished, so by the
+// sampler's UTF-8 check none of them was whole, and the last was whole as
+// its own piece says (`lastWhole`). vLLM sends a token an entry.
 export function trace(reply) {
   const content = reply?.choices?.[0]?.logprobs?.content;
   if (!Array.isArray(content)) return [];
@@ -61,6 +64,10 @@ export function trace(reply) {
     const b = Buffer.from(Array.isArray(t.bytes) ? t.bytes : Buffer.from(String(t.token ?? ''), 'utf8'));
     const own = Array.isArray(t.top_logprobs) ? t.top_logprobs.find(c => c && c.id !== undefined && c.id === t.id && Array.isArray(c.bytes)) : undefined;
     b.merged = own !== undefined && own.bytes.length < b.length;
+    if (b.merged) {
+      b.kMax = b.length - own.bytes.length + 1;
+      b.lastWhole = utf8Complete(Buffer.from(own.bytes));
+    }
     return b;
   });
 }
@@ -78,15 +85,30 @@ export function utf8Complete(b) {
   return false;
 }
 
-// The blocks `pieces` hold, each its thinking pieces' count and whether it
-// ended (`ended`: by its end tag, the model's or forced), and the first
-// place the pieces break the engine's rule at `budget`.
-export function replay(engine, pieces, budget, { open = false, start = '<think>', end = '</think>' } = {}) {
+// The blocks `pieces` hold, each its thinking tokens' count and whether
+// it ended (`ended`: by its end tag, the model's or forced), and the first
+// place the pieces break the engine's rule at `budget`: `wrong` when they
+// break it however many tokens each merged entry stood for (a provable
+// overrun), `ambiguous` when they break it only if a merged entry stood
+// for more than the two tokens it proves. A block's count takes each
+// merged entry at its fewest, two, so it is a lower bound on its tokens;
+// an entry llama-server merged that `trace` could not recognise counts
+// one.
+export function replay(engine, pieces, budget, tags = {}) {
+  const fewest = replayAt(engine, pieces, budget, tags, false);
+  const most = replayAt(engine, pieces, budget, tags, true);
+  return { blocks: fewest.blocks, wrong: fewest.wrong, ambiguous: fewest.wrong ? '' : most.wrong };
+}
+
+// The replay with each merged entry standing for its fewest tokens (two),
+// or its most (`kMax`): b12977's sampler over the tokens, each counted
+// against the budget and judged whole or not by its own piece.
+function replayAt(engine, pieces, budget, { open = false, start = '<think>', end = '</think>' } = {}, most) {
   const isTag = (b, tag) => b.toString('utf8').trim() === tag;
   const blocks = [];
   let wrong = '';
   let state = 'idle';
-  // `n` counts entries; `merged` those that stand for more than one token
+  // `n` counts tokens; `merged` the entries that stand for more than one
   let n = 0, merged = 0, remaining = budget;
   const startBlock = () => { state = 'counting'; n = 0; merged = 0; remaining = budget; if (remaining <= 0) state = 'forcing'; };
   if (open) startBlock();
@@ -101,17 +123,21 @@ export function replay(engine, pieces, budget, { open = false, start = '<think>'
       return;
     }
     if (isTag(p, end)) { blocks.push({ n, merged, ended: true }); state = 'done'; return; }
-    n++;
+    const k = p.merged ? (most ? p.kMax : 2) : 1;
     if (p.merged) merged++;
-    if (engine === 'vllm') {
-      // the tracker forces the end once the block holds `budget` pieces
-      if (n >= budget) state = 'forcing';
-      return;
+    for (let j = 1; j <= k; j++) {
+      n++;
+      if (engine === 'vllm') {
+        // the tracker forces the end once the block holds `budget` tokens
+        if (n >= budget) state = 'forcing';
+        continue;
+      }
+      // a merged entry's tokens but its last left a character unfinished
+      const whole = p.merged ? (j === k && p.lastWhole) : utf8Complete(p);
+      if (state === 'waiting') { if (whole) state = 'forcing'; continue; }
+      remaining--;
+      if (remaining <= 0) state = whole ? 'forcing' : 'waiting';
     }
-    const whole = utf8Complete(p);
-    if (state === 'waiting') { if (whole) state = 'forcing'; return; }
-    remaining--;
-    if (remaining <= 0) state = whole ? 'forcing' : 'waiting';
   });
   if (state !== 'idle' && state !== 'done') blocks.push({ n, merged, ended: false });
   return { blocks, wrong };
@@ -121,18 +147,17 @@ const LONG = [{ role: 'user', content: 'Work out, step by step and at length, ho
 const TOOLS = [{ type: 'function', function: { name: 'lookup', description: 'Look a word up.', parameters: { type: 'object', properties: { word: { type: 'string' } }, required: ['word'] } } }];
 const TWICE = [{ role: 'user', content: 'Think about which word to look up, look up "voice", then think again about what you found and answer.' }];
 
-// What a block's count is worth when entries merged tokens: each count is
-// of entries, so a lower bound on the block's tokens. The replay then
-// never fails a block that kept the rule (a merged entry is a whole
-// character, and fewer entries than tokens only bring the rule's mark
-// later), but a block may run past its budget unseen by as many tokens as
-// its merged entries hide.
-// A merged entry is known only when its own `top_logprobs` hold the
-// sampled token, so on llama-server every count is told as entries.
+// What a block's count is worth on llama-server: each merged entry is
+// counted at the two tokens it proves, so a count is a lower bound on the
+// block's tokens. A replay that fails on it is a provable overrun; one
+// that fails only at a merged entry's most tokens is ambiguous. A merged
+// entry is recognised only when its own `top_logprobs` hold the sampled
+// token; one not recognised counts one, and an overrun may hide behind
+// the tokens it merged.
 function bound(engine, blocks) {
   if (engine !== 'llama-server') return '';
   const merged = blocks.reduce((a, b) => a + (b.merged || 0), 0);
-  return ` (counts are entries, each a lower bound on the block's tokens where llama-server merged a split character's; ${merged} merged entr${merged === 1 ? 'y' : 'ies'} seen, and a block's overrun may hide behind as many tokens as they merged)`;
+  return ` (counts are tokens at their fewest, a lower bound where llama-server merged a split character's; ${merged} merged entr${merged === 1 ? 'y' : 'ies'} recognised, each at its two tokens)`;
 }
 
 // Every check against a seat: `ask(body)` answers a chat request with the
@@ -158,6 +183,7 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
       if (pieces.length === 0) { inconclusive(what, 'the reply carries no token trace (logprobs.content)'); continue; }
       const r = replay(engine, pieces, budget, tags);
       if (r.wrong) fail(what, r.wrong);
+      else if (r.ambiguous) inconclusive(what, `the rule breaks only if a merged entry stood for more than its two tokens: ${r.ambiguous}`);
       else if (r.blocks.length === 0) inconclusive(what, `no thinking block in ${pieces.length} pieces (does the model think, and are its tags ${start} ${end}?)`);
       else if (r.blocks.some(b => !b.ended)) fail(what, `a block never ended: ${r.blocks.map(b => b.n).join(',')} piece(s)`);
       else if (!(choice.message?.content || '').trim()) fail(what, 'no visible answer: ' + choice.finish_reason);
@@ -185,6 +211,7 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
     const total = r.blocks.reduce((a, b) => a + b.n, 0);
     if (pieces.length === 0) inconclusive('two blocks', 'the reply carries no token trace');
     else if (r.wrong) fail('two blocks', r.wrong);
+    else if (r.ambiguous) inconclusive('two blocks', `the rule breaks only if a merged entry stood for more than its two tokens: ${r.ambiguous}`);
     else if (r.blocks.some(b => !b.ended)) fail('two blocks', `a block never ended: ${r.blocks.map(b => b.n).join(',')}`);
     else if (r.blocks.length < 2) inconclusive('two blocks', `the model thought in ${r.blocks.length} block(s); ask again, or use a model that thinks around its calls`);
     else if (total <= budget) inconclusive('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')} hold ${total}, no more than one budget of ${budget}: they cannot tell a budget per block from a shared one; ask again`);

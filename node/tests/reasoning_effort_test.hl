@@ -370,9 +370,11 @@ fn cap_filled() {
 }
 
 /// A hosted provider's refusal of a level fails the request, not the seat:
-/// a 400 naming `reasoning` or `effort` is the caller's error, not
-/// retryable, naming the member; any other 400, or the same from a seat
-/// voice runs, is a seat failure as before.
+/// a 400 to a request that sent a level, naming the level's field (its
+/// `param`, else its message), is the caller's error, not retryable,
+/// naming the member; any other 400 (one naming another `param`, one to a
+/// request that sent no level), or the same from a seat voice runs, is a
+/// seat failure as before.
 fn refusals() {
     let refusal = "{\"error\":{\"message\":\"Unsupported value: 'reasoning_effort' does not support 'minimal' with this model.\",\"type\":\"invalid_request_error\",\"param\":\"reasoning_effort\",\"code\":\"unsupported_value\"}}";
     let run = node::compat_play(
@@ -435,6 +437,62 @@ fn refusals() {
         refusal,
     );
     std::test::assert_eq_str(own.refused, "", "nor a refusal from a seat voice runs");
+
+    // a 400 that names another member is a seat failure as before, though
+    // its message speaks of reasoning: with no level sent, or with one
+    let temperature = "{\"error\":{\"message\":\"temperature is unsupported on reasoning models\",\"type\":\"invalid_request_error\",\"param\":\"temperature\",\"code\":\"unsupported_parameter\"}}";
+    for level in ["", "low"] {
+        let t = node::compat_play(
+            "resp_t8",
+            "voice-1",
+            "m",
+            body(level, -1),
+            hosted(),
+            400,
+            temperature,
+        );
+        std::test::assert_eq_str(
+            t.refused,
+            "",
+            "a refusal of temperature, the level "
+                + (if len(level) > 0 { level } else { "unsent" }),
+        );
+        let failed = node::run_failed_result("resp_t8", t);
+        std::test::assert(
+            std::str::contains(failed, "\"code\":\"engine_failed\"")
+                && std::str::contains(failed, "\"retryable\":true")
+                && !std::str::contains(failed, "\"param\""),
+            "a retryable seat failure naming no member: " + failed,
+        );
+    }
+    // a refusal naming the level's field, from a request that sent none:
+    // it cannot be the caller's level, so a seat failure as before
+    let unsent = node::compat_play("resp_t9", "voice-1", "m", body("", -1), hosted(), 400, refusal);
+    std::test::assert_eq_str(unsent.refused, "", "no level sent, none refused");
+    // the field as a provider may name it, each sent a level
+    for param in ["reasoning_effort", "reasoning.effort", "reasoning"] {
+        let named = node::compat_play(
+            "resp_t10",
+            "voice-1",
+            "m",
+            body("xhigh", -1),
+            hosted(),
+            400,
+            "{\"error\":{\"message\":\"Unsupported value\",\"param\":" + node::q(param) + "}}",
+        );
+        std::test::assert_eq_str(named.refused, "reasoning.effort", "its param " + param);
+    }
+    // with no param, only a message that names the field
+    let vague = node::compat_play(
+        "resp_t11",
+        "voice-1",
+        "m",
+        body("low", -1),
+        hosted(),
+        400,
+        "{\"error\":{\"message\":\"this model does no reasoning at this effort\"}}",
+    );
+    std::test::assert_eq_str(vague.refused, "", "a message that does not name the field");
 }
 
 // ---- the pinned engines' forcing rules, replayed ------------------------

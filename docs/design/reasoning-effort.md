@@ -492,7 +492,14 @@ The implementation is a follow-up PR.
   `chat_template_kwargs.enable_thinking: false`.
 - The refusal is `Result.error.param: reasoning.effort` on an
   `invalid_request` failure (protocol.yaml); the api answers it
-  `400 invalid_request`, voice's envelope type for a caller's error.
+  `400 invalid_request`, voice's envelope type for a caller's error. "A
+  400 that names `reasoning` or `effort`" is narrowed, as review found an
+  unrelated 400 (`param: temperature`, "temperature is unsupported on
+  reasoning models") taken for one: it counts only when voice sent the
+  seat a level and the provider names that field as the cause, its
+  `param` `reasoning_effort`, `reasoning.effort` or `reasoning`, or, with
+  no `param`, a message naming `reasoning_effort`, `reasoning.effort` or
+  "reasoning effort" (`reasoning_refusal`).
 - `voice.served.reasoning` is `ServedReasoning` in `spec/openapi.yaml`, on
   the answer's `served` only: `Served`, which usage records share, does
   not carry it, as a record does not keep it.
@@ -529,6 +536,14 @@ cd spec/validate
 node reasoning-live.mjs llama-server http://127.0.0.1:<port>/v1 <data>/run/<seat>.key <model> --open
 node reasoning-live.mjs vllm http://127.0.0.1:<port>/v1 <data>/run/<seat>.key <model> --open
 ```
+
+A check passes only on evidence: the generated tokens' trace (the script
+asks `top_logprobs: 1`; llama-server reads it as `n_probs`, and 0 gives
+no trace) and a thinking block that ended. A reply with no trace, or a
+required case the model never produced (two blocks, a split character),
+is INCONCLUSIVE and exits 2; a failure exits 1.
+`spec/validate/reasoning-live.test.mjs` runs it over canned replies in
+CI.
 
 `--open` is for a template that opens the thinking block in the prompt
 (Qwen's and DeepSeek's do); `--start` and `--end` name other thinking

@@ -871,18 +871,27 @@ fn error_datum(status: Int, body: String) -> Datum {
 }
 
 /// True when an upstream's error answer (`status`, its `error` object `e`)
-/// refuses the request's reasoning level: a 400 whose message, `param` or
-/// `code` names `reasoning` or `effort`, as a provider refuses a level its
-/// model does not take. The level is the caller's own field, which another
-/// seat would refuse too: the caller's error, never a failover (Upstream
-/// `refused`, for a hosted seat).
+/// names the reasoning level as what it refused: a 400 whose `param` is
+/// the level's field (`reasoning_effort`, `reasoning.effort` or
+/// `reasoning`), or, naming no `param`, whose message names that field
+/// (`reasoning_effort`, `reasoning.effort`, "reasoning effort"), as a
+/// provider refuses a level its model does not take. A 400 that names
+/// another `param` is not one, whatever its message says of reasoning
+/// (`temperature is unsupported on reasoning models`). Only a refusal of a
+/// level voice sent counts (Upstream `refused`, for a hosted seat): the
+/// caller's own field, which another seat would refuse too, so the
+/// caller's error, never a failover.
 fn reasoning_refusal(status: Int, e: String) -> Bool {
     if status != 400 { return false; }
-    let said = std::str::lower(
-        std::json::find_string_field(e, "message") + " " + std::json::find_string_field(e, "param")
-            + " " + std::json::find_string_field(e, "code"),
-    );
-    return std::str::contains(said, "reasoning") || std::str::contains(said, "effort");
+    let param = std::json::string_field(e, "param");
+    if param.kind == "string" && len(std::str::trim(param.text)) > 0 {
+        let p = std::str::lower(std::str::trim(param.text));
+        return p == "reasoning_effort" || p == "reasoning.effort" || p == "reasoning";
+    }
+    let said = std::str::lower(std::json::find_string_field(e, "message"));
+    return std::str::contains(said, "reasoning_effort")
+        || std::str::contains(said, "reasoning.effort")
+        || std::str::contains(said, "reasoning effort");
 }
 
 /// SSE text with every line ending (CRLF, or a lone CR) made an LF.
@@ -1031,9 +1040,13 @@ locus Upstream {
         self.heard = d.alive;
         if len(d.failure) > 0 {
             self.failure = d.failure;
-            // only a provider owns its mapping of a level: voice sends a
-            // managed seat's engine none it could refuse
-            if !self.cfg.managed { self.refused = d.refused; }
+            // a refusal of the level voice sent a hosted seat: only a
+            // provider owns its mapping of a level (voice sends a managed
+            // seat's engine none it could refuse), and a request that
+            // carried none cannot have had one refused
+            if !self.cfg.managed && len(reasoning_sent(self.req, self.cfg).members) > 0 {
+                self.refused = d.refused;
+            }
             self.done = true;
             return "";
         }

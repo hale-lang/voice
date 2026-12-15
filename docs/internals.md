@@ -2845,9 +2845,12 @@ already there.
   `served.reasoning` (what was sent: asked, applied, `thinking` `off` or
   `default`, the budget), which the api gives the caller as
   `voice.served.reasoning`; the node's response echoes the level in
-  `reasoning`. A hosted upstream's 400 whose message, `param` or `code`
-  names `reasoning` or `effort` fails the run `invalid_request`, not
-  retryable, `param: reasoning.effort` (`run_failed_result`).
+  `reasoning`. A hosted upstream's 400 to a request that sent it a level,
+  naming the level's field as the cause (its `param` `reasoning_effort`,
+  `reasoning.effort` or `reasoning`; with no `param`, a message naming the
+  field: `reasoning_refusal`), fails the run `invalid_request`, not
+  retryable, `param: reasoning.effort` (`run_failed_result`); a 400 naming
+  another `param` is a seat failure, as any other.
   Calls arrive in index
   order; one that interleaves fails the seat. The api renders them as
   `tool_calls` deltas with `finish_reason: "tool_calls"`, or as the

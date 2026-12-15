@@ -363,11 +363,14 @@ names no level is served as before: no budget, and the model thinks
 as it does by default. The response's `reasoning` echoes the level
 asked (`{"effort": ..., "summary": null}`, `null` when none was);
 `voice.served.reasoning` says what voice sent a seat it runs
-(`ServedReasoning`). A hosted provider that refuses the level (a
-`400` naming `reasoning` or `effort`) fails the request as the
-caller's `400 invalid_request`, `param` `reasoning.effort` (or
+(`ServedReasoning`). A hosted provider that refuses the level sent
+it (a `400` whose `param` is the level's field, or, naming no
+`param`, whose message names it) fails the request as the caller's
+`400 invalid_request`, `param` `reasoning.effort` (or
 `reasoning_effort`), with the provider's message; no other seat is
-asked, since it would refuse it too.
+asked, since it would refuse it too. Any other `400` (one naming
+another `param`, whatever its message says of reasoning) is a seat
+failure, retried on another seat as ever.
 
 **State (MVP).** Voice does not store responses in the MVP. `store` is
 accepted and treated as false; a request with `previous_response_id`

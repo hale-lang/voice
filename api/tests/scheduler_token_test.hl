@@ -3,7 +3,9 @@
 // scheduler calls, a dynamic placement's schedule, and refused on every
 // other admin row, on the admin paths the data plane serves and on the
 // caller plane; the operator token is refused on the schedule row; and
-// issuing another stops the one before at once.
+// issuing another stops the one before at once. Grafted, the habitat's
+// token alone, read fresh at each check: the store's admits nothing, the
+// habitat's entry empty or filled.
 import ".." as api;
 import "../../store" as st;
 
@@ -333,9 +335,56 @@ fn rotations_at_once() {
     std::io::fs::unlink(file) or discard;
 }
 
+/// Grafted: the habitat's token alone. While its entry is empty (or the
+/// vault cannot be read), nothing is the scheduler, the store's token
+/// included; once the habitat fills it, read fresh at the next check, that
+/// token, with the role `scheduler` alone, and still not the store's.
+fn grafted_takes_the_habitats_alone() {
+    let store = st::MemoryStore { };
+    let tokens = api::SchedulerTokens { store: store };
+    let kept = tokens.issue() or {
+        std::test::assert(false, "a token in the store: " + api::ctl_message(err));
+        api::SchedulerToken { }
+    };
+    let vault = std::secret::vault_local_dir();
+    std::process::run("mkdir\n-p\n" + vault) or discard;
+    let entry = "voice-test-habitat-scheduler-token-api";
+    std::io::fs::unlink(vault + "/" + entry) or discard;
+    let bearer = api::AdminBearer { store: store, scheduler_entry: entry };
+    let roles = api::AdminRoles { };
+
+    // the entry empty: nobody
+    std::test::assert_eq_str(
+        bearer.principal(kept.token).name,
+        "",
+        "the store's token admits nothing, the habitat's entry empty",
+    );
+
+    // the entry filled: the habitat's alone
+    let secret = "vs-" + std::str::repeat("ab", 32);
+    std::test::assert_eq_str(
+        api::write_vault_entry(vault, entry, secret),
+        "",
+        "the habitat draws it",
+    );
+    let q = bearer.principal(secret);
+    std::test::assert_eq_str(q.name, "scheduler", "the habitat's token");
+    std::test::assert(
+        roles.holds(q, "scheduler") && !roles.holds(q, "admin"),
+        "the schedule alone",
+    );
+    std::test::assert_eq_str(
+        bearer.principal(kept.token).name,
+        "",
+        "the store's token admits nothing once the habitat's is there",
+    );
+    std::io::fs::unlink(vault + "/" + entry) or discard;
+}
+
 fn main() {
     written_into_the_vault();
     rotations_at_once();
     rotated_once_the_brain_has_it();
+    grafted_takes_the_habitats_alone();
     App { };
 }

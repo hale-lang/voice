@@ -2108,6 +2108,23 @@ two rotations at once one is refused, and a rotation put back where its
 token never reached the brain is put back only over its own. Grafted, the habitat draws the token
 and the row is never written.
 
+Standalone, the brain writes the row too, with no migration of its own:
+while its vault holds no token, the working brain issues itself one at
+the first pass of each term, and again once the api refused its own
+(lib/scheduler_client `ISSUE`; internals.md, "The scheduler's
+credential"). One statement upserts the digest (`insert ... on conflict
+(id) do update`, so whatever was in force admits nothing from then) and
+writes its `change` row (principal `scheduler`, `create` or `rotate`,
+`{"issued_at": …}`), and does either only while the session running it
+holds the brain's advisory lock (`pg_locks`, `pid = pg_backend_pid()`), so
+a standby, or a brain whose session ended, writes nothing. It runs in a
+transaction that first takes the scheduler token's advisory lock
+(`pg_try_advisory_xact_lock(hashtext('voice.scheduler_token'))`), which
+`voice-api scheduler-token` holds (`pg_advisory_lock`, the same key) from
+reading the token in force to publishing its new one in the vault; the
+brain reads its vault again under the lock and writes nothing when it
+holds a token. The token itself is held in the brain's memory alone.
+
 The same migration gives each interest its place in the order interests
 are recorded (`seq`): a scheduler's decision names the last it read
 (`asked_through`) and claims those through it, so a decision whose

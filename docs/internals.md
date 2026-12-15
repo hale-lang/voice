@@ -1521,9 +1521,16 @@ role `scheduler`, which the schedule row alone requires: every other admin
 row is `403` for it, the event stream and the board (which admit the
 operator alone) `401`, the caller plane `401`; and the operator is `403` on
 the schedule row. Grafted, the habitat draws the token (hale.toml
-`[dna.secrets.scheduler-token]`, readers the api and the brain), the api
-compares a bearer with it on the sealed side (`Credential.matches`), and
-both the endpoint and the command refuse to issue one.
+`[dna.secrets.scheduler-token]`, readers the api and the brain): while
+its entry is filled, the api compares a bearer with it on the sealed side
+(`Credential.matches`) and with nothing else (the store's row admits
+nothing), and both the endpoint and the command refuse to issue one.
+While the entry is empty or unnamed (a habitat that grafted voice before
+the secret was declared and never drew it since), the api checks the
+store's row as standalone does, so the brain's own token is taken
+(`habitat_holds_scheduler_token`). The entry is read fresh at each check,
+so a habitat that fills it later is taken from then, with no restart;
+the api says which it checks against, once each time that changes.
 
 A training placement (`PlacementCreate.kind: training`,
 [`design/fine-tuning.md`](./design/fine-tuning.md)) is made by a gate of
@@ -1937,10 +1944,15 @@ Each second the one that works:
   it holds one (the brain's `HALE_VAULT_DIR`, entry `--scheduler-token`,
   else the habitat's `HALE_SECRET_SCHEDULER_TOKEN`, else
   `scheduler-token`), read fresh for each call and revealed in the
-  library alone. Grafted, the habitat draws it there, and the brain issues
-  none. Standalone with the vault holding none, as on every install and
-  upgrade unless an operator put one there, the brain issues its own, so
-  no step is needed for dynamic placements to run: at the first pass of
+  library alone; the entry is read at each pass and before each call, not
+  once at the start, so one filled or staged in place while the brain runs
+  is presented from its next pass, and the brain's own let go. Grafted,
+  the habitat draws it there, and the brain issues none while it holds
+  one. With the vault holding none, standalone (as on every install and
+  upgrade unless an operator put one there) and grafted alike (a habitat
+  that never drew the secret, declared after it grafted voice; the api
+  then checks the store's row, as standalone), the brain issues its own,
+  so no step is needed for dynamic placements to run: at the first pass of
   each term it works (each time it takes the lock), the library mints a
   token (`vs-` and 64 hex digits from the kernel's randomness) and keeps
   its sha256 in `scheduler_token` in place of the one in force, exactly
@@ -1965,7 +1977,9 @@ Each second the one that works:
   while it is there (once it is removed, the brain issues its own again
   within a minute). A token from `POST /admin/v1/scheduler/token` serves only once
   written there: else the brain's next call is refused and it issues
-  itself another, which revokes the endpoint's;
+  itself another, which revokes the endpoint's. The brain says which token
+  it presents (the vault's, the habitat's, or its own), once each time
+  that changes;
 - fails each fine-tuning job whose run no api instance saw end
   ([`brain/runs.hl`](../brain/runs.hl)): a job with a run whose seat no
   longer carries it, or whose node was revoked, fails (`run_lost`), with

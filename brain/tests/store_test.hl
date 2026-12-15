@@ -10,11 +10,13 @@
 // changes shape as the design sequences it, every ticket in flight served;
 // a queue no seat consumes is deleted once empty past the longest wait, not
 // before; and a brain that lost the lock deletes nothing. With an api over
-// the same database, the scheduler's credential (`TokenApp`): a brain whose
-// vault holds no scheduler token issues its own, which the api takes on the
+// the same database, grafted where the habitat never drew the scheduler
+// token, the scheduler's credential (`TokenApp`): a brain whose vault
+// holds no scheduler token issues its own, which the api takes on the
 // schedule row alone; a standby issues none; a restart issues another, and
-// the one before is refused; and a token in the vault is presented in place
-// of any. (In this one file, since the brain's test
+// the one before is refused; a token in the vault, there at the start or
+// staged later, is presented in place of any; and once the habitat fills
+// its entry, that token alone is taken. (In this one file, since the brain's test
 // files run side by side and this database is theirs.)
 import ".." as brain;
 import "../../api" as api;
@@ -1198,8 +1200,13 @@ fn seat_on_board(c: pq::PgConn, seat: String) -> String {
 /// answer (404) once the credential is taken.
 const NO_PLACEMENT: String = "{\"model\": \"small\", \"revision\": 1, \"asked_through\": 1}";
 
-/// A vault entry no vault holds.
+/// A vault entry no vault holds: the brain's, standalone or grafted where
+/// the habitat never drew the token.
 const NO_ENTRY: String = "voice-test-no-scheduler-token";
+
+/// The api's scheduler token entry, grafted: empty (the habitat never drew
+/// it) until the test fills it, in the local vault.
+const HABITAT_ENTRY: String = "voice-test-habitat-scheduler-token";
 
 /// The digest of the scheduler token in force, "" for none.
 fn token_digest(c: pq::PgConn) -> String {
@@ -1214,9 +1221,39 @@ fn token_change(c: pq::PgConn) -> String {
     );
 }
 
-/// The brain's scheduler against the api at `base`, over the database at
+/// `client`'s answers from the api at `base`: the schedule row (404, the
+/// placement's own answer, once the token is taken) and two other admin
+/// rows (`403`), the client pointed at each (the schedule path its query
+/// string); then pointed back at `home`.
+fn taken_on_schedule_alone(client: sc::SchedulerClient, base: String, home: String, what: String) {
+    client.api = base;
+    let taken = client.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert_eq_int(
+        taken.status,
+        404,
+        what + ": the schedule row takes it: " + taken.body + taken.failure,
+    );
+    client.api = base + "/admin/v1/projects?";
+    let made = client.schedule("nowhere", "{\"id\": \"work\", \"name\": \"Work\"}");
+    std::test::assert_eq_int(
+        made.status,
+        403,
+        what + ": an admin write: " + made.body + made.failure,
+    );
+    client.api = base + "/admin/v1/scheduler/token?";
+    let again = client.schedule("nowhere", "{}");
+    std::test::assert_eq_int(again.status, 403, what + ": issuing itself another: " + again.body);
+    client.api = home;
+}
+
+/// The brain's scheduler against the api at `base`, grafted, its habitat's
+/// scheduler token entry (`HABITAT_ENTRY`) empty, so the token is the
+/// store's as standalone, until the test fills it; over the database at
 /// `url`.
 fn own_token(base: String, url: String) {
+    let vault = std::secret::vault_local_dir();
+    std::process::run("mkdir\n-p\n" + vault) or discard;
+    std::io::fs::unlink(vault + "/" + HABITAT_ENTRY) or discard;
     // the working brain's session, holding the lock, and a standby's
     let c = connect(url);
     std::test::assert(c.open().ok, "the brain's session");
@@ -1228,11 +1265,11 @@ fn own_token(base: String, url: String) {
     let now = std::time::unix(std::time::current());
 
     // ---- no token in the vault: the brain issues its own
-    let client = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    let client = sc::SchedulerClient { api: base, vault: NO_ENTRY };
     std::test::assert(!client.ready(), "none to present yet");
     let first = client.provision(c, now);
     std::test::assert(
-        first.issued && !first.lost && len(first.failure) == 0,
+        first.issued && !first.from_vault && !first.lost && len(first.failure) == 0,
         "issued: " + first.failure,
     );
     std::test::assert(client.ready(), "and held");
@@ -1244,28 +1281,16 @@ fn own_token(base: String, url: String) {
         "one held: no other issued",
     );
 
-    // ---- taken on the schedule row, refused on every other
-    let taken = client.schedule("nowhere", NO_PLACEMENT);
-    std::test::assert(taken.own, "its own presented");
-    std::test::assert_eq_int(
-        taken.status,
-        404,
-        "the schedule row takes it, and answers for the placement: " + taken.body + taken.failure,
-    );
-    // the same client pointed at another row: the schedule path is its
-    // query string
-    client.api = base + "/admin/v1/projects?";
-    let made = client.schedule("nowhere", "{\"id\": \"work\", \"name\": \"Work\"}");
-    std::test::assert_eq_int(made.status, 403, "an admin write: " + made.body + made.failure);
-    client.api = base + "/admin/v1/scheduler/token?";
-    let again = client.schedule("nowhere", "{}");
-    std::test::assert_eq_int(again.status, 403, "issuing itself another: " + again.body);
-    client.api = base;
+    // ---- taken on the schedule row alone, by an api grafted where the
+    // habitat never drew the token, as standalone
+    let presented = client.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert(presented.own, "its own presented");
+    taken_on_schedule_alone(client, base, base, "the habitat's entry empty");
     std::test::assert(client.ready(), "a refusal of the row keeps it");
     std::test::assert_eq_str(token_digest(c), mine, "and the token in force");
 
     // ---- a standby issues none, and revokes nothing
-    let other = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    let other = sc::SchedulerClient { api: base, vault: NO_ENTRY };
     let refused = other.provision(standby, now);
     std::test::assert(
         !refused.issued && refused.lost,
@@ -1273,11 +1298,6 @@ fn own_token(base: String, url: String) {
     );
     std::test::assert(!other.ready(), "and holds none");
     std::test::assert_eq_str(token_digest(c), mine, "the working brain's still in force");
-    // grafted, the habitat draws it: none issued
-    let grafted = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: false };
-    let drawn = grafted.provision(c, now);
-    std::test::assert(!drawn.issued && !drawn.lost && !grafted.ready(), "grafted: none issued");
-    std::test::assert_eq_str(token_digest(c), mine, "nothing changed");
 
     // ---- a restart: the first brain's session ends, the standby takes
     // the lock and issues another; the one before is refused
@@ -1288,12 +1308,8 @@ fn own_token(base: String, url: String) {
     while one(standby, held) != "0" && std::time::monotonic() < until {
         std::time::sleep(20ms);
     }
-    std::test::assert_eq_str(
-        one(standby, brain::BRAIN_LOCK),
-        "t",
-        "the next brain takes the lock",
-    );
-    let next = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    std::test::assert_eq_str(one(standby, brain::BRAIN_LOCK), "t", "the next brain takes the lock");
+    let next = sc::SchedulerClient { api: base, vault: NO_ENTRY };
     let rotated = next.provision(standby, now);
     std::test::assert(rotated.issued, "the next brain issues its own: " + rotated.failure);
     let theirs = token_digest(standby);
@@ -1303,17 +1319,13 @@ fn own_token(base: String, url: String) {
     std::test::assert_eq_int(old.status, 401, "the one before is refused: " + old.body);
     std::test::assert(old.own && !client.ready(), "and let go");
     let fresh = next.schedule("nowhere", NO_PLACEMENT);
-    std::test::assert_eq_int(
-        fresh.status,
-        404,
-        "the new one taken: " + fresh.body + fresh.failure,
-    );
+    std::test::assert_eq_int(fresh.status, 404, "the new one taken: " + fresh.body + fresh.failure);
 
-    // ---- refused, its own is issued again no sooner than a minute
-    // after the last, but at once in a new term
+    // ---- refused, its own is issued again no sooner than a minute after
+    // the last, but at once in a new term
     next.forget();
     std::test::assert(next.provision(standby, now + 1).issued, "a new term issues at once");
-    let another = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    let another = sc::SchedulerClient { api: base, vault: NO_ENTRY };
     another.provision(standby, now);
     let stale = next.schedule("nowhere", NO_PLACEMENT);
     std::test::assert_eq_int(stale.status, 401, "replaced since: refused");
@@ -1323,10 +1335,8 @@ fn own_token(base: String, url: String) {
     );
     std::test::assert(next.provision(standby, now + 61).issued, "and one after it");
 
-    // ---- the vault's token, one an operator issued, presented in
-    // place of any, and none issued
-    let vault = std::secret::vault_local_dir();
-    std::process::run("mkdir\n-p\n" + vault) or discard;
+    // ---- the vault's token, one an operator issued, presented in place
+    // of any, and none issued
     let entry = "voice-test-scheduler-token-" + one(standby, "SELECT md5(random()::text)");
     // as `voice-api scheduler-token` issues it: written into the vault,
     // its digest kept in place of the one in force
@@ -1334,32 +1344,80 @@ fn own_token(base: String, url: String) {
     std::test::assert_eq_str(api::write_vault_entry(vault, entry, token), "", "in the vault");
     let operators = api::secret_digest(token);
     run(standby, "UPDATE scheduler_token SET digest = '" + operators + "'");
-    let vaulted = sc::SchedulerClient { api: base, vault: entry, issues: true };
+    let vaulted = sc::SchedulerClient { api: base, vault: entry };
     std::test::assert(vaulted.ready(), "the vault's to present");
     let kept = vaulted.provision(standby, now);
-    std::test::assert(!kept.issued && !kept.lost, "none issued");
+    std::test::assert(kept.from_vault && !kept.issued && !kept.lost, "none issued");
     std::test::assert_eq_str(token_digest(standby), operators, "the operator's in force");
-    let presented = vaulted.schedule("nowhere", NO_PLACEMENT);
-    std::test::assert(!presented.own, "the vault's presented");
+    let from_vault = vaulted.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert(!from_vault.own, "the vault's presented");
     std::test::assert_eq_int(
-        presented.status,
+        from_vault.status,
         404,
-        "and taken: " + presented.body + presented.failure,
+        "and taken: " + from_vault.body + from_vault.failure,
     );
     let replaced = next.schedule("nowhere", NO_PLACEMENT);
     std::test::assert_eq_int(replaced.status, 401, "the brain's own is replaced by it");
+
+    // ---- the vault's entry read at each pass: empty when the brain
+    // starts, it issues its own; filled later (staged in place), the next
+    // pass presents it, lets its own go and issues none
+    let late = "voice-test-late-scheduler-token-" + one(standby, "SELECT md5(random()::text)");
+    std::test::assert_eq_str(api::write_vault_entry(vault, late, ""), "", "an empty entry");
+    let staged = sc::SchedulerClient { api: base, vault: late };
+    let own_first = staged.provision(standby, now + 200);
+    std::test::assert(
+        own_first.issued && !own_first.from_vault,
+        "its own while the entry is empty",
+    );
+    let own_digest = token_digest(standby);
+    let filled = "vs-" + one(standby, "SELECT md5(random()::text) || md5(random()::text)");
+    std::test::assert_eq_str(api::write_vault_entry(vault, late, filled), "", "filled in place");
+    let switched = staged.provision(standby, now + 201);
+    std::test::assert(switched.from_vault && !switched.issued, "the entry presented, none issued");
+    std::test::assert_eq_str(token_digest(standby), own_digest, "nothing written");
+    run(standby, "UPDATE scheduler_token SET digest = '" + api::secret_digest(filled) + "'");
+    let entry_wins = staged.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert(!entry_wins.own, "the entry wins over its own");
+    std::test::assert_eq_int(entry_wins.status, 404, "and is taken: " + entry_wins.body);
+    std::io::fs::unlink(vault + "/" + late) or discard;
+    std::test::assert(
+        staged.provision(standby, now + 400).issued,
+        "the entry gone, its own issued again",
+    );
+
+    // ---- grafted, the habitat's entry filled: that token alone, and the
+    // brain issues none; the store's row admits nothing there
+    let secret = "vs-" + one(standby, "SELECT md5(random()::text) || md5(random()::text)");
+    std::test::assert_eq_str(
+        api::write_vault_entry(vault, HABITAT_ENTRY, secret),
+        "",
+        "the habitat draws it",
+    );
+    let in_force = token_digest(standby);
+    let habitat = sc::SchedulerClient { api: base, vault: HABITAT_ENTRY };
+    let drawn = habitat.provision(standby, now + 500);
+    std::test::assert(drawn.from_vault && !drawn.issued, "the habitat's presented, none issued");
+    std::test::assert_eq_str(token_digest(standby), in_force, "nothing written");
+    taken_on_schedule_alone(habitat, base, base, "the habitat's entry filled");
+    let stray = staged.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert(stray.own, "the store's row presented");
+    std::test::assert_eq_int(stray.status, 401, "the store's row is refused: " + stray.body);
+    std::io::fs::unlink(vault + "/" + HABITAT_ENTRY) or discard;
     std::io::fs::unlink(vault + "/" + entry) or discard;
     standby.close();
 }
 
-/// The api over the test database, and the brain's scheduler against it
-/// (`own_token`).
+/// An api over the test database, grafted, its habitat's scheduler token
+/// entry empty until the test fills it, and the brain's scheduler against
+/// it (`own_token`).
 main locus TokenApp {
     params {
         url: String = "";
         front: api::Front = api::Front {
             bind: "127.0.0.1:0",
             store: st::PgStore { url: self.url },
+            scheduler_entry: HABITAT_ENTRY,
         };
     }
     placement {

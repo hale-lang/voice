@@ -239,7 +239,7 @@ client can pace itself instead of discovering the wall by failing.
 
 - **projectKey** (http, bearer): A project key, presented as `Authorization: Bearer vk-...`; or, from an organism of voice's habitat, the key the habitat drew for it, which voice makes a project of its own, `tenant-<organism>`, a child of the habitat's project, `habitat-<name>`, that inherits its accounts.
 - **enrollmentToken** (http, bearer): A node's enrollment token, presented as `Authorization: Bearer vn-...` on the node plane.
-- **schedulerToken** (http, bearer): The scheduler token, presented as `Authorization: Bearer vs-...` by voice's brain on `schedulePlacement`, and taken nowhere else. Standalone, the brain issues its own; `rotateSchedulerToken` and `voice-api scheduler-token` issue one an operator holds; grafted, the habitat draws it.
+- **schedulerToken** (http, bearer): The scheduler token, presented as `Authorization: Bearer vs-...` by voice's brain on `schedulePlacement`, and taken nowhere else. Standalone (or grafted while the habitat has drawn none), the brain issues its own; `rotateSchedulerToken` and `voice-api scheduler-token` issue one an operator holds; grafted, the habitat draws it.
 - **operatorToken** (http, bearer): The operator token, presented as `Authorization: Bearer va-...` on the admin plane, and on the caller plane with `Voice-Project` naming the project the request is charged to. The api mints it on its first start and keeps it in its store; `voice-api admin-token` prints it.
 
 ## Servers
@@ -2925,7 +2925,8 @@ brain issues its own while that vault holds none, and a token from
 here serves only once written there (else the brain, refused,
 issues itself another, which revokes this one). Grafted into a
 habitat, the habitat draws it (`[dna.secrets.scheduler-token]`) and
-this is `409`.
+this is `409` while it holds one; until the habitat draws it, this
+issues one as standalone.
 
 Responses:
 
@@ -2934,7 +2935,7 @@ Responses:
 | 200 | The new token. | `application/json` [SchedulerToken](#schema-schedulertoken) |
 | 401 | Missing, unknown or revoked credential. | `application/json` [ErrorResponse](#schema-errorresponse) |
 | 403 | The credential may not do this: the model is not visible to the key, the data class is not one the project may send, or the principal does not own the project. | `application/json` [ErrorResponse](#schema-errorresponse) |
-| 409 | Grafted, the habitat holds the scheduler token; it is rotated there. | `application/json` [AdminConflict](#schema-adminconflict) |
+| 409 | Grafted, the habitat holds the scheduler token (its entry filled); it is rotated there. | `application/json` [AdminConflict](#schema-adminconflict) |
 | 500 | `internal_error`: the server could not complete the request, as when its store refuses a read or a write. Nothing the request asked for was applied unless the response says so; retrying is safe. | `application/json` [ErrorResponse](#schema-errorresponse) |
 
 <a id="tag-arrangements"></a>

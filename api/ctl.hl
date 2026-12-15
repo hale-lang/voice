@@ -198,11 +198,15 @@ locus AdminBearer {
         granted_entry: String = granted_operator_entry();
         granted: std::secret::Credential = std::secret::Credential { vault: self.granted_entry };
         // grafted, the vault entry the habitat drew the scheduler token
-        // into (scheduler.hl), compared there; "" standalone
+        // into (scheduler.hl), compared there while it is filled; ""
+        // standalone
         scheduler_entry: String = granted_scheduler_entry();
         scheduler: std::secret::Credential = std::secret::Credential {
             vault: self.scheduler_entry,
         };
+        // where the scheduler token is checked, `habitat` or `store`, said
+        // once each time it changes ("" before the first check)
+        scheduler_source: String = "";
     }
 
     /// Read the operator token from the store, minting it when none is
@@ -229,17 +233,41 @@ locus AdminBearer {
         return self.load() && operator_matches(self.digest, token);
     }
 
-    /// True when `token` is the scheduler token: the habitat's, grafted,
-    /// compared on the sealed side; else the one the store keeps.
+    /// True when `token` is the scheduler token: the habitat's, grafted
+    /// with its entry filled, compared on the sealed side, and then that one
+    /// alone (the store's row admits nothing); else, standalone or grafted
+    /// with the entry empty, the one the store keeps (the brain's own, or
+    /// one an operator issued).
     fn schedules(token: String) -> Bool {
         if !std::str::starts_with(token, SCHEDULER_PREFIX) { return false; }
-        if len(self.scheduler_entry) > 0 {
+        if len(self.scheduler_entry) > 0 && self.scheduler.ready() {
+            self.scheduler_source_is("habitat");
             return self.scheduler.matches(std::bytes::from_string(token));
         }
+        self.scheduler_source_is("store");
         self.gate.enter();
         let kept = scheduler_matches(self.store, token);
         self.gate.leave();
         return kept;
+    }
+
+    /// Say where the scheduler token is checked, once each time it changes.
+    fn scheduler_source_is(source: String) {
+        if source == self.scheduler_source { return; }
+        self.scheduler_source = source;
+        if source == "habitat" {
+            log_info(
+                "the scheduler token is the habitat's: the store's admits nothing",
+                std::log::kv("entry", self.scheduler_entry),
+            );
+        } else if len(self.scheduler_entry) > 0 {
+            log_info(
+                "the habitat's scheduler token is empty: the scheduler token is the one the store keeps, as standalone",
+                std::log::kv("entry", self.scheduler_entry),
+            );
+        } else {
+            log_info("the scheduler token is the one the store keeps", "");
+        }
     }
 
     fn principal(token: String) -> std::api::Principal {

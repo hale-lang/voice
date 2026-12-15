@@ -2105,11 +2105,14 @@ digest as it checks a `vs-` bearer). A replacement is written only while
 the digest it read is still the one kept (`replace_scheduler_token`:
 `update ... where digest = $held`, or an insert with none kept), so of
 two rotations at once one is refused, and a rotation put back where its
-token never reached the brain is put back only over its own. Grafted, the habitat draws the token
-and the row is never written.
+token never reached the brain is put back only over its own. Grafted, the habitat draws the token,
+and while its entry is filled the row is never written and admits
+nothing; while the habitat has not drawn it (its entry empty), the row is
+used as standalone.
 
-Standalone, the brain writes the row too, with no migration of its own:
-while its vault holds no token, the working brain issues itself one at
+Standalone (or grafted with the habitat's entry empty), the brain writes
+the row too, with no migration of its own: while its vault holds no
+token, the working brain issues itself one at
 the first pass of each term, and again once the api refused its own
 (lib/scheduler_client `ISSUE`; internals.md, "The scheduler's
 credential"). One statement upserts the digest (`insert ... on conflict

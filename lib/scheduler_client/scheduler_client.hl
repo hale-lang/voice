@@ -8,8 +8,9 @@
 // into the request's `Authorization` header, as pond's Postgres driver
 // reveals its password into its startup message. Grafted, the habitat
 // draws it there; standalone, an operator may put one there (`voice-api
-// scheduler-token`), and it is presented in place of any other. Standalone
-// with the vault holding none, the brain issues its own (`OwnToken`):
+// scheduler-token`), and it is presented in place of any other. With the
+// vault holding none (standalone, or grafted where the habitat never drew
+// it), the brain issues its own (`OwnToken`):
 // minted here, kept in the api's store as its digest, as the api keeps one
 // it issues (migration 58), held in this process's memory alone, in a
 // sealed locus, and issued again at each term the brain works and whenever
@@ -67,10 +68,12 @@ fn schedule_url(api: String, placement: String) -> String {
 }
 
 /// What became of issuing the brain's own token (`SchedulerClient.provision`):
-/// whether one was issued now; why none could be, "" when nothing failed;
-/// and whether the brain's session was lost doing it, or holds no lock (the
-/// brain stands by).
+/// whether the vault's is the one presented (and none issued); whether one
+/// was issued now; why none could be, "" when nothing failed; and whether
+/// the brain's session was lost doing it, or holds no lock (the brain
+/// stands by).
 type Issued {
+    from_vault: Bool = false;
     issued: Bool = false;
     failure: String = "";
     lost: Bool = false;
@@ -158,15 +161,11 @@ type Issued {
 }
 
 /// The api at `api` (its base URL), called with the scheduler token the
-/// vault keeps under `vault`, else, when it `issues` (standalone), the one
-/// the brain issued itself.
+/// vault keeps under `vault`, else the one the brain issued itself.
 locus SchedulerClient {
     params {
         api: String = "";
         vault: String = "";
-        // standalone: with the vault holding no token, the brain issues its
-        // own; grafted, the habitat draws it, and the brain issues none
-        issues: Bool = false;
         own: OwnToken = OwnToken { };
     }
 
@@ -177,19 +176,19 @@ locus SchedulerClient {
 
     /// Whether there is a token to present: the vault's, or the brain's own.
     fn ready() -> Bool {
-        return self.vault_ready() || (self.issues && self.own.held());
+        return self.vault_ready() || self.own.held();
     }
 
     /// Before a pass, on `conn`, the brain's session, which holds its lock,
     /// at `now` (Unix seconds): with the vault holding a token, the brain's
-    /// own let go and none issued; standalone with none held, its own
+    /// own let go and none issued; with none there and none held, its own
     /// issued, at most one each `ISSUE_EVERY_S` but the first of a term.
     fn provision(conn: pq::PgConn, now: Int) -> Issued {
         if self.vault_ready() {
             self.own.drop();
-            return Issued { };
+            return Issued { from_vault: true };
         }
-        if !self.issues || self.own.held() || !self.own.due(now) { return Issued { }; }
+        if self.own.held() || !self.own.due(now) { return Issued { }; }
         return self.own.issue(conn, now);
     }
 
@@ -208,7 +207,7 @@ locus SchedulerClient {
         };
         let credential = std::secret::Credential { vault: self.vault };
         if !credential.ready() {
-            if !self.issues || !self.own.held() {
+            if !self.own.held() {
                 return Answer { failure: "the vault holds no scheduler token under " + self.vault };
             }
             let a = self.own.post(url, body);

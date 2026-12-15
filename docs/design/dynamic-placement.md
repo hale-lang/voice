@@ -287,8 +287,14 @@ pass of each term (a restart, or a takeover, revokes the one before),
 and another when the api refuses its own (`401`, at most one a minute).
 A token in the vault, the habitat's grafted or one `voice-api
 scheduler-token` wrote standalone, is presented in place of it, and the
-brain issues none while it is there. No migration: the row and the
-digest are migration 58's.
+brain issues none while it is there; the entry is read at each pass, so
+one staged while the brain runs is taken from its next pass. Grafted
+where the habitat never drew the token (a secret declared after it
+grafted voice: the deployment this was found on), both sides fall back
+to the standalone path: the brain issues its own, and the api checks the
+store's row; once the habitat fills its entry, its token alone is taken
+and the store's admits nothing. No migration: the row and the digest are
+migration 58's.
 
 ### Load times and the estimate
 

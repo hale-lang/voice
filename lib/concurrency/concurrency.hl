@@ -7,8 +7,10 @@
 // what the other side takes.
 //
 // Per runtime (the managed config's `runtime.server`):
-//   - TensorFold: its `--parallel`, `TENSORFOLD_PARALLEL` (its recipe's
-//     served shape: 32 streams, 32 requests at once).
+//   - TensorFold: its `--parallel`, its variant's shape's `parallel`
+//     (`RecipeVariant.shape`), or, placed before a variant carried one,
+//     `TENSORFOLD_PARALLEL` (the DeepSeek-V4.1-Flash-1017 recipe's served
+//     shape: 32 streams, 32 requests at once).
 //   - llama-server: its slots (`--parallel`), `llama_slots`: as many
 //     requests of the context the placement promises (`promised_context`)
 //     as its prompt cache (`cache_tokens`, its `-c`) holds, at most
@@ -30,8 +32,16 @@
 
 import "../work" as work;
 
-/// TensorFold's requests at once: its `--parallel`, its streams.
+/// TensorFold's requests at once for a variant that says no shape: its
+/// `--parallel`, its streams, as DeepSeek-V4.1-Flash-1017's served shape.
 const TENSORFOLD_PARALLEL: Int = 32;
+
+/// The requests a TensorFold variant's server takes at once: its shape's
+/// `parallel` (`RecipeVariant.shape`), `TENSORFOLD_PARALLEL` when it says
+/// none (0).
+fn tensorfold_parallel(parallel: Int) -> Int {
+    return if parallel > 0 { parallel } else { TENSORFOLD_PARALLEL };
+}
 
 /// vLLM's most sequences at once (`--max-num-seqs`), serving text.
 const VLLM_MAX_SEQS: Int = 32;
@@ -72,9 +82,16 @@ fn llama_slots(cache_tokens: Int, native: Int) -> Int {
 
 /// The requests a runtime of `server` serves at once, serving a model of
 /// `contract` (lib/work `seat_contract`), started for a cache of
-/// `cache_tokens` and a model made for `native` tokens.
-fn of_runtime(server: String, contract: String, cache_tokens: Int, native: Int) -> Int {
-    if server == "tensorfold" { return TENSORFOLD_PARALLEL; }
+/// `cache_tokens` and a model made for `native` tokens; `parallel` its
+/// variant's shape's (TensorFold's), 0 when it says none.
+fn of_runtime(
+    server: String,
+    contract: String,
+    cache_tokens: Int,
+    native: Int,
+    parallel: Int
+) -> Int {
+    if server == "tensorfold" { return tensorfold_parallel(parallel); }
     if server == "vllm" {
         return if contract == "transcription" { VLLM_TRANSCRIPTION_SEQS } else { VLLM_MAX_SEQS };
     }
@@ -92,7 +109,15 @@ fn placed(config: String) -> Int {
         work::seat_contract(config),
         std::json::find_int_field(config, "cache_tokens"),
         std::json::find_int_field(config, "context_length"),
+        shape_parallel(config),
     );
+}
+
+/// A managed config's variant's shape's `parallel` (`RecipeVariant.shape`),
+/// 0 when it says none.
+fn shape_parallel(config: String) -> Int {
+    let shape = std::json::find_field_raw(std::json::find_field_raw(config, "variant"), "shape");
+    return if len(shape) > 0 { std::json::find_int_field(shape, "parallel") } else { 0 };
 }
 
 // ---- the conversations a seat holds ---------------------------------------

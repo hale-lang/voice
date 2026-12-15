@@ -1050,16 +1050,33 @@ kit, pinned by its manifest, whose 383 files are fetched once the manifest
 verified, each against the sha256 the manifest gives); and its runtime's
 engine archive, which the image runs. Then, once, the node readies what
 its rank reads beside them, in the runtime's image with no GPU and no
-network: the model folder's two added files, then its rank's weight file
-(about 93 GB) and Engram's token map. The seat is `starting` meanwhile,
-its reason the step and how far. Each file is checked against the
-variant's pins (`prepared`) and kept under `prepared/<key>`, the key all
-they are made from and must be (the step, the image, the engine, every file
-by name and digest, the pins and the rank), so a seat placed again starts
-at once while each kept file is there at its size. Each rank runs in the image on the host's network with the GPUs,
+network: the model folder's added files (the recipe's `serving_1017.py`
+for a checkpoint in its converter's names, `dsv41-tp2`; the chat template
+alone for one already in the engine's, `dsv41-tp2-native`), then its
+rank's weight file (about 93 GB for DeepSeek-V4.1-Flash-1017, 106 GB for
+1214) and Engram's token map. The seat is `starting` meanwhile, its reason
+the step and how far. Each file is checked against the variant's pins
+(`prepared`) and kept under `prepared/<key>`, the key all they are made
+from and must be (the step, the image, the engine, every file by name and
+digest, the pins and the rank), so a seat placed again starts at once while
+each kept file is there at its size. A variant that names its step before
+those pins exist has its files made once to say them: the seat is `down`,
+its reason each made file's path, size and sha256 for the operator to pin,
+nothing made is kept, and nothing is served. Only a complete inventory
+(every made file read back, the rank's weight file among them) is kept,
+in `prepared/<key>.measured`: its format's version, a line a file and the
+sha256 of those lines, written beside it and renamed into place, so a seat
+placed again with the same variant says it without making the files
+again. A failure is never kept, and a marker of another version, with a
+line that is not whole or a checksum that is not its lines' (a write cut
+off, an older marker) is measured again. Each rank runs in the image on the host's network with the GPUs,
 the RDMA devices and locked memory, the engine at `/engine`, the weights
 at `/model`, the sets at `/engram` and `/kit` and the readied inputs at
-`/cache`, all read-only, with the recipe's served shape and switches. Its
+`/cache`, all read-only, with the recipe's served switches and its
+variant's shape (`RecipeVariant.shape`: the window its streams share, its
+streams, and the requests rank 0 serves at once; a variant that says none,
+DeepSeek-V4.1-Flash-1017's release shape of 7,340,032 positions, 32
+streams and 32 requests). Its
 RDMA ring and NCCL open the GID index the link declares. The follower,
 `tf-dsv41-lanes`, connects to the leader's rendezvous on the link (which
 the leader listens for on its link address alone) and waits for it as long
@@ -1101,7 +1118,8 @@ its own: its capacity is its seats' concurrency. A placement's seat's concurrenc
 started with, derived from its config in one place
 ([`lib/concurrency`](../lib/concurrency/concurrency.hl)), which the api
 assigns, the brain counts free slots against and the node starts the
-runtime with: TensorFold's `--parallel` (32); llama-server's slots
+runtime with: TensorFold's `--parallel`, its variant's shape's
+`parallel` (32 for a variant that says none); llama-server's slots
 (`--parallel`), as many requests of the context its placement promises
 (32k, or the model's own when it is made for less) as its prompt cache
 (`-c`, which llama-server divides among them) holds, one to four; vLLM's
@@ -1332,7 +1350,9 @@ down with the node's reason (node/fetch.hl `pull_image`); a set pinned by a mani
 and, apart, what it lists (its `bytes`, whose files the recipe does not
 name, so no report can say they are held), so a manifest held from a fetch
 cut off is no set held (`unheld_bytes`); and what a variant's prepare step
-makes counts unless a seat there readied the same inputs (`readying_bytes`,
+makes counts (a step whose outputs are not pinned yet at its rank's half of
+the variant's weights, its weight file) unless a seat there readied the
+same inputs (`readying_bytes`,
 lib/work `prepared_key`, the one the node keeps them under: the step, the
 runtime's image and engine, every file by its name and digest, every
 output pinned, and the rank), since the node checks its readied inputs

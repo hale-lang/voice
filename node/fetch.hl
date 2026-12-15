@@ -524,14 +524,26 @@ locus Fetcher {
     /// step its variant names (`prepare`, tensorfold.hl) in its runtime's
     /// image, checked against the variant's pins (`prepared`) and kept under
     /// `prepared/<key>`; "" once they are there (at once when a seat with the
-    /// same made them), else why not. Its seat says the step it is at.
+    /// same made them), else why not. Its seat says the step it is at. A
+    /// variant that pins none yet has them made once, to say each file's
+    /// size and digest to pin, and serves nothing: its seat is down with
+    /// them (`made_said`), said again from `prepared/<key>.measured` while
+    /// the variant stays unpinned, and what was made is not kept.
     @unbounded
     fn prepare(seat: String, config: String, done: Int, total: Int) -> String {
         let variant = std::json::find_field_raw(config, "variant");
-        if std::json::find_string_field(variant, "prepare") != PREPARE_DSV41 {
+        let model_args = prepare_model_args(std::json::find_string_field(variant, "prepare"));
+        if len(model_args) == 0 {
             return "its variant's prepare step is not one this node knows";
         }
         let dir = prepared_dir(self.data, config);
+        let unpinned = len(std::json::find_field_raw(variant, "prepared")) == 0;
+        if unpinned {
+            // an inventory kept whole says it again; anything else in its
+            // place is measured again
+            let kept = measured_kept(dir + ".measured");
+            if len(kept) > 0 { return kept; }
+        }
         // kept already, for a seat with the same: read as it is, unless a
         // file of it is gone, when it is made again
         if std::io::fs::file_exists(dir) {
@@ -581,7 +593,7 @@ locus Fetcher {
                 tmp + "/work",
                 "",
                 image,
-                PREPARE_MODEL_ARGS,
+                model_args,
             ),
             "",
             "",
@@ -593,6 +605,13 @@ locus Fetcher {
             return dropped(tmp, "its model folder's files could not be readied: " + one);
         }
         let own = rank_file(variant, rank);
+        // an unpinned step's weight file, until it is made: its rank's half
+        // of the weights
+        let own_bytes = if unpinned {
+            weights_bytes(variant) / 2
+        } else {
+            std::str::parse_int(tab_field(own, 2)) or 0
+        };
         let two = self.prepare_step(
             seat,
             name,
@@ -609,7 +628,7 @@ locus Fetcher {
             ),
             "rank " + to_string(rank) + "'s weight file",
             tmp + "/work/cache/rank-cache",
-            std::str::parse_int(tab_field(own, 2)) or 0,
+            own_bytes,
             done,
             total,
         );
@@ -618,6 +637,27 @@ locus Fetcher {
                 tmp,
                 "rank " + to_string(rank) + "'s inputs could not be readied: " + two,
             );
+        }
+        if unpinned {
+            self.blobs.tell(
+                seat,
+                "starting",
+                "readying its inputs: reading what they made, to say what to pin",
+                done,
+                total,
+            );
+            let measured = made_said(tmp + "/work", rank);
+            if len(measured.failure) > 0 { return dropped(tmp, measured.failure); }
+            // kept whole or not at all: a seat placed again with the same
+            // says it without making it again
+            let kept = keep_measured(dir + ".measured", measured.lines);
+            if !kept {
+                log_warn(
+                    "a prepare step's inventory could not be kept",
+                    std::log::kv("seat", seat),
+                );
+            }
+            return dropped(tmp, measured_said(measured.lines));
         }
         self.blobs.tell(
             seat,

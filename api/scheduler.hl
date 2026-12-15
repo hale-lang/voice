@@ -4,10 +4,13 @@
 // on no other. It holds the role `scheduler`, which that row alone
 // requires: a leaked one can only reorder dynamic placements.
 //
-// Standalone, the api issues it as it issues a node's enrollment token: a
-// `vs-` token, kept as its digest (migration 58), answered once by
-// `POST /admin/v1/scheduler/token` or written into a vault directory by
-// `voice-api scheduler-token`, the one the brain reads it from; issuing
+// Standalone, the brain issues its own while its vault holds none
+// (lib/scheduler_client): the same `vs-` token, its digest kept in the same
+// row, so nothing here tells them apart. An operator may issue one as the
+// api issues a node's enrollment token: a `vs-` token, kept as its digest
+// (migration 58), answered once by `POST /admin/v1/scheduler/token` or
+// written into a vault directory by `voice-api scheduler-token`, the one
+// the brain reads it from, and presents in place of its own; issuing
 // another stops the one before at once. Grafted, the habitat draws it
 // (hale.toml `[dna.secrets.scheduler-token]`) into the vault the api and
 // the brain both read, and the api compares it there, sealed, and issues
@@ -177,7 +180,31 @@ fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
         return 2;
     }
     let tokens = SchedulerTokens { store: st::PgStore { url: database } };
+    // the scheduler token's lock, held from reading the token in force to
+    // publishing the new one, which the brain takes to issue its own: it
+    // never issues over one this run keeps and has not published yet
+    let lock = token_lock(database);
+    let opened = lock.open();
+    if !opened.ok {
+        log_error(
+            "scheduler-token: the database is unreachable for the scheduler token's lock: "
+                + opened.err.detail,
+            "",
+        );
+        return 1;
+    }
+    let held = lock.query_one(SCHEDULER_TOKEN_LOCK);
+    if !held.ok {
+        lock.close();
+        log_error(
+            "scheduler-token: the scheduler token's lock could not be taken: " + held.err.detail,
+            "",
+        );
+        return 1;
+    }
     let failed = rotate_into_vault(tokens, vault, entry);
+    lock.query_one(SCHEDULER_TOKEN_UNLOCK);
+    lock.close();
     if len(failed) > 0 {
         log_error("scheduler-token: " + failed, std::log::kv("vault", vault));
         return 1;
@@ -187,6 +214,33 @@ fn scheduler_token_cli(database: String, vault: String, entry: String) -> Int {
         fields2(std::log::kv("vault", vault), std::log::kv("entry", entry)),
     );
     return 0;
+}
+
+/// The scheduler token's lock (a Postgres advisory lock, its own key):
+/// `voice-api scheduler-token` holds it on a session of its own from
+/// reading the token in force to publishing the new one in the vault, and
+/// the brain takes it for each token it issues itself, reading its vault
+/// again under it (lib/scheduler_client `TOKEN_LOCK`, the same key), so it
+/// never issues one over a token kept and not yet published, which would
+/// leave the vault holding a token the store no longer admits.
+const SCHEDULER_TOKEN_LOCK: String = "SELECT pg_advisory_lock(hashtext('voice.scheduler_token'))";
+const SCHEDULER_TOKEN_UNLOCK: String = "SELECT pg_advisory_unlock(hashtext('voice.scheduler_token'))";
+
+/// A session of its own on `database` for the scheduler token's lock, not
+/// yet opened.
+fn token_lock(database: String) -> pq::PgConn {
+    let d = st::parse_dsn(database);
+    let conn = pq::PgConn {
+        host: d.host,
+        port: d.port,
+        user: d.user,
+        password: d.password,
+        vault: d.vault,
+        database: d.database,
+        sslmode: d.sslmode,
+        tls_options: st::dsn_tls_options(d),
+    };
+    return conn;
 }
 
 /// Rotate the scheduler token into vault directory `vault` as `entry`, the

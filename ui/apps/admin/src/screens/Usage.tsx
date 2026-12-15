@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Panel, Table, Status, Loading, Unavailable, Kv, Mono, Button, Select, TextInput, Checkbox, micros, count, when, ago } from '@hale/components';
+import { Panel, Table, Status, Loading, Unavailable, Kv, Mono, Button, Select, TextInput, Checkbox, Sparkline, micros, count, when, ago } from '@hale/components';
 import { toneOf } from '../tone';
 import { api, describe, useGet, USAGE_PAGE, type UsageRecord, type UsageRecordSummary, type Schemas } from '../api/client';
 import { useRefetchInterval } from '../api/live';
@@ -13,6 +13,22 @@ import { inputTokens } from '../input-tokens';
 import { listedProjects } from '../projects-listed';
 import { ConversationView } from './Conversation';
 import { href } from '../route';
+import { Toggle } from '../FleetMemory';
+import { tokensSaid } from '../usage-totals';
+import {
+  ANALYTICS_BY,
+  SUMMARY_GROUPS,
+  analyticsRows,
+  bucketOf,
+  mediaShown,
+  minutesSaid,
+  oneCurrency,
+  rowTarget,
+  seriesOf,
+  valueSaid,
+  type AnalyticsBy,
+  type AnalyticsRow,
+} from './usage-analytics';
 import {
   viewOf,
   viewHref,
@@ -43,7 +59,9 @@ import {
  * query, so a link keeps them; a row opens the request, or the
  * conversation, in the inspector. Each table
  * is live: a new request (or a conversation active again) rises to the
- * top as the events say, and the pages loaded below it stay.
+ * top as the events say, and the pages loaded below it stay. The
+ * requests are shown summed too (`by`, in the query): their analytics, a
+ * row per project, node, seat, model or account under the same filters.
  */
 export function Usage({ route, setInspector }: ScreenProps) {
   // `requests/<request>`, or `conversations/<prompt_cache_key>`
@@ -66,7 +84,19 @@ export function Usage({ route, setInspector }: ScreenProps) {
     <>
       <h1>{tab === 'requests' ? 'Requests' : 'Conversations'}</h1>
       <Filters view={view} set={set} />
-      {tab === 'requests' ? (
+      {tab === 'requests' && (
+        <p style={{ marginTop: 0, display: 'flex', gap: 'var(--space-2)', alignItems: 'center' }}>
+          <Toggle
+            label="the requests shown"
+            value={view.by ? 'analytics' : 'list'}
+            options={[['list', 'each request'], ['analytics', 'analytics']]}
+            onChange={(v) => set({ by: v === 'list' ? '' : view.by || 'project' })}
+          />
+        </p>
+      )}
+      {tab === 'requests' && view.by ? (
+        <Analytics view={view} by={view.by} from={from} set={set} />
+      ) : tab === 'requests' ? (
         <Requests view={view} from={from} selected={selected} open={(r) => (location.hash = viewHref(view, r.id))} />
       ) : (
         <Conversations view={view} from={from} selected={conversation} open={(c) => (location.hash = viewHref(view, c.conversation))} />
@@ -216,6 +246,106 @@ function spend(groups: { price_micros: number; currency: string }[]): string | n
   return by.size ? [...by].map(([c, n]) => micros(n, c)).join(' + ') : null;
 }
 
+const BY_SAID: Record<AnalyticsBy, string> = { project: 'Project', node: 'Node', seat: 'Seat', model: 'Model', account: 'Account' };
+
+/**
+ * The requests the filters match, summed by `by` (`summarizeUsage`): a row
+ * per group over the range, the most spent first, with its requests over
+ * the range by the hour or the day from a second summary by `by` and the
+ * bucket. A row of a project, model or account filters the request list
+ * by it and shows it; a node or seat opens on Nodes.
+ */
+function Analytics({ view, by, from, set }: { view: UsageView; by: AnalyticsBy; from: string; set: (next: Partial<UsageView>) => void }) {
+  const query = requestsQuery(view, from);
+  const bucket = bucketOf(view.since);
+  const totals = useGet('/admin/v1/usage/summary', { params: { query: { group_by: [by], ...query } } });
+  const over = useGet('/admin/v1/usage/summary', { params: { query: { group_by: [by, bucket], ...query } } });
+  const rows = useMemo(() => (totals.data ? analyticsRows(totals.data.data, by) : null), [totals.data, by]);
+  const series = useMemo(() => (over.data ? seriesOf(over.data.data, by, bucket, from, over.dataUpdatedAt) : null), [over.data, over.dataUpdatedAt, by, bucket, from]);
+  const shown = mediaShown(rows ?? []);
+  const bySpend = oneCurrency(rows ?? []);
+  const lead = (r: AnalyticsRow) => rowTarget(by, r.value);
+  const seriesSaid = series ? `requests by the ${bucket}, ${count(series.count)} from ${when(series.start)}` : '';
+  return (
+    <Panel title="Analytics" readout={readout(totals, rows ? `${count(rows.length)} ${by}s` : null, totals.data ? spend(totals.data.data) : null)}>
+      <p style={{ marginTop: 0, display: 'flex', gap: 'var(--space-2)', alignItems: 'center', flexWrap: 'wrap' }}>
+        <span className="muted">by</span>
+        <Toggle label="what the requests are summed by" value={by} options={ANALYTICS_BY.map((b) => [b, b])} onChange={(b) => set({ by: b })} />
+        <span className="faint">{by === 'node' || by === 'seat' ? `the request list takes no ${by} filter: a row opens it on Nodes` : `a row filters the request list by its ${by}`}</span>
+      </p>
+      {rows === null ? (
+        totals.isError ? <Unavailable what="Usage" detail={totals.error.message} /> : <Loading what="usage" />
+      ) : (
+        <>
+          {totals.isError && <p className="c-fail">{totals.error.message}</p>}
+          <Table<AnalyticsRow>
+            rows={rows}
+            rowKey={(r) => r.value}
+            onSelect={(r) => {
+              const to = lead(r);
+              if (!to) return;
+              if ('href' in to) location.hash = to.href;
+              else set({ ...to.filter, by: '' });
+            }}
+            columns={[
+              {
+                key: 'value',
+                header: BY_SAID[by],
+                render: (r) =>
+                  r.value === '' ? (
+                    <span className="faint" title="requests no seat served: refused, or failed before one took them">{valueSaid(r.value)}</span>
+                  ) : (
+                    <Mono>{r.value}</Mono>
+                  ),
+              },
+              { key: 'requests', header: 'Requests', num: true, render: (r) => count(r.requests) },
+              { key: 'in', header: 'In', num: true, render: (r) => <Tokens n={r.input} /> },
+              { key: 'out', header: 'Out', num: true, render: (r) => <Tokens n={r.output} /> },
+              ...(shown.audio ? [{ key: 'audio', header: 'Audio', num: true, render: (r: AnalyticsRow) => (r.audioMs ? minutesSaid(r.audioMs) : <span className="faint">–</span>) }] : []),
+              ...(shown.images ? [{ key: 'images', header: 'Images', num: true, render: (r: AnalyticsRow) => (r.images ? count(r.images) : <span className="faint">–</span>) }] : []),
+              ...(shown.trained ? [{ key: 'trained', header: 'Trained', num: true, render: (r: AnalyticsRow) => <Tokens n={r.trained} /> }] : []),
+              {
+                key: 'spend',
+                header: bySpend ? 'Spend' : <span title="spent in several currencies, which do not add up: the rows rank by tokens, then requests">Spend</span>,
+                num: true,
+                render: (r) => (r.spend.length ? r.spend.map((x) => micros(x.micros, x.currency)).join(' + ') : <span className="faint">–</span>),
+              },
+              {
+                key: 'series',
+                header: `By ${bucket}`,
+                render: (r) => {
+                  const values = series?.values.get(r.value);
+                  if (!series) return over.isError ? <span className="faint" title={over.error.message}>–</span> : <span className="faint">…</span>;
+                  if (series.count === 0) return <span className="faint" title={`no whole ${bucket} to draw`}>–</span>;
+                  const line = values ?? new Array<number>(series.count).fill(0);
+                  return (
+                    <span title={`${seriesSaid}; at most ${count(Math.max(...line))} in one`}>
+                      <Sparkline values={line} />
+                    </span>
+                  );
+                },
+              },
+              { key: 'last', header: 'Last request', render: (r) => <span className="muted" title={when(r.lastAt)}>{ago(r.lastAt)}</span> },
+            ]}
+            empty={filtered(view) ? 'No request matches these filters: nothing to sum.' : 'No requests yet: nothing to sum.'}
+          />
+          {!bySpend && <p className="faint" style={{ marginBottom: 0 }}>spent in several currencies, which do not add up: the rows rank by tokens, then requests</p>}
+          {series?.cut && series.count > 0 && <p className="c-wait" style={{ marginBottom: 0 }}>the series start at {when(series.start)}: what came before is more than one summary holds</p>}
+          {series?.cut && series.count === 0 && <p className="c-wait" style={{ marginBottom: 0 }}>no series: the summary by the {bucket} held more than one answer does, and its only {bucket}, this one, may be short</p>}
+          {totals.data && totals.data.data.length >= SUMMARY_GROUPS && (
+            <p className="c-wait" style={{ marginBottom: 0 }}>only the {count(SUMMARY_GROUPS)} most recently active {by}s are summed</p>
+          )}
+        </>
+      )}
+    </Panel>
+  );
+}
+
+/** A token count, short, its whole count on hover; a dash for none. */
+function Tokens({ n }: { n: number }) {
+  return n === 0 ? <span className="faint">–</span> : <span title={n.toLocaleString()}>{tokensSaid(n)}</span>;
+}
+
 /** Every conversation the filters' requests are turns of, the most recently active first. */
 function Conversations({ view, from, selected, open }: { view: UsageView; from: string; selected?: string; open: (c: ConversationUsage) => void }) {
   const query = conversationsQuery(view, from);
@@ -350,7 +480,7 @@ function Filters({ view: v, set }: { view: UsageView; set: (next: Partial<UsageV
       </Labelled>
       {!requests && <Checkbox checked={v.failures} onChange={(failures) => set({ failures })} label="only those with a failed request" />}
       <Checkbox checked={v.internal} onChange={(internal) => set({ internal })} label="show internal: voice's own requests for each project, under its system key" />
-      {filtered(v) && <Button onClick={() => set({ ...NO_VIEW, tab: v.tab })}>clear</Button>}
+      {filtered(v) && <Button onClick={() => set({ ...NO_VIEW, tab: v.tab, by: v.by })}>clear</Button>}
     </div>
   );
 }

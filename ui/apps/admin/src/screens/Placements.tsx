@@ -35,13 +35,15 @@ export function Placements({ route, setInspector }: ScreenProps) {
   const nodes = useNodes();
   const placement = q.data?.data.find((p) => p.id === selected);
   const creating = selected === 'new';
+  // the form's kind, when a link names one (`new?kind=dynamic`)
+  const kind = kindOf(route.query.get('kind') ?? '');
   const seatAt = (ref: string) => { const [n] = (ref ?? '').split('/'); return nodes.data?.data.find((x) => x.id === n)?.seats.find((s) => s.ref === ref); };
   // every dynamic placement's schedule, read only while one is listed
   const schedules = useSchedules(q.data?.data.some(isDynamic) ?? false);
 
   useEffect(() => {
-    setInspector(creating ? <PlacementForm /> : placement ? <PlacementInspector placement={placement} /> : null);
-  }, [creating, placement, setInspector]);
+    setInspector(creating ? <PlacementForm key={kind} kind={kind} /> : placement ? <PlacementInspector placement={placement} /> : null);
+  }, [creating, kind, placement, setInspector]);
 
   if (q.isPending) return <Loading what="placements" />;
   if (q.isError) return <Unavailable what="Placements" detail={q.error.message} />;
@@ -70,6 +72,12 @@ export function Placements({ route, setInspector }: ScreenProps) {
         <p style={{ marginBottom: 0 }}>
           <Button onClick={() => go('placements', 'new')} tone="primary">place a model</Button>
         </p>
+        {!q.data.data.some(isDynamic) && (
+          <p className="faint" style={{ marginBottom: 0 }}>
+            No placement is dynamic: one hands a node up to {MODELS_MAX} models, and voice's scheduler runs one at a time, by what callers ask for, each for its tenure.{' '}
+            <a href={`${href('placements', 'new')}?kind=dynamic`}>Place one</a> of kind dynamic: a node, its models, a tenure.
+          </p>
+        )}
       </Panel>
       {placement && isDynamic(placement) && (
         <Contained what={`The schedule of ${placement.id}`} resetKey={placement}>
@@ -211,14 +219,14 @@ function TrainingQueue({ placement, models }: { placement: string; models: strin
   );
 }
 
-function PlacementForm() {
+function PlacementForm({ kind }: { kind: PlaceForm['kind'] }) {
   const w = useWrite();
   const catalog = useGet('/admin/v1/models');
   const recipes = useRecipes();
   const runtimes = useGet('/admin/v1/runtimes');
   const nodes = useNodes();
   const accounts = useGet('/admin/v1/accounts');
-  const [f, setF] = useState<PlaceForm>(EMPTY_FORM);
+  const [f, setF] = useState<PlaceForm>({ ...EMPTY_FORM, kind });
   const set = (x: Partial<PlaceForm>) => setF({ ...f, ...x });
   // a local catalog model that names a recipe: its weights are what is placed
   const placeable = (catalog.data?.data ?? []).filter((m) => m.recipe);

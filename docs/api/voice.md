@@ -242,7 +242,7 @@ client can pace itself instead of discovering the wall by failing.
 
 - **projectKey** (http, bearer): A project key, presented as `Authorization: Bearer vk-...`; or, from an organism of voice's habitat, the key the habitat drew for it, which voice makes a project of its own, `tenant-<organism>`, a child of the habitat's project, `habitat-<name>`, that inherits its accounts.
 - **enrollmentToken** (http, bearer): A node's enrollment token, presented as `Authorization: Bearer vn-...` on the node plane.
-- **schedulerToken** (http, bearer): The scheduler token, presented as `Authorization: Bearer vs-...` by voice's brain on `schedulePlacement`, and taken nowhere else. `rotateSchedulerToken` and `voice-api scheduler-token` issue it; grafted, the habitat draws it.
+- **schedulerToken** (http, bearer): The scheduler token, presented as `Authorization: Bearer vs-...` by voice's brain on `schedulePlacement`, and taken nowhere else. Standalone, the brain issues its own; `rotateSchedulerToken` and `voice-api scheduler-token` issue one an operator holds; grafted, the habitat draws it.
 - **operatorToken** (http, bearer): The operator token, presented as `Authorization: Bearer va-...` on the admin plane, and on the caller plane with `Voice-Project` naming the project the request is charged to. The api mints it on its first start and keeps it in its store; `voice-api admin-token` prints it.
 
 ## Servers
@@ -2923,8 +2923,12 @@ schedule dynamic placements (`schedulePlacement`), and on nothing
 else. It is kept as its digest and returned once, in this response
 only; the one before stops admitting at once. `voice-api
 scheduler-token` issues one the same way and writes it into the
-vault directory the brain reads. Grafted into a habitat, the habitat
-draws it (`[dna.secrets.scheduler-token]`) and this is `409`.
+vault directory the brain reads. Neither is needed: standalone, the
+brain issues its own while that vault holds none, and a token from
+here serves only once written there (else the brain, refused,
+issues itself another, which revokes this one). Grafted into a
+habitat, the habitat draws it (`[dna.secrets.scheduler-token]`) and
+this is `409`.
 
 Responses:
 

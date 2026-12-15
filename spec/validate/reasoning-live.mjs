@@ -13,9 +13,12 @@
 //
 // A check passes only on evidence: the generated tokens' pieces, and a
 // thinking block that ended. A reply with no token trace, or a required
-// case the model never produced (two blocks, a split character), is
-// INCONCLUSIVE, never a pass. Exit 0: every check held; 1: one failed;
-// 2: none failed, but one was inconclusive.
+// case the model never produced (two blocks), is INCONCLUSIVE, never a
+// pass. Exit 0: every check held; 1: one failed; 2: none failed, but one
+// was inconclusive. A budget running out inside a character is not
+// observable through llama-server's API (it merges the character's
+// tokens into one entry: `trace`); the node's replay of the pinned rule
+// covers it.
 // reasoning-live.test.mjs runs it over canned replies.
 //
 //   usage: node reasoning-live.mjs <llama-server|vllm> <base-url> <key-file> <model> [--open] [--start <s>] [--end <s>]
@@ -43,10 +46,23 @@ export function request(model, messages, extra) {
 }
 
 // A reply's generated pieces, each its bytes; [] when it carries no trace.
+// An entry is not always one token: llama-server b12977 holds back a token
+// that leaves a UTF-8 character unfinished and sends the tokens since its
+// last send as ONE entry (server-context.cpp, the `incomplete` check;
+// server-task.cpp `probs_vector_to_json`), its bytes all of theirs, its
+// `id` the last token's alone. Such an entry is marked `merged` when its
+// own `top_logprobs` show the sampled token's piece (the entry's `id`)
+// shorter than the entry's bytes; it stands for at least two tokens, and
+// how many the API does not say. vLLM sends a token an entry.
 export function trace(reply) {
   const content = reply?.choices?.[0]?.logprobs?.content;
   if (!Array.isArray(content)) return [];
-  return content.map(t => Buffer.from(Array.isArray(t.bytes) ? t.bytes : Buffer.from(String(t.token ?? ''), 'utf8')));
+  return content.map(t => {
+    const b = Buffer.from(Array.isArray(t.bytes) ? t.bytes : Buffer.from(String(t.token ?? ''), 'utf8'));
+    const own = Array.isArray(t.top_logprobs) ? t.top_logprobs.find(c => c && c.id !== undefined && c.id === t.id && Array.isArray(c.bytes)) : undefined;
+    b.merged = own !== undefined && own.bytes.length < b.length;
+    return b;
+  });
 }
 
 // llama.cpp's `common_utf8_is_complete` of one piece.
@@ -70,8 +86,9 @@ export function replay(engine, pieces, budget, { open = false, start = '<think>'
   const blocks = [];
   let wrong = '';
   let state = 'idle';
-  let n = 0, remaining = budget;
-  const startBlock = () => { state = 'counting'; n = 0; remaining = budget; if (remaining <= 0) state = 'forcing'; };
+  // `n` counts entries; `merged` those that stand for more than one token
+  let n = 0, merged = 0, remaining = budget;
+  const startBlock = () => { state = 'counting'; n = 0; merged = 0; remaining = budget; if (remaining <= 0) state = 'forcing'; };
   if (open) startBlock();
   pieces.forEach((p, at) => {
     if (state === 'idle' || state === 'done') {
@@ -80,11 +97,12 @@ export function replay(engine, pieces, budget, { open = false, start = '<think>'
     }
     if (state === 'forcing') {
       if (!isTag(p, end) && !wrong) wrong = `piece ${at} should begin the forced end, and is ${JSON.stringify(p.toString('utf8'))}`;
-      blocks.push({ n, ended: isTag(p, end) }); state = 'done';
+      blocks.push({ n, merged, ended: isTag(p, end) }); state = 'done';
       return;
     }
-    if (isTag(p, end)) { blocks.push({ n, ended: true }); state = 'done'; return; }
+    if (isTag(p, end)) { blocks.push({ n, merged, ended: true }); state = 'done'; return; }
     n++;
+    if (p.merged) merged++;
     if (engine === 'vllm') {
       // the tracker forces the end once the block holds `budget` pieces
       if (n >= budget) state = 'forcing';
@@ -95,14 +113,27 @@ export function replay(engine, pieces, budget, { open = false, start = '<think>'
     remaining--;
     if (remaining <= 0) state = whole ? 'forcing' : 'waiting';
   });
-  if (state !== 'idle' && state !== 'done') blocks.push({ n, ended: false });
+  if (state !== 'idle' && state !== 'done') blocks.push({ n, merged, ended: false });
   return { blocks, wrong };
 }
 
 const LONG = [{ role: 'user', content: 'Work out, step by step and at length, how many times the letter r appears in the words of this sentence, checking each word twice. Then answer with the number alone.' }];
 const TOOLS = [{ type: 'function', function: { name: 'lookup', description: 'Look a word up.', parameters: { type: 'object', properties: { word: { type: 'string' } }, required: ['word'] } } }];
 const TWICE = [{ role: 'user', content: 'Think about which word to look up, look up "voice", then think again about what you found and answer.' }];
-const SPLIT = [{ role: 'user', content: '请用中文一步一步地仔细思考：一年有多少天？然后只用数字回答。' }];
+
+// What a block's count is worth when entries merged tokens: each count is
+// of entries, so a lower bound on the block's tokens. The replay then
+// never fails a block that kept the rule (a merged entry is a whole
+// character, and fewer entries than tokens only bring the rule's mark
+// later), but a block may run past its budget unseen by as many tokens as
+// its merged entries hide.
+// A merged entry is known only when its own `top_logprobs` hold the
+// sampled token, so on llama-server every count is told as entries.
+function bound(engine, blocks) {
+  if (engine !== 'llama-server') return '';
+  const merged = blocks.reduce((a, b) => a + (b.merged || 0), 0);
+  return ` (counts are entries, each a lower bound on the block's tokens where llama-server merged a split character's; ${merged} merged entr${merged === 1 ? 'y' : 'ies'} seen, and a block's overrun may hide behind as many tokens as they merged)`;
+}
 
 // Every check against a seat: `ask(body)` answers a chat request with the
 // server's reply (JSON). What each check found, a line each to `log`, and
@@ -130,7 +161,7 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
       else if (r.blocks.length === 0) inconclusive(what, `no thinking block in ${pieces.length} pieces (does the model think, and are its tags ${start} ${end}?)`);
       else if (r.blocks.some(b => !b.ended)) fail(what, `a block never ended: ${r.blocks.map(b => b.n).join(',')} piece(s)`);
       else if (!(choice.message?.content || '').trim()) fail(what, 'no visible answer: ' + choice.finish_reason);
-      else ok(what, `blocks ${r.blocks.map(b => b.n).join(',')} within the rule at ${budget}, and an answer`);
+      else ok(what, `blocks ${r.blocks.map(b => b.n).join(',')} within the rule at ${budget}, and an answer${bound(engine, r.blocks)}`);
     } catch (e) { fail(what, e.message); }
   }
 
@@ -157,43 +188,16 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
     else if (r.blocks.some(b => !b.ended)) fail('two blocks', `a block never ended: ${r.blocks.map(b => b.n).join(',')}`);
     else if (r.blocks.length < 2) inconclusive('two blocks', `the model thought in ${r.blocks.length} block(s); ask again, or use a model that thinks around its calls`);
     else if (total <= budget) inconclusive('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')} hold ${total}, no more than one budget of ${budget}: they cannot tell a budget per block from a shared one; ask again`);
-    else ok('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')}, ${total} in all over a budget of ${budget}`);
+    else ok('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')}, ${total} in all over a budget of ${budget}${bound(engine, r.blocks)}`);
   } catch (e) { fail('two blocks', e.message); }
 
-  // llama-server, a split character: think in a multi-byte script, budgets
-  // tried until the threshold falls inside a character; forcing starts
-  // where the replayed rule says, which may be pieces past the threshold.
+  // llama-server, a split character: not observable here. b12977 sends a
+  // character split across tokens as one entry, the tokens merged, so the
+  // piece where the budget runs out inside a character never shows. The
+  // node's replay of the pinned rule over fixtures verifies it
+  // (node/tests/reasoning_effort_test.hl).
   if (engine === 'llama-server') {
-    let found = false, traced = false;
-    for (let budget = 6; budget <= 60 && !found; budget++) {
-      try {
-        const { pieces } = await call(SPLIT, { max_tokens: 512, ...budgeted(engine, 'low', budget) });
-        if (pieces.length > 0) traced = true;
-        // the piece of the first thinking block that reaches the budget,
-        // counted as the sampler counts; none when the block ends first (a
-        // split after it, in the answer, is no case of the rule: the sweep
-        // goes on)
-        let at = -1, n = 0, inside = open;
-        for (let i = 0; i < pieces.length; i++) {
-          const text = pieces[i].toString('utf8').trim();
-          if (!inside) { if (text === start) inside = true; continue; }
-          if (text === end) break;
-          n++;
-          if (n === budget) { at = i; break; }
-        }
-        if (at < 0 || utf8Complete(pieces[at])) continue;
-        found = true;
-        // the threshold and the forced end in the same block: the block
-        // ended, at or past its budget, where the replayed rule says
-        const r = replay(engine, pieces, budget, tags);
-        const block = r.blocks[0];
-        if (r.wrong) fail('split character', `budget ${budget}: ${r.wrong}`);
-        else if (!block || !block.ended) fail('split character', `budget ${budget}: the block never ended`);
-        else if (block.n < budget) fail('split character', `budget ${budget}: the block that split a character at its threshold ended at ${block.n}`);
-        else ok('split character', `budget ${budget}: the threshold split a character, the end forced ${block.n - budget} piece(s) past it, as b12977's rule says`);
-      } catch (e) { fail('split character', e.message); break; }
-    }
-    if (!found) inconclusive('split character', traced ? 'no budget from 6 to 60 put the threshold inside a character' : 'the replies carry no token trace');
+    log("note split character: not observable through llama-server's API; covered by the node replay of the pinned rule");
   }
 
   const verdict = fails ? 'fail' : unsure ? 'inconclusive' : 'pass';

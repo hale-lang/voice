@@ -523,11 +523,30 @@ closing sequence fills (`max_tokens: 2` at a budget of 1 ends `length`,
 empty), two blocks in a tool-call turn (each within the rule, more than
 the budget in all; one block, or blocks no larger than one budget between
 them, cannot tell a budget per block from a shared one and are
-inconclusive, never a failure), and on llama-server a split character (a
-budget swept until the threshold falls inside a character of the first
-thinking block of a Chinese prompt's answer, and that block's forced end
-checked; a split after the block has ended, in the answer, is passed
-over).
+inconclusive, never a failure).
+
+**The split character is not checked live.** It is not observable
+through llama-server's API: b12977 holds back a token that leaves a UTF-8
+character unfinished and sends the tokens since its last send as one
+`logprobs` entry, its bytes all of theirs and its `id` the last token's
+alone (server-context.cpp, the `incomplete` check; server-task.cpp
+`probs_vector_to_json`), so the piece where a budget runs out inside a
+character never shows, nor do the merged tokens' ids. The script says
+so ("split character: not observable through llama-server's API;
+covered by the node replay of the pinned rule"); the node tests replay
+b12977's rule, its UTF-8 check with it, over a split-character fixture,
+and that is where it is verified. The design's live split-character case
+above is replaced by it.
+
+**What a count is on llama-server.** For the same reason a block's count
+there is of entries, a lower bound on its tokens. The replay never fails
+a block that kept the rule on that count (a merged entry is a whole
+character, and fewer entries than tokens only move the rule's mark
+later), but a block may run past its budget unseen by as many tokens as
+its merged entries hid. The script tells its counts as entries, and the
+merged entries it could recognise (an entry whose own `top_logprobs`
+show the sampled token's piece shorter than the entry's bytes). vLLM
+sends a token an entry, and its counts are exact.
 
 On the Spark's node, for each seat (Qwen 4 under llama-server; a vLLM
 variant with a reasoning parser):
@@ -544,8 +563,8 @@ node reasoning-live.mjs vllm http://127.0.0.1:<port>/v1 <data>/run/<seat>.key <m
 A check passes only on evidence: the generated tokens' trace (the script
 asks `top_logprobs: 1`; llama-server reads it as `n_probs`, and 0 gives
 no trace) and a thinking block that ended. A reply with no trace, or a
-required case the model never produced (two blocks, a split character),
-is INCONCLUSIVE and exits 2; a failure exits 1.
+required case the model never produced (two blocks), is INCONCLUSIVE and
+exits 2; a failure exits 1.
 `spec/validate/reasoning-live.test.mjs` runs it over canned replies in
 CI.
 

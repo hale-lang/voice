@@ -2,9 +2,11 @@
 // pass without evidence: a reply with no token trace is inconclusive, a
 // thinking block that never ends fails, a trace that keeps the pinned
 // rule passes, and every request asks for a token trace llama-server
-// gives (a positive `top_logprobs`).
+// gives (a positive `top_logprobs`). llama-server's entries as b12977
+// sends a character split across tokens, merged into one, are counted as
+// what they are: an entry, a lower bound on the tokens.
 //   usage: node reasoning-live.test.mjs
-import { run, request } from './reasoning-live.mjs';
+import { run, request, trace } from './reasoning-live.mjs';
 
 const piece = text => ({ token: Buffer.from(text, 'hex').toString('latin1'), bytes: [...Buffer.from(text, 'hex')] });
 const t = text => piece(Buffer.from(text, 'utf8').toString('hex'));
@@ -19,10 +21,6 @@ function good(body) {
   const budget = body.reasoning_budget_tokens ?? body.thinking_token_budget;
   if (body.max_tokens === 2) return reply([S, t('Hm')], '', 'length');
   if (body.tools) return reply([S, ...words(budget), E, t('call'), S, ...words(budget), E, t('done')], 'done');
-  if (body.messages[0].content.startsWith('请')) {
-    // the threshold inside 思 (e6 80 9d): forced after the next whole piece
-    return reply([S, ...words(budget - 1), piece('e680'), piece('9d'), t('c'), E, t('365')], '365');
-  }
   return reply([S, ...words(budget), E, t('3')], '3');
 }
 
@@ -33,14 +31,15 @@ const untraced = body => body.max_tokens === 2 ? reply(null, '', 'length') : rep
 const open = body => body.max_tokens === 2 ? reply([S, t('Hm')], '', 'length') : reply([S, ...words(10)], '', 'length');
 
 let fails = 0;
-async function expect(what, engine, ask, verdict) {
+async function expect(what, engine, ask, verdict, said = '') {
   const lines = [];
   const bodies = [];
   const got = await run({ engine, model: 'm', ask: async b => { bodies.push(b); return ask(b); }, log: l => lines.push(l) });
   const asked = bodies.every(b => b.logprobs === true && b.top_logprobs > 0);
-  if (got !== verdict || !asked) {
+  const told = !said || lines.some(l => l.includes(said));
+  if (got !== verdict || !asked || !told) {
     fails++;
-    console.log(`FAIL ${what}: ${got}, wanted ${verdict}${asked ? '' : ' (a request asked no token trace)'}\n  ${lines.join('\n  ')}`);
+    console.log(`FAIL ${what}: ${got}, wanted ${verdict}${asked ? '' : ' (a request asked no token trace)'}${told ? '' : ` (nothing said "${said}")`}\n  ${lines.join('\n  ')}`);
   } else {
     console.log(`ok   ${what}: ${got}`);
   }
@@ -57,12 +56,25 @@ await expect('vLLM, a trace that keeps the rule', 'vllm', good, 'pass');
 await expect('one block for the two-block case', 'vllm', b => b.tools ? reply([S, ...words(5), E, t('x')], 'x') : good(b), 'inconclusive');
 // a block one piece past its budget fails
 await expect('a block past its budget', 'vllm', b => b.max_tokens === 2 || b.tools ? good(b) : reply([S, ...words(b.thinking_token_budget + 1), E, t('3')], '3'), 'fail');
-// a character split in the answer, after a short block's natural end, is
-// no case of the rule: the sweep finds none, inconclusive, never a pass
-const answerSplit = b => b.messages[0].content.startsWith('请')
-  ? reply([S, t('x'), E, t('aaa'), piece('e680'), piece('9d')], 'aaa思')
-  : good(b);
-await expect('a split character in the answer, not the thinking', 'llama-server', answerSplit, 'inconclusive');
+// llama-server b12977's entry for a character split across tokens: the
+// tokens since its last send as one entry (思, e6 80 9d), its `id` and its
+// own `top_logprobs` the last token's alone (9d)
+const mergedEntry = { id: 7, token: '思', bytes: [0xe6, 0x80, 0x9d], logprob: -0.1, top_logprobs: [{ id: 7, token: '', bytes: [0x9d], logprob: -0.1 }] };
+const [m] = trace(reply([mergedEntry], ''));
+const [plain] = trace(reply([{ ...mergedEntry, top_logprobs: [{ id: 9, token: 'x', bytes: [0x78] }] }], ''));
+if (!m || !m.merged || m.length !== 3 || plain.merged) { fails++; console.log('FAIL a merged entry is known by its own top_logprobs, and only so'); }
+else console.log('ok   a merged entry is known by its own top_logprobs, and only so');
+// a block of 1,024 tokens, two of them one entry: 1,023 entries, the rule
+// kept, its count told as a lower bound
+const mergedKept = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(b.reasoning_budget_tokens - 2), mergedEntry, E, t('3')], '3');
+await expect('llama-server, a merged entry in a block that kept the rule', 'llama-server', mergedKept, 'pass', 'lower bound');
+// entries alone past the budget: a failure, however the tokens merged
+const mergedOver = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(b.reasoning_budget_tokens), mergedEntry, E, t('3')], '3');
+await expect('llama-server, entries past the budget with a merged one', 'llama-server', mergedOver, 'fail');
+// a split character is not checked live on llama-server, and it says so
+await expect('llama-server says the split character is not observable', 'llama-server', good, 'pass', "split character: not observable through llama-server's API; covered by the node replay of the pinned rule");
 // two blocks that hold no more than one budget between them cannot tell a
 // budget per block from a shared one: inconclusive, not a failure
 const twoShort = b => b.tools ? reply([S, ...words(2), E, t('call'), S, ...words(3), E, t('done')], 'done') : good(b);

@@ -2100,7 +2100,7 @@ base, and, if the operator chooses, its trainer.
 | [`openapi.yaml`](../spec/openapi.yaml) | The coordinator: the caller plane (`/v1`), the admin plane (`/admin/v1`) and the node plane. | `api` | callers, `ui`, `node` | HTTP |
 | [`node.yaml`](../spec/node.yaml) | A node's own admin API (`/node/v1`), where its seats are configured. | `node` | the machine's operator | HTTP |
 | [`protocol.yaml`](../spec/protocol.yaml) | The connection between a node and the coordinator (AsyncAPI). | `node` | `api` | NATS |
-| [`spec/vendor/open-responses/`](../spec/vendor/open-responses/) | The [Open Responses](https://www.openresponses.org/specification) standard, `2026-04-24`, which the caller plane is. | | [`openapi.yaml`](../spec/openapi.yaml), [`protocol.yaml`](../spec/protocol.yaml) | |
+| [`spec/vendor/open-responses/`](../spec/vendor/open-responses/) | The [Open Responses](https://www.openresponses.org/specification) standard, `2026-04-24`, which the caller plane is; amended in one place, its `ReasoningEffortEnum` widened to the seven levels OpenAI's reference names (`minimal` and `max` added), until upstream carries them (`spec/validate/amended.mjs` checks it). | | [`openapi.yaml`](../spec/openapi.yaml), [`protocol.yaml`](../spec/protocol.yaml) | |
 | [`spec/store.md`](../spec/store.md) | Postgres: the tables and the transactions, the state laws as SQL. | `postgres` | `api`, `brain` | SQL |
 | [`spec/internal.yaml`](../spec/internal.yaml) | Voice's own NATS subjects and the board: the work stream, its consumers, and a stream made again. | `brain` | `api` | NATS |
 
@@ -2411,7 +2411,13 @@ when it cannot reach the coordinator.
    conversation's prefix from its prompt cache, and every engine finds
    that prefix itself.
 5. **Serve.** The grant's body is the standard Open Responses request; a
-   Chat Completions request is converted first. The granted seat's engine
+   Chat Completions request is converted first (`chat_body`: its messages,
+   output cap, sampling, metadata, `prompt_cache_key`, tools,
+   `response_format`, and its `reasoning_effort` as `reasoning.effort`;
+   any other member is dropped, `stop` and `seed` among them). A
+   reasoning level outside the standard's seven is refused before this,
+   `400 invalid_request` naming `reasoning_effort` or `reasoning.effort`.
+   The granted seat's engine
    runs, and its standard streaming events come back on the reply subject,
    to the instance that asked, and are relayed as they arrive, as
    server-sent events or collected into one response. See
@@ -2420,7 +2426,10 @@ when it cannot reach the coordinator.
    publishes the next attempt's ticket, within the named account if there
    is one, every seat that failed the request in its `avoid` (at most 8).
    The move is recorded as an attempt. After output has begun, a failure
-   fails the response.
+   fails the response. A failure the node marks not retryable naming the
+   caller's `reasoning.effort` (a hosted provider's 400 refusing the
+   level) is never retried: the caller is answered `400 invalid_request`,
+   `param` its own member's name, with the provider's message.
 7. **Settle.** The node's `result` carries the model that actually ran,
    cache writes and timing (and the account's quota windows, from an engine
    that reports them; none of voice's engines does now). The api writes the
@@ -2433,7 +2442,10 @@ when it cannot reach the coordinator.
    `--enable-prompt-tokens-details`), else llama-server's `timings.cache_n`;
    `completion_tokens_details.reasoning_tokens`, else the thinking's share
    of the output by its length beside the answer's and the calls'. The response's `voice` object reports
-   what served it and what it cost. A request cancelled or failed after
+   what served it and what it cost, and, from a seat voice runs, what it
+   sent the seat for the request's reasoning level (`served.reasoning`);
+   a Chat answer counts the thinking as
+   `completion_tokens_details.reasoning_tokens`. A request cancelled or failed after
    output began, before its seat reported usage, records voice's estimate
    of its input (its instructions, input and tools, a token per four
    characters) marked `input_tokens_estimated`, so a request cut off with a
@@ -2853,6 +2865,30 @@ already there.
   its clients (Codex among them) read, where Open Responses `2026-04-24`
   says `response.reasoning.delta`; the api sends a node from before's
   thinking, under that name, renamed.
+  **Reasoning effort.** A request's `reasoning.effort` goes to the seat as
+  its engine takes it, decided in one table beside `compat_request`
+  (`reasoning_sent`; docs/design/reasoning-effort.md): to vLLM the level
+  as `reasoning_effort`, with `thinking_token_budget` when the variant
+  names a reasoning parser (`minimal` 256, `low` 1,024, `medium` 4,096
+  tokens, at most half the request's `max_output_tokens`), `none` as
+  `chat_template_kwargs.enable_thinking: false`, and on gpt-oss's weights
+  (their `config.json` says `model_type: gpt_oss`, read when the seat
+  starts: run.hl `weights_model_type`, carried to the slot with the
+  seat's endpoint and key) the nearest level Harmony takes; to
+  llama-server `reasoning_budget_tokens` alone, or `reasoning_effort:
+  "none"`; to TensorFold its off switch for `none` alone; to a hosted
+  seat the standard `reasoning_effort` as asked and nothing of an
+  engine's. `high`, `xhigh` and `max` are sent no budget. Both servers
+  count a budget per thinking block. The same table writes the result's
+  `served.reasoning` (what was sent: asked, applied, `thinking` `off` or
+  `default`, the budget), which the api gives the caller as
+  `voice.served.reasoning`; the node's response echoes the level in
+  `reasoning`. A hosted upstream's 400 to a request that sent it a level,
+  naming the level's field as the cause (its `param` `reasoning_effort`,
+  `reasoning.effort` or `reasoning`; with no `param`, a message naming the
+  field: `reasoning_refusal`), fails the run `invalid_request`, not
+  retryable, `param: reasoning.effort` (`run_failed_result`); a 400 naming
+  another `param` is a seat failure, as any other.
   Calls arrive in index
   order; one that interleaves fails the seat. The api renders them as
   `tool_calls` deltas with `finish_reason: "tool_calls"`, or as the

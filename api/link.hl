@@ -28,6 +28,12 @@ type ServeOutcome {
     error_code: String = "";
     error_message: String = "";
     retryable: Bool = false;
+    // the request member the error names (`error.param`, in the standard
+    // request's terms: `reasoning.effort`), "" for none
+    error_param: String = "";
+    // what the node sent a managed seat for the request's reasoning level
+    // (`served.reasoning`), its JSON as the result carried it; "" for none
+    reasoning: String = "";
     response: String = "";
     // a decision model's answers (decision.hl), "" for any other
     decision: String = "";
@@ -630,6 +636,36 @@ fn take_event(o: ServeOutcome, event: String) -> ServeOutcome {
     return out;
 }
 
+/// A result's `served.reasoning` (protocol.yaml), written again from its
+/// fields as the contract has them: the level asked and applied (each one
+/// of the standard's seven), `thinking` (`off` or `default`) and the
+/// budget sent (a whole number). "" when there is none, or it is not that.
+fn served_reasoning(served: String) -> String {
+    let r = std::str::trim(std::json::find_field_raw(served, "reasoning"));
+    if !std::json::valid_object(r) { return ""; }
+    let asked = std::json::string_field(r, "asked");
+    let thinking = std::json::string_field(r, "thinking");
+    if asked.kind != "string" || !effort_level(asked.text) || thinking.kind != "string"
+        || (thinking.text != "off" && thinking.text != "default")
+    {
+        return "";
+    }
+    let applied = std::json::string_field(r, "applied");
+    let has_applied = applied.kind == "string" && effort_level(applied.text);
+    let has_budget = std::json::string_field(r, "budget").kind == "number"
+        && std::json::find_int_field(r, "budget") >= 0;
+    return "{\"asked\": " + jq(asked.text)
+        + (if has_applied { ", \"applied\": " + jq(applied.text) } else { "" })
+        + ", \"thinking\": " + jq(thinking.text)
+        + (
+            if has_budget {
+                ", \"budget\": " + to_string(std::json::find_int_field(r, "budget"))
+            } else {
+                ""
+            }
+        ) + "}";
+}
+
 /// True when an image of index `index` has come.
 fn has_index(p: Pictures, index: Int) -> Bool {
     for i in p.index {
@@ -649,6 +685,10 @@ fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
     out.error_code = std::json::find_string_field(e, "code");
     out.error_message = std::json::find_string_field(e, "message");
     out.retryable = std::json::find_bool_field(e, "retryable");
+    if std::json::string_field(e, "param").kind == "string" {
+        out.error_param = std::json::find_string_field(e, "param");
+    }
+    out.reasoning = served_reasoning(std::json::find_field_raw(result, "served"));
     // an image request's count is the images received, never the run's
     // claim: a run that says it made more than reached the api did not
     // finish, as far as the caller is concerned, and is `incomplete`

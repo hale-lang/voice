@@ -47,6 +47,14 @@ type StaticRun {
     // each its call id, name and arguments as the engine wrote them, as a
     // list body; "" for none
     repairs: String = "";
+    // what voice sent a managed seat for the request's reasoning level, as
+    // the result's `served.reasoning` (compat.hl `reasoning_report`), its
+    // JSON; "" for none
+    reasoning: String = "";
+    // a failed run's: the request member the seat's provider refused,
+    // which fails the request, not the seat (compat.hl `error_datum`); ""
+    // for any other failure
+    refused: String = "";
 }
 
 fn static_config(config: String) -> StaticConfig {
@@ -244,12 +252,21 @@ fn response_object(
         + member_or(body, "top_p", "1")
         + ",\"presence_penalty\":0,\"frequency_penalty\":0,\"top_logprobs\":0,\"temperature\":"
         + member_or(body, "temperature", "1")
-        + ",\"reasoning\":null,\"usage\":" + usage + ",\"max_output_tokens\":"
+        + ",\"reasoning\":" + reasoning_echo(body) + ",\"usage\":" + usage
+        + ",\"max_output_tokens\":"
         + member_or(body, "max_output_tokens", "null")
         + ",\"max_tool_calls\":null,\"store\":false,\"background\":false,\"service_tier\":\"default\",\"metadata\":"
         + member_or(body, "metadata", "{}")
         + ",\"safety_identifier\":null,\"prompt_cache_key\":"
         + member_or(body, "prompt_cache_key", "null") + "}";
+}
+
+/// A response's `reasoning`: the level the request named, as it named it,
+/// with no summary (voice writes none); `null` when it named none.
+fn reasoning_echo(body: String) -> String {
+    let effort = std::json::string_field(std::json::find_field_raw(body, "reasoning"), "effort");
+    if effort.kind != "string" { return "null"; }
+    return "{\"effort\":" + q(effort.text) + ",\"summary\":null}";
 }
 
 fn usage_object(input: Int, output: Int) -> String {
@@ -492,7 +509,9 @@ fn line(event: String) -> String {
 fn result_message(id: String, r: StaticRun, first_output_ms: Int, engine_ms: Int) -> String {
     return "{\"type\":\"result\",\"request_id\":" + q(id) + ",\"outcome\":" + q(r.outcome)
         + ",\"served\":{\"model\":" + q(r.model)
-        + ",\"quantization\":null,\"provider\":null},\"timing\":{\"first_output_ms\":"
+        + ",\"quantization\":null,\"provider\":null"
+        + (if len(r.reasoning) > 0 { ",\"reasoning\":" + r.reasoning } else { "" })
+        + "},\"timing\":{\"first_output_ms\":"
         + to_string(first_output_ms) + ",\"engine_ms\":" + to_string(engine_ms) + "}"
         + usage_member(r)
         + (if len(r.repairs) > 0 { ",\"tool_arguments_repaired\":[" + r.repairs + "]" } else { "" })
@@ -542,7 +561,32 @@ fn cancelled_result(id: String) -> String {
 
 /// A `result` for a request that failed before it ran.
 fn failed_result(id: String, code: String, message: String, retryable: Bool) -> String {
+    return refused_result(id, code, message, retryable, "");
+}
+
+/// A failed `result` that names the request member at fault (`param`; ""
+/// for none).
+fn refused_result(
+    id: String,
+    code: String,
+    message: String,
+    retryable: Bool,
+    param: String
+) -> String {
     return "{\"type\":\"result\",\"request_id\":" + q(id)
         + ",\"outcome\":\"failed\",\"error\":{\"code\":" + q(code) + ",\"message\":" + q(message)
-        + ",\"retryable\":" + (if retryable { "true" } else { "false" }) + "}}";
+        + ",\"retryable\":" + (if retryable { "true" } else { "false" })
+        + (if len(param) > 0 { ",\"param\":" + q(param) } else { "" }) + "}}";
+}
+
+/// The `result` of a run that failed: a seat failure another seat may
+/// serve (`engine_failed`, retryable), or, when the seat's provider refused
+/// a member the caller set (`StaticRun.refused`, its reasoning level), the
+/// caller's own error, which no other seat is asked (`invalid_request`, not
+/// retryable, naming the member).
+fn run_failed_result(id: String, r: StaticRun) -> String {
+    if len(r.refused) > 0 {
+        return refused_result(id, "invalid_request", r.failure, false, r.refused);
+    }
+    return failed_result(id, "engine_failed", r.failure, true);
 }

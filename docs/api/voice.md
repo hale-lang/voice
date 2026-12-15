@@ -19,7 +19,14 @@ The caller API **is** [Open Responses](https://www.openresponses.org/specificati
 the OpenAI Responses API. Request, response, item, streaming-event and
 usage shapes are taken by reference from the upstream OpenAPI document,
 vendored at `spec/vendor/open-responses/openapi.json`; this file adds only
-what voice needs on top, following the standard's extension rules:
+what voice needs on top, following the standard's extension rules. The
+vendored copy carries one local amendment, kept until Open Responses
+carries it upstream: its `ReasoningEffortEnum` lists the seven levels
+OpenAI's reference names (`none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, `max`), where upstream lists five and mentions `minimal` only
+in its descriptions. Both the request's `ReasoningParam` and the
+response's `Reasoning` refer to that one enum, and no `allOf` here can
+widen it (`createResponse`, *Reasoning effort*).
 
 - Extra fields on existing objects live in one optional `voice` object.
 - New streaming events are prefixed with voice's slug (`voice:attempt`).
@@ -328,6 +335,43 @@ the seat byte for byte. A repair is recorded: the request's usage
 record says `tool_arguments_repaired`, and a recording (`Peek`)
 keeps what the engine wrote.
 
+**Reasoning effort.** The standard's level, `reasoning.effort` (on
+`/v1/chat/completions`, `reasoning_effort`), is the one reasoning
+control voice takes: `none`, `minimal`, `low`, `medium`, `high`,
+`xhigh` or `max`, or `null` and absent for none named. Any other
+value is refused `400 invalid_request` naming the member. Voice
+never refuses a valid level because a model or engine cannot honour
+it; it maps the level to the serving seat's engine and says what it
+sent. A level with a budget becomes a thinking budget voice chooses
+(`minimal` 256, `low` 1,024, `medium` 4,096 tokens, at most half the
+caller's `max_output_tokens` when it sets one); `none` the engine's
+off switch; `high`, `xhigh` and `max` no budget, the caller's cap
+their only ceiling. Per engine: vLLM is sent the level, with the
+budget when its variant names a reasoning parser, `none` as the
+template's `enable_thinking: false`, and gpt-oss the nearest level
+it takes (`none` and `minimal` as `low`, `xhigh` and `max` as
+`high`); llama-server the budget alone, or `none` as the level;
+TensorFold its off switch for `none` and nothing else; a hosted seat
+the standard `reasoning_effort` as asked, and nothing of an
+engine's. The budget bounds each thinking block, not the turn: a
+turn that thinks twice (around a tool call) may think twice the
+budget, a block may run a token or two past it where the engine
+finishes a character first, and the forced end of the thinking is
+output too, so `max_output_tokens` still caps the whole turn and a
+small cap can end it `incomplete` with no answer. A request that
+names no level is served as before: no budget, and the model thinks
+as it does by default. The response's `reasoning` echoes the level
+asked (`{"effort": ..., "summary": null}`, `null` when none was);
+`voice.served.reasoning` says what voice sent a seat it runs
+(`ServedReasoning`). A hosted provider that refuses the level sent
+it (a `400` whose `param` is the level's field, or, naming no
+`param`, whose message names it) fails the request as the caller's
+`400 invalid_request`, `param` `reasoning.effort` (or
+`reasoning_effort`), with the provider's message; no other seat is
+asked, since it would refuse it too. Any other `400` (one naming
+another `param`, whatever its message says of reasoning) is a seat
+failure, retried on another seat as ever.
+
 **State (MVP).** Voice does not store responses in the MVP. `store` is
 accepted and treated as false; a request with `previous_response_id`
 fails with `previous_response_not_found`. `background` is not supported.
@@ -417,7 +461,11 @@ Tool call arguments are checked and repaired as on `/v1/responses`
 streamed call whose arguments end not JSON and are kept as
 `{"_unparsed_arguments": ...}` has had its deltas sent as they were
 (a chunk takes back nothing), and the next request's history is
-repaired so.
+repaired so. `reasoning_effort` is taken as `reasoning.effort` is on
+`/v1/responses` (*Reasoning effort*), refused naming
+`reasoning_effort`; `usage.completion_tokens_details.reasoning_tokens`
+counts the thinking, on the whole answer and on a stream's final
+chunk.
 
 Parameters:
 
@@ -443,6 +491,7 @@ Schema: [ChatCompletionRequest](#schema-chatcompletionrequest)
 | `stop` | string \| array of string |  |  |  |
 | `seed` | integer |  |  |  |
 | `n` | `1` |  |  |  |
+| `reasoning_effort` | string \| null, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `null` |  | The standard's reasoning level, carried to the seat as the standard request's `reasoning.effort` and mapped to its engine as on `/v1/responses` (*Reasoning effort*): a thinking budget voice chooses for `minimal`, `low` and `medium`, the engine's off switch for `none`, no budget for `high`, `xhigh` and `max`. `null` or absent names none. `voice.served.reasoning` says what was sent. |  |
 | `prompt_cache_key` | string |  | One value per conversation, the same on each of its turns (as on `/v1/responses`). Voice sends a conversation to the same seat each turn when several serve its model, so the seat's prompt cache holds what it said and a turn reads only what it added. A routing key, never a secret or user data; leave it out for one-shot calls. A request that names none is routed by a key voice derives from its opening messages (its system, developer and user messages before the first answer), the same on each turn of a conversation that resends them; that key is never recorded as its `conversation`. |  |
 | `stream` | boolean |  |  | default `false` |
 | `stream_options` | object |  |  |  |
@@ -4503,6 +4552,28 @@ Type: object
 | `engine` | string |  |  |  |
 | `provider` | string \| null |  | The hosted provider, or null for a local engine. |  |
 
+<a id="schema-servedreasoning"></a>
+
+### ServedReasoning
+
+What voice sent the seat that served for the request's reasoning
+level (`createResponse`, *Reasoning effort*), read from the request
+voice built: evidence of what was sent, never a claim about the
+engine's or the model's state (a budget does not turn thinking on:
+a model whose thinking is off by default stays so). On an answer
+only, from a seat voice runs; absent when the request named no
+level, and for a hosted seat, whose provider maps the level. A
+usage record does not keep it.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `asked` | string, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | yes | The level the request named. |  |
+| `applied` | string, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |  | The level voice sent the engine, or whose budget it sent: gpt-oss's nearest (`none` and `minimal` as `low`, `xhigh` and `max` as `high`). Absent when voice sent neither, leaving the engine at its default (llama-server at `high`, TensorFold at any level but `none`). |  |
+| `thinking` | string, one of `off`, `default` | yes | `off` when voice sent the off switch; `default` when it sent none. Voice never sends a switch that turns thinking on. |  |
+| `budget` | integer |  | The thinking budget voice sent, in tokens per thinking block. Absent when it sent none. | ≥ 0 |
+
 <a id="schema-timing"></a>
 
 ### Timing
@@ -4547,7 +4618,7 @@ Type: object
 | `request_id` | string | yes | Equals the `X-Request-Id` header and the usage record's id (a request with hosted tool calls: its first model call's, the others' `<request_id>_2` and on). |  |
 | `project` | string | yes | The project the request was attributed to. |  |
 | `key` | string | yes | The key the request was made with. |  |
-| `served` | [Served](#schema-served) | yes |  |  |
+| `served` | [Served](#schema-served) & object | yes | What served it (`Served`) and, from a seat voice runs, what voice sent it for the request's reasoning level (`ServedReasoning`). |  |
 | `price_micros` | integer | yes | What this request cost, in micros of `currency`. 0 for a model with no price. |  |
 | `currency` | string | yes |  | default `"USD"` |
 | `timing` | [Timing](#schema-timing) | yes |  |  |
@@ -4745,9 +4816,10 @@ Type: object
 
 ### ChatCompletionRequest
 
-The OpenAI Chat Completions request. Fields voice does not recognise
-are passed through to engines that accept them. `n` greater than 1 is
-not supported in the MVP.
+The OpenAI Chat Completions request. Voice reads the members below
+and carries them to the seat as the standard request's; any other
+member reaches no engine (`stop` and `seed` among them). `n` greater
+than 1 is not supported in the MVP.
 
 Type: object
 
@@ -4762,6 +4834,7 @@ Type: object
 | `stop` | string \| array of string |  |  |  |
 | `seed` | integer |  |  |  |
 | `n` | `1` |  |  |  |
+| `reasoning_effort` | string \| null, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `null` |  | The standard's reasoning level, carried to the seat as the standard request's `reasoning.effort` and mapped to its engine as on `/v1/responses` (*Reasoning effort*): a thinking budget voice chooses for `minimal`, `low` and `medium`, the engine's off switch for `none`, no budget for `high`, `xhigh` and `max`. `null` or absent names none. `voice.served.reasoning` says what was sent. |  |
 | `prompt_cache_key` | string |  | One value per conversation, the same on each of its turns (as on `/v1/responses`). Voice sends a conversation to the same seat each turn when several serve its model, so the seat's prompt cache holds what it said and a turn reads only what it added. A routing key, never a secret or user data; leave it out for one-shot calls. A request that names none is routed by a key voice derives from its opening messages (its system, developer and user messages before the first answer), the same on each turn of a conversation that resends them; that key is never recorded as its `conversation`. |  |
 | `stream` | boolean |  |  | default `false` |
 | `stream_options` | object |  |  |  |
@@ -4783,6 +4856,8 @@ Type: object
 | `prompt_tokens` | integer | yes |  |  |
 | `completion_tokens` | integer | yes |  |  |
 | `total_tokens` | integer | yes |  |  |
+| `completion_tokens_details` | object | yes |  |  |
+| `completion_tokens_details.reasoning_tokens` | integer | yes | Of `completion_tokens`, the model's thinking: the same count as a response's `output_tokens_details.reasoning_tokens`, the engine's where it reports one (vLLM), else voice's estimate from the thinking's share of the text (llama-server). | ≥ 0 |
 
 <a id="schema-chatcompletion"></a>
 
@@ -7767,7 +7842,7 @@ Type: object
 
 ### ReasoningEffortEnum
 
-Type: string, one of `none`, `low`, `medium`, `high`, `xhigh`
+Type: string, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
 
 <a id="schema-reasoningsummaryenum"></a>
 

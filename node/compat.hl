@@ -30,6 +30,15 @@ type CompatConfig {
     // with every request, a token its variant suppresses each
     // (`suppressed_bias`); "" for none
     suppressed: String = "";
+    // a managed seat's: its server (`llama-server`, `vllm`, `tensorfold`),
+    // whether its variant names the parser vLLM takes the model's thinking
+    // out with (run.hl `reasoning_parser`), and whether its weights are
+    // gpt-oss's (their `config.json` says `model_type: gpt_oss`, read when
+    // the seat started: run.hl `weights_model_type`), which a request's
+    // reasoning level is sent by (`reasoning_sent`)
+    server: String = "";
+    parser: Bool = false;
+    gpt_oss: Bool = false;
     // micros per million tokens, as a catalog model's price; 0 for local
     input_per_mtok_micros: Int = 0;
     output_per_mtok_micros: Int = 0;
@@ -91,6 +100,8 @@ fn managed_compat(endpoint: String, model: String, key: String) -> CompatConfig 
 fn managed_seat(endpoint: String, config: String, key: String) -> CompatConfig {
     let mut c = managed_compat(endpoint, std::json::find_string_field(config, "model"), key);
     c.suppressed = suppressed_bias(config);
+    c.server = std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server");
+    c.parser = len(reasoning_parser(std::json::find_field_raw(config, "variant"))) > 0;
     return c;
 }
 
@@ -289,12 +300,168 @@ fn assistant_turn(
         + (if len(calls) > 0 { ",\"tool_calls\":[" + calls + "]" } else { "" }) + "}";
 }
 
+// ---- reasoning effort ------------------------------------------------
+//
+// A request's reasoning level (`reasoning.effort`; Chat's
+// `reasoning_effort`, which the api carries across as it) goes to each
+// seat as its engine takes one (docs/design/reasoning-effort.md, "The
+// mapping"): a thinking budget where the engine has one, its off switch
+// where it has only that. This is the one place that is decided: the
+// request (`compat_request`) and the report of what was sent
+// (`reasoning_report`, the result's `served.reasoning`) both read it.
+
+/// A level the standard names; the api refuses any other before a seat is
+/// asked.
+fn reasoning_level(level: String) -> Bool {
+    return level == "none" || level == "minimal" || level == "low" || level == "medium"
+        || level == "high" || level == "xhigh" || level == "max";
+}
+
+/// The thinking budget voice gives a level, in tokens per thinking block:
+/// `minimal` 256, `low` 1,024, `medium` 4,096; -1 for a level it gives
+/// none (`none`; `high`, `xhigh` and `max`, whose only ceiling is the
+/// caller's cap). Voice's own figures, tuned from measured runs and
+/// shipped in a release, never a caller's or an operator's setting.
+fn reasoning_budget(level: String) -> Int {
+    if level == "minimal" { return 256; }
+    if level == "low" { return 1024; }
+    if level == "medium" { return 4096; }
+    return -1;
+}
+
+/// A level as gpt-oss's Harmony renderer takes one: `low`, `medium` and
+/// `high` as they are, `none` and `minimal` as `low`, `xhigh` and `max` as
+/// `high`, the nearest it takes. It refuses any other, and gpt-oss cannot
+/// stop thinking.
+fn harmony_level(level: String) -> String {
+    if level == "none" || level == "minimal" { return "low"; }
+    if level == "xhigh" || level == "max" { return "high"; }
+    return level;
+}
+
+/// What a seat is sent for a request's reasoning level: the level asked
+/// ("" when the request names none), the level sent the engine or whose
+/// budget was sent ("" for neither), whether the off switch was sent, the
+/// budget sent (-1 for none), and the chat request's members that say so,
+/// each led by a comma ("" for none). A hosted seat's (`hosted`) is not
+/// reported: its provider owns the mapping.
+type ReasoningSent {
+    asked: String = "";
+    applied: String = "";
+    off: Bool = false;
+    budget: Int = -1;
+    members: String = "";
+    hosted: Bool = false;
+}
+
+/// The budget a budgeted level is sent with under `body`'s output cap: the
+/// level's own (`reasoning_budget`), at most half the cap
+/// (`max_output_tokens`) when the request sets one. A sizing rule, not a
+/// promise of room for the answer: the forced end of the thinking is
+/// output too, and so is every further block.
+fn capped_budget(level: String, body: String) -> Int {
+    let own = reasoning_budget(level);
+    if own < 0 || std::json::string_field(body, "max_output_tokens").kind != "number" {
+        return own;
+    }
+    let half = std::json::find_int_field(body, "max_output_tokens") / 2;
+    if half < 0 { return 0; }
+    return if half < own { half } else { own };
+}
+
+/// What seat `c` is sent for `body`'s reasoning level (`reasoning.effort`),
+/// by its server:
+///
+/// | level | vLLM | llama-server | TensorFold | hosted |
+/// |---|---|---|---|---|
+/// | none named | nothing | nothing | nothing | nothing |
+/// | `none` | the template's off switch (gpt-oss: `low`) | `reasoning_effort: none` | the template's off switch | as asked |
+/// | `minimal`, `low`, `medium` | the level, and its budget with a reasoning parser (gpt-oss: `low`) | the budget alone | nothing | as asked |
+/// | `high`, `xhigh`, `max` | the level alone (gpt-oss: `high`) | nothing | nothing | as asked |
+///
+/// vLLM's off switch stays a template kwarg: sent as a level, gpt-oss's
+/// Harmony renderer would refuse it. Its budget (`thinking_token_budget`)
+/// goes only with a reasoning parser, without which vLLM has no end of
+/// thinking to force. llama-server is sent no level a template might
+/// refuse (a refused level is a 400), only `none`, which it reads before
+/// the template's list, and its budget (`reasoning_budget_tokens`); never a
+/// switch that turns thinking on, so at a budgeted level it thinks as the
+/// model does by default. TensorFold is taken to have its off switch alone.
+/// A hosted seat is sent the standard member as asked, and nothing of any
+/// engine's. Any other server is sent nothing.
+fn reasoning_sent(body: String, c: CompatConfig) -> ReasoningSent {
+    let effort = std::json::string_field(std::json::find_field_raw(body, "reasoning"), "effort");
+    if effort.kind != "string" || !reasoning_level(effort.text) { return ReasoningSent { }; }
+    let asked = effort.text;
+    if !c.managed {
+        return ReasoningSent {
+            asked: asked,
+            members: ",\"reasoning_effort\":" + q(asked),
+            hosted: true,
+        };
+    }
+    let off_switch = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+    let mut out = ReasoningSent { asked: asked };
+    if c.server == "vllm" {
+        let level = if c.gpt_oss { harmony_level(asked) } else { asked };
+        if level == "none" {
+            out.applied = "none";
+            out.off = true;
+            out.members = off_switch;
+            return out;
+        }
+        out.applied = level;
+        out.members = ",\"reasoning_effort\":" + q(level);
+        out.budget = if c.parser { capped_budget(level, body) } else { -1 };
+        if out.budget >= 0 {
+            out.members = out.members + ",\"thinking_token_budget\":" + to_string(out.budget);
+        }
+        return out;
+    }
+    if c.server == "llama-server" {
+        if asked == "none" {
+            out.applied = "none";
+            out.off = true;
+            out.members = ",\"reasoning_effort\":\"none\"";
+            return out;
+        }
+        out.budget = capped_budget(asked, body);
+        if out.budget >= 0 {
+            out.applied = asked;
+            out.members = ",\"reasoning_budget_tokens\":" + to_string(out.budget);
+        }
+        return out;
+    }
+    if c.server == "tensorfold" && asked == "none" {
+        out.applied = "none";
+        out.off = true;
+        out.members = off_switch;
+    }
+    return out;
+}
+
+/// What voice sent a seat for its request's reasoning level, as the
+/// result's `served.reasoning` says it (protocol.yaml): the level asked;
+/// the level applied, absent when voice sent neither a level nor a budget;
+/// `thinking`, `off` when it sent the off switch and `default` when it sent
+/// none; and the budget it sent, per thinking block. "" when the request
+/// named no level, or the seat is hosted. Evidence of the request voice
+/// built, never a claim about the engine's state.
+fn reasoning_report(s: ReasoningSent) -> String {
+    if len(s.asked) == 0 || s.hosted { return ""; }
+    return "{\"asked\":" + q(s.asked)
+        + (if len(s.applied) > 0 { ",\"applied\":" + q(s.applied) } else { "" })
+        + ",\"thinking\":" + q(if s.off { "off" } else { "default" })
+        + (if s.budget >= 0 { ",\"budget\":" + to_string(s.budget) } else { "" }) + "}";
+}
+
 /// The chat-completions request for a standard request body: its
 /// `instructions` as a system message, its `input` (a text, or items with a
 /// role and content, calls and their outputs) as the rest, its tools, and
 /// the output cap; on a managed seat whose variant suppresses tokens, those
 /// tokens' `logit_bias` (`suppressed_bias`), the only one an engine is
-/// sent. An assistant's turn is one message, as a chat template
+/// sent; and its reasoning level as the seat's engine takes one
+/// (`reasoning_sent`). An assistant's turn is one message, as a chat template
 /// renders one turn: its `reasoning` item, its message and the
 /// `function_call`s after it together, the message's text as `content`,
 /// the calls as `tool_calls`. Sent apart, a template that closes each
@@ -417,15 +584,9 @@ fn compat_request(body: String, c: CompatConfig) -> String {
     // the tokens the seat's variant suppresses, voice's own: no caller's
     // `logit_bias` reaches an engine, so there is none to merge
     if len(c.suppressed) > 0 { out = out + ",\"logit_bias\":{" + c.suppressed + "}"; }
-    // no reasoning asked (`reasoning.effort` `none`): a reasoning model's
-    // template told not to think, as llama-server's and vLLM's take it
-    if std::json::find_string_field(
-        std::json::find_field_raw(body, "reasoning"),
-        "effort",
-    ) == "none" {
-        out = out + ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
-    }
-    return out + "}";
+    // the reasoning level asked, as the seat's engine takes one
+    // (`reasoning_sent`)
+    return out + reasoning_sent(body, c).members + "}";
 }
 
 /// Micros owed for a run: the tokens at the seat's per-million prices,
@@ -498,6 +659,9 @@ type Datum {
     // part of an event; the upstream is at work
     alive: Bool = false;
     failure: String = "";
+    // an error answer's: the request member it refused, when it is one the
+    // caller set and another seat would refuse too (`error_datum`), else ""
+    refused: String = "";
 }
 
 /// What the stream held framed: an event (`found`, `d`), or none yet,
@@ -701,8 +865,33 @@ fn error_datum(status: Int, body: String) -> Datum {
     return Datum {
         failure: "the upstream answered " + to_string(status)
             + (if len(kind) > 0 { " (" + kind + ")" } else { "" })
-            + (if len(err) > 0 { ": " + err } else { "" })
+            + (if len(err) > 0 { ": " + err } else { "" }),
+        refused: if reasoning_refusal(status, e) { "reasoning.effort" } else { "" },
     };
+}
+
+/// True when an upstream's error answer (`status`, its `error` object `e`)
+/// names the reasoning level as what it refused: a 400 whose `param` is
+/// the level's field (`reasoning_effort`, `reasoning.effort` or
+/// `reasoning`), or, naming no `param`, whose message names that field
+/// (`reasoning_effort`, `reasoning.effort`, "reasoning effort"), as a
+/// provider refuses a level its model does not take. A 400 that names
+/// another `param` is not one, whatever its message says of reasoning
+/// (`temperature is unsupported on reasoning models`). Only a refusal of a
+/// level voice sent counts (Upstream `refused`, for a hosted seat): the
+/// caller's own field, which another seat would refuse too, so the
+/// caller's error, never a failover.
+fn reasoning_refusal(status: Int, e: String) -> Bool {
+    if status != 400 { return false; }
+    let param = std::json::string_field(e, "param");
+    if param.kind == "string" && len(std::str::trim(param.text)) > 0 {
+        let p = std::str::lower(std::str::trim(param.text));
+        return p == "reasoning_effort" || p == "reasoning.effort" || p == "reasoning";
+    }
+    let said = std::str::lower(std::json::find_string_field(e, "message"));
+    return std::str::contains(said, "reasoning_effort")
+        || std::str::contains(said, "reasoning.effort")
+        || std::str::contains(said, "reasoning effort");
 }
 
 /// SSE text with every line ending (CRLF, or a lone CR) made an LF.
@@ -778,6 +967,9 @@ locus Upstream {
         canned: CannedSse = CannedSse { };
         done: Bool = false;
         failure: String = "";
+        // a hosted seat's: the request member its provider refused, which
+        // fails the request rather than the seat (`error_datum`); "" else
+        refused: String = "";
         // the last read brought no event but bytes: a keep-alive comment,
         // or part of an event; the engine is at work (`alive`, serve.hl)
         heard: Bool = false;
@@ -848,6 +1040,13 @@ locus Upstream {
         self.heard = d.alive;
         if len(d.failure) > 0 {
             self.failure = d.failure;
+            // a refusal of the level voice sent a hosted seat: only a
+            // provider owns its mapping of a level (voice sends a managed
+            // seat's engine none it could refuse), and a request that
+            // carried none cannot have had one refused
+            if !self.cfg.managed && len(reasoning_sent(self.req, self.cfg).members) > 0 {
+                self.refused = d.refused;
+            }
             self.done = true;
             return "";
         }
@@ -1315,7 +1514,11 @@ locus Upstream {
     /// events that close the stream as the script.
     fn finish() -> StaticRun {
         let served = self.cfg.model;
-        if len(self.failure) > 0 { return compat_failed(self.cfg, served, self.failure); }
+        if len(self.failure) > 0 {
+            let mut failed = compat_failed(self.cfg, served, self.failure);
+            failed.refused = self.refused;
+            return failed;
+        }
         if !self.began { return compat_failed(self.cfg, served, "the upstream sent no output"); }
         let complete = !answer_cut(self.finish_reason);
         let state = if complete { "completed" } else { "incomplete" };
@@ -1356,7 +1559,8 @@ locus Upstream {
             cached_tokens: cached,
             output_tokens: output,
             cost_micros: compat_cost(self.cfg, input, output),
-            repairs: self.repairs
+            repairs: self.repairs,
+            reasoning: reasoning_report(reasoning_sent(self.req, self.cfg))
         };
     }
 }
@@ -1400,6 +1604,7 @@ fn drain(up: Upstream) -> StaticRun {
         output_tokens: end.output_tokens,
         cost_micros: end.cost_micros,
         repairs: end.repairs,
+        reasoning: end.reasoning,
     };
 }
 

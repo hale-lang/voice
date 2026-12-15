@@ -1062,8 +1062,14 @@ digest, the pins and the rank), so a seat placed again starts at once while
 each kept file is there at its size. A variant that names its step before
 those pins exist has its files made once to say them: the seat is `down`,
 its reason each made file's path, size and sha256 for the operator to pin,
-nothing made is kept (`prepared/<key>.measured` keeps the reason alone, so
-the step is not run again for the same variant), and nothing is served. Each rank runs in the image on the host's network with the GPUs,
+nothing made is kept, and nothing is served. Only a complete inventory
+(every made file read back, the rank's weight file among them) is kept,
+in `prepared/<key>.measured`: its format's version, a line a file and the
+sha256 of those lines, written beside it and renamed into place, so a seat
+placed again with the same variant says it without making the files
+again. A failure is never kept, and a marker of another version, with a
+line that is not whole or a checksum that is not its lines' (a write cut
+off, an older marker) is measured again. Each rank runs in the image on the host's network with the GPUs,
 the RDMA devices and locked memory, the engine at `/engine`, the weights
 at `/model`, the sets at `/engram` and `/kit` and the readied inputs at
 `/cache`, all read-only, with the recipe's served switches and its

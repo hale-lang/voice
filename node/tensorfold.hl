@@ -238,25 +238,38 @@ fn prepared_problem(work: String, variant: String, rank: Int) -> String {
     return "";
 }
 
-/// What a prepare step whose variant pins nothing made, read back: the
-/// seat's down reason listing every file (`inventory`, `MEASURED_SAID`
-/// first) when each one could be read, or why not (`failure`); exactly one
-/// is set.
-type Measured { inventory: String = ""; failure: String = ""; }
+/// What a prepare step whose variant pins nothing made, read back: one
+/// line a file, `path\tbytes\tsha256\trank` (`-` for a file every rank
+/// makes), when each could be read (`lines`), or why not (`failure`);
+/// exactly one is set.
+type Measured { lines: String = ""; failure: String = ""; }
 
-/// How a measured inventory starts, so a kept one is told from anything
-/// else in its place (`measured_kept`).
+/// How an inventory starts as its seat says it (`measured_said`).
 const MEASURED_SAID: String = "its variant pins none of what its prepare step makes, so it serves nothing: pin these in its prepared and place it again: ";
 
+/// The first line of a kept inventory (`prepared/<key>.measured`): its
+/// format and version. Its lines follow, then `sha256 <hex>` of them.
+const MEASURED_FORMAT: String = "voice-measured 1";
+
 /// What a prepare step whose variant pins nothing made under `work`
-/// (`model/`, `cache/`): each file a regular file there (the weights it read
-/// are links), by its path, size and sha256, the rank's weight file named
-/// its rank's, for the operator to pin in the variant's `prepared`. Complete
-/// only when every file was read back and the rank's weight file is among
-/// them; else a failure, which is never kept.
+/// (`model/`, `cache/`): each regular file there (the weights it read are
+/// links), as `measure_listed` reads them.
 @unbounded
 fn made_said(work: String, rank: Int) -> Measured {
-    let listed = run_out("find\n" + work + "/model\n" + work + "/cache\n-type\nf");
+    return measure_listed(
+        work,
+        run_out("find\n" + work + "/model\n" + work + "/cache\n-type\nf"),
+        rank,
+    );
+}
+
+/// The files `listed` names under `work` (a path a line), each by its path
+/// there, size and sha256, the rank's weight file named its rank's
+/// (`Measured.lines`), for the operator to pin in the variant's `prepared`.
+/// Complete only when every file was read back and the rank's weight file
+/// is among them; else a failure, which is never kept.
+@unbounded
+fn measure_listed(work: String, listed: String, rank: Int) -> Measured {
     let v = std::str::bytes_view(listed);
     let mut from = 0;
     let mut out = "";
@@ -281,40 +294,138 @@ fn made_said(work: String, rank: Int) -> Measured {
         };
         let ranked = std::str::starts_with(path, "cache/rank-cache/");
         weights = weights || ranked;
-        out = out + (if len(out) > 0 { "; " } else { "" }) + path + " " + to_string(bytes)
-            + " bytes sha256 " + std::hex::encode(digest)
-            + (if ranked { " rank " + to_string(rank) } else { "" });
+        out = out + path + "\t" + to_string(bytes) + "\t" + std::hex::encode(digest) + "\t"
+            + (if ranked { to_string(rank) } else { "-" }) + "\n";
     }
     if !weights {
         return Measured {
             failure: "its prepare step made no weight file for rank " + to_string(rank),
         };
     }
-    return Measured { inventory: MEASURED_SAID + out };
+    return Measured { lines: out };
 }
 
-/// The inventory kept at `marker` (`prepared/<key>.measured`), "" when there
-/// is none to say: absent, empty, or anything but a complete inventory,
-/// which is measured again. A kept inventory is only ever a down reason,
-/// never inputs readied.
+/// An inventory's lines (`Measured.lines`) as its seat says them.
+@unbounded
+fn measured_said(lines: String) -> String {
+    let v = std::str::bytes_view(lines);
+    let mut from = 0;
+    let mut out = "";
+    while from < v.n {
+        let nl = line_end(v, from);
+        let line = std::str::slice(v, from, nl);
+        from = nl + 1;
+        if len(line) == 0 { continue; }
+        let rank = tab_field(line, 3);
+        out = out + (if len(out) > 0 { "; " } else { "" }) + tab_field(line, 0) + " "
+            + tab_field(line, 1) + " bytes sha256 " + tab_field(line, 2)
+            + (if rank != "-" { " rank " + rank } else { "" });
+    }
+    return MEASURED_SAID + out;
+}
+
+/// The sha256 of `text`, in hex.
+fn text_sha256(text: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(text)));
+}
+
+/// Whether `s` is `n` lowercase hex digits.
+@bounded_by(s)
+fn lower_hex(s: String, n: Int) -> Bool {
+    if len(s) != n { return false; }
+    let v = std::str::bytes_view(s);
+    let mut i = 0;
+    while i < n {
+        let b = std::str::byte_at(v, i);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Whether `s` is one or more decimal digits.
+@bounded_by(s)
+fn digits(s: String) -> Bool {
+    if len(s) == 0 || len(s) > 18 { return false; }
+    let v = std::str::bytes_view(s);
+    let mut i = 0;
+    while i < len(s) {
+        let b = std::str::byte_at(v, i);
+        if b < 48 || b > 57 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The tabs in `line`.
+@bounded_by(line)
+fn tabs(line: String) -> Int {
+    let v = std::str::bytes_view(line);
+    let mut n = 0;
+    let mut i = 0;
+    while i < v.n {
+        if std::str::byte_at(v, i) == 9 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Whether `lines` is a complete inventory: each line a path, its size, a
+/// sha256 of 64 lowercase hex digits and its rank (`-` for none), and one
+/// a rank's weight file.
+@unbounded
+fn inventory_whole(lines: String) -> Bool {
+    let v = std::str::bytes_view(lines);
+    if v.n == 0 || std::str::byte_at(v, v.n - 1) != 10 { return false; }
+    let mut from = 0;
+    let mut weights = false;
+    while from < v.n {
+        let nl = line_end(v, from);
+        let line = std::str::slice(v, from, nl);
+        from = nl + 1;
+        let path = tab_field(line, 0);
+        let rank = tab_field(line, 3);
+        if len(path) == 0 || !digits(tab_field(line, 1)) || !lower_hex(tab_field(line, 2), 64)
+            || !(rank == "-" || digits(rank)) || tabs(line) != 3
+        {
+            return false;
+        }
+        weights = weights || (std::str::starts_with(path, "cache/rank-cache/") && rank != "-");
+    }
+    return weights;
+}
+
+/// The inventory kept at `marker` (`prepared/<key>.measured`) as its seat
+/// says it, "" when there is none to say: absent, or anything but this
+/// format's version with every line whole and its checksum matching (a
+/// write cut off, a marker of an older format), which is measured again. A
+/// kept inventory is only ever a down reason, never inputs readied.
+@unbounded
 fn measured_kept(marker: String) -> String {
     if !std::io::fs::file_exists(marker) { return ""; }
     let text = std::io::fs::read_file(marker) or "";
-    if !std::str::starts_with(text, MEASURED_SAID)
-        || !std::str::contains(text, " rank ")
-        || len(text) <= len(MEASURED_SAID)
-    {
-        return "";
-    }
-    return text;
+    let head = MEASURED_FORMAT + "\n";
+    if !std::str::starts_with(text, head) { return ""; }
+    let rest = text[len(head)..len(text)];
+    let at = std::str::last_index_of(rest, "sha256 ");
+    if at < 0 { return ""; }
+    let lines = rest[0..at];
+    let sum = rest[at..len(rest)];
+    if sum != "sha256 " + text_sha256(lines) + "\n" { return ""; }
+    if !inventory_whole(lines) { return ""; }
+    return measured_said(lines);
 }
 
-/// Keeps a complete inventory at `marker`, whole or not at all: written
-/// beside it, then renamed over it. False when it could not be kept.
-fn keep_measured(marker: String, inventory: String) -> Bool {
-    if !std::str::starts_with(inventory, MEASURED_SAID) { return false; }
+/// Keeps a complete inventory (`lines`) at `marker`, whole or not at all:
+/// `MEASURED_FORMAT`, its lines and their sha256, written beside it, then
+/// renamed over it. False when it is not whole or could not be kept.
+fn keep_measured(marker: String, lines: String) -> Bool {
+    if !inventory_whole(lines) { return false; }
     let draft = marker + ".part";
-    std::io::fs::write_file(draft, inventory) or { return false; };
+    std::io::fs::write_file(
+        draft,
+        MEASURED_FORMAT + "\n" + lines + "sha256 " + text_sha256(lines) + "\n",
+    ) or { return false; };
     std::io::fs::rename(draft, marker) or {
         run_out("rm\n-f\n" + draft);
         return false;

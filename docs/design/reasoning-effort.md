@@ -541,11 +541,14 @@ above is replaced by it.
 **What a llama-server trace can settle.** For the same reason an entry
 with non-ASCII bytes may hide several tokens' boundaries, so a block's
 budget check there is exact only on a trace whose boundaries cannot
-change the verdict (all-ASCII entries, or too few bytes to reach the
-budget on any reading), fails only on an overrun that holds on any
-reading (an ASCII entry at or past the budget's fewest tokens followed by
-anything but the end), and is otherwise INCONCLUSIVE. vLLM sends a token
-an entry, and its verdicts are exact.
+change the verdict (entries each known to be one whole token, by being
+all ASCII or by their own sampled piece spelling their bytes, or too few
+bytes to reach the budget on any reading), fails only on an overrun that
+holds on any reading (such a whole-token entry at or past the budget's
+fewest tokens followed by anything but the end), and is otherwise
+INCONCLUSIVE. What a trace shows outright, a block left open or no
+answer though the cap left room for one, fails before any budget verdict.
+vLLM sends a token an entry, and its verdicts are exact.
 
 On the Spark's node, for each seat (Qwen 4 under llama-server; a vLLM
 variant with a reasoning parser):

@@ -50,11 +50,14 @@ export function request(model, messages, extra) {
 // token that leaves a UTF-8 character unfinished and sends the tokens since
 // its last send as ONE entry (server-context.cpp, the `incomplete` check;
 // server-task.cpp `probs_vector_to_json`), its bytes all of theirs, its
-// `id` the last token's alone. An all-ASCII entry is one whole token. One
-// with other bytes may be one token or several, whole or not, which the
-// API does not say; only when its own `top_logprobs` show the sampled
-// token's piece shorter than its bytes is it known to be at least two
-// (`atLeast`). vLLM sends a token an entry.
+// `id` the last token's alone. An entry is known to be one whole token
+// (`single`) when it is all ASCII, or when its own `top_logprobs` show the
+// sampled token's piece (the entry's `id`) as its very bytes: a piece the
+// server sent as it came is a whole character. Its own `top_logprobs`
+// showing the sampled piece shorter than its bytes prove it two tokens at
+// least (`atLeast`). Any other entry with other bytes may be one token or
+// several, whole or not, which the API does not say. vLLM sends a token an
+// entry.
 export function trace(reply) {
   const content = reply?.choices?.[0]?.logprobs?.content;
   if (!Array.isArray(content)) return [];
@@ -62,11 +65,10 @@ export function trace(reply) {
     const b = Buffer.from(Array.isArray(t.bytes) ? t.bytes : Buffer.from(String(t.token ?? ''), 'utf8'));
     const own = Array.isArray(t.top_logprobs) ? t.top_logprobs.find(c => c && c.id !== undefined && c.id === t.id && Array.isArray(c.bytes)) : undefined;
     b.atLeast = own !== undefined && own.bytes.length < b.length ? 2 : 1;
+    b.single = b.every(c => c < 0x80) || (own !== undefined && Buffer.compare(Buffer.from(own.bytes), b) === 0);
     return b;
   });
 }
-
-const ascii = b => b.every(c => c < 0x80);
 
 // One thinking block's entries (between its start and its end tag) judged
 // by the engine's rule at `budget`: `wrong`, the first place the trace
@@ -76,10 +78,10 @@ const ascii = b => b.every(c => c < 0x80);
 //
 // vLLM: an entry is a token, and the block holds at most `budget`.
 // llama-server b12977: once the block's tokens reach the budget, the end is
-// forced after the next whole token. An ASCII entry is one whole token, so
-// an ASCII entry at or past the entry where the fewest tokens reach the
-// budget, followed by anything but the end, is an overrun on any reading.
-// A block of ASCII alone is judged exactly so. A block with other entries,
+// forced after the next whole token. A `single` entry is one whole token,
+// so one at or past the entry where the fewest tokens reach the budget,
+// followed by anything but the end, is an overrun on any reading. A block
+// of `single` entries alone is judged exactly so. A block with other entries,
 // which may have merged tokens of a split character whose boundaries the
 // API hides, is ambiguous unless it is an overrun on any reading, or could
 // not reach the budget on any (each of its bytes a token).
@@ -92,12 +94,12 @@ function judge(engine, entries, budget) {
   for (let i = 0; i < entries.length; i++) {
     fewest += entries[i].atLeast;
     if (fewest >= budget) reached = true;
-    if (reached && ascii(entries[i]) && i + 1 < entries.length) {
+    if (reached && entries[i].single && i + 1 < entries.length) {
       return { n, wrong: `entry ${i + 2} of the block should begin the forced end: the budget of ${budget} was spent by entry ${i + 1} on any reading, and is ${JSON.stringify(entries[i + 1].toString('utf8'))}`, ambiguous: '' };
     }
   }
-  if (entries.every(ascii)) return { n, wrong: '', ambiguous: '' };
-  const most = entries.reduce((a, p) => a + (ascii(p) ? 1 : p.length), 0);
+  if (entries.every(p => p.single)) return { n, wrong: '', ambiguous: '' };
+  const most = entries.reduce((a, p) => a + (p.single ? 1 : p.length), 0);
   if (most < budget) return { n, wrong: '', ambiguous: '' };
   return { n, wrong: '', ambiguous: `the block's entries hold a character llama-server may have merged from several tokens, whose boundaries decide where the end was due (${n} to ${most} tokens at a budget of ${budget})` };
 }
@@ -156,18 +158,22 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
   };
 
   // Bounded levels: each block ended where the rule says, and the turn
-  // answered; only on a trace with a block that ended.
+  // answered; only on a trace with a block that ended. What the trace shows
+  // outright (a block left open; no answer though the cap left room for
+  // one) is judged before the budget, so no ambiguity hides it.
   for (const [level, budget] of [['low', 1024], ['medium', 4096]]) {
     const what = `${engine} ${level}`;
     try {
       const { choice, pieces } = await call(LONG, { max_tokens: 3 * budget, ...budgeted(engine, level, budget) });
       if (pieces.length === 0) { inconclusive(what, 'the reply carries no token trace (logprobs.content)'); continue; }
       const r = replay(engine, pieces, budget, tags);
-      if (r.wrong) fail(what, r.wrong);
+      const answered = (choice.message?.content || '').trim().length > 0;
+      if (r.blocks.length === 0) inconclusive(what, `no thinking block in ${pieces.length} pieces (does the model think, and are its tags ${start} ${end}?)`);
+      else if (r.blocks.some(b => !b.ended)) fail(what, `a block never ended: ${r.blocks.map(b => b.n).join(',')} token(s)`);
+      else if (!answered && choice.finish_reason !== 'length') fail(what, `no visible answer, though the cap of ${3 * budget} left room for one: finished ${choice.finish_reason}`);
+      else if (r.wrong) fail(what, r.wrong);
       else if (r.ambiguous) inconclusive(what, r.ambiguous);
-      else if (r.blocks.length === 0) inconclusive(what, `no thinking block in ${pieces.length} pieces (does the model think, and are its tags ${start} ${end}?)`);
-      else if (r.blocks.some(b => !b.ended)) fail(what, `a block never ended: ${r.blocks.map(b => b.n).join(',')} piece(s)`);
-      else if (!(choice.message?.content || '').trim()) fail(what, 'no visible answer: ' + choice.finish_reason);
+      else if (!answered) inconclusive(what, `no visible answer: the cap of ${3 * budget} ran out (length) after blocks of ${r.blocks.map(b => b.n).join(',')} token(s); ask again`);
       else ok(what, `blocks ${r.blocks.map(b => b.n).join(',')} within the rule at ${budget}, and an answer${bound(engine, r.blocks)}`);
     } catch (e) { fail(what, e.message); }
   }
@@ -191,9 +197,9 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
     const r = replay(engine, pieces, budget, tags);
     const total = r.blocks.reduce((a, b) => a + b.n, 0);
     if (pieces.length === 0) inconclusive('two blocks', 'the reply carries no token trace');
+    else if (r.blocks.some(b => !b.ended)) fail('two blocks', `a block never ended: ${r.blocks.map(b => b.n).join(',')}`);
     else if (r.wrong) fail('two blocks', r.wrong);
     else if (r.ambiguous) inconclusive('two blocks', r.ambiguous);
-    else if (r.blocks.some(b => !b.ended)) fail('two blocks', `a block never ended: ${r.blocks.map(b => b.n).join(',')}`);
     else if (r.blocks.length < 2) inconclusive('two blocks', `the model thought in ${r.blocks.length} block(s); ask again, or use a model that thinks around its calls`);
     else if (total <= budget) inconclusive('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')} hold ${total}, no more than one budget of ${budget}: they cannot tell a budget per block from a shared one; ask again`);
     else ok('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')}, ${total} in all over a budget of ${budget}${bound(engine, r.blocks)}`);

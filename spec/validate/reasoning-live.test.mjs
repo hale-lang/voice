@@ -97,6 +97,31 @@ await expect('llama-server, a split character merged unrecognised at the budget'
 const short = b => b.max_tokens === 2 || b.tools ? good(b)
   : reply([S, hidden, ...words(10), E, t('3')], '3');
 await expect('llama-server, a non-ASCII block short of its budget on any reading', 'llama-server', short, 'pass');
+// 思 whose own top_logprobs show the sampled piece as its very bytes: one
+// whole token, so at 1,024 (1,023 ASCII, 思) the next had to be the end
+const whole = { ...mergedEntry, top_logprobs: [{ id: 7, token: '思', bytes: [0xe6, 0x80, 0x9d], logprob: -0.1 }] };
+const [w] = trace(reply([whole], ''));
+if (!w || !w.single || w.atLeast !== 1) { fails++; console.log('FAIL an entry its own sampled piece spells whole is one whole token'); }
+else console.log('ok   an entry its own sampled piece spells whole is one whole token');
+const wholeOver = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(b.reasoning_budget_tokens - 1), whole, t('a'), E, t('3')], '3');
+await expect('llama-server, a whole 思 at the budget, then another token', 'llama-server', wholeOver, 'fail', 'should begin the forced end');
+// what the trace shows outright comes before any ambiguity: a block left
+// open, though its entries hide boundaries
+const openHidden = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(b.reasoning_budget_tokens - 1), hidden, ...words(5)], '', 'length');
+await expect('llama-server, an ambiguous block left open', 'llama-server', openHidden, 'fail', 'never ended');
+// no visible answer though the cap left room, after an ambiguous block
+const silent = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(b.reasoning_budget_tokens - 1), hidden, t('a'), E], '', 'stop');
+await expect('llama-server, no answer after an ambiguous block, the cap not reached', 'llama-server', silent, 'fail', 'left room for one');
+// no visible answer because the cap ran out: not proven either way
+const capped = b => b.max_tokens === 2 || b.tools ? good(b)
+  : reply([S, ...words(10), E, ...words(5)], '', 'length');
+await expect('llama-server, the cap ran out before an answer', 'llama-server', capped, 'inconclusive', 'ran out');
+// two blocks, the second left open among hidden boundaries: a failure
+const twoOpen = b => b.tools ? reply([S, ...words(40), E, t('call'), S, ...words(60), hidden, ...words(5)], '', 'length') : good(b);
+await expect('llama-server, two blocks, the second left open', 'llama-server', twoOpen, 'fail', 'never ended');
 // a split character is not checked live on llama-server, and it says so
 await expect('llama-server says the split character is not observable', 'llama-server', good, 'pass', "split character: not observable through llama-server's API; covered by the node replay of the pinned rule");
 // two blocks that hold no more than one budget between them cannot tell a

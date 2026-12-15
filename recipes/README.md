@@ -100,14 +100,30 @@ is about 106 GB a rank, 13 GB more than 1017's, so it is served at a
 smaller shape: a window of 2,097,152 positions shared by 16 streams, 16
 requests at once, the shape the TensorFold recipe's v0.7.4 gate passed its
 1M-token prompts at. Its `memory_bytes` gives each node a share of 120 GB,
-as 1017's does. It pins no `prepared` yet: placed, each node makes its
-inputs once and its seat is down saying each file's size and sha256 to
-pin, and it serves only once they are pinned here.
+as 1017's does. Its `prepared` pins the four files its step makes, as
+each node said them when the variant was first placed with none: the chat
+template and the token map, which both ranks make alike, and each rank's
+weight file (1017's step makes a fifth, `model/serving-1017.safetensors`,
+which a checkpoint already in the engine's names does not need).
 
 The kit's image routing bias (`vision/gate_bias_vl.safetensors`) is
 1017's; 1214's own is in its checkpoint (`ffn.gate.bias_vl`, F32, copied
-from DeepSeek's). Its pins are added together with that bias made from its
-weights, so it never serves an image routed by 1017's.
+from DeepSeek's). Until a variant brings that bias made from 1214's
+weights, this one says `no_image_input`: voice offers its seats no request
+that carries an image, and refuses one to the model (`400
+invalid_request`, its `param` the image's place) rather than have the
+engine route the image's tokens by 1017's bias and answer it badly. Text
+is served as ever. The follow-up that makes 1214's own bias drops the
+field.
+
+A variant whose seats take no image input says so (`no_image_input:
+true`; left out, they take images as the model does): a fact of what
+serves the weights, not a setting. A request that carries an image (an
+`input_image` part on `/v1/responses`, an `image_url` part on
+`/v1/chat/completions`) is never offered such a seat, and when no seat
+serving the model takes images it is refused `400 invalid_request`, its
+`param` naming the image (`input[0].content[1]`,
+`messages[0].content[1]`). Only a variant of a generative recipe says it.
 
 `qwen4-35b-a3b` is hand-made too, for now: llmfit's database does not know
 Qwen4-35B-A3B yet, so the simulation cannot pick it, and the resolver's recipe

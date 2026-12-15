@@ -57,5 +57,25 @@ await expect('vLLM, a trace that keeps the rule', 'vllm', good, 'pass');
 await expect('one block for the two-block case', 'vllm', b => b.tools ? reply([S, ...words(5), E, t('x')], 'x') : good(b), 'inconclusive');
 // a block one piece past its budget fails
 await expect('a block past its budget', 'vllm', b => b.max_tokens === 2 || b.tools ? good(b) : reply([S, ...words(b.thinking_token_budget + 1), E, t('3')], '3'), 'fail');
+// a character split in the answer, after a short block's natural end, is
+// no case of the rule: the sweep finds none, inconclusive, never a pass
+const answerSplit = b => b.messages[0].content.startsWith('请')
+  ? reply([S, t('x'), E, t('aaa'), piece('e680'), piece('9d')], 'aaa思')
+  : good(b);
+await expect('a split character in the answer, not the thinking', 'llama-server', answerSplit, 'inconclusive');
+// two blocks that hold no more than one budget between them cannot tell a
+// budget per block from a shared one: inconclusive, not a failure
+const twoShort = b => b.tools ? reply([S, ...words(2), E, t('call'), S, ...words(3), E, t('done')], 'done') : good(b);
+for (const engine of ['llama-server', 'vllm']) {
+  await expect(`${engine}, two short blocks`, engine, twoShort, 'inconclusive');
+}
+// two blocks that do tell: over one shared budget in all, each under its
+// own, a pass; one over its own budget, a failure
+const perBlock = b => b.tools ? reply([S, ...words(40), E, t('call'), S, ...words(40), E, t('done')], 'done') : good(b);
+const overOwn = b => b.tools ? reply([S, ...words(65), E, t('call'), S, ...words(10), E, t('done')], 'done') : good(b);
+for (const engine of ['llama-server', 'vllm']) {
+  await expect(`${engine}, two blocks over one shared budget, each under its own`, engine, perBlock, 'pass');
+  await expect(`${engine}, a block over its own budget`, engine, overOwn, 'fail');
+}
 console.log(fails ? `${fails} failed` : 'reasoning-live.mjs holds on canned replies');
 process.exit(fails ? 1 : 0);

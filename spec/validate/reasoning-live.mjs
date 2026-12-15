@@ -143,7 +143,10 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
   } catch (e) { fail('cap-filled', e.message); }
 
   // Two blocks: a tool-call turn, each block within the rule on its own and
-  // more than the budget in all.
+  // more than the budget in all. Blocks that hold no more than one budget
+  // between them keep the rule whether it is per block or shared, so they
+  // say nothing either way: inconclusive, not a failure. Only a trace that
+  // breaks the rule fails.
   try {
     const budget = 64;
     const { pieces } = await call(TWICE, { max_tokens: 2048, tools: TOOLS, ...budgeted(engine, 'low', budget) });
@@ -153,7 +156,7 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
     else if (r.wrong) fail('two blocks', r.wrong);
     else if (r.blocks.some(b => !b.ended)) fail('two blocks', `a block never ended: ${r.blocks.map(b => b.n).join(',')}`);
     else if (r.blocks.length < 2) inconclusive('two blocks', `the model thought in ${r.blocks.length} block(s); ask again, or use a model that thinks around its calls`);
-    else if (total <= budget) fail('two blocks', `the blocks hold ${total}, no more than one budget`);
+    else if (total <= budget) inconclusive('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')} hold ${total}, no more than one budget of ${budget}: they cannot tell a budget per block from a shared one; ask again`);
     else ok('two blocks', `blocks ${r.blocks.map(b => b.n).join(',')}, ${total} in all over a budget of ${budget}`);
   } catch (e) { fail('two blocks', e.message); }
 
@@ -166,19 +169,28 @@ export async function run({ engine, model, ask, open = false, start = '<think>',
       try {
         const { pieces } = await call(SPLIT, { max_tokens: 512, ...budgeted(engine, 'low', budget) });
         if (pieces.length > 0) traced = true;
-        // the piece that reaches the budget, counted as the sampler counts
+        // the piece of the first thinking block that reaches the budget,
+        // counted as the sampler counts; none when the block ends first (a
+        // split after it, in the answer, is no case of the rule: the sweep
+        // goes on)
         let at = -1, n = 0, inside = open;
         for (let i = 0; i < pieces.length; i++) {
-          if (!inside) { if (pieces[i].toString('utf8').trim() === start) inside = true; continue; }
+          const text = pieces[i].toString('utf8').trim();
+          if (!inside) { if (text === start) inside = true; continue; }
+          if (text === end) break;
           n++;
           if (n === budget) { at = i; break; }
         }
         if (at < 0 || utf8Complete(pieces[at])) continue;
         found = true;
+        // the threshold and the forced end in the same block: the block
+        // ended, at or past its budget, where the replayed rule says
         const r = replay(engine, pieces, budget, tags);
+        const block = r.blocks[0];
         if (r.wrong) fail('split character', `budget ${budget}: ${r.wrong}`);
-        else if (r.blocks.length === 0 || !r.blocks[0].ended) fail('split character', `budget ${budget}: the block never ended`);
-        else ok('split character', `budget ${budget}: the threshold split a character, the end forced ${r.blocks[0].n - budget} piece(s) past it, as b12977's rule says`);
+        else if (!block || !block.ended) fail('split character', `budget ${budget}: the block never ended`);
+        else if (block.n < budget) fail('split character', `budget ${budget}: the block that split a character at its threshold ended at ${block.n}`);
+        else ok('split character', `budget ${budget}: the threshold split a character, the end forced ${block.n - budget} piece(s) past it, as b12977's rule says`);
       } catch (e) { fail('split character', e.message); break; }
     }
     if (!found) inconclusive('split character', traced ? 'no budget from 6 to 60 put the threshold inside a character' : 'the replies carry no token trace');

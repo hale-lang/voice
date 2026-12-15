@@ -521,9 +521,13 @@ tests replay it over fixtures. It checks `low` and `medium` (each block
 ends where the rule says, and the turn answers visibly), a cap the
 closing sequence fills (`max_tokens: 2` at a budget of 1 ends `length`,
 empty), two blocks in a tool-call turn (each within the rule, more than
-the budget in all; a model that thought once is reported as skipped, not
-failed), and on llama-server a split character (a budget swept until the
-threshold falls inside a character of a Chinese prompt's thinking).
+the budget in all; one block, or blocks no larger than one budget between
+them, cannot tell a budget per block from a shared one and are
+inconclusive, never a failure), and on llama-server a split character (a
+budget swept until the threshold falls inside a character of the first
+thinking block of a Chinese prompt's answer, and that block's forced end
+checked; a split after the block has ended, in the answer, is passed
+over).
 
 On the Spark's node, for each seat (Qwen 4 under llama-server; a vLLM
 variant with a reasoning parser):

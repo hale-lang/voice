@@ -1,5 +1,6 @@
 import type { Schemas, UsageRecordSummary } from '../api/client';
 import { href } from '../nav.ts';
+import { byOf, type AnalyticsBy } from './usage-analytics.ts';
 
 export type ConversationUsage = Schemas['ConversationUsage'];
 export type UsageStatus = UsageRecordSummary['status'];
@@ -28,9 +29,15 @@ export type UsageView = {
   since: string;
   failures: boolean;
   internal: boolean;
+  /**
+   * The requests screen's analytics, grouped by this (`usage-analytics.ts`),
+   * in place of its list; "" for the list. Not a filter: the analytics
+   * take the list's.
+   */
+  by: AnalyticsBy | '';
 };
 
-export const NO_VIEW: UsageView = { tab: 'requests', project: '', key: '', model: '', account: '', status: '', conversation: '', metadata: '', since: '', failures: false, internal: false };
+export const NO_VIEW: UsageView = { tab: 'requests', project: '', key: '', model: '', account: '', status: '', conversation: '', metadata: '', since: '', failures: false, internal: false, by: '' };
 
 /** Every status a request ends as (`UsageRecord.status`), as the status filter offers them. */
 export const STATUSES: UsageStatus[] = ['served', 'incomplete', 'failed', 'rate_limited', 'budget_exhausted', 'no_capacity', 'deadline_exceeded', 'cancelled', 'abandoned'];
@@ -62,6 +69,7 @@ export function viewOf(query: URLSearchParams, tab: UsageTab = 'requests'): Usag
     since: SINCE.some((s) => s.value === since) ? since : '',
     failures: query.get('failures') === '1',
     internal: query.get('internal') === '1',
+    by: tab === 'requests' ? byOf(query.get('by')) : '',
   };
 }
 
@@ -73,6 +81,7 @@ export function queryOf(v: UsageView): string {
   }
   if (v.failures) q.set('failures', '1');
   if (v.internal) q.set('internal', '1');
+  if (v.by) q.set('by', v.by);
   return q.toString();
 }
 
@@ -82,9 +91,9 @@ export function viewHref(v: UsageView, item?: string): string {
   return href(v.tab, ...(item ? [item] : [])) + (q ? `?${q}` : '');
 }
 
-/** True when any filter is set. */
+/** True when any filter is set: which analytics are shown is none. */
 export function filtered(v: UsageView): boolean {
-  return queryOf(v) !== '';
+  return queryOf({ ...v, by: '' }) !== '';
 }
 
 /** The cutoff `since` names from `now` (ms), as RFC 3339; "" for any time. */

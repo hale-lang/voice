@@ -323,7 +323,9 @@ screens in layers:
   oldest wait, each seat's plan), **Requests** (the ledger,
   each request, filtered by project, key, model, status and time, paged,
   the filters kept in the URL; one opened shows its recording, for a
-  project or key that **peeks**: kept seven days) and
+  project or key that **peeks**: kept seven days; or its **analytics**,
+  the same requests summed by project, node, seat, model or account, each
+  with its tokens, spend and requests over the range) and
   **Live** (the fleet as a graph, lit while each request runs, the api
   instances live over the hub);
 - **Projects** (subprojects, keys, limits, budgets, peek; each project's

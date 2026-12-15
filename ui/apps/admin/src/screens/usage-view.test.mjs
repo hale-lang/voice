@@ -40,6 +40,18 @@ test('the view is the screen\'s, never the query\'s; a query value no filter tak
   assert.equal(queryOf({ ...NO_VIEW, tab: 'conversations' }), '');
 });
 
+test('the requests\' analytics are the query\'s `by`, only on the requests screen, and never a filter', () => {
+  const v = { ...NO_VIEW, project: 'work', by: 'node' };
+  assert.equal(queryOf(v), 'project=work&by=node');
+  assert.deepEqual(viewOf(q(queryOf(v))), v);
+  assert.equal(viewHref({ ...NO_VIEW, by: 'seat' }), '#/models/requests?by=seat');
+  assert.equal(viewOf(q('by=host')).by, '');
+  assert.equal(viewOf(q('by=model'), 'conversations').by, '');
+  assert.equal(filtered({ ...NO_VIEW, by: 'account' }), false);
+  assert.equal(filtered({ ...NO_VIEW, by: 'account', since: '3600' }), true);
+  assert.deepEqual(requestsQuery({ ...NO_VIEW, by: 'model' }, ''), {});
+});
+
 test('filtered says whether any filter is set, the view aside', () => {
   assert.equal(filtered({ ...NO_VIEW, tab: 'conversations' }), false);
   assert.equal(filtered({ ...NO_VIEW, status: 'failed' }), true);

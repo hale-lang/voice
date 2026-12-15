@@ -22,7 +22,8 @@
 // tick's board. A standby hands it nothing. Per-tick work runs in a method,
 // so each tick's memory is reclaimed. Given the api's address, it also
 // schedules each dynamic placement (schedule.hl), calling the api with the
-// scheduler token its vault keeps. It needs Postgres 14 or newer
+// scheduler token its vault keeps, else, standalone, one it issues itself
+// (lib/scheduler_client). It needs Postgres 14 or newer
 // (`idle_session_timeout`), and says so and stops on an older one.
 
 import "../lib/logfmt" as logfmt;
@@ -332,6 +333,29 @@ main locus Brain {
     /// once.
     @unbounded
     fn schedule_pass() -> Bool {
+        // its credential first: standalone with the vault holding none, the
+        // brain issues its own, at the first pass of each term and again
+        // once the api refused it (lib/scheduler_client)
+        let issued = self.scheduler.provision(
+            self.conn,
+            std::time::unix(std::time::current()),
+        );
+        if issued.lost {
+            log_warn(
+                "the scheduler's own token could not be issued: " + issued.failure,
+                "",
+            );
+            return false;
+        }
+        if issued.issued {
+            log_info(
+                "the scheduler issued itself a token, held in memory alone: the one before admits nothing",
+                "",
+            );
+        } else if len(issued.failure) > 0 {
+            self.schedule_trouble_is("its own token could not be issued: " + issued.failure);
+            return true;
+        }
         let none = db::Args { };
         let rows = self.conn.query_params(st::DYNAMIC_PLACEMENTS, none);
         if !rows.ok {
@@ -342,8 +366,12 @@ main locus Brain {
         if len(std::str::trim(rows.csv)) == 0 { return true; }
         if !self.scheduler.ready() {
             self.schedule_trouble_is(
-                "the vault holds no scheduler token under " + self.scheduler.vault
-                    + ": dynamic placements are not scheduled until it does (voice-api scheduler-token)",
+                if self.scheduler.issues {
+                    OWN_REFUSED
+                } else {
+                    "the vault holds no scheduler token under " + self.scheduler.vault
+                        + ": dynamic placements are not scheduled until the habitat draws it (hale.toml [dna.secrets.scheduler-token])"
+                },
             );
             return true;
         }
@@ -423,6 +451,10 @@ main locus Brain {
             self.schedule_trouble_is("the api did not answer at " + self.api + ": " + a.failure);
             return false;
         }
+        if a.status == 401 && a.own {
+            self.schedule_trouble_is(OWN_REFUSED);
+            return false;
+        }
         self.schedule_trouble_is(
             "the api answered " + to_string(a.status) + " to a decision: " + refusal_of(a.body),
         );
@@ -471,6 +503,8 @@ main locus Brain {
         self.opened = false;
         self.holding = false;
         self.said = "";
+        // a standby holds no token: the next term issues itself another
+        self.scheduler.forget();
     }
 
     /// Say a change of state once.
@@ -480,6 +514,10 @@ main locus Brain {
         if state == "unreachable" { log_warn(line, ""); } else { log_info(line, ""); }
     }
 }
+
+/// What the scheduler says while the api refuses the token it issued
+/// itself (another was issued since), until it issues another.
+const OWN_REFUSED: String = "the api refused the scheduler's own token (another was issued since): it issues itself another within a minute";
 
 /// Each registered node's liveness (store.md, "Reclaim"): `up` while its
 /// heartbeat is younger than three intervals, `down` after; written only
@@ -760,8 +798,9 @@ fn reclaim_step(i: Int) -> String {
 /// the habitat's database when neither is given. `--api` is the api the
 /// scheduler calls (schedule.hl; none: dynamic placements are not
 /// scheduled), with the scheduler token the vault keeps under `ENTRY`
-/// (`scheduler-token`; `voice-api scheduler-token` writes it there, and,
-/// grafted, the habitat draws it).
+/// (`scheduler-token`): grafted, the habitat draws it; standalone, the
+/// brain issues its own while the vault holds none, and one an operator
+/// writes there (`voice-api scheduler-token`) is presented instead.
 fn main() {
     // the one sink: every logger's lines are written here (log.hl)
     let sink = logfmt::RecordSink { };
@@ -773,14 +812,16 @@ fn main() {
     let mut nats = "nats://127.0.0.1:4222";
     let mut api = "";
     // grafted, the entry the habitat drew the scheduler token into
-    // (hale.toml [dna.secrets.scheduler-token]); standalone the one
-    // `voice-api scheduler-token` writes
-    let mut entry = if std::env::var_exists("HALE_SECRET_SCHEDULER_TOKEN")
-        && len(std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"))) > 0 {
-            std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"))
-        } else {
-            "scheduler-token"
-        };
+    // (hale.toml [dna.secrets.scheduler-token]), and the brain issues none;
+    // standalone the one `voice-api scheduler-token` writes, if an operator
+    // puts one there, else the brain issues its own
+    let grafted = std::env::var_exists("HALE_SECRET_SCHEDULER_TOKEN")
+        && len(std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"))) > 0;
+    let mut entry = if grafted {
+        std::str::trim(std::env::var("HALE_SECRET_SCHEDULER_TOKEN"))
+    } else {
+        "scheduler-token"
+    };
     let mut i = 1;
     while i + 1 < std::env::args_count() {
         let flag = std::env::arg(i);
@@ -853,7 +894,7 @@ fn main() {
         );
     }
     // the scheduler's api and its token (schedule.hl)
-    let scheduler = sc::SchedulerClient { api: api, vault: entry };
+    let scheduler = sc::SchedulerClient { api: api, vault: entry, issues: !grafted };
     if len(api) == 0 {
         log_info("no --api: dynamic placements are not scheduled", "");
     } else {
@@ -861,10 +902,17 @@ fn main() {
             "the scheduler calls the api",
             fields2(std::log::kv("api", api), std::log::kv("token_entry", entry)),
         );
-        if !scheduler.ready() {
+        if scheduler.vault_ready() {
+            log_info("the scheduler presents the vault's token", std::log::kv("entry", entry));
+        } else if grafted {
             log_warn(
-                "the vault holds no scheduler token yet: dynamic placements are scheduled once it does (voice-api scheduler-token)",
+                "the vault holds no scheduler token yet: dynamic placements are scheduled once the habitat draws it",
                 std::log::kv("entry", entry),
+            );
+        } else {
+            log_info(
+                "the vault holds no scheduler token: the brain issues its own while it works",
+                "",
             );
         }
     }

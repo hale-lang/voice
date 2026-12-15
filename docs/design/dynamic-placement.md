@@ -11,8 +11,10 @@ dynamic placement, one placement per model on a node and the seats'
 [#299](https://github.com/hale-lang/voice/pull/299) (migration 57); the
 scheduler and its token [#300](https://github.com/hale-lang/voice/pull/300)
 (migration 58); the UI's schedule
-[#311](https://github.com/hale-lang/voice/pull/311). Notes marked "As
-built" say where what shipped differs from what follows.
+[#311](https://github.com/hale-lang/voice/pull/311); the brain issuing its
+own scheduler token, so an install or an upgrade needs no step for
+dynamic placements to run (this change; "Its credential"). Notes marked
+"As built" say where what shipped differs from what follows.
 
 Proposed, 2026-12-11. Decided with the operator the same day. wand's side
 (a caller that waits on `Retry-After` and says so on its turn) is built,
@@ -269,6 +271,24 @@ admin plane it is refused `403`, and on the admin event stream, the
 board and the caller plane `401`. The operator token is refused `403` on
 the schedule row. Running `voice-api scheduler-token` again rotates the
 token, as `POST /admin/v1/scheduler/token` does.
+
+As built, later: the token issued by hand was a step no install or
+upgrade took, so on a real install the vault stayed empty and dynamic
+placements never ran, the brain saying so in its log. Voice is off the
+shelf, so standalone the brain now issues its own while the vault holds
+none: lib/scheduler_client mints it, keeps its digest in
+`scheduler_token` in place of the one in force, as the api keeps one it
+issues, with its change under the principal `scheduler`, and holds the
+token in memory alone, in a sealed locus. It writes only from the
+brain's own session and only while that session holds the brain's lock,
+in the one statement, so a standby or a brain that lost the lock issues
+none and never revokes the working brain's. It issues one at the first
+pass of each term (a restart, or a takeover, revokes the one before),
+and another when the api refuses its own (`401`, at most one a minute).
+A token in the vault, the habitat's grafted or one `voice-api
+scheduler-token` wrote standalone, is presented in place of it, and the
+brain issues none while it is there. No migration: the row and the
+digest are migration 58's.
 
 ### Load times and the estimate
 

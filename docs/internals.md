@@ -1496,8 +1496,12 @@ why}`, `why` the scheduler's reason in a line (`schedule_why`).
 
 The scheduler token (api/scheduler.hl) is `vs-` and 64 hex digits, kept as
 its sha256 (`scheduler_token`, migration 58) as a node's enrollment token
-and a key are, never itself. `POST /admin/v1/scheduler/token` (the
-operator's) issues one and answers it once; `voice-api scheduler-token
+and a key are, never itself. Standalone, no one need issue it: the working
+brain issues its own while its vault holds none (see "The brain", the
+scheduler's credential). An operator may still issue one, and one in the
+vault is presented in place of the brain's own. `POST
+/admin/v1/scheduler/token` (the operator's) issues one and answers it
+once; `voice-api scheduler-token
 [--database URL] [--vault DIR] [--entry NAME]` issues one over the
 database and writes it into vault directory `DIR` (`--vault`, else
 `VOICE_SCHEDULER_VAULT`) as entry `NAME` (`scheduler-token`), a new mode
@@ -1876,8 +1880,9 @@ are restarted when they stop (`restart: unless-stopped`); `migrate` is
 not, and a restart does not wait on it again, since the schema it brought
 up stands. The brain writes node liveness and the board to Postgres every
 second, keeps the work stream on NATS, and schedules dynamic placements
-through the api (`--api http://api:8080`, the scheduler token read from
-the `scheduler-vault` volume, mounted read-only).
+through the api (`--api http://api:8080`, with the scheduler token it
+issues itself, or one an operator wrote into the `scheduler-vault`
+volume, which it mounts read-only).
 
 ## The brain
 
@@ -1918,21 +1923,49 @@ Each second the one that works:
   their highest `seq`), so the api answers all the demand it saw, and
   none recorded since, and lists none, and is one call to the schedule endpoint, one a tick, through
   [`lib/scheduler_client`](../lib/scheduler_client/scheduler_client.hl),
-  which reads the scheduler token from the vault (the brain's
-  `HALE_VAULT_DIR`, entry `--scheduler-token`, else the habitat's
-  `HALE_SECRET_SCHEDULER_TOKEN`, else `scheduler-token`) and reveals it
-  there alone, into the request's header: the brain's own code holds no
-  secret (lib/law `brain_holds_no_secret`; the library is one of the law's
-  `drivers`, docs/constitution.md). The call is bounded at 3 s, well
-  inside the 10 s Postgres waits on the brain's silent session. A `409`
-  (the placement changed, or its interests went) is said, once while it
-  repeats, and the placement decided again at the next tick from what is
-  there then; so is an api that does not answer, and it, a vault without
-  the token, or another refusal is said once while it lasts. Standalone, the operator issues the token into the vault the
-  brain reads: `docker compose exec api voice-api scheduler-token` writes
-  it into compose's `scheduler-vault` volume, which the brain mounts
-  read-only as its vault; running it again rotates it. Grafted, the
-  habitat draws it into the vault it hands both;
+  which presents the scheduler token as the request's bearer: the
+  brain's own code holds no secret (lib/law `brain_holds_no_secret`; the
+  library is one of the law's `drivers`, docs/constitution.md). The call
+  is bounded at 3 s, well inside the 10 s Postgres waits on the brain's
+  silent session. A `409` (the placement changed, or its interests went)
+  is said, once while it repeats, and the placement decided again at the
+  next tick from what is there then; so is an api that does not answer,
+  and it, a vault without the token, or another refusal is said once
+  while it lasts.
+
+  **The scheduler's credential.** The token presented is the vault's when
+  it holds one (the brain's `HALE_VAULT_DIR`, entry `--scheduler-token`,
+  else the habitat's `HALE_SECRET_SCHEDULER_TOKEN`, else
+  `scheduler-token`), read fresh for each call and revealed in the
+  library alone. Grafted, the habitat draws it there, and the brain issues
+  none. Standalone with the vault holding none, as on every install and
+  upgrade unless an operator put one there, the brain issues its own, so
+  no step is needed for dynamic placements to run: at the first pass of
+  each term it works (each time it takes the lock), the library mints a
+  token (`vs-` and 64 hex digits from the kernel's randomness) and keeps
+  its sha256 in `scheduler_token` in place of the one in force, exactly
+  as the api keeps one it issues, with the change written under the
+  principal `scheduler` (`create`, or `rotate`, `{"issued_at": …}`), in
+  one statement on the brain's own session that writes only while that
+  session holds the brain's lock (`ISSUE`, the same `pg_locks` test as the
+  keeper's fence): a standby, or a brain whose session ended, issues
+  nothing and so never revokes the working brain's token. The token is
+  held in memory alone, in a sealed locus (`OwnToken`) whose own methods
+  alone read it, and is written nowhere but as its digest; the one
+  before, whoever held it (a brain before a restart, an operator's), is
+  refused from then on every api instance. When the api refuses the
+  brain's own (`401`: an operator issued another since), it is let go and
+  another issued before the next call, at most one a minute after the
+  last (`ISSUE_EVERY_S`), so an api that refuses each one at once is not
+  handed one a tick. Losing the lock lets it go, and the next term issues
+  another. An operator who wants the token in hand instead runs `docker
+  compose exec api voice-api scheduler-token`, which writes one into
+  compose's `scheduler-vault` volume (mounted read-only as the brain's
+  vault); the brain presents that one from its next call, and issues none
+  while it is there (once it is removed, the brain issues its own again
+  within a minute). A token from `POST /admin/v1/scheduler/token` serves only once
+  written there: else the brain's next call is refused and it issues
+  itself another, which revokes the endpoint's;
 - fails each fine-tuning job whose run no api instance saw end
   ([`brain/runs.hl`](../brain/runs.hl)): a job with a run whose seat no
   longer carries it, or whose node was revoked, fails (`run_lost`), with
@@ -2670,8 +2703,10 @@ that dies with its api instance is recorded as abandoned by the brain.
   may call, a placement's schedule; every other admin row refuses it
   `403`, the event stream, the board and the caller plane `401`, and the
   operator token is refused on the schedule row. The api keeps its digest;
-  the brain reads it from a vault, revealed only into the call's header
-  (see "The node", above, and "The brain").
+  the brain reads it from a vault, revealed only into the call's header,
+  or, standalone with none there, issues its own and holds it in memory
+  alone (see "The node", above, and "The brain", the scheduler's
+  credential).
 - **Provider credentials** stay with the engines on their nodes. A key is
   a vault entry on the node, named by a seat's config (`api_key_vault`) or
   the capabilities file (`hub_token_vault`), and never declared; the

@@ -9,7 +9,12 @@
 // published in the node's plan; a model gaining and losing a second account
 // changes shape as the design sequences it, every ticket in flight served;
 // a queue no seat consumes is deleted once empty past the longest wait, not
-// before; and a brain that lost the lock deletes nothing. (In this one file, since the brain's test
+// before; and a brain that lost the lock deletes nothing. With an api over
+// the same database, the scheduler's credential (`TokenApp`): a brain whose
+// vault holds no scheduler token issues its own, which the api takes on the
+// schedule row alone; a standby issues none; a restart issues another, and
+// the one before is refused; and a token in the vault is presented in place
+// of any. (In this one file, since the brain's test
 // files run side by side and this database is theirs.)
 import ".." as brain;
 import "../../api" as api;
@@ -18,6 +23,7 @@ import "../../lib/pond/pq" as pq;
 import "../../lib/pond/db" as db;
 import "../../lib/work" as work;
 import "../../lib/pond/realtime/nats" as nats;
+import "../../lib/scheduler_client" as sc;
 
 fn connect(url: String) -> pq::PgConn {
     let d = st::parse_dsn(url);
@@ -482,6 +488,7 @@ fn main() {
     adapter_pair(c2);
     c2.close();
     lost_runs(url);
+    TokenApp { url: url };
     if std::env::var_exists("VOICE_TEST_NATS_URL") {
         controller(url, std::env::var("VOICE_TEST_NATS_URL"));
     }
@@ -1183,4 +1190,187 @@ fn seat_on_board(c: pq::PgConn, seat: String) -> String {
         "SELECT s::text FROM board, jsonb_array_elements(body->'seats') s WHERE s->>'seat' = '"
             + seat + "'",
     );
+}
+
+// ---- the scheduler's own token -------------------------------------------
+
+/// A decision for a placement there is none of: the schedule row's own
+/// answer (404) once the credential is taken.
+const NO_PLACEMENT: String = "{\"model\": \"small\", \"revision\": 1, \"asked_through\": 1}";
+
+/// A vault entry no vault holds.
+const NO_ENTRY: String = "voice-test-no-scheduler-token";
+
+/// The digest of the scheduler token in force, "" for none.
+fn token_digest(c: pq::PgConn) -> String {
+    return one(c, "SELECT coalesce((SELECT digest FROM scheduler_token), '')");
+}
+
+/// The last change to the scheduler token: who made it, and how.
+fn token_change(c: pq::PgConn) -> String {
+    return one(
+        c,
+        "SELECT coalesce(principal, '') || ' ' || action FROM change WHERE target = 'scheduler/token' ORDER BY id DESC LIMIT 1",
+    );
+}
+
+/// The brain's scheduler against the api at `base`, over the database at
+/// `url`.
+fn own_token(base: String, url: String) {
+    // the working brain's session, holding the lock, and a standby's
+    let c = connect(url);
+    std::test::assert(c.open().ok, "the brain's session");
+    run(c, "SET TIME ZONE 'UTC'");
+    std::test::assert_eq_str(one(c, brain::BRAIN_LOCK), "t", "the brain holds the lock");
+    let standby = connect(url);
+    std::test::assert(standby.open().ok, "a standby's session");
+    run(c, "DELETE FROM scheduler_token");
+    let now = std::time::unix(std::time::current());
+
+    // ---- no token in the vault: the brain issues its own
+    let client = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    std::test::assert(!client.ready(), "none to present yet");
+    let first = client.provision(c, now);
+    std::test::assert(
+        first.issued && !first.lost && len(first.failure) == 0,
+        "issued: " + first.failure,
+    );
+    std::test::assert(client.ready(), "and held");
+    let mine = token_digest(c);
+    std::test::assert_eq_int(len(mine), 64, "kept as its digest");
+    std::test::assert_eq_str(token_change(c), "scheduler create", "the change written");
+    std::test::assert(
+        !client.provision(c, now + 1).issued && token_digest(c) == mine,
+        "one held: no other issued",
+    );
+
+    // ---- taken on the schedule row, refused on every other
+    let taken = client.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert(taken.own, "its own presented");
+    std::test::assert_eq_int(
+        taken.status,
+        404,
+        "the schedule row takes it, and answers for the placement: " + taken.body + taken.failure,
+    );
+    // the same client pointed at another row: the schedule path is its
+    // query string
+    client.api = base + "/admin/v1/projects?";
+    let made = client.schedule("nowhere", "{\"id\": \"work\", \"name\": \"Work\"}");
+    std::test::assert_eq_int(made.status, 403, "an admin write: " + made.body + made.failure);
+    client.api = base + "/admin/v1/scheduler/token?";
+    let again = client.schedule("nowhere", "{}");
+    std::test::assert_eq_int(again.status, 403, "issuing itself another: " + again.body);
+    client.api = base;
+    std::test::assert(client.ready(), "a refusal of the row keeps it");
+    std::test::assert_eq_str(token_digest(c), mine, "and the token in force");
+
+    // ---- a standby issues none, and revokes nothing
+    let other = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    let refused = other.provision(standby, now);
+    std::test::assert(
+        !refused.issued && refused.lost,
+        "a standby issues none: " + refused.failure,
+    );
+    std::test::assert(!other.ready(), "and holds none");
+    std::test::assert_eq_str(token_digest(c), mine, "the working brain's still in force");
+    // grafted, the habitat draws it: none issued
+    let grafted = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: false };
+    let drawn = grafted.provision(c, now);
+    std::test::assert(!drawn.issued && !drawn.lost && !grafted.ready(), "grafted: none issued");
+    std::test::assert_eq_str(token_digest(c), mine, "nothing changed");
+
+    // ---- a restart: the first brain's session ends, the standby takes
+    // the lock and issues another; the one before is refused
+    let first_pid = one(c, "SELECT pg_backend_pid()");
+    c.close();
+    let held = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = " + first_pid;
+    let until = std::time::monotonic() + 10s;
+    while one(standby, held) != "0" && std::time::monotonic() < until {
+        std::time::sleep(20ms);
+    }
+    std::test::assert_eq_str(
+        one(standby, brain::BRAIN_LOCK),
+        "t",
+        "the next brain takes the lock",
+    );
+    let next = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    let rotated = next.provision(standby, now);
+    std::test::assert(rotated.issued, "the next brain issues its own: " + rotated.failure);
+    let theirs = token_digest(standby);
+    std::test::assert(len(theirs) == 64 && theirs != mine, "another token in force");
+    std::test::assert_eq_str(token_change(standby), "scheduler rotate", "the rotation written");
+    let old = client.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert_eq_int(old.status, 401, "the one before is refused: " + old.body);
+    std::test::assert(old.own && !client.ready(), "and let go");
+    let fresh = next.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert_eq_int(
+        fresh.status,
+        404,
+        "the new one taken: " + fresh.body + fresh.failure,
+    );
+
+    // ---- refused, its own is issued again no sooner than a minute
+    // after the last, but at once in a new term
+    next.forget();
+    std::test::assert(next.provision(standby, now + 1).issued, "a new term issues at once");
+    let another = sc::SchedulerClient { api: base, vault: NO_ENTRY, issues: true };
+    another.provision(standby, now);
+    let stale = next.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert_eq_int(stale.status, 401, "replaced since: refused");
+    std::test::assert(
+        !next.provision(standby, now + 30).issued && !next.ready(),
+        "none issued within the minute",
+    );
+    std::test::assert(next.provision(standby, now + 61).issued, "and one after it");
+
+    // ---- the vault's token, one an operator issued, presented in
+    // place of any, and none issued
+    let vault = std::secret::vault_local_dir();
+    std::process::run("mkdir\n-p\n" + vault) or discard;
+    let entry = "voice-test-scheduler-token-" + one(standby, "SELECT md5(random()::text)");
+    // as `voice-api scheduler-token` issues it: written into the vault,
+    // its digest kept in place of the one in force
+    let token = "vs-" + one(standby, "SELECT md5(random()::text) || md5(random()::text)");
+    std::test::assert_eq_str(api::write_vault_entry(vault, entry, token), "", "in the vault");
+    let operators = api::secret_digest(token);
+    run(standby, "UPDATE scheduler_token SET digest = '" + operators + "'");
+    let vaulted = sc::SchedulerClient { api: base, vault: entry, issues: true };
+    std::test::assert(vaulted.ready(), "the vault's to present");
+    let kept = vaulted.provision(standby, now);
+    std::test::assert(!kept.issued && !kept.lost, "none issued");
+    std::test::assert_eq_str(token_digest(standby), operators, "the operator's in force");
+    let presented = vaulted.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert(!presented.own, "the vault's presented");
+    std::test::assert_eq_int(
+        presented.status,
+        404,
+        "and taken: " + presented.body + presented.failure,
+    );
+    let replaced = next.schedule("nowhere", NO_PLACEMENT);
+    std::test::assert_eq_int(replaced.status, 401, "the brain's own is replaced by it");
+    std::io::fs::unlink(vault + "/" + entry) or discard;
+    standby.close();
+}
+
+/// The api over the test database, and the brain's scheduler against it
+/// (`own_token`).
+main locus TokenApp {
+    params {
+        url: String = "";
+        front: api::Front = api::Front {
+            bind: "127.0.0.1:0",
+            store: st::PgStore { url: self.url },
+        };
+    }
+    placement {
+        front: cooperative(pool = edge) where async_io;
+    }
+    run() {
+        let mut i = 0;
+        while std::str::ends_with(self.front.web.address, ":0") && i < 3000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        own_token("http://" + std::str::clone(self.front.web.address), self.url);
+    }
 }

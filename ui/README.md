@@ -134,6 +134,15 @@ the overview, its Tools under Conversations.
   tickets waiting and their oldest's age, and per seat its plan beside how
   its node says it pulls and the plan it follows.
 - **Requests** and **Conversations:** the ledger, each a live table filtered and paged in the URL; a row opens the request or the conversation.
+  Requests' **analytics** (`?by=`) sum the same filters and range by
+  project, node, seat, model or account (`summarizeUsage`): a row per
+  group, the most spent first (the most tokens, when the rows spent in
+  several currencies), with its requests, tokens in and out,
+  audio minutes and images where there are any, and spend per currency,
+  and a sparkline of its requests by the hour (a range of two days or
+  less) or the day, from a second summary grouped by the bucket too. A
+  project's, model's or account's row filters the request list by it; a
+  node's or seat's opens it on Nodes.
 - **Placements:** what is placed where and its seats' state, pinned,
   dynamic or training (a training one ready while its one seat stands
   by, idle or keeping its last run's base, and saying how far its node
@@ -141,7 +150,8 @@ the overview, its Tools under Conversations.
   placement's row says the model it runs (or idle) and how many callers
   wait, and opened, its tenure counting down, the scheduler's next
   choice, each model's queue, the interests waiting and the scheduler's
-  recent decisions.
+  recent decisions. While none is dynamic, a line says what one is and
+  opens the place form at kind dynamic.
 - **Accounts:** quota windows, limits.
 - **Nodes:** capabilities, cap, seats and their state, enrollment and token
   rotation, the sources (inboxes) it declares.

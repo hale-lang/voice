@@ -19,7 +19,14 @@ The caller API **is** [Open Responses](https://www.openresponses.org/specificati
 the OpenAI Responses API. Request, response, item, streaming-event and
 usage shapes are taken by reference from the upstream OpenAPI document,
 vendored at `spec/vendor/open-responses/openapi.json`; this file adds only
-what voice needs on top, following the standard's extension rules:
+what voice needs on top, following the standard's extension rules. The
+vendored copy carries one local amendment, kept until Open Responses
+carries it upstream: its `ReasoningEffortEnum` lists the seven levels
+OpenAI's reference names (`none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, `max`), where upstream lists five and mentions `minimal` only
+in its descriptions. Both the request's `ReasoningParam` and the
+response's `Reasoning` refer to that one enum, and no `allOf` here can
+widen it (`createResponse`, *Reasoning effort*).
 
 - Extra fields on existing objects live in one optional `voice` object.
 - New streaming events are prefixed with voice's slug (`voice:attempt`).
@@ -331,6 +338,51 @@ the seat byte for byte. A repair is recorded: the request's usage
 record says `tool_arguments_repaired`, and a recording (`Peek`)
 keeps what the engine wrote.
 
+**Images.** A request that carries an image (an `input_image`
+content part) goes only to a seat that takes image input. A model
+none of whose seats does (their variant says
+`RecipeVariant.no_image_input`) refuses it `400 invalid_request`,
+its `param` the image's place in `input` (`input[0].content[1]`),
+and is never asked to answer without the image; the same request
+with text alone is served.
+
+**Reasoning effort.** The standard's level, `reasoning.effort` (on
+`/v1/chat/completions`, `reasoning_effort`), is the one reasoning
+control voice takes: `none`, `minimal`, `low`, `medium`, `high`,
+`xhigh` or `max`, or `null` and absent for none named. Any other
+value is refused `400 invalid_request` naming the member. Voice
+never refuses a valid level because a model or engine cannot honour
+it; it maps the level to the serving seat's engine and says what it
+sent. A level with a budget becomes a thinking budget voice chooses
+(`minimal` 256, `low` 1,024, `medium` 4,096 tokens, at most half the
+caller's `max_output_tokens` when it sets one); `none` the engine's
+off switch; `high`, `xhigh` and `max` no budget, the caller's cap
+their only ceiling. Per engine: vLLM is sent the level, with the
+budget when its variant names a reasoning parser, `none` as the
+template's `enable_thinking: false`, and gpt-oss the nearest level
+it takes (`none` and `minimal` as `low`, `xhigh` and `max` as
+`high`); llama-server the budget alone, or `none` as the level;
+TensorFold its off switch for `none` and nothing else; a hosted seat
+the standard `reasoning_effort` as asked, and nothing of an
+engine's. The budget bounds each thinking block, not the turn: a
+turn that thinks twice (around a tool call) may think twice the
+budget, a block may run a token or two past it where the engine
+finishes a character first, and the forced end of the thinking is
+output too, so `max_output_tokens` still caps the whole turn and a
+small cap can end it `incomplete` with no answer. A request that
+names no level is served as before: no budget, and the model thinks
+as it does by default. The response's `reasoning` echoes the level
+asked (`{"effort": ..., "summary": null}`, `null` when none was);
+`voice.served.reasoning` says what voice sent a seat it runs
+(`ServedReasoning`). A hosted provider that refuses the level sent
+it (a `400` whose `param` is the level's field, or, naming no
+`param`, whose message names it) fails the request as the caller's
+`400 invalid_request`, `param` `reasoning.effort` (or
+`reasoning_effort`), with the provider's message; no other seat is
+asked, since it would refuse it too. Any other `400` (one naming
+another `param`, whatever its message says of reasoning) is a seat
+failure, retried on another seat as ever.
+
 **State (MVP).** Voice does not store responses in the MVP. `store` is
 accepted and treated as false; a request with `previous_response_id`
 fails with `previous_response_not_found`. `background` is not supported.
@@ -410,7 +462,10 @@ Authentication: projectKey, or operatorToken
 
 OpenAI Chat Completions, for clients that do not speak Open Responses.
 Routing, retries, limits and the `voice` extension behave exactly as on
-`/v1/responses`. With `stream: true` the final chunk before
+`/v1/responses`, and so do images (*Images*): an `image_url` content
+part to a model that takes no image input is refused `400
+invalid_request`, its `param` its place in `messages`
+(`messages[0].content[1]`). With `stream: true` the final chunk before
 `data: [DONE]` carries `usage` and `voice`. A stream whose seat fails
 once it has begun ends with a final chunk whose `finish_reason` is
 `error`, carrying an `error` object, `usage: null` and `voice`, then
@@ -420,7 +475,11 @@ Tool call arguments are checked and repaired as on `/v1/responses`
 streamed call whose arguments end not JSON and are kept as
 `{"_unparsed_arguments": ...}` has had its deltas sent as they were
 (a chunk takes back nothing), and the next request's history is
-repaired so.
+repaired so. `reasoning_effort` is taken as `reasoning.effort` is on
+`/v1/responses` (*Reasoning effort*), refused naming
+`reasoning_effort`; `usage.completion_tokens_details.reasoning_tokens`
+counts the thinking, on the whole answer and on a stream's final
+chunk.
 
 Parameters:
 
@@ -446,11 +505,12 @@ Schema: [ChatCompletionRequest](#schema-chatcompletionrequest)
 | `stop` | string \| array of string |  |  |  |
 | `seed` | integer |  |  |  |
 | `n` | `1` |  |  |  |
+| `reasoning_effort` | string \| null, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `null` |  | The standard's reasoning level, carried to the seat as the standard request's `reasoning.effort` and mapped to its engine as on `/v1/responses` (*Reasoning effort*): a thinking budget voice chooses for `minimal`, `low` and `medium`, the engine's off switch for `none`, no budget for `high`, `xhigh` and `max`. `null` or absent names none. `voice.served.reasoning` says what was sent. |  |
 | `prompt_cache_key` | string |  | One value per conversation, the same on each of its turns (as on `/v1/responses`). Voice sends a conversation to the same seat each turn when several serve its model, so the seat's prompt cache holds what it said and a turn reads only what it added. A routing key, never a secret or user data; leave it out for one-shot calls. A request that names none is routed by a key voice derives from its opening messages (its system, developer and user messages before the first answer), the same on each turn of a conversation that resends them; that key is never recorded as its `conversation`. |  |
 | `stream` | boolean |  |  | default `false` |
 | `stream_options` | object |  |  |  |
 | `stream_options.include_usage` | boolean |  |  |  |
-| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`. |  |
+| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`; a call cut short, the answer incomplete, ends `length`, never `tool_calls`. |  |
 | `tool_choice` | any |  |  |  |
 | `response_format` | object |  |  |  |
 | `metadata` | [Metadata](#schema-metadata) |  |  |  |
@@ -2375,7 +2435,7 @@ Schema: [RecipeCreate](#schema-recipecreate)
 |---|---|---|---|---|
 | … | all of [RecipeFields](#schema-recipefields) |  |  |  |
 | `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`), suppressed tokens (`RecipeVariant.suppressed_tokens`) or `no_image_input`. | items ≥ 1; items ≤ 8 |
 | `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
 | `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only (pinned, or among a dynamic placement's `models`) on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
 | `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
@@ -4506,6 +4566,28 @@ Type: object
 | `engine` | string |  |  |  |
 | `provider` | string \| null |  | The hosted provider, or null for a local engine. |  |
 
+<a id="schema-servedreasoning"></a>
+
+### ServedReasoning
+
+What voice sent the seat that served for the request's reasoning
+level (`createResponse`, *Reasoning effort*), read from the request
+voice built: evidence of what was sent, never a claim about the
+engine's or the model's state (a budget does not turn thinking on:
+a model whose thinking is off by default stays so). On an answer
+only, from a seat voice runs; absent when the request named no
+level, and for a hosted seat, whose provider maps the level. A
+usage record does not keep it.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `asked` | string, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | yes | The level the request named. |  |
+| `applied` | string, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |  | The level voice sent the engine, or whose budget it sent: gpt-oss's nearest (`none` and `minimal` as `low`, `xhigh` and `max` as `high`). Absent when voice sent neither, leaving the engine at its default (llama-server at `high`, TensorFold at any level but `none`). |  |
+| `thinking` | string, one of `off`, `default` | yes | `off` when voice sent the off switch; `default` when it sent none. Voice never sends a switch that turns thinking on. |  |
+| `budget` | integer |  | The thinking budget voice sent, in tokens per thinking block. Absent when it sent none. | ≥ 0 |
+
 <a id="schema-timing"></a>
 
 ### Timing
@@ -4550,7 +4632,7 @@ Type: object
 | `request_id` | string | yes | Equals the `X-Request-Id` header and the usage record's id (a request with hosted tool calls: its first model call's, the others' `<request_id>_2` and on). |  |
 | `project` | string | yes | The project the request was attributed to. |  |
 | `key` | string | yes | The key the request was made with. |  |
-| `served` | [Served](#schema-served) | yes |  |  |
+| `served` | [Served](#schema-served) & object | yes | What served it (`Served`) and, from a seat voice runs, what voice sent it for the request's reasoning level (`ServedReasoning`). |  |
 | `price_micros` | integer | yes | What this request cost, in micros of `currency`. 0 for a model with no price. |  |
 | `currency` | string | yes |  | default `"USD"` |
 | `timing` | [Timing](#schema-timing) | yes |  |  |
@@ -4748,9 +4830,10 @@ Type: object
 
 ### ChatCompletionRequest
 
-The OpenAI Chat Completions request. Fields voice does not recognise
-are passed through to engines that accept them. `n` greater than 1 is
-not supported in the MVP.
+The OpenAI Chat Completions request. Voice reads the members below
+and carries them to the seat as the standard request's; any other
+member reaches no engine (`stop` and `seed` among them). `n` greater
+than 1 is not supported in the MVP.
 
 Type: object
 
@@ -4765,11 +4848,12 @@ Type: object
 | `stop` | string \| array of string |  |  |  |
 | `seed` | integer |  |  |  |
 | `n` | `1` |  |  |  |
+| `reasoning_effort` | string \| null, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `null` |  | The standard's reasoning level, carried to the seat as the standard request's `reasoning.effort` and mapped to its engine as on `/v1/responses` (*Reasoning effort*): a thinking budget voice chooses for `minimal`, `low` and `medium`, the engine's off switch for `none`, no budget for `high`, `xhigh` and `max`. `null` or absent names none. `voice.served.reasoning` says what was sent. |  |
 | `prompt_cache_key` | string |  | One value per conversation, the same on each of its turns (as on `/v1/responses`). Voice sends a conversation to the same seat each turn when several serve its model, so the seat's prompt cache holds what it said and a turn reads only what it added. A routing key, never a secret or user data; leave it out for one-shot calls. A request that names none is routed by a key voice derives from its opening messages (its system, developer and user messages before the first answer), the same on each turn of a conversation that resends them; that key is never recorded as its `conversation`. |  |
 | `stream` | boolean |  |  | default `false` |
 | `stream_options` | object |  |  |  |
 | `stream_options.include_usage` | boolean |  |  |  |
-| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`. |  |
+| `tools` | array of object |  | Function tools, passed to the seat as they are. Only a seat that carries tools serves a request that lists them (an `openai-compatible` seat; a managed seat under llama-server or TensorFold, or under vLLM when its variant names a `tool_call_parser`; a `static` seat only as its drill); the others refuse it and the request moves to the next seat. The answer's calls come back as `tool_calls` (deltas when streamed) with `finish_reason: "tool_calls"`; a call cut short, the answer incomplete, ends `length`, never `tool_calls`. |  |
 | `tool_choice` | any |  |  |  |
 | `response_format` | object |  |  |  |
 | `metadata` | [Metadata](#schema-metadata) |  |  |  |
@@ -4786,6 +4870,8 @@ Type: object
 | `prompt_tokens` | integer | yes |  |  |
 | `completion_tokens` | integer | yes |  |  |
 | `total_tokens` | integer | yes |  |  |
+| `completion_tokens_details` | object | yes |  |  |
+| `completion_tokens_details.reasoning_tokens` | integer | yes | Of `completion_tokens`, the model's thinking: the same count as a response's `output_tokens_details.reasoning_tokens`, the engine's where it reports one (vLLM), else voice's estimate from the thinking's share of the text (llama-server). | ≥ 0 |
 
 <a id="schema-chatcompletion"></a>
 
@@ -5940,7 +6026,7 @@ Type: [RecipeFields](#schema-recipefields) & object
 |---|---|---|---|---|
 | … | all of [RecipeFields](#schema-recipefields) |  |  |  |
 | `license` | [RecipeLicense](#schema-recipelicense) |  |  |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) |  | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`), suppressed tokens (`RecipeVariant.suppressed_tokens`) or `no_image_input`. | items ≥ 1; items ≤ 8 |
 | `origin` | string, one of `trained` |  | What made the recipe, when it is not published weights: `trained`, a LoRA adapter trained over its `base` (a run makes one; the operator may allow one made by hand). Left out, published weights. |  |
 | `adapter` | object |  | A trained recipe's adapter: exactly its two files, as PEFT writes them, `adapter_model.safetensors` (its weights) and `adapter_config.json` (its rank, its alpha and the modules it adapts), each pinned by its size and sha256; never a pickle (`adapter_model.bin`). An adapter has no source to fetch it from yet: a node takes its files only from its own store, where training put them, so a trained recipe is placed only (pinned, or among a dynamic placement's `models`) on nodes whose store holds every one at its pinned size (`NodeDownloads`), and a placement elsewhere is refused naming the nodes that hold it; and only on nodes that registered they serve adapters (protocol.yaml `Registration.features`), since a node from before would serve the base weights alone under the trained model's name: "node X predates adapters: upgrade its node" otherwise. Its rank is at most 16, which voice's method trains at and the node starts vLLM to load (`--max-lora-rank 16`): vLLM refuses a higher one, and the seat goes down saying so. |  |
 | `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
@@ -6002,7 +6088,7 @@ Type: [RecipeFields](#schema-recipefields) & object
 |---|---|---|---|---|
 | … | all of [RecipeFields](#schema-recipefields) |  |  |  |
 | `license` | [RecipeLicense](#schema-recipelicense) | yes |  |  |
-| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`). | items ≥ 1; items ≤ 8 |
+| `variants` | array of [RecipeVariant](#schema-recipevariant) | yes | Its forms, at most 8. Only a `generative` recipe's carry a `training` figure (`RecipeVariant.training`), suppressed tokens (`RecipeVariant.suppressed_tokens`) or `no_image_input`. | items ≥ 1; items ≤ 8 |
 | `origin` | string, one of `shipped`, `operator`, `trained` | yes | `shipped`: in voice's `recipes/`, read-only. `operator`: published weights allowed through `createRecipe`. `trained`: a LoRA adapter over its `base`, kept as the operator's are. |  |
 | `created_at` | string (date-time) |  | When the operator allowed it; left out for a shipped recipe. |  |
 
@@ -6083,6 +6169,10 @@ Type: object
 | `reasoning_parser` | string, one of `deepseek_v4`, `deepseek_r1`, `glm47` |  | The parser vLLM takes the model's thinking out of its answer with, as vLLM names it, for a model vLLM does not choose one for itself: its thinking then comes as `reasoning_content`, not inline in its answer, and the model's seats say they reason. A node starts vLLM with `--reasoning-parser` set to it. DeepSeek-V4 thinks with `deepseek_v4`; DeepSeek-R1 and its distills with `deepseek_r1`; GLM-4.7-Flash with `glm47`. Only a safetensors variant names one; llama-server parses its own. |  |
 | `tool_call_parser` | string, one of `deepseek_v4`, `openai`, `glm47`, `qwen3_coder`, `granite4`, `hermes` |  | The parser vLLM reads the model's tool calls out of its answer with, as vLLM names it: a fact of the model, how it writes a call. A node starts vLLM with `--enable-auto-tool-choice` and `--tool-call-parser` set to it, on one node and on each rank across two, and the variant's seats carry `tools`; a vLLM seat whose variant names none refuses a request that lists them. Only a safetensors variant names one; llama-server applies the model's own chat template. |  |
 | `tokenizer_class` | string, one of `PreTrainedTokenizerFast` |  | The class the model's tokenizer is loaded as, for a model whose tokenizer_config.json names one the pinned vLLM's transformers loads wrong: a fact of the files, not a setting. DeepSeek-R1's Qwen3 distill names `LlamaTokenizerFast` for a byte-level BPE tokenizer, which transformers 5 rebuilds as Llama's, losing its spaces and newlines; `PreTrainedTokenizerFast`, the generic fast tokenizer, reads its tokenizer.json as it is. A node lays the variant's tokenizer_config.json out as the pinned file with its `tokenizer_class` set to this, every other member as it is, and the pinned files stay as they were fetched. Only a safetensors variant that lists tokenizer.json and tokenizer_config.json names one. |  |
+| `suppressed_tokens` | array of object |  | Tokens the model must never sample, which these weights sample where they should not: a fact of the weights, not a setting. Qwen 4 samples `<\|endoftext\|>`, its end of a document, inside its thinking at times (while it drafts code), and the engine ends the turn there with no answer; a turn's own end, `<\|im_end\|>`, is another token and is left as it is. Each is its id in the variant's tokenizer and its piece, the text that tokenizer reads as that one token. A node relaying a request to a seat of the variant (under llama-server or vLLM) sets each id's bias to -100 in the request's `logit_bias`: voice's alone, as no request voice sends an engine carries a caller's `logit_bias`. -100, not a ban: llama.cpp refuses a ban of an end-of-generation token in a request that carries tools. Before the seat is up, its node asks its server to tokenize each piece (special tokens parsed) and refuses the seat, saying so, unless it reads as that one id: a mismatched id would push down another token. Only a gguf or safetensors variant of a `generative` recipe names any, no id twice (`uniqueItems` holds whole entries alike; the api, and the curation of the recipes voice ships, hold the ids). | items ≥ 1; items ≤ 8 |
+| `suppressed_tokens[].id` | integer | yes | The token's id, a JSON number whose value is whole: `248044`, `248044.0` and `2.48044e5` are one id, kept as `248044`; `248044.5` is none, nor is a fraction a double rounds away (`248044.00000000001`, `1e-400`): the api, and the curation of the recipes voice ships, read the number's text. | ≥ 0; ≤ 2147483647 |
+| `suppressed_tokens[].piece` | string | yes | 1 to 64 bytes as UTF-8; `maxLength` bounds its characters, and the api, and the curation of the recipes voice ships, its bytes. | length ≥ 1; length ≤ 64 |
+| `no_image_input` | `true` |  | Its seats take no image input: a fact of what serves the weights, not a setting. A request that carries an image (an `input_image` content part on `/v1/responses`, an `image_url` part on `/v1/chat/completions`) is never offered a seat of the variant, and when no seat serving the model takes images it is refused `400 invalid_request`, its `param` the image's place (`input[0].content[1]`, `messages[0].content[1]`), rather than answered without the image or with its tokens routed wrong. DeepSeek-V4.1-Flash-1214 carries it while its TensorFold kit's image routing bias is 1017's; the variant that brings 1214's own leaves it out. Only a variant of a `generative` recipe says it; `true`, or left out. |  |
 | `file_sets` | array of any \| any |  | What its server reads beside the weights, from other repositories, each pinned as the weights are: a set is fetched from its own source at its own revision, and a file is used only when its digest matches. Each set is named for where its server reads it, once. Only an `exl3` variant names sets. A set lists its files (`files`), or names one file of its source that lists them (`manifest`), pinned by its sha256, with the bytes of every file it lists together (`bytes`): the node fetches the manifest, then each file it lists at the path it gives beside the manifest, held to the sha256 and size it gives, and refuses a manifest whose files are not `bytes` together. A manifest says a file a line, its sha256 first, its size second and its path last, apart by spaces; a line that starts with `#` says nothing. A kit of hundreds of kernel files is pinned so in a variant small enough for a seat's config. | items ≥ 1; items ≤ 4 |
 | `file_sets[].name` | string, one of `engram`, `kit` | yes | `engram`: a DeepSeek-V4.1 checkpoint's Engram tables, which TensorFold reads at /engram. `kit`: TensorFold's kernel kit for the model, which it reads at /kit. |  |
 | `file_sets[].source` | object | yes |  |  |
@@ -6098,12 +6188,16 @@ Type: object
 | `file_sets[].manifest.bytes` | integer | yes |  | ≥ 1 |
 | `file_sets[].manifest.sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 | `file_sets[].bytes` | integer |  | Every file the set's manifest lists, together; a set that lists its files leaves it out. | ≥ 1 |
-| `prepare` | string, one of `dsv41-tp2` |  | What its node readies from its files before its server first starts, once, and keeps (`prepared`). `dsv41-tp2`: TensorFold's inputs for DeepSeek-V4.1 across two nodes, made in the runtime's image with the engine's tools (no GPU, no network): the model folder's two added files (the recipe's `serving_1017.py`), then the node's rank's weight file and Engram's token map (`node_inputs.sh`). A seat is `starting` meanwhile, its `reason` the step and how far. Only an `exl3` variant names one, with `prepared`. |  |
-| `prepared` | array of object |  | Each file its prepare step makes, pinned: the node checks every one it made against its size and sha256 before its server starts, and refuses the seat if one differs. Under `model/`, beside the weights; under `cache/`, its server's other inputs. A file only one rank's node makes names that rank. Kept under the node's data directory, keyed by everything they are made from and must be: the prepare step, the image and the engine, every file of the variant and its sets by name and digest, these pins and the rank. A seat placed again with the same reads them at once, while every file is there at its size; one gone, they are made again. | items ≥ 1; items ≤ 16 |
+| `prepare` | string, one of `dsv41-tp2`, `dsv41-tp2-native` |  | What its node readies from its files before its server first starts, once, and keeps (`prepared`). `dsv41-tp2`: TensorFold's inputs for DeepSeek-V4.1 across two nodes, made in the runtime's image with the engine's tools (no GPU, no network): the model folder's two added files (the recipe's `serving_1017.py`, for a checkpoint in its converter's tensor names), then the node's rank's weight file and Engram's token map (`node_inputs.sh`). `dsv41-tp2-native`: the same for a checkpoint already in the engine's names (DSpark's Markov head as `markov_head.embed` and `markov_head.head`, Engram's q and k in F32), whose model folder takes the recipe's chat template alone. A seat is `starting` meanwhile, its `reason` the step and how far. Only an `exl3` variant names one. Named before what it makes is pinned (no `prepared`), its node makes the files once to say them, and serves nothing: its seat is `down`, its `reason` each file's path, size and sha256 (a rank's weight file with its rank), for the operator to pin in `prepared` and place the variant again. What it made is not kept; voice never serves a file it has not pinned. |  |
+| `prepared` | array of object |  | Each file its prepare step (`prepare`, which a variant names with it) makes, pinned: the node checks every one it made against its size and sha256 before its server starts, and refuses the seat if one differs. Under `model/`, beside the weights; under `cache/`, its server's other inputs. A file only one rank's node makes names that rank. Kept under the node's data directory, keyed by everything they are made from and must be: the prepare step, the image and the engine, every file of the variant and its sets by name and digest, these pins and the rank. A seat placed again with the same reads them at once, while every file is there at its size; one gone, they are made again. | items ≥ 1; items ≤ 16 |
 | `prepared[].path` | string | yes |  | length ≤ 256; pattern `^(model\|cache)/(?!.*(^\|/)\.\.(/\|$))[A-Za-z0-9._/-]+$` |
 | `prepared[].bytes` | integer | yes |  | ≥ 1 |
 | `prepared[].sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 | `prepared[].rank` | integer |  |  | ≥ 0; ≤ 1 |
+| `shape` | object |  | The shape TensorFold serves the variant at, a fact of what fits beside its weights on each node: both ranks share a window of `window` positions among `streams` streams (a request's prompt, its reply and a round's rows each take their part of it), and rank 0 serves `parallel` requests at once, which is the seat's concurrency. A request is served up to the recipe's `context_length` or the window, whichever is less. Only an `exl3` variant says one; one that says none is served at DeepSeek-V4.1-Flash-1017's release shape (7,340,032 positions, 32 streams, 32 requests at once). |  |
+| `shape.window` | integer | yes |  | ≥ 1; ≤ 134217728 |
+| `shape.streams` | integer | yes |  | ≥ 1; ≤ 32 |
+| `shape.parallel` | integer | yes | At most its `streams`. | ≥ 1; ≤ 32 |
 | `training` | [RecipeVariantTraining](#schema-recipevarianttraining) |  |  |  |
 | `adapter` | object |  | A trained recipe's variant's LoRA adapter (`RecipeCreate.adapter`), which voice derives: never given in a published recipe's variant. Its node takes the files only from its own store, checked against their size and sha256 there (a seat whose node does not hold them is down, saying so), lays them out in an `adapter` folder beside the base's weights, and starts vLLM with `--enable-lora --max-lora-rank 16` and the adapter as the catalog model (`--lora-modules`), the base weights served under a name of their own (the model's, `-base` added), so a request names the adapter alone. Only a runtime that loads adapters (`RuntimeCreate.adapters`) serves the variant. Its `memory_bytes` is its base variant's and twice the adapter's files: vLLM holds the adapter once in its CPU cache of adapters and once in the slot it keeps on the GPU for one adapter of rank up to 16 in the base's dtype, which a rank-16 adapter over every projection fills at its own size at 16 bits (half of it at 32). A slot larger than the adapter (one that adapts fewer modules) is taken from the seat's KV cache, inside the share of the GPU vLLM is given, never past it. |  |
 | `adapter.files` | array of object | yes |  | items ≥ 2; items ≤ 2 |
@@ -7763,7 +7857,7 @@ Type: object
 
 ### ReasoningEffortEnum
 
-Type: string, one of `none`, `low`, `medium`, `high`, `xhigh`
+Type: string, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
 
 <a id="schema-reasoningsummaryenum"></a>
 

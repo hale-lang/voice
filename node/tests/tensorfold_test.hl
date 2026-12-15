@@ -5,6 +5,7 @@
 // the sets, the engine and the rank alone. The addresses are fixtures.
 import ".." as node;
 import "../../lib/work" as work;
+import "../../lib/concurrency" as concurrency;
 
 const NODE_A: String = "{\"max_in_flight\": 4, \"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}], \"links\": [{\"peer\": \"node-b\", \"ports\": [{\"ifname\": \"enp1s0f0np0\", \"address\": \"198.51.100.1\", \"hca\": \"rocep1s0f0\"}, {\"ifname\": \"enP2p1s0f0np0\", \"address\": \"203.0.113.1\", \"hca\": \"roceP2p1s0f0\"}], \"gid_index\": 3}]}";
 
@@ -81,6 +82,7 @@ fn main() {
         "deepseek-v4.1-flash",
         47100,
         1048576,
+        node::shape_of(config(variant(sha("b")), sha("9"), LEADER, "p")),
     );
     std::test::assert_eq_str(
         lead.env,
@@ -108,6 +110,7 @@ fn main() {
         "deepseek-v4.1-flash",
         0,
         1048576,
+        node::shape_of(config(variant(sha("b")), sha("9"), FOLLOWER, "p")),
     );
     std::test::assert_eq_str(
         follow.env,
@@ -436,6 +439,172 @@ fn main() {
     std::test::assert(
         node::served_tokens_tensorfold(cfg) == 1048576,
         "a request of up to the model's context",
+    );
+
+    // ---- the shape its variant says ------------------------------------------------
+    // a variant that says none is started as DeepSeek-V4.1-Flash-1017's
+    // release serves it; one that says its own, at that
+    let said = std::str::replace(
+        variant(sha("b")),
+        "\"memory_bytes\": 217000000000,",
+        "\"memory_bytes\": 217000000000, \"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 12},",
+    );
+    let small = config(said, sha("9"), LEADER, "p");
+    let shape = node::shape_of(small);
+    std::test::assert(
+        shape.window == 2097152 && shape.streams == 16 && shape.parallel == 12,
+        "the variant's shape",
+    );
+    let unsaid_shape = node::shape_of(cfg);
+    std::test::assert(
+        unsaid_shape.window == 7340032 && unsaid_shape.streams == 32
+            && unsaid_shape.parallel == 32,
+        "none said: the 1017 recipe's",
+    );
+    std::test::assert(concurrency::placed(small) == 12, "its seat takes its parallel");
+    let small_lead = node::rank_launch(LEADER, "h", "m", 47100, 1048576, shape);
+    std::test::assert(
+        std::str::contains(small_lead.command, "\n--parallel\n12\n"),
+        "rank 0 serves its parallel: " + small_lead.command,
+    );
+    std::test::assert(
+        std::str::contains(
+            small_lead.shape,
+            "-e\nTF_DS_STREAMS=16\n-e\nTF_DS_ROUND_ROWS=64\n-e\nTF_DS_WINDOW=2097152\n",
+        ),
+        "both ranks share its window among its streams",
+    );
+    let small_follow = node::rank_launch(FOLLOWER, "h", "m", 0, 1048576, shape);
+    std::test::assert(
+        std::str::contains(
+            small_follow.command,
+            "\n--pool\n2097152\n--context\n1048576\n--streams\n16\n",
+        ),
+        "rank 1 follows with the same: " + small_follow.command,
+    );
+    let short = config(
+        std::str::replace(said, "\"window\": 2097152", "\"window\": 524288"),
+        sha("9"),
+        LEADER,
+        "p",
+    );
+    std::test::assert(
+        node::served_tokens_tensorfold(short) == 524288,
+        "a request of at most its window",
+    );
+
+    // ---- the step its variant names ------------------------------------------------
+    std::test::assert_eq_str(
+        node::prepare_model_args("dsv41-tp2"),
+        node::PREPARE_MODEL_ARGS,
+        "a converter's checkpoint: serving_1017.py completes its model folder",
+    );
+    std::test::assert_eq_str(
+        node::prepare_model_args("dsv41-tp2-native"),
+        "cp\n/engine/tools/chat_template.jinja\n/work/model/chat_template.jinja",
+        "one in the engine's names takes the chat template alone",
+    );
+    std::test::assert_eq_str(node::prepare_model_args("convert"), "", "no other");
+
+    // ---- an unpinned step says what it made ----------------------------------------
+    let made_at = data + "/made";
+    run("mkdir\n-p\n" + made_at + "/model\n" + made_at + "/cache/rank-cache");
+    std::io::fs::write_file(made_at + "/model/chat_template.jinja", "t") or discard;
+    std::io::fs::write_file(made_at + "/cache/rank-cache/rank1of2-cccc.bin", "rr") or discard;
+    run(
+        "ln\n-s\n" + made_at + "/model/chat_template.jinja\n" + made_at
+            + "/model/weights.safetensors",
+    );
+    let measured = node::made_said(made_at, 1);
+    std::test::assert_eq_str(measured.failure, "", "every file read back: " + measured.failure);
+    let told = node::measured_said(measured.lines);
+    for want in [
+        "so it serves nothing",
+        "model/chat_template.jinja 1 bytes sha256 e3b98a4da31a127d4bde6e43033f66ba274cab0eb7eb1c70ec41402bf6273dd8",
+        "cache/rank-cache/rank1of2-cccc.bin 2 bytes sha256 ",
+        " rank 1",
+    ] {
+        std::test::assert(std::str::contains(told, want), "it says " + want + ": " + told);
+    }
+    std::test::assert(!std::str::contains(told, "weights.safetensors"), "never a link it read");
+    std::test::assert(node::weights_bytes(variant(sha("b"))) == 110, "its own files' bytes");
+
+    // kept whole in its format, read back as it was said; anything else in
+    // its place is measured again, and nothing kept reads as inputs readied
+    let marker = data + "/k.measured";
+    std::test::assert_eq_str(node::measured_kept(marker), "", "none kept: measured");
+    std::test::assert(node::keep_measured(marker, measured.lines), "a complete inventory is kept");
+    std::test::assert(!std::io::fs::file_exists(marker + ".part"), "renamed into place");
+    let good = std::io::fs::read_file(marker) or "";
+    std::test::assert(
+        std::str::starts_with(good, "voice-measured 1\n")
+            && std::str::contains(good, "\nsha256 " + node::text_sha256(measured.lines) + "\n"),
+        "its format's version, its lines and their checksum: " + good,
+    );
+    std::test::assert_eq_str(node::measured_kept(marker), told, "said again as it was");
+    std::test::assert(!node::keep_measured(marker, "x\t1\tab\t-\n"), "a partial one is never kept");
+    std::test::assert_eq_str(node::measured_kept(marker), told, "nor replaces a whole one");
+    // a write cut off in a digest, whose checksum line never came
+    let token = "cache/dsv41_token_map.json\t9\t" + sha("e")[0..4];
+    std::io::fs::write_file(
+        marker,
+        "voice-measured 1\n" + measured.lines + token,
+    ) or discard;
+    std::test::assert_eq_str(node::measured_kept(marker), "", "a digest cut off: again");
+    // the same lines with a checksum that is not theirs
+    let truncated = measured.lines + token + "\t-\n";
+    std::io::fs::write_file(
+        marker,
+        "voice-measured 1\n" + truncated + "sha256 " + node::text_sha256(truncated) + "\n",
+    ) or discard;
+    std::test::assert_eq_str(
+        node::measured_kept(marker),
+        "",
+        "a digest of four hex digits, checksummed: again",
+    );
+    std::io::fs::write_file(
+        marker,
+        "voice-measured 1\n" + measured.lines + "sha256 " + sha("0") + "\n",
+    ) or discard;
+    std::test::assert_eq_str(
+        node::measured_kept(marker),
+        "",
+        "a checksum that is not theirs: again",
+    );
+    std::io::fs::write_file(marker, told) or discard;
+    std::test::assert_eq_str(
+        node::measured_kept(marker),
+        "",
+        "an older, unversioned marker: again",
+    );
+    std::io::fs::write_file(
+        marker,
+        "voice-measured 2\n" + measured.lines + "sha256 " + node::text_sha256(measured.lines)
+            + "\n",
+    ) or discard;
+    std::test::assert_eq_str(node::measured_kept(marker), "", "another version: again");
+    std::io::fs::write_file(marker, "") or discard;
+    std::test::assert_eq_str(node::measured_kept(marker), "", "an empty marker: again");
+
+    // a file gone before it is read back (as root as well: no permission
+    // stands in for it), or no weight file: a failure, never kept
+    let gone = node::measure_listed(
+        made_at,
+        made_at + "/model/chat_template.jinja\n" + made_at + "/model/gone.jinja\n" + made_at
+            + "/cache/rank-cache/rank1of2-cccc.bin\n",
+        1,
+    );
+    std::test::assert(
+        len(gone.lines) == 0
+            && gone.failure == "its prepare step made model/gone.jinja, whose size could not be read",
+        "a file gone fails the measurement: " + gone.failure,
+    );
+    run("rm\n-f\n" + made_at + "/cache/rank-cache/rank1of2-cccc.bin");
+    let partial = node::made_said(made_at, 1);
+    std::test::assert(
+        len(partial.lines) == 0
+            && partial.failure == "its prepare step made no weight file for rank 1",
+        "no weight file fails it: " + partial.failure,
     );
     run("rm\n-rf\n" + data);
 }

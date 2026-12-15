@@ -1,8 +1,15 @@
 // Hold every curated file in a directory to the contract: each a recipe
 // (`RecipeCreate`) or a runtime (`RuntimeCreate`), spec/openapi.yaml,
 // bundled. Its schema, no field the schema does not name, its id the file's
-// name, a recipe's variants' ids distinct, and no trained recipe (voice
-// ships none). With --refused, every file
+// name, a recipe's variants' ids distinct, each variant's suppressed
+// tokens' ids distinct and their pieces at most 64 bytes as UTF-8 (which
+// the schema's `uniqueItems` and `maxLength` cannot say, and the api
+// refuses), each such id whole as its text in the file says it (JSON.parse
+// rounds 248044.00000000001 to 248044 and 1e-400 to 0 before the schema
+// sees them; the api reads the text, `whole_number` in api/recipes.hl), a
+// variant's shape's numbers whole as their text says and its `parallel` at
+// most its `streams` (a limit across two fields the schema cannot say), and
+// no trained recipe (voice ships none). With --refused, every file
 // must be refused instead: the fixtures in recipes/refused and
 // runtimes/refused say what curation keeps out.
 //
@@ -26,9 +33,49 @@ const fields = fieldsOf(schema);
 // node that trained it alone), nor a variant's adapter, which voice derives
 const TRAINED = ['origin', 'base', 'adapter', 'trained'];
 
+// A token id's text (`RecipeVariant.suppressed_tokens[].id`), as the api
+// reads it (api/recipes.hl `whole_number`): its value when that is a whole
+// number 0 to 2147483647, however the number is spelled (248044, 248044.0,
+// 2.48044e5); -1 when it is not (a fraction, however small, a negative,
+// out of range).
+const TOKEN_ID_MAX = 2147483647;
+function wholeNumber(text, max = TOKEN_ID_MAX) {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!m) return -1;
+  const digits = m[2] + (m[3] || '');
+  const point = m[2].length;
+  const first = digits.search(/[1-9]/);
+  if (first < 0) return 0;
+  if (m[1]) return -1;
+  let last = digits.length - 1;
+  while (digits[last] === '0') last--;
+  const exp = m[4] ? Number(m[4]) : 0;
+  // the power of ten of the last nonzero digit: below 0, a fraction
+  const scale = point - 1 - last + exp;
+  const significant = last - first + 1;
+  if (scale < 0 || significant + scale > 10) return -1;
+  const n = Number(digits.slice(first, last + 1) + '0'.repeat(scale));
+  return n > max ? -1 : n;
+}
+
+// A file's JSON, and the text each number in it was written as, by the
+// object that holds it and its key (the reviver's `context.source`, Node 22)
+function parsed(text) {
+  const sources = new WeakMap();
+  const value = JSON.parse(text, function (key, v, context) {
+    if (typeof v === 'number' && context && typeof context.source === 'string') {
+      const held = sources.get(this) || {};
+      held[key] = context.source;
+      sources.set(this, held);
+    }
+    return v;
+  });
+  return { value, sources };
+}
+
 function problems(file) {
-  let r;
-  try { r = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')); } catch (e) { return [e.message]; }
+  let r, sources;
+  try { ({ value: r, sources } = parsed(fs.readFileSync(path.join(dir, file), 'utf8'))); } catch (e) { return [e.message]; }
   if (!valid(r)) return valid.errors.map(e => `${e.instancePath || '/'} ${e.message}`);
   const out = [];
   for (const k of Object.keys(r)) if (!fields.includes(k)) out.push(`it has no field ${k}`);
@@ -37,6 +84,28 @@ function problems(file) {
     const ids = r.variants.map(v => v.id);
     if (new Set(ids).size !== ids.length) out.push('two variants share an id');
     if (r.variants.some(v => v && v.adapter)) out.push("a variant's adapter is a trained recipe's, which voice derives");
+    for (const v of r.variants) {
+      const tokens = (v && v.suppressed_tokens) || [];
+      const tids = tokens.map(t => t.id);
+      if (new Set(tids).size !== tids.length) out.push(`variant ${v.id} suppresses a token id twice`);
+      for (const t of tokens) {
+        const text = (sources.get(t) || {}).id;
+        if (text === undefined) out.push(`variant ${v.id} suppresses a token whose id's text cannot be read`);
+        else if (wholeNumber(text) < 0) out.push(`variant ${v.id} suppresses token ${text}, which is no whole number 0 to ${TOKEN_ID_MAX}`);
+        if (Buffer.byteLength(t.piece, 'utf8') > 64) out.push(`variant ${v.id} suppresses token ${t.id}, its piece over 64 bytes as UTF-8`);
+      }
+      // its shape as the api reads it (api/recipes.hl `shape_body`)
+      const shape = v && v.shape;
+      if (shape) {
+        const texts = sources.get(shape) || {};
+        const read = {};
+        for (const [k, max] of [['window', 134217728], ['streams', 32], ['parallel', 32]]) {
+          read[k] = texts[k] === undefined ? -1 : wholeNumber(texts[k], max);
+          if (read[k] < 1) out.push(`variant ${v.id}'s shape.${k} ${texts[k]} is no whole number 1 to ${max}`);
+        }
+        if (read.parallel > read.streams) out.push(`variant ${v.id}'s shape.parallel ${read.parallel} is more than its streams ${read.streams}`);
+      }
+    }
   }
   if (schemaName === 'RecipeCreate' && TRAINED.some(k => k in r)) out.push('voice ships no trained recipe');
   return out;

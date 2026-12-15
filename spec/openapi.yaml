@@ -17,7 +17,14 @@ info:
     the OpenAI Responses API. Request, response, item, streaming-event and
     usage shapes are taken by reference from the upstream OpenAPI document,
     vendored at `spec/vendor/open-responses/openapi.json`; this file adds only
-    what voice needs on top, following the standard's extension rules:
+    what voice needs on top, following the standard's extension rules. The
+    vendored copy carries one local amendment, kept until Open Responses
+    carries it upstream: its `ReasoningEffortEnum` lists the seven levels
+    OpenAI's reference names (`none`, `minimal`, `low`, `medium`, `high`,
+    `xhigh`, `max`), where upstream lists five and mentions `minimal` only
+    in its descriptions. Both the request's `ReasoningParam` and the
+    response's `Reasoning` refer to that one enum, and no `allOf` here can
+    widen it (`createResponse`, *Reasoning effort*).
 
     - Extra fields on existing objects live in one optional `voice` object.
     - New streaming events are prefixed with voice's slug (`voice:attempt`).
@@ -381,6 +388,51 @@ paths:
         record says `tool_arguments_repaired`, and a recording (`Peek`)
         keeps what the engine wrote.
 
+        **Images.** A request that carries an image (an `input_image`
+        content part) goes only to a seat that takes image input. A model
+        none of whose seats does (their variant says
+        `RecipeVariant.no_image_input`) refuses it `400 invalid_request`,
+        its `param` the image's place in `input` (`input[0].content[1]`),
+        and is never asked to answer without the image; the same request
+        with text alone is served.
+
+        **Reasoning effort.** The standard's level, `reasoning.effort` (on
+        `/v1/chat/completions`, `reasoning_effort`), is the one reasoning
+        control voice takes: `none`, `minimal`, `low`, `medium`, `high`,
+        `xhigh` or `max`, or `null` and absent for none named. Any other
+        value is refused `400 invalid_request` naming the member. Voice
+        never refuses a valid level because a model or engine cannot honour
+        it; it maps the level to the serving seat's engine and says what it
+        sent. A level with a budget becomes a thinking budget voice chooses
+        (`minimal` 256, `low` 1,024, `medium` 4,096 tokens, at most half the
+        caller's `max_output_tokens` when it sets one); `none` the engine's
+        off switch; `high`, `xhigh` and `max` no budget, the caller's cap
+        their only ceiling. Per engine: vLLM is sent the level, with the
+        budget when its variant names a reasoning parser, `none` as the
+        template's `enable_thinking: false`, and gpt-oss the nearest level
+        it takes (`none` and `minimal` as `low`, `xhigh` and `max` as
+        `high`); llama-server the budget alone, or `none` as the level;
+        TensorFold its off switch for `none` and nothing else; a hosted seat
+        the standard `reasoning_effort` as asked, and nothing of an
+        engine's. The budget bounds each thinking block, not the turn: a
+        turn that thinks twice (around a tool call) may think twice the
+        budget, a block may run a token or two past it where the engine
+        finishes a character first, and the forced end of the thinking is
+        output too, so `max_output_tokens` still caps the whole turn and a
+        small cap can end it `incomplete` with no answer. A request that
+        names no level is served as before: no budget, and the model thinks
+        as it does by default. The response's `reasoning` echoes the level
+        asked (`{"effort": ..., "summary": null}`, `null` when none was);
+        `voice.served.reasoning` says what voice sent a seat it runs
+        (`ServedReasoning`). A hosted provider that refuses the level sent
+        it (a `400` whose `param` is the level's field, or, naming no
+        `param`, whose message names it) fails the request as the caller's
+        `400 invalid_request`, `param` `reasoning.effort` (or
+        `reasoning_effort`), with the provider's message; no other seat is
+        asked, since it would refuse it too. Any other `400` (one naming
+        another `param`, whatever its message says of reasoning) is a seat
+        failure, retried on another seat as ever.
+
         **State (MVP).** Voice does not store responses in the MVP. `store` is
         accepted and treated as false; a request with `previous_response_id`
         fails with `previous_response_not_found`. `background` is not supported.
@@ -524,7 +576,10 @@ paths:
       description: |
         OpenAI Chat Completions, for clients that do not speak Open Responses.
         Routing, retries, limits and the `voice` extension behave exactly as on
-        `/v1/responses`. With `stream: true` the final chunk before
+        `/v1/responses`, and so do images (*Images*): an `image_url` content
+        part to a model that takes no image input is refused `400
+        invalid_request`, its `param` its place in `messages`
+        (`messages[0].content[1]`). With `stream: true` the final chunk before
         `data: [DONE]` carries `usage` and `voice`. A stream whose seat fails
         once it has begun ends with a final chunk whose `finish_reason` is
         `error`, carrying an `error` object, `usage: null` and `voice`, then
@@ -534,7 +589,11 @@ paths:
         streamed call whose arguments end not JSON and are kept as
         `{"_unparsed_arguments": ...}` has had its deltas sent as they were
         (a chunk takes back nothing), and the next request's history is
-        repaired so.
+        repaired so. `reasoning_effort` is taken as `reasoning.effort` is on
+        `/v1/responses` (*Reasoning effort*), refused naming
+        `reasoning_effort`; `usage.completion_tokens_details.reasoning_tokens`
+        counts the thinking, on the whole answer and on a stream's final
+        chunk.
       security:
         - projectKey: []
         - operatorToken: []
@@ -5345,6 +5404,50 @@ components:
           type: [string, 'null']
           description: The hosted provider, or null for a local engine.
 
+    ServedReasoning:
+      type: object
+      description: |
+        What voice sent the seat that served for the request's reasoning
+        level (`createResponse`, *Reasoning effort*), read from the request
+        voice built: evidence of what was sent, never a claim about the
+        engine's or the model's state (a budget does not turn thinking on:
+        a model whose thinking is off by default stays so). On an answer
+        only, from a seat voice runs; absent when the request named no
+        level, and for a hosted seat, whose provider maps the level. A
+        usage record does not keep it.
+      required: [asked, thinking]
+      properties:
+        asked:
+          type: string
+          enum: [none, minimal, low, medium, high, xhigh, max]
+          description: The level the request named.
+        applied:
+          type: string
+          enum: [none, minimal, low, medium, high, xhigh, max]
+          description: |
+            The level voice sent the engine, or whose budget it sent:
+            gpt-oss's nearest (`none` and `minimal` as `low`, `xhigh` and
+            `max` as `high`). Absent when voice sent neither, leaving the
+            engine at its default (llama-server at `high`, TensorFold at any
+            level but `none`).
+        thinking:
+          type: string
+          enum: ['off', default]
+          description: |
+            `off` when voice sent the off switch; `default` when it sent
+            none. Voice never sends a switch that turns thinking on.
+        budget:
+          type: integer
+          minimum: 0
+          description: |
+            The thinking budget voice sent, in tokens per thinking block.
+            Absent when it sent none.
+      examples:
+        - { asked: low, applied: low, thinking: default, budget: 1024 }
+        - { asked: none, applied: none, thinking: 'off' }
+        - { asked: xhigh, applied: high, thinking: default }
+        - { asked: xhigh, thinking: default }
+
     Timing:
       type: object
       required: [wall_ms, queue_ms, load_ms]
@@ -5415,7 +5518,16 @@ components:
           type: string
           description: The key the request was made with.
         served:
-          $ref: '#/components/schemas/Served'
+          description: |
+            What served it (`Served`) and, from a seat voice runs, what
+            voice sent it for the request's reasoning level
+            (`ServedReasoning`).
+          allOf:
+            - $ref: '#/components/schemas/Served'
+            - type: object
+              properties:
+                reasoning:
+                  $ref: '#/components/schemas/ServedReasoning'
         price_micros:
           type: integer
           description: What this request cost, in micros of `currency`. 0 for a model with no price.
@@ -5703,9 +5815,10 @@ components:
       required: [model, messages]
       additionalProperties: true
       description: |
-        The OpenAI Chat Completions request. Fields voice does not recognise
-        are passed through to engines that accept them. `n` greater than 1 is
-        not supported in the MVP.
+        The OpenAI Chat Completions request. Voice reads the members below
+        and carries them to the seat as the standard request's; any other
+        member reaches no engine (`stop` and `seed` among them). `n` greater
+        than 1 is not supported in the MVP.
       properties:
         model: { type: string }
         messages:
@@ -5728,6 +5841,17 @@ components:
               maxItems: 4
         seed: { type: integer }
         n: { type: integer, const: 1 }
+        reasoning_effort:
+          type: [string, 'null']
+          enum: [none, minimal, low, medium, high, xhigh, max, null]
+          description: |
+            The standard's reasoning level, carried to the seat as the
+            standard request's `reasoning.effort` and mapped to its engine
+            as on `/v1/responses` (*Reasoning effort*): a thinking budget
+            voice chooses for `minimal`, `low` and `medium`, the engine's off
+            switch for `none`, no budget for `high`, `xhigh` and `max`.
+            `null` or absent names none. `voice.served.reasoning` says what
+            was sent.
         prompt_cache_key:
           type: string
           description: |
@@ -5757,7 +5881,8 @@ components:
             `static` seat only as its drill); the others refuse it and the
             request moves to the next seat. The
             answer's calls come back as `tool_calls` (deltas when streamed)
-            with `finish_reason: "tool_calls"`.
+            with `finish_reason: "tool_calls"`; a call cut short, the answer
+            incomplete, ends `length`, never `tool_calls`.
           items: { type: object }
         tool_choice: {}
         response_format: { type: object }
@@ -5768,11 +5893,24 @@ components:
 
     ChatUsage:
       type: object
-      required: [prompt_tokens, completion_tokens, total_tokens]
+      required: [prompt_tokens, completion_tokens, total_tokens, completion_tokens_details]
       properties:
         prompt_tokens: { type: integer }
         completion_tokens: { type: integer }
         total_tokens: { type: integer }
+        completion_tokens_details:
+          type: object
+          required: [reasoning_tokens]
+          properties:
+            reasoning_tokens:
+              type: integer
+              minimum: 0
+              description: |
+                Of `completion_tokens`, the model's thinking: the same count
+                as a response's `output_tokens_details.reasoning_tokens`,
+                the engine's where it reports one (vLLM), else voice's
+                estimate from the thinking's share of the text
+                (llama-server).
 
     ChatCompletion:
       type: object
@@ -7860,7 +7998,9 @@ components:
               maxItems: 8
               description: |
                 Its forms, at most 8. Only a `generative` recipe's carry a
-                `training` figure (`RecipeVariant.training`).
+                `training` figure (`RecipeVariant.training`), suppressed
+                tokens (`RecipeVariant.suppressed_tokens`) or
+                `no_image_input`.
               items: { $ref: '#/components/schemas/RecipeVariant' }
             origin:
               type: string
@@ -8022,7 +8162,12 @@ components:
       then:
         properties:
           variants:
-            items: { not: { required: [training] } }
+            items:
+              not:
+                anyOf:
+                  - { required: [training] }
+                  - { required: [suppressed_tokens] }
+                  - { required: [no_image_input] }
 
     Recipe:
       description: |
@@ -8043,7 +8188,9 @@ components:
               maxItems: 8
               description: |
                 Its forms, at most 8. Only a `generative` recipe's carry a
-                `training` figure (`RecipeVariant.training`).
+                `training` figure (`RecipeVariant.training`), suppressed
+                tokens (`RecipeVariant.suppressed_tokens`) or
+                `no_image_input`.
               items: { $ref: '#/components/schemas/RecipeVariant' }
             origin:
               type: string
@@ -8287,6 +8434,72 @@ components:
             the pinned files stay as they were fetched. Only a safetensors
             variant that lists tokenizer.json and tokenizer_config.json names
             one.
+        suppressed_tokens:
+          type: array
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          description: |
+            Tokens the model must never sample, which these weights sample
+            where they should not: a fact of the weights, not a setting.
+            Qwen 4 samples `<|endoftext|>`, its end of a document, inside its
+            thinking at times (while it drafts code), and the engine ends the
+            turn there with no answer; a turn's own end, `<|im_end|>`, is
+            another token and is left as it is. Each is its id in the
+            variant's tokenizer and its piece, the text that tokenizer reads
+            as that one token. A node relaying a request to a seat of the
+            variant (under llama-server or vLLM) sets each id's bias to -100
+            in the request's `logit_bias`: voice's alone, as no request voice
+            sends an engine carries a caller's `logit_bias`. -100, not
+            a ban: llama.cpp refuses a ban of an end-of-generation token in a
+            request that carries tools. Before the seat is up, its node asks
+            its server to tokenize each piece (special tokens parsed) and
+            refuses the seat, saying so, unless it reads as that one id: a
+            mismatched id would push down another token. Only a gguf or
+            safetensors variant of a `generative` recipe names any, no id
+            twice (`uniqueItems` holds whole entries alike; the api, and the
+            curation of the recipes voice ships, hold the ids).
+          items:
+            type: object
+            required: [id, piece]
+            additionalProperties: false
+            properties:
+              id:
+                type: integer
+                minimum: 0
+                maximum: 2147483647
+                description: |
+                  The token's id, a JSON number whose value is whole:
+                  `248044`, `248044.0` and `2.48044e5` are one id, kept as
+                  `248044`; `248044.5` is none, nor is a fraction a
+                  double rounds away (`248044.00000000001`, `1e-400`): the
+                  api, and the curation of the recipes voice ships, read
+                  the number's text.
+              piece:
+                type: string
+                minLength: 1
+                maxLength: 64
+                description: |
+                  1 to 64 bytes as UTF-8; `maxLength` bounds its characters,
+                  and the api, and the curation of the recipes voice ships,
+                  its bytes.
+                examples: ['<|endoftext|>']
+        no_image_input:
+          type: boolean
+          const: true
+          description: |
+            Its seats take no image input: a fact of what serves the
+            weights, not a setting. A request that carries an image (an
+            `input_image` content part on `/v1/responses`, an `image_url`
+            part on `/v1/chat/completions`) is never offered a seat of the
+            variant, and when no seat serving the model takes images it is
+            refused `400 invalid_request`, its `param` the image's place
+            (`input[0].content[1]`, `messages[0].content[1]`), rather than
+            answered without the image or with its tokens routed wrong.
+            DeepSeek-V4.1-Flash-1214 carries it while its TensorFold kit's
+            image routing bias is 1017's; the variant that brings 1214's own
+            leaves it out. Only a variant of a `generative` recipe says it;
+            `true`, or left out.
         file_sets:
           type: array
           minItems: 1
@@ -8370,25 +8583,37 @@ components:
                 not: { required: [files] }
         prepare:
           type: string
-          enum: [dsv41-tp2]
+          enum: [dsv41-tp2, dsv41-tp2-native]
           description: |
             What its node readies from its files before its server first
             starts, once, and keeps (`prepared`). `dsv41-tp2`: TensorFold's
             inputs for DeepSeek-V4.1 across two nodes, made in the runtime's
             image with the engine's tools (no GPU, no network): the model
-            folder's two added files (the recipe's `serving_1017.py`), then
-            the node's rank's weight file and Engram's token map
-            (`node_inputs.sh`). A seat is `starting` meanwhile, its `reason`
-            the step and how far. Only an `exl3` variant names one, with
-            `prepared`.
+            folder's two added files (the recipe's `serving_1017.py`, for a
+            checkpoint in its converter's tensor names), then the node's
+            rank's weight file and Engram's token map (`node_inputs.sh`).
+            `dsv41-tp2-native`: the same for a checkpoint already in the
+            engine's names (DSpark's Markov head as `markov_head.embed` and
+            `markov_head.head`, Engram's q and k in F32), whose model folder
+            takes the recipe's chat template alone. A seat is `starting`
+            meanwhile, its `reason` the step and how far. Only an `exl3`
+            variant names one.
+
+            Named before what it makes is pinned (no `prepared`), its node
+            makes the files once to say them, and serves nothing: its seat is
+            `down`, its `reason` each file's path, size and sha256 (a rank's
+            weight file with its rank), for the operator to pin in
+            `prepared` and place the variant again. What it made is not
+            kept; voice never serves a file it has not pinned.
         prepared:
           type: array
           minItems: 1
           maxItems: 16
           description: |
-            Each file its prepare step makes, pinned: the node checks every
-            one it made against its size and sha256 before its server
-            starts, and refuses the seat if one differs. Under `model/`,
+            Each file its prepare step (`prepare`, which a variant names
+            with it) makes, pinned: the node checks every one it made
+            against its size and sha256 before its server starts, and
+            refuses the seat if one differs. Under `model/`,
             beside the weights; under `cache/`, its server's other inputs. A
             file only one rank's node makes names that rank. Kept under the
             node's data directory, keyed by everything they are made from and
@@ -8409,6 +8634,29 @@ components:
               bytes: { type: integer, minimum: 1 }
               sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
               rank: { type: integer, minimum: 0, maximum: 1 }
+        shape:
+          type: object
+          required: [window, streams, parallel]
+          additionalProperties: false
+          description: |
+            The shape TensorFold serves the variant at, a fact of what fits
+            beside its weights on each node: both ranks share a window of
+            `window` positions among `streams` streams (a request's prompt,
+            its reply and a round's rows each take their part of it), and
+            rank 0 serves `parallel` requests at once, which is the seat's
+            concurrency. A request is served up to the recipe's
+            `context_length` or the window, whichever is less. Only an
+            `exl3` variant says one; one that says none is served at
+            DeepSeek-V4.1-Flash-1017's release shape (7,340,032 positions,
+            32 streams, 32 requests at once).
+          properties:
+            window: { type: integer, minimum: 1, maximum: 134217728 }
+            streams: { type: integer, minimum: 1, maximum: 32 }
+            parallel:
+              type: integer
+              minimum: 1
+              maximum: 32
+              description: At most its `streams`.
         training:
           $ref: '#/components/schemas/RecipeVariantTraining'
         adapter:
@@ -8454,6 +8702,10 @@ components:
       then:
         properties:
           format: { const: safetensors }
+      dependentSchemas:
+        suppressed_tokens:
+          properties:
+            format: { enum: [gguf, safetensors] }
 
     RecipeVariantTraining:
       type: object

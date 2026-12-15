@@ -9,15 +9,24 @@
 // - a round trip through its tokenizer, where its server offers one: a
 //   fixed text with spaces, a newline and a letter outside ASCII, made
 //   tokens and the tokens made text again, must come back as it went;
+// - each token its variant suppresses (`RecipeVariant.suppressed_tokens`,
+//   which every request it is sent pushes down by its id, compat.hl
+//   `suppressed_bias`): its piece, tokenized with special tokens read as
+//   such, must come back as that one id, so a recipe whose id is not its
+//   piece in the weights it pins (another token pushed down, the one meant
+//   left as it was) never serves;
 // - a tiny generation, a raw completion of a fixed prompt (no chat
 //   template, so no thinking), greedy and a few tokens long, must come back
 //   as text with no raw byte-level piece and no replacement character.
 //
 // Per server, for a seat that serves text (its config's contract, lib/work
 // `seat_contract`, `generative`):
-// - llama-server: `/tokenize` and `/detokenize` (`content`), then
+// - llama-server: `/tokenize` and `/detokenize` (`content`), each
+//   suppressed token's piece through `/tokenize` (`parse_special`), then
 //   `/v1/completions`;
-// - vLLM: `/tokenize` and `/detokenize` (`prompt`), then `/v1/completions`;
+// - vLLM: `/tokenize` and `/detokenize` (`prompt`), each suppressed
+//   token's piece through `/tokenize` (which reads special tokens in the
+//   text as such), then `/v1/completions`;
 // - TensorFold: its server answers vLLM's `/tokenize`, `/detokenize` and
 //   `/v1/completions`, so it is checked as vLLM is, on its leader's part (a
 //   follower serves no API, and is up while it runs);
@@ -72,17 +81,19 @@ const SMOKE_IMAGE_SIDE: Int = 256;
 /// Why a seat's server, which answers its health check, is not to be up:
 /// "" when its first answers are right. `port` is its port on loopback,
 /// `key` the key it answers to, `model` the name it serves as and
-/// `contract` what its requests are (lib/work `seat_contract`). The whole
-/// check, in one call; the runner probes an image or transcription seat a
-/// step at a time instead (`SmokeProbe`, `stepped`), and this runs that
-/// probe to its end.
+/// `contract` what its requests are (lib/work `seat_contract`), and
+/// `suppressed` the tokens its variant suppresses (compat.hl
+/// `suppressed_tokens`, "" for none). The whole check, in one call; the
+/// runner probes an image or transcription seat a step at a time instead
+/// (`SmokeProbe`, `stepped`), and this runs that probe to its end.
 @unbounded
 fn smoke_problem(
     server: String,
     port: Int,
     key: String,
     model: String,
-    contract: String
+    contract: String,
+    suppressed: String
 ) -> String {
     let base = "http://127.0.0.1:" + to_string(port);
     if stepped(contract) {
@@ -99,9 +110,77 @@ fn smoke_problem(
     }
     let trip = round_trip_problem(server, base, key, model);
     if len(trip) > 0 { return "its tokenizer does not round-trip: " + trip; }
+    let misread = suppressed_problem(server, base, key, model, suppressed);
+    if len(misread) > 0 { return misread; }
     let gen = generation_problem(base, key, model);
     if len(gen) > 0 { return "its first generation is garbled: " + gen; }
     return "";
+}
+
+/// Why a token the seat's variant suppresses (`suppressed`, compat.hl
+/// `suppressed_tokens`) is not its piece in the weights the server loaded,
+/// "" when each is: its piece, tokenized with special tokens read as such
+/// and none added, must come back as exactly its one id, or the bias every
+/// request is sent pushes down another token and leaves the one meant as it
+/// was. llama-server reads the text from `content` and is told to read
+/// special tokens (`parse_special`); vLLM reads it from `prompt`, and reads
+/// them so already. A server that does not answer is a seat whose
+/// suppression cannot be checked, which is refused as well.
+@unbounded
+fn suppressed_problem(
+    server: String,
+    base: String,
+    key: String,
+    model: String,
+    suppressed: String
+) -> String {
+    let llama = server == "llama-server";
+    let mut k = 0;
+    let mut it = std::json::array_first(suppressed);
+    while !it.done && k < SUPPRESSED_MAX {
+        k = k + 1;
+        let id = suppressed_id(it.element);
+        let piece = std::json::find_string_field(it.element, "piece");
+        it = std::json::array_next(it);
+        if id < 0 { continue; }
+        let said = "its variant suppresses token " + to_string(id) + " as " + piece;
+        let t = smoke_post(
+            base + "/tokenize",
+            key,
+            if llama {
+                "{\"content\":" + q(piece) + ",\"add_special\":false,\"parse_special\":true}"
+            } else {
+                "{\"model\":" + q(model) + ",\"prompt\":" + q(piece)
+                    + ",\"add_special_tokens\":false}"
+            },
+            SMOKE_TOKENIZE_MS,
+        );
+        if t.status != 200 {
+            return said + ", and the engine's /tokenize " + answered(t, SMOKE_TOKENIZE_MS);
+        }
+        let tokens = std::str::trim(
+            std::json::find_field_raw(std::str::from_bytes(t.body), "tokens"),
+        );
+        if !one_token(tokens, id) {
+            return said + ", but the engine reads " + piece + " as "
+                + (
+                    if len(tokens) > 0 {
+                        clip_utf8(std::str::replace(tokens, " ", ""), 200)
+                    } else {
+                        "no tokens"
+                    }
+                );
+        }
+    }
+    return "";
+}
+
+/// True when `tokens`, a `/tokenize` answer's list, is the one token `id`.
+fn one_token(tokens: String, id: Int) -> Bool {
+    if !std::str::starts_with(tokens, "[") { return false; }
+    let first = std::json::array_first(tokens);
+    if first.done || std::str::trim(first.element) != to_string(id) { return false; }
+    return std::json::array_next(first).done;
 }
 
 /// Why the server's tokenizer does not give `SMOKE_TEXT` back, "" when it

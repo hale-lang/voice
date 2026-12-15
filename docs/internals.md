@@ -440,6 +440,22 @@ recording of a request that peeks keeps what the engine wrote as
 `tool_arguments_original` beside the response. The caller is never sent
 the original.
 
+A managed seat whose variant suppresses tokens (`suppressed_tokens`,
+recipes/README.md), under llama-server or vLLM, sends its server every
+request with each of them at -100 in `logit_bias`, keyed by id
+([`node/compat.hl`](../node/compat.hl), `suppressed_bias`): a fact of the
+weights the recipe pins, which voice fixes and no caller sets. No request
+voice sends an engine carries a caller's `logit_bias` (Chat's is not taken
+into the standard request, and the chat request a seat sends is built from
+the members it names), so the seat's is the only one, and a hosted seat is
+sent none. It is -100 and not a ban: llama.cpp refuses a ban (`-inf`,
+`false`) of an end-of-generation token in any request with a grammar, as
+one with tools is ("EOG tokens cannot be banned when a grammar is set"),
+and vLLM clamps a bias to -100..100. Nor is it llama-server's
+`--logit-bias`: a request that sends its own `logit_bias` replaces the
+server's default rather than adding to it. The retry of an empty answer
+below is the same request, its bias with it.
+
 An answer with nothing in it is asked once more. When the engine's stream
 ends cleanly, the model stopping of its own accord (`stop`), with no text,
 thinking or call (nothing has
@@ -929,7 +945,15 @@ for a few seconds' work it can judge ([`node/smoke.hl`](../node/smoke.hl)):
 a fixed text with spaces, a newline and a letter outside ASCII made tokens
 and back must come back as it went (llama-server's `/tokenize` and
 `/detokenize`; vLLM's, which TensorFold's leader answers too; a server that
-does not route `/tokenize` is not asked), and a raw completion of a fixed
+does not route `/tokenize` is not asked); each token the seat's variant
+suppresses (`RecipeVariant.suppressed_tokens`), under llama-server or vLLM,
+must be its piece in the weights the server loaded: the piece tokenized
+with special tokens read as such and none added (llama-server's
+`/tokenize` with `parse_special`, vLLM's, which reads them so already)
+must come back as exactly its one id, or the seat is `down` ("its variant
+suppresses token 248044 as <|endoftext|>, but the engine reads
+<|endoftext|> as […]"), since a bias on the wrong id would push down
+another token and leave the one meant as it was; and a raw completion of a fixed
 prompt, greedy and four tokens long (no chat template, so no thinking),
 must be text with no raw byte-level piece and no replacement character. A
 decision server generates no text: it answers one yes-or-no question,
@@ -1060,16 +1084,36 @@ kit, pinned by its manifest, whose 383 files are fetched once the manifest
 verified, each against the sha256 the manifest gives); and its runtime's
 engine archive, which the image runs. Then, once, the node readies what
 its rank reads beside them, in the runtime's image with no GPU and no
-network: the model folder's two added files, then its rank's weight file
-(about 93 GB) and Engram's token map. The seat is `starting` meanwhile,
-its reason the step and how far. Each file is checked against the
-variant's pins (`prepared`) and kept under `prepared/<key>`, the key all
-they are made from and must be (the step, the image, the engine, every file
-by name and digest, the pins and the rank), so a seat placed again starts
-at once while each kept file is there at its size. Each rank runs in the image on the host's network with the GPUs,
+network: the model folder's added files (the recipe's `serving_1017.py`
+for a checkpoint in its converter's names, `dsv41-tp2`; the chat template
+alone for one already in the engine's, `dsv41-tp2-native`), then its
+rank's weight file (about 93 GB for DeepSeek-V4.1-Flash-1017, 106 GB for
+1214) and Engram's token map. The seat is `starting` meanwhile, its reason
+the step and how far. Each file is checked against the variant's pins
+(`prepared`) and kept under `prepared/<key>`, the key all they are made
+from and must be (the step, the image, the engine, every file by name and
+digest, the pins and the rank), so a seat placed again starts at once while
+each kept file is there at its size. A variant that names its step before
+those pins exist has its files made once to say them: the seat is `down`,
+its reason each made file's path, size and sha256 for the operator to pin,
+nothing made is kept, and nothing is served. Only a complete inventory
+(every made file read back, the rank's weight file among them) is kept,
+in `prepared/<key>.measured`: its format's version, a line a file and the
+sha256 of those lines, written beside it and renamed into place, so a seat
+placed again with the same variant says it without making the files
+again. A failure is never kept, and a marker of another version, with a
+line that is not whole or a checksum that is not its lines' (a write cut
+off, an older marker) is measured again. `dsv41-tp2` makes five files to
+pin (the model folder's `serving-1017.safetensors` and chat template, the
+token map, and each rank's weight file); `dsv41-tp2-native` four, the chat
+template alone in the model folder. Each rank runs in the image on the host's network with the GPUs,
 the RDMA devices and locked memory, the engine at `/engine`, the weights
 at `/model`, the sets at `/engram` and `/kit` and the readied inputs at
-`/cache`, all read-only, with the recipe's served shape and switches. Its
+`/cache`, all read-only, with the recipe's served switches and its
+variant's shape (`RecipeVariant.shape`: the window its streams share, its
+streams, and the requests rank 0 serves at once; a variant that says none,
+DeepSeek-V4.1-Flash-1017's release shape of 7,340,032 positions, 32
+streams and 32 requests). Its
 RDMA ring and NCCL open the GID index the link declares. The follower,
 `tf-dsv41-lanes`, connects to the leader's rendezvous on the link (which
 the leader listens for on its link address alone) and waits for it as long
@@ -1111,7 +1155,8 @@ its own: its capacity is its seats' concurrency. A placement's seat's concurrenc
 started with, derived from its config in one place
 ([`lib/concurrency`](../lib/concurrency/concurrency.hl)), which the api
 assigns, the brain counts free slots against and the node starts the
-runtime with: TensorFold's `--parallel` (32); llama-server's slots
+runtime with: TensorFold's `--parallel`, its variant's shape's
+`parallel` (32 for a variant that says none); llama-server's slots
 (`--parallel`), as many requests of the context its placement promises
 (32k, or the model's own when it is made for less) as its prompt cache
 (`-c`, which llama-server divides among them) holds, one to four; vLLM's
@@ -1342,7 +1387,9 @@ down with the node's reason (node/fetch.hl `pull_image`); a set pinned by a mani
 and, apart, what it lists (its `bytes`, whose files the recipe does not
 name, so no report can say they are held), so a manifest held from a fetch
 cut off is no set held (`unheld_bytes`); and what a variant's prepare step
-makes counts unless a seat there readied the same inputs (`readying_bytes`,
+makes counts (a step whose outputs are not pinned yet at its rank's half of
+the variant's weights, its weight file) unless a seat there readied the
+same inputs (`readying_bytes`,
 lib/work `prepared_key`, the one the node keeps them under: the step, the
 runtime's image and engine, every file by its name and digest, every
 output pinned, and the rank), since the node checks its readied inputs
@@ -2087,7 +2134,7 @@ base, and, if the operator chooses, its trainer.
 | [`openapi.yaml`](../spec/openapi.yaml) | The coordinator: the caller plane (`/v1`), the admin plane (`/admin/v1`) and the node plane. | `api` | callers, `ui`, `node` | HTTP |
 | [`node.yaml`](../spec/node.yaml) | A node's own admin API (`/node/v1`), where its seats are configured. | `node` | the machine's operator | HTTP |
 | [`protocol.yaml`](../spec/protocol.yaml) | The connection between a node and the coordinator (AsyncAPI). | `node` | `api` | NATS |
-| [`spec/vendor/open-responses/`](../spec/vendor/open-responses/) | The [Open Responses](https://www.openresponses.org/specification) standard, `2026-04-24`, which the caller plane is. | | [`openapi.yaml`](../spec/openapi.yaml), [`protocol.yaml`](../spec/protocol.yaml) | |
+| [`spec/vendor/open-responses/`](../spec/vendor/open-responses/) | The [Open Responses](https://www.openresponses.org/specification) standard, `2026-04-24`, which the caller plane is; amended in one place, its `ReasoningEffortEnum` widened to the seven levels OpenAI's reference names (`minimal` and `max` added), until upstream carries them (`spec/validate/amended.mjs` checks it). | | [`openapi.yaml`](../spec/openapi.yaml), [`protocol.yaml`](../spec/protocol.yaml) | |
 | [`spec/store.md`](../spec/store.md) | Postgres: the tables and the transactions, the state laws as SQL. | `postgres` | `api`, `brain` | SQL |
 | [`spec/internal.yaml`](../spec/internal.yaml) | Voice's own NATS subjects and the board: the work stream, its consumers, and a stream made again. | `brain` | `api` | NATS |
 
@@ -2216,6 +2263,20 @@ when it cannot reach the coordinator.
    a text model is per million tokens, and its usage record counts
    `audio_ms` or `images` beside the tokens.
 
+   **An image in a request** (an `input_image` content part, on Chat an
+   `image_url` part) is found once, when the request is read
+   (`InferenceRequest.image_at`, the first one's place: `input[i].content[j]`,
+   `input[i].output[j]` in a tool's output, `input[i]` as an item, or
+   `messages[i].content[j]`). A seat whose variant takes no image input
+   (`RecipeVariant.no_image_input`, which its config carries with the rest
+   of the variant) may not take such a request (`allowed`, so neither
+   admission nor a claim offers it, and an interest does not wait for it),
+   and when seats serve the model and none of them takes images the
+   request is refused `400 invalid_request`, its `param` that place, before
+   anything is looked for to serve it (`refuse_images`): never answered
+   without the image, nor with its tokens routed by a bias made for other
+   weights. With seats of both kinds it goes to those that take images.
+
    **An image request** (`POST /v1/images/generations`,
    [`api/image.hl`](../api/image.hl)) is read into the `ImageBody` its seat
    is granted (the prompt, `n` 1 to 4, `size` with each side 256 to 1536 and
@@ -2288,7 +2349,8 @@ when it cannot reach the coordinator.
 3. **Queue** (queue routing, [`design/queue-routing.md`](./design/queue-routing.md)).
    The seats it may go to are those that could serve it (enabled, on a
    node not revoked, not a pair's follower, spending an account the
-   request may spend, carrying its data class) on a node that pulls; a
+   request may spend, carrying its data class, taking its images if it
+   carries any) on a node that pulls; a
    seat on a node of protocol 2 is none. With none up, the answer is `503
    no_eligible_seat`, naming why, or, for a model a dynamic placement lists
    whose seat would take the request once it runs, `503 model_not_loaded`
@@ -2383,7 +2445,13 @@ when it cannot reach the coordinator.
    conversation's prefix from its prompt cache, and every engine finds
    that prefix itself.
 5. **Serve.** The grant's body is the standard Open Responses request; a
-   Chat Completions request is converted first. The granted seat's engine
+   Chat Completions request is converted first (`chat_body`: its messages,
+   output cap, sampling, metadata, `prompt_cache_key`, tools,
+   `response_format`, and its `reasoning_effort` as `reasoning.effort`;
+   any other member is dropped, `stop` and `seed` among them). A
+   reasoning level outside the standard's seven is refused before this,
+   `400 invalid_request` naming `reasoning_effort` or `reasoning.effort`.
+   The granted seat's engine
    runs, and its standard streaming events come back on the reply subject,
    to the instance that asked, and are relayed as they arrive, as
    server-sent events or collected into one response. See
@@ -2392,7 +2460,10 @@ when it cannot reach the coordinator.
    publishes the next attempt's ticket, within the named account if there
    is one, every seat that failed the request in its `avoid` (at most 8).
    The move is recorded as an attempt. After output has begun, a failure
-   fails the response.
+   fails the response. A failure the node marks not retryable naming the
+   caller's `reasoning.effort` (a hosted provider's 400 refusing the
+   level) is never retried: the caller is answered `400 invalid_request`,
+   `param` its own member's name, with the provider's message.
 7. **Settle.** The node's `result` carries the model that actually ran,
    cache writes and timing (and the account's quota windows, from an engine
    that reports them; none of voice's engines does now). The api writes the
@@ -2405,7 +2476,10 @@ when it cannot reach the coordinator.
    `--enable-prompt-tokens-details`), else llama-server's `timings.cache_n`;
    `completion_tokens_details.reasoning_tokens`, else the thinking's share
    of the output by its length beside the answer's and the calls'. The response's `voice` object reports
-   what served it and what it cost. A request cancelled or failed after
+   what served it and what it cost, and, from a seat voice runs, what it
+   sent the seat for the request's reasoning level (`served.reasoning`);
+   a Chat answer counts the thinking as
+   `completion_tokens_details.reasoning_tokens`. A request cancelled or failed after
    output began, before its seat reported usage, records voice's estimate
    of its input (its instructions, input and tools, a token per four
    characters) marked `input_tokens_estimated`, so a request cut off with a
@@ -2807,11 +2881,15 @@ already there.
   http upstream (a local server) is spoken to over `std::io::tcp`: the
   node writes the POST, reads the status and headers, de-chunks the body as
   it arrives and publishes each chunk's event as soon as its `data:` line is
-  complete (the run is whole when `[DONE]` arrives, the terminal chunk of a chunked body does, or Content-Length bytes have been read; a connection that ends or stays silent for 120 s before that fails the run). An https
+  complete (the stream ends when `[DONE]` arrives, the terminal chunk of a chunked body does, or Content-Length bytes have been read; a connection that ends or stays silent for 120 s before that fails the run, and so does a stream that ends, by `[DONE]` or otherwise, before the model said how it finished, with no `finish_reason` in any chunk, or with one that is not the model's word: only `stop`, `tool_calls`, `function_call`, `content_filter`, `length` and vLLM's `repetition` are (the last two leave the run `incomplete`, `incomplete_details.reason: max_output_tokens`, `length` on the chat wire, never `tool_calls` even when a call was under way, its arguments perhaps unfinished: an answer cut short, which another seat would most likely cut again); any other, such as vLLM's `abort`, fails the run as "the upstream ended the run: <reason>". An answer cut off is never reported as one the model finished). An https
   upstream goes through the stdlib client, which reads a response whole, so
   it is relayed after it ends until hale's client streams. An unreachable
   or refusing upstream, an error status or an empty stream fails the seat
   before any event is published, and the coordinator fails the request over.
+  A run that fails once its output has been published (a stream cut off,
+  or ended before the model finished, after its first delta) is not failed
+  over: the request ends `upstream_failed` with the evidence, as any seat
+  that fails once its stream has begun does.
   Tools go through it: a request's `tools`, `tool_choice` and
   `parallel_tool_calls` go upstream as the chat wire names them (the
   schemas byte for byte), a `function_call` item as an assistant message's
@@ -2828,6 +2906,30 @@ already there.
   its clients (Codex among them) read, where Open Responses `2026-04-24`
   says `response.reasoning.delta`; the api sends a node from before's
   thinking, under that name, renamed.
+  **Reasoning effort.** A request's `reasoning.effort` goes to the seat as
+  its engine takes it, decided in one table beside `compat_request`
+  (`reasoning_sent`; docs/design/reasoning-effort.md): to vLLM the level
+  as `reasoning_effort`, with `thinking_token_budget` when the variant
+  names a reasoning parser (`minimal` 256, `low` 1,024, `medium` 4,096
+  tokens, at most half the request's `max_output_tokens`), `none` as
+  `chat_template_kwargs.enable_thinking: false`, and on gpt-oss's weights
+  (their `config.json` says `model_type: gpt_oss`, read when the seat
+  starts: run.hl `weights_model_type`, carried to the slot with the
+  seat's endpoint and key) the nearest level Harmony takes; to
+  llama-server `reasoning_budget_tokens` alone, or `reasoning_effort:
+  "none"`; to TensorFold its off switch for `none` alone; to a hosted
+  seat the standard `reasoning_effort` as asked and nothing of an
+  engine's. `high`, `xhigh` and `max` are sent no budget. Both servers
+  count a budget per thinking block. The same table writes the result's
+  `served.reasoning` (what was sent: asked, applied, `thinking` `off` or
+  `default`, the budget), which the api gives the caller as
+  `voice.served.reasoning`; the node's response echoes the level in
+  `reasoning`. A hosted upstream's 400 to a request that sent it a level,
+  naming the level's field as the cause (its `param` `reasoning_effort`,
+  `reasoning.effort` or `reasoning`; with no `param`, a message naming the
+  field: `reasoning_refusal`), fails the run `invalid_request`, not
+  retryable, `param: reasoning.effort` (`run_failed_result`); a 400 naming
+  another `param` is a seat failure, as any other.
   Calls arrive in index
   order; one that interleaves fails the seat. The api renders them as
   `tool_calls` deltas with `finish_reason: "tool_calls"`, or as the

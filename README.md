@@ -62,6 +62,21 @@ metered. A conversation's turns (its
 `prompt_cache_key`) go to the same seat each time, so that seat's prompt
 cache holds what was said, and its usage records are grouped by it.
 
+A caller sets how hard a thinking model thinks with the standard field
+alone: `reasoning_effort` on `/v1/chat/completions`, `reasoning.effort` on
+`/v1/responses`, one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`
+or `max` (anything else is `400`). Voice maps it to the engine that serves:
+`minimal`, `low` and `medium` become a thinking budget voice picks (256,
+1,024 and 4,096 tokens per thinking block, at most half the caller's
+`max_tokens`), `none` the engine's off switch, `high` and above no budget;
+a hosted provider is passed the level as asked. The answer echoes the
+level in `reasoning`, says in `voice.served.reasoning` what voice sent a
+seat it runs (the level applied, whether thinking was switched off, the
+budget), and counts the thinking in its usage
+(`completion_tokens_details.reasoning_tokens` on Chat). A request that
+names no level thinks as the model does by default
+([design](./docs/design/reasoning-effort.md)).
+
 ## Getting started
 
 You need Docker with Compose 2.20 or later.
@@ -344,7 +359,7 @@ screens in layers:
 ## Developing
 
 With the [Hale toolchain](https://github.com/hale-lang/hale) at the release
-voice pins (`[dna] toolchain` in [`hale.toml`](./hale.toml), v0.43.0; the
+voice pins (`[dna] toolchain` in [`hale.toml`](./hale.toml), v0.45.0; the
 Dockerfile and CI use the same):
 
 ```sh

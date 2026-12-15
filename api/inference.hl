@@ -71,6 +71,12 @@ type InferenceRequest {
     // its `tools` lists the hosted `web_fetch` (web_fetch.hl): the
     // operator's alone
     web_fetch: Bool = false;
+    // where the first image it carries is, as a refusal's `param` names it
+    // (`image_at`); "" for a request of no image. Read once, when the
+    // request is read: a seat whose variant takes no image input is not
+    // offered it (`allowed`), and a model none of whose seats takes one
+    // refuses it (`refuse_images`)
+    image_at: String = "";
 }
 
 /// `Served`: what actually served a request.
@@ -121,6 +127,9 @@ type VoiceExtension {
     // a decision model's answers, each question's probabilities (decision.hl);
     // "" for a generative model
     decision: String = "";
+    // what voice sent the managed seat that served it for the request's
+    // reasoning level (`Served.reasoning`), its JSON; "" for none
+    reasoning: String = "";
 }
 
 /// A served request. `response` is the standard response object the node
@@ -829,6 +838,30 @@ locus Inference {
                 );
                 fail decision_refusal(reason, "response_format");
             }
+            // a level the seat's provider refused: another seat would
+            // refuse it too, so the caller is told, as its own mistake
+            let refused = refused_param(o, r.endpoint);
+            if len(refused) > 0 {
+                self.unfinished(
+                    r,
+                    request_id,
+                    k,
+                    m,
+                    c,
+                    "failed",
+                    started,
+                    attempts.items,
+                    candidates.peek,
+                    reason,
+                    "",
+                    SeatOutput { },
+                );
+                fail level_refused(
+                    o.error_message,
+                    refused,
+                    attempts_voice(request_id, attempts.items)
+                );
+            }
             // a seat whose window the request overflows: another may hold
             // it, so the next is tried
             let overflow = context_overflow(reason);
@@ -1229,6 +1262,49 @@ locus Inference {
                     SeatOutput { },
                 );
                 fail decision_refusal(reason, "response_format");
+            }
+            // a level the seat's provider refused: another seat would
+            // refuse it too, so the caller is told, as its own mistake;
+            // on a stream a keep-alive opened, in its last event
+            let refused = refused_param(o, r.endpoint);
+            if len(refused) > 0 && !st.output && !o.output {
+                self.unfinished(
+                    r,
+                    request_id,
+                    k,
+                    m,
+                    c,
+                    "failed",
+                    started,
+                    attempts.items,
+                    candidates.peek,
+                    reason,
+                    out.text_so_far(),
+                    SeatOutput { },
+                );
+                let e = level_refused(
+                    o.error_message,
+                    refused,
+                    attempts_voice(request_id, attempts.items)
+                );
+                if out.opened {
+                    fail_stream(
+                        out,
+                        st,
+                        "invalid_request",
+                        e.message,
+                        failed_voice(
+                            request_id,
+                            k,
+                            m,
+                            c,
+                            attempts.items,
+                            (std::time::monotonic_ns() - started) / 1000000,
+                        ),
+                    );
+                    return Streamed { st: st };
+                }
+                fail e;
             }
             // a seat whose window the request overflows: another may hold
             // it, so the next is tried
@@ -1858,6 +1934,7 @@ locus Inference {
         admissible(self.store, p, k, r) or raise;
 
         let seats = self.store.seats() or fail metering_failed(err);
+        refuse_images(seats, r) or raise;
         let peeking = peeks(self.store, p.peek_set, p.peek, p.parent) or fail metering_failed(err);
         // a project's system key's requests, voice's own for it, are never
         // recorded whole
@@ -2367,10 +2444,11 @@ fn allowed_but_enabled(
 }
 
 /// True when `r` may be offered to `s`: enabled, carrying its data class,
-/// spending an account the key may spend (the one it names, if it names
-/// one).
+/// taking its images if it carries any (`takes_images`), spending an
+/// account the key may spend (the one it names, if it names one).
 fn allowed(s: st::SeatRow, p: st::ProjectRow, k: st::KeyRow, r: InferenceRequest) -> Bool {
     if !s.enabled || !has_name(s.data_classes.items, r.data_class) { return false; }
+    if len(r.image_at) > 0 && !takes_images(s.config) { return false; }
     if len(r.account) > 0 && s.account != r.account { return false; }
     return allows(p.accounts, s.account) && allows(k.accounts, s.account);
 }
@@ -2560,7 +2638,8 @@ fn served(
             && o.engine_ms >= o.first_output_ms,
         first_output_ms: o.first_output_ms,
         engine_ms: o.engine_ms,
-        decision: o.decision
+        decision: o.decision,
+        reasoning: o.reasoning
     };
     voice.attempts = attempts;
     let s = Served {
@@ -2910,6 +2989,12 @@ fn chat_body(body: String) -> String fallible(ApiError) {
     if sets(body, "top_p") {
         out = out + ", \"top_p\": " + std::str::trim(std::json::find_field_raw(body, "top_p"));
     }
+    // the reasoning level: the standard's `reasoning.effort`, which the
+    // node sends each seat as its engine takes it
+    if kind_of(body, "reasoning_effort") == "string" {
+        out = out + ", \"reasoning\": {\"effort\": "
+            + jq(std::json::find_string_field(body, "reasoning_effort")) + "}";
+    }
     if kind_of(body, "metadata") == "object" {
         out = out + ", \"metadata\": "
             + std::str::trim(std::json::find_field_raw(body, "metadata"));
@@ -3189,6 +3274,7 @@ fn read_inference(raw: String, endpoint: String) -> InferenceRequest fallible(Ap
             fail unsupported("`n` greater than 1 is not supported", "n");
         }
     }
+    reasoning_effort_of(body, endpoint) or raise;
     let voice = std::json::find_field_raw(body, "voice");
     let has_voice = kind_of(body, "voice") == "object";
     // a Chat body converted now; a Responses body kept as it came, its
@@ -3216,6 +3302,139 @@ fn read_inference(raw: String, endpoint: String) -> InferenceRequest fallible(Ap
         body: standard,
         conversation: conversation_in(body),
         web_fetch: endpoint == "responses" && asks_web_fetch(body),
+        image_at: image_at(body, endpoint),
+    };
+}
+
+/// Where the first image request `body` (as it came in on `endpoint`,
+/// `chat` or `responses`) carries is, as a refusal's `param` names it: a
+/// Chat message's `image_url` content part (`messages[i].content[j]`), or a
+/// Responses input item's `input_image` part (`input[i].content[j]`; of a
+/// tool's output, `input[i].output[j]`) or the item itself (`input[i]`).
+/// "" for a request that carries none.
+fn image_at(body: String, endpoint: String) -> String {
+    let list = if endpoint == "chat" { "messages" } else { "input" };
+    let part = if endpoint == "chat" { "image_url" } else { "input_image" };
+    if kind_of(body, list) != "array" { return ""; }
+    let mut i = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, list));
+    while !it.done {
+        let item = std::str::trim(it.element);
+        let at = list + "[" + to_string(i) + "]";
+        if std::json::find_string_field(item, "type") == part { return at; }
+        for member in ["content", "output"] {
+            if kind_of(item, member) == "array" {
+                let mut j = 0;
+                let mut p = std::json::array_first(std::json::find_field_raw(item, member));
+                while !p.done {
+                    if std::json::find_string_field(std::str::trim(p.element), "type") == part {
+                        return at + "." + member + "[" + to_string(j) + "]";
+                    }
+                    j = j + 1;
+                    p = std::json::array_next(p);
+                }
+            }
+        }
+        i = i + 1;
+        it = std::json::array_next(it);
+    }
+    return "";
+}
+
+/// A reasoning level the standard names: voice takes all seven, and maps
+/// each to the seat's engine (node/compat.hl `reasoning_sent`).
+fn effort_level(level: String) -> Bool {
+    return level == "none" || level == "minimal" || level == "low" || level == "medium"
+        || level == "high" || level == "xhigh" || level == "max";
+}
+
+/// The request's reasoning level, as the standard names it: Chat's
+/// `reasoning_effort`, the Responses `reasoning.effort`; "" when it names
+/// none (absent, or `null`). Any other value is refused, naming its member;
+/// a level a model or engine cannot honour never is (`served.reasoning`
+/// says what was applied).
+fn reasoning_effort_of(body: String, endpoint: String) -> String fallible(ApiError) {
+    let levels = "none, minimal, low, medium, high, xhigh or max";
+    if endpoint == "chat" {
+        let kind = kind_of(body, "reasoning_effort");
+        if kind == "missing" || kind == "null" { return ""; }
+        let level = std::json::find_string_field(body, "reasoning_effort");
+        if kind != "string" || !effort_level(level) {
+            fail invalid("`reasoning_effort` is " + levels, "reasoning_effort");
+        }
+        return level;
+    }
+    let rk = kind_of(body, "reasoning");
+    if rk == "missing" || rk == "null" { return ""; }
+    if rk != "object" { fail invalid("`reasoning` is an object", "reasoning"); }
+    let reasoning = std::json::find_field_raw(body, "reasoning");
+    let kind = kind_of(reasoning, "effort");
+    if kind == "missing" || kind == "null" { return ""; }
+    let level = std::json::find_string_field(reasoning, "effort");
+    if kind != "string" || !effort_level(level) {
+        fail invalid("`reasoning.effort` is " + levels, "reasoning.effort");
+    }
+    return level;
+}
+
+/// The member a seat's provider refused, as the caller named it: a result
+/// that failed the request, not the seat (protocol.yaml `Result.error`:
+/// `invalid_request`, not retryable, its `param`), in the endpoint's own
+/// terms (`reasoning_effort` on Chat); "" for any other outcome.
+fn refused_param(o: ServeOutcome, endpoint: String) -> String {
+    if o.outcome != "failed" || o.retryable || o.error_code != "invalid_request" {
+        return "";
+    }
+    if o.error_param == "reasoning.effort" {
+        return if endpoint == "chat" { "reasoning_effort" } else { "reasoning.effort" };
+    }
+    return "";
+}
+
+/// Whether a seat of config `config` takes a request's images: unless its
+/// variant says it takes no image input (`RecipeVariant.no_image_input`).
+fn takes_images(config: String) -> Bool {
+    let v = std::json::find_field_raw(config, "variant");
+    return std::str::trim(std::json::find_field_raw(v, "no_image_input")) != "true";
+}
+
+/// Refuses `r`, which carries an image (`r.image_at`), when seats serve its
+/// model and none of them takes one (`takes_images`): `400
+/// invalid_request`, its `param` the image's place, rather than the model
+/// answering without it or the image's tokens routed wrong. With seats of
+/// both kinds it is not refused: it is offered only those that take it
+/// (`allowed`).
+@bounded_by(seats)
+fn refuse_images(seats: st::SeatRows, r: InferenceRequest) -> Bool fallible(ApiError) {
+    if len(r.image_at) == 0 { return true; }
+    let mut serving = 0;
+    for s in seats.rows {
+        if seat_serves(s, r.model) {
+            if takes_images(s.config) { return true; }
+            serving = serving + 1;
+        }
+    }
+    if serving == 0 { return true; }
+    fail invalid(
+        "model " + r.model
+            + " takes no image input: send it text alone, or send the image to a model that takes images",
+        r.image_at
+    );
+}
+
+/// A level the seat's provider refused: the caller's error, which another
+/// seat would make too, told with the provider's message and the member
+/// it names.
+fn level_refused(message: String, param: String, voice: ErrorVoice) -> ApiError {
+    return ApiError {
+        status: 400,
+        kind: "invalid_request",
+        code: ErrorCode::invalid_request,
+        message: "the provider refused the request's reasoning level: " + message,
+        has_param: true,
+        param: param,
+        has_voice: true,
+        voice: voice,
     };
 }
 
@@ -3264,10 +3483,18 @@ fn served_by_json(s: ServedBy) -> String {
         + jq(s.engine) + ", \"provider\": " + jstring_or_null(s.has_provider, s.provider) + "}";
 }
 
+/// `voice.served`: what served it, and what voice sent its seat for the
+/// request's reasoning level when it sent one (`Served.reasoning`).
+fn served_json(v: VoiceExtension) -> String {
+    let by = served_by_json(v.served);
+    if len(v.reasoning) == 0 { return by; }
+    return by[0..(len(by) - 1)] + ", \"reasoning\": " + v.reasoning + "}";
+}
+
 fn voice_json(v: VoiceExtension) -> String {
     let attempts = attempts_json(v.attempts);
     return "{\"request_id\": " + jq(v.request_id) + ", \"project\": " + jq(v.project)
-        + ", \"key\": " + jq(v.key) + ", \"served\": " + served_by_json(v.served)
+        + ", \"key\": " + jq(v.key) + ", \"served\": " + served_json(v)
         + ", \"price_micros\": " + to_string(v.price_micros) + ", \"currency\": " + jq(v.currency)
         + ", \"timing\": "
         + timing_json(v.wall_ms, v.queue_ms, v.has_engine_timing, v.first_output_ms, v.engine_ms)
@@ -3303,17 +3530,20 @@ fn response_json(s: Served) -> String {
     return body[0..(len(body) - 1)] + ", \"voice\": " + voice_json(s.voice) + "}";
 }
 
+/// The chat wire's `finish_reason` for a served request: `length` when it
+/// came incomplete, its answer cut short (a call in it may be unfinished,
+/// so it is never `tool_calls`, which tells a client its calls are ready
+/// to run), else `tool_calls` when it calls, else `stop`.
+fn chat_finish(status: String, called: Bool) -> String {
+    if status == "incomplete" { return "length"; }
+    return if called { "tool_calls" } else { "stop" };
+}
+
 /// The served request as a Chat Completion.
 fn chat_completion_json(s: Served) -> String {
     let calls = tool_calls_json(s.response);
     let called = len(calls) > 0;
-    let finish = if called {
-        "tool_calls"
-    } else if s.status == "incomplete" {
-        "length"
-    } else {
-        "stop"
-    };
+    let finish = chat_finish(s.status, called);
     let content = if called && len(s.text) == 0 { "null" } else { jq(s.text) };
     // a model's thinking, as the chat wire's servers answer it
     let thought = reasoning_text(s.response);
@@ -3325,10 +3555,18 @@ fn chat_completion_json(s: Served) -> String {
         + (if len(thought) > 0 { ", \"reasoning_content\": " + jq(thought) } else { "" })
         + (if called { ", \"tool_calls\": [" + calls + "]" } else { "" }) + "}, \"finish_reason\": "
         + jq(finish) + "}]"
-        + ", \"usage\": {\"prompt_tokens\": " + to_string(s.input_tokens)
-        + ", \"completion_tokens\": " + to_string(s.output_tokens) + ", \"total_tokens\": "
-        + to_string(s.input_tokens + s.output_tokens) + "}"
-        + ", \"voice\": " + voice_json(s.voice) + "}";
+        + ", \"usage\": " + chat_usage_json(s) + ", \"voice\": " + voice_json(s.voice) + "}";
+}
+
+/// A Chat Completion's `usage`: prompt, completion and total, and of the
+/// completion the model's thinking (`completion_tokens_details`), the same
+/// count as the response's `output_tokens_details.reasoning_tokens`.
+fn chat_usage_json(s: Served) -> String {
+    return "{\"prompt_tokens\": " + to_string(s.input_tokens) + ", \"completion_tokens\": "
+        + to_string(s.output_tokens) + ", \"total_tokens\": "
+        + to_string(s.input_tokens + s.output_tokens)
+        + ", \"completion_tokens_details\": {\"reasoning_tokens\": "
+        + to_string(s.reasoning_tokens) + "}}";
 }
 
 /// The text of a response's `reasoning` output items, "" for none.

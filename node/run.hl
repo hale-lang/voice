@@ -122,6 +122,10 @@ type Run {
     // it answers
     server: String = "";
     context: Int = 0;
+    // a vLLM server's weights' `model_type`, read as it starts
+    // (`weights_model_type`): what a request's reasoning level is sent by
+    // (compat.hl `reasoning_sent`); "" for another server
+    model_type: String = "";
     // times it was asked for its context since it answered
     asked: Int = 0;
     // what it holds of the memory for models (`footprint`)
@@ -675,6 +679,7 @@ locus Runner {
             model: std::json::find_string_field(config, "model"),
             contract: contract,
             config: config,
+            model_type: if server == "vllm" { weights_model_type(models) } else { "" },
             attempt: after.attempt,
             ends: after.ends,
             ends_from: after.ends_from,
@@ -742,6 +747,7 @@ locus Runner {
                         std::json::find_string_field(config, "model"),
                         port,
                         served_tokens_tensorfold(config),
+                        shape_of(config),
                     ),
                 )
             } else if spans {
@@ -910,7 +916,14 @@ locus Runner {
                 } else {
                     Verdict {
                         done: true,
-                        problem: smoke_problem(r.server, r.port, r.key, r.model, r.contract),
+                        problem: smoke_problem(
+                            r.server,
+                            r.port,
+                            r.key,
+                            r.model,
+                            r.contract,
+                            suppressed_tokens(r.config),
+                        ),
                     }
                 };
                 if v.done && len(v.problem) > 0 {
@@ -1091,6 +1104,7 @@ locus Runner {
             endpoint: r.endpoint,
             key: r.key,
             context: r.context,
+            model_type: r.model_type,
             load: r.load,
             by_runner: true,
             generation: self.generation,
@@ -1469,11 +1483,12 @@ fn unpack_archive(data: String, sha: String) -> String {
 }
 
 /// The context a TensorFold seat serves a request: the model's own
-/// (`context_length`), which its window holds with room for its other
-/// streams (`TF_WINDOW`).
+/// (`context_length`), at most the window its streams share (its shape's,
+/// `shape_of`).
 fn served_tokens_tensorfold(config: String) -> Int {
     let native = std::json::find_int_field(config, "context_length");
-    return if native > 0 && native < TF_WINDOW { native } else { TF_WINDOW };
+    let window = shape_of(config).window;
+    return if native > 0 && native < window { native } else { window };
 }
 
 /// Why a runtime built for some GPUs (`RuntimeCreate.compute_capabilities`)
@@ -1742,6 +1757,18 @@ fn reasoning_parser(variant: String) -> String {
     } else {
         ""
     };
+}
+
+/// The `model_type` of the weights laid out in `dir`, as their
+/// `config.json` says it, the way vLLM knows a model (`gpt_oss` for
+/// gpt-oss's, whose Harmony renderer takes only three reasoning levels:
+/// compat.hl `harmony_level`); "" when there is no such file or it says
+/// none.
+fn weights_model_type(dir: String) -> String {
+    let text = std::io::fs::read_file(dir + "/config.json") or { return ""; };
+    if !std::json::valid_object(text) { return ""; }
+    let t = std::json::string_field(text, "model_type");
+    return if t.kind == "string" { t.text } else { "" };
 }
 
 /// The class a seat's tokenizer is loaded as, as its variant says

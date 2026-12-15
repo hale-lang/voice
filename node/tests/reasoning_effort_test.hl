@@ -1,0 +1,713 @@
+// A request's reasoning level (`reasoning.effort`), sent to each seat as
+// its engine takes one (docs/design/reasoning-effort.md, "The mapping"):
+// the exact members of the chat request each server is sent at each
+// level, the budget sized under a small cap, what `served.reasoning`
+// reports, a turn whose cap the closing sequence fills, and gpt-oss known
+// by its weights. Then each pinned engine's forcing rule replayed over
+// emitted pieces, as the live acceptance run (docs/design/
+// reasoning-effort.md, "Acceptance") checks a seat's: llama.cpp b12977's
+// (common/reasoning-budget.cpp, its UTF-8 check with it) and vLLM 0.29.0's
+// tracker (v1/sample/thinking_budget_state.py), each block on its own.
+import ".." as node;
+
+const LEVELS: String = "none,minimal,low,medium,high,xhigh,max";
+
+/// The members a request may carry for its reasoning, on any server.
+const MEMBERS: String = "reasoning_effort,reasoning_budget_tokens,thinking_token_budget,chat_template_kwargs,enable_thinking";
+
+/// A managed seat under `server`, its variant naming `parser` ("" for
+/// none).
+fn seat(server: String, parser: String) -> node::CompatConfig {
+    return node::managed_seat(
+        "http://127.0.0.1:1/v1",
+        "{\"model\": \"m\", \"runtime\": {\"server\": " + node::q(server)
+            + "}, \"variant\": {\"id\": \"v\""
+            + (if len(parser) > 0 { ", \"reasoning_parser\": " + node::q(parser) } else { "" })
+            + "}}",
+        "k",
+    );
+}
+
+fn hosted() -> node::CompatConfig {
+    return node::compat_config("{\"base_url\": \"https://api.example.test/v1\", \"model\": \"m\"}");
+}
+
+/// A request at `level` ("" for none named), capped at `cap` (-1 for no
+/// cap).
+fn body(level: String, cap: Int) -> String {
+    return "{\"model\": \"voice-1\", \"input\": \"hi\""
+        + (if cap >= 0 { ", \"max_output_tokens\": " + to_string(cap) } else { "" })
+        + (
+            if len(level) > 0 {
+                ", \"reasoning\": {\"effort\": " + node::q(level) + ", \"summary\": null}"
+            } else {
+                ""
+            }
+        ) + "}";
+}
+
+fn occurrences(s: String, what: String) -> Int {
+    return (len(s) - len(std::str::replace(s, what, ""))) / len(what);
+}
+
+/// The request `c` is sent at `level` under `cap` ends with exactly
+/// `tail`, its reasoning members (each a comma before it, "" for none),
+/// and carries no reasoning member `tail` does not.
+fn sends(c: node::CompatConfig, level: String, cap: Int, tail: String, what: String) {
+    let req = node::compat_request(body(level, cap), c);
+    std::test::assert(std::json::valid_object(req), what + ": the request is JSON: " + req);
+    std::test::assert(std::str::ends_with(req, tail + "}"), what + ": " + req);
+    for m in std::str::split(MEMBERS, ",") {
+        std::test::assert_eq_int(
+            occurrences(req, "\"" + m + "\""),
+            occurrences(tail, "\"" + m + "\""),
+            what + ": " + m + " only as the table says: " + req,
+        );
+    }
+}
+
+/// What `served.reasoning` reports of seat `c` at `level` under `cap`.
+fn report(c: node::CompatConfig, level: String, cap: Int) -> String {
+    return node::reasoning_report(node::reasoning_sent(body(level, cap), c));
+}
+
+fn effort(level: String) -> String { return ",\"reasoning_effort\":" + node::q(level); }
+
+const OFF: String = ",\"chat_template_kwargs\":{\"enable_thinking\":false}";
+
+/// Each server's request at each level, as the design's table says.
+fn the_table() {
+    let vllm = seat("vllm", "deepseek_v4");
+    let bare = seat("vllm", "");
+    let llama = seat("llama-server", "");
+    let tf = seat("tensorfold", "");
+    std::test::assert(vllm.parser && !bare.parser, "a vLLM variant's reasoning parser is read");
+    // none named, or null: nothing, on every seat
+    for c in [vllm, bare, llama, tf, hosted()] {
+        sends(c, "", -1, "", "no level named: nothing sent");
+        std::test::assert_eq_str(report(c, "", -1), "", "and nothing reported");
+        sends(c, "", 100, "", "nor under a cap");
+    }
+    std::test::assert(
+        !std::str::contains(
+            node::compat_request(
+                "{\"model\": \"voice-1\", \"input\": \"hi\", \"reasoning\": {\"effort\": null}}",
+                llama,
+            ),
+            "reasoning",
+        ),
+        "a null level is none named",
+    );
+
+    // vLLM with a reasoning parser
+    sends(vllm, "none", -1, OFF, "vLLM none: its template's off switch, never the level");
+    sends(
+        vllm,
+        "minimal",
+            -1,
+        effort("minimal") + ",\"thinking_token_budget\":256",
+        "vLLM minimal",
+    );
+    sends(vllm, "low", -1, effort("low") + ",\"thinking_token_budget\":1024", "vLLM low");
+    sends(vllm, "medium", -1, effort("medium") + ",\"thinking_token_budget\":4096", "vLLM medium");
+    for level in ["high", "xhigh", "max"] {
+        sends(vllm, level, -1, effort(level), "vLLM " + level + ": the level, and no budget");
+    }
+    // without a parser vLLM has no end of thinking to force: no budget
+    sends(bare, "low", -1, effort("low"), "vLLM with no parser: the level alone");
+    sends(bare, "none", -1, OFF, "and its off switch");
+
+    // llama-server: only none goes as a level; the budget alone else
+    sends(
+        llama,
+        "none",
+            -1,
+        effort("none"),
+        "llama-server none: the level, read before the template's list",
+    );
+    sends(llama, "minimal", -1, ",\"reasoning_budget_tokens\":256", "llama-server minimal");
+    sends(llama, "low", -1, ",\"reasoning_budget_tokens\":1024", "llama-server low");
+    sends(llama, "medium", -1, ",\"reasoning_budget_tokens\":4096", "llama-server medium");
+    for level in ["high", "xhigh", "max"] {
+        sends(llama, level, -1, "", "llama-server " + level + ": nothing, so no budget");
+    }
+
+    // TensorFold: its off switch alone
+    sends(tf, "none", -1, OFF, "TensorFold none");
+    for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        sends(tf, level, -1, "", "TensorFold " + level + ": nothing");
+    }
+
+    // hosted: the standard member as asked, nothing of an engine's
+    for level in std::str::split(LEVELS, ",") {
+        sends(hosted(), level, -1, effort(level), "hosted " + level + ": as asked");
+        sends(hosted(), level, 10, effort(level), "and no budget under a cap");
+        std::test::assert_eq_str(report(hosted(), level, -1), "", "a provider's is not reported");
+    }
+    // the empty answer asked again keeps it
+    let again = node::compat_again(node::compat_request(body("low", -1), llama), llama);
+    std::test::assert(
+        std::str::contains(again, ",\"reasoning_budget_tokens\":1024,\"seed\":"),
+        "an empty answer asked again keeps the budget: " + again,
+    );
+}
+
+/// `high` leaves the turn to the caller's cap alone: no budget field on
+/// either server, whatever the cap.
+fn high_has_no_budget() {
+    for cap in [-1, 2, 100000] {
+        for level in ["high", "xhigh", "max"] {
+            let l = node::compat_request(body(level, cap), seat("llama-server", ""));
+            let v = node::compat_request(body(level, cap), seat("vllm", "glm47"));
+            std::test::assert(
+                !std::str::contains(l, "reasoning_budget_tokens")
+                    && !std::str::contains(v, "thinking_token_budget"),
+                level + " sends no budget under cap " + to_string(cap) + ": " + l + " " + v,
+            );
+        }
+    }
+}
+
+/// Under a caller's cap a budget is at most half of it; a sizing rule
+/// only.
+fn half_cap() {
+    let llama = seat("llama-server", "");
+    let vllm = seat("vllm", "deepseek_r1");
+    sends(llama, "medium", 2000, ",\"reasoning_budget_tokens\":1000", "medium under 2000: 1,000");
+    sends(
+        vllm,
+        "medium",
+        2000,
+        effort("medium") + ",\"thinking_token_budget\":1000",
+        "on vLLM too",
+    );
+    sends(
+        llama,
+        "low",
+        4000,
+        ",\"reasoning_budget_tokens\":1024",
+        "a cap over twice the budget leaves it",
+    );
+    sends(llama, "low", 2048, ",\"reasoning_budget_tokens\":1024", "twice it exactly too");
+    sends(llama, "minimal", 300, ",\"reasoning_budget_tokens\":150", "minimal under 300: 150");
+    sends(llama, "low", 2, ",\"reasoning_budget_tokens\":1", "a cap of 2: a budget of 1");
+    sends(llama, "low", 1, ",\"reasoning_budget_tokens\":0", "a cap of 1: none to think");
+    std::test::assert_eq_str(
+        report(llama, "medium", 2000),
+        "{\"asked\":\"medium\",\"applied\":\"medium\",\"thinking\":\"default\",\"budget\":1000}",
+        "the budget reported is the one sent",
+    );
+}
+
+/// `served.reasoning` says what voice sent, never the engine's state: the
+/// design's examples, word for word.
+fn reports() {
+    let llama = seat("llama-server", "");
+    let mut oss = seat("vllm", "");
+    oss.gpt_oss = true;
+    std::test::assert_eq_str(
+        report(oss, "xhigh", -1),
+        "{\"asked\":\"xhigh\",\"applied\":\"high\",\"thinking\":\"default\"}",
+        "gpt-oss at xhigh",
+    );
+    std::test::assert_eq_str(
+        report(oss, "none", -1),
+        "{\"asked\":\"none\",\"applied\":\"low\",\"thinking\":\"default\"}",
+        "gpt-oss at none: it cannot stop thinking",
+    );
+    std::test::assert_eq_str(
+        report(llama, "none", -1),
+        "{\"asked\":\"none\",\"applied\":\"none\",\"thinking\":\"off\"}",
+        "llama-server at none",
+    );
+    std::test::assert_eq_str(
+        report(llama, "low", -1),
+        "{\"asked\":\"low\",\"applied\":\"low\",\"thinking\":\"default\",\"budget\":1024}",
+        "llama-server at low",
+    );
+    std::test::assert_eq_str(
+        report(llama, "xhigh", -1),
+        "{\"asked\":\"xhigh\",\"thinking\":\"default\"}",
+        "llama-server at xhigh: left at its default",
+    );
+    // a seat whose model thinks off by default: at low it is sent the
+    // budget and no switch, and the report says so, whatever the model
+    // then does
+    let req = node::compat_request(body("low", -1), llama);
+    std::test::assert(
+        !std::str::contains(req, "enable_thinking") && !std::str::contains(req, "reasoning_effort"),
+        "a budget never turns thinking on: " + req,
+    );
+    std::test::assert_eq_str(
+        report(llama, "low", -1),
+        "{\"asked\":\"low\",\"applied\":\"low\",\"thinking\":\"default\",\"budget\":1024}",
+        "reported as sent",
+    );
+    std::test::assert_eq_str(
+        report(seat("tensorfold", ""), "medium", -1),
+        "{\"asked\":\"medium\",\"thinking\":\"default\"}",
+        "TensorFold at medium: left at its default",
+    );
+    std::test::assert_eq_str(
+        report(seat("vllm", "deepseek_v4"), "none", -1),
+        "{\"asked\":\"none\",\"applied\":\"none\",\"thinking\":\"off\"}",
+        "vLLM at none",
+    );
+}
+
+/// gpt-oss under vLLM: a level Harmony refuses goes as the nearest it
+/// takes, and is reported so; gpt-oss is known by its weights.
+fn gpt_oss() {
+    let mut oss = seat("vllm", "");
+    oss.gpt_oss = true;
+    for pair in [
+        "none:low",
+        "minimal:low",
+        "low:low",
+        "medium:medium",
+        "high:high",
+        "xhigh:high",
+        "max:high"
+    ] {
+        let at = std::str::index_of(pair, ":");
+        let asked = pair[0..at];
+        let sent = pair[(at + 1)..len(pair)];
+        sends(oss, asked, -1, effort(sent), "gpt-oss " + asked + " goes as " + sent);
+        std::test::assert_eq_str(
+            report(oss, asked, -1),
+            "{\"asked\":" + node::q(asked) + ",\"applied\":" + node::q(sent)
+                + ",\"thinking\":\"default\"}",
+            "and is reported so",
+        );
+    }
+    // the weights' config.json says what the model is, as vLLM reads it
+    let dir = "/tmp/voice-reasoning-test-" + to_string(std::time::monotonic_ns());
+    std::io::fs::mkdir(dir) or discard;
+    std::test::assert_eq_str(node::weights_model_type(dir), "", "no config.json: nothing known");
+    std::io::fs::write_file(
+        dir + "/config.json",
+        "{\"architectures\": [\"GptOssForCausalLM\"], \"model_type\": \"gpt_oss\"}",
+    ) or discard;
+    std::test::assert_eq_str(node::weights_model_type(dir), "gpt_oss", "gpt-oss's weights");
+    std::io::fs::unlink(dir + "/config.json") or discard;
+    std::io::fs::write_file(dir + "/config.json", "{\"model_type\": \"qwen3\"}") or discard;
+    std::test::assert_eq_str(node::weights_model_type(dir), "qwen3", "another model's");
+    std::io::fs::unlink(dir + "/config.json") or discard;
+    std::io::fs::unlink(dir) or discard;
+}
+
+fn chunk(delta: String, finish: String) -> String {
+    return "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":" + delta
+        + ",\"finish_reason\":"
+        + (if len(finish) > 0 { "\"" + finish + "\"" } else { "null" }) + "}]}\n\n";
+}
+
+/// A cap the closing sequence fills: `max_tokens: 2` at `low` sends a
+/// budget of 1, one thinking token and the forced end use the whole cap,
+/// and the turn ends `length` with no visible answer: incomplete, never a
+/// failure; and the result reports what was sent.
+fn cap_filled() {
+    let llama = seat("llama-server", "");
+    let asked = body("low", 2);
+    std::test::assert(
+        std::str::contains(node::compat_request(asked, llama), "\"max_tokens\":2,")
+            && std::str::contains(
+                node::compat_request(asked, llama),
+                ",\"reasoning_budget_tokens\":1}",
+            ),
+        "the cap and half of it sent",
+    );
+    let run = node::drain(
+        node::upstream_for(
+            "resp_t1",
+            "voice-1",
+            asked,
+            llama,
+            200,
+            chunk("{\"role\":\"assistant\",\"reasoning_content\":\"Hm\"}", "")
+                + chunk("{}", "length")
+                + "data: {\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n"
+                + "data: [DONE]\n\n",
+        ),
+    );
+    std::test::assert_eq_str(run.outcome, "incomplete", "ended length, not failed: " + run.failure);
+    std::test::assert(
+        !std::str::contains(run.script, "response.output_text"),
+        "with no visible answer: " + run.script,
+    );
+    std::test::assert(
+        std::str::contains(run.script, "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}")
+            && std::str::contains(
+                run.script,
+                "\"reasoning\":{\"effort\":\"low\",\"summary\":null}",
+            ),
+        "the response incomplete, its level echoed: " + run.script,
+    );
+    let result = node::result_message("resp_t1", run, 10, 20);
+    std::test::assert(
+        std::str::contains(
+            result,
+            "\"served\":{\"model\":\"m\",\"quantization\":null,\"provider\":null,\"reasoning\":{\"asked\":\"low\",\"applied\":\"low\",\"thinking\":\"default\",\"budget\":1}}",
+        ),
+        "the result says what was sent: " + result,
+    );
+    // a request that names no level: nothing reported, `reasoning` null
+    let plain = node::drain(
+        node::upstream_for(
+            "resp_t2",
+            "voice-1",
+            body("", -1),
+            llama,
+            200,
+            chunk("{\"content\":\"hi\"}", "stop") + "data: [DONE]\n\n",
+        ),
+    );
+    std::test::assert(
+        std::str::contains(plain.script, "\"reasoning\":null")
+            && !std::str::contains(node::result_message("resp_t2", plain, 1, 2), "\"reasoning\""),
+        "no level, nothing said of one: " + plain.script,
+    );
+}
+
+/// A hosted provider's refusal of a level fails the request, not the seat:
+/// a 400 to a request that sent a level, naming the level's field (its
+/// `param`, else its message), is the caller's error, not retryable,
+/// naming the member; any other 400 (one naming another `param`, one to a
+/// request that sent no level), or the same from a seat voice runs, is a
+/// seat failure as before.
+fn refusals() {
+    let refusal = "{\"error\":{\"message\":\"Unsupported value: 'reasoning_effort' does not support 'minimal' with this model.\",\"type\":\"invalid_request_error\",\"param\":\"reasoning_effort\",\"code\":\"unsupported_value\"}}";
+    let run = node::compat_play(
+        "resp_t3",
+        "voice-1",
+        "m",
+        body("minimal", -1),
+        hosted(),
+        400,
+        refusal,
+    );
+    std::test::assert_eq_str(run.outcome, "failed", "the provider refused it");
+    std::test::assert_eq_str(run.refused, "reasoning.effort", "the member it refused");
+    let result = node::run_failed_result("resp_t3", run);
+    std::test::assert(
+        std::str::contains(result, "\"code\":\"invalid_request\"")
+            && std::str::contains(result, "\"retryable\":false")
+            && std::str::contains(result, "\"param\":\"reasoning.effort\"")
+            && std::str::contains(result, "does not support 'minimal'"),
+        "the caller's error, not retryable, with the provider's message: " + result,
+    );
+    let worded = node::compat_play(
+        "resp_t4",
+        "voice-1",
+        "m",
+        body("max", -1),
+        hosted(),
+        400,
+        "{\"error\":{\"message\":\"Reasoning effort 'max' is not supported\",\"type\":\"invalid_request_error\"}}",
+    );
+    std::test::assert_eq_str(worded.refused, "reasoning.effort", "named in its message alone");
+    for other in [
+        "{\"error\":{\"message\":\"messages is required\",\"type\":\"invalid_request_error\"}}",
+        "{\"error\":{\"message\":\"maximum context length is 8192 tokens\",\"code\":\"context_length_exceeded\"}}",
+    ] {
+        let o = node::compat_play("resp_t5", "voice-1", "m", body("low", -1), hosted(), 400, other);
+        std::test::assert_eq_str(o.refused, "", "another 400 is not one: " + other);
+        std::test::assert(
+            std::str::contains(node::run_failed_result("resp_t5", o), "\"retryable\":true"),
+            "a seat failure, as before",
+        );
+    }
+    let busy = node::compat_play(
+        "resp_t6",
+        "voice-1",
+        "m",
+        body("low", -1),
+        hosted(),
+        500,
+        refusal,
+    );
+    std::test::assert_eq_str(busy.refused, "", "nor a 500, whatever it says");
+    let own = node::compat_play(
+        "resp_t7",
+        "voice-1",
+        "m",
+        body("low", -1),
+        seat("llama-server", ""),
+        400,
+        refusal,
+    );
+    std::test::assert_eq_str(own.refused, "", "nor a refusal from a seat voice runs");
+
+    // a 400 that names another member is a seat failure as before, though
+    // its message speaks of reasoning: with no level sent, or with one
+    let temperature = "{\"error\":{\"message\":\"temperature is unsupported on reasoning models\",\"type\":\"invalid_request_error\",\"param\":\"temperature\",\"code\":\"unsupported_parameter\"}}";
+    for level in ["", "low"] {
+        let t = node::compat_play(
+            "resp_t8",
+            "voice-1",
+            "m",
+            body(level, -1),
+            hosted(),
+            400,
+            temperature,
+        );
+        std::test::assert_eq_str(
+            t.refused,
+            "",
+            "a refusal of temperature, the level "
+                + (if len(level) > 0 { level } else { "unsent" }),
+        );
+        let failed = node::run_failed_result("resp_t8", t);
+        std::test::assert(
+            std::str::contains(failed, "\"code\":\"engine_failed\"")
+                && std::str::contains(failed, "\"retryable\":true")
+                && !std::str::contains(failed, "\"param\""),
+            "a retryable seat failure naming no member: " + failed,
+        );
+    }
+    // a refusal naming the level's field, from a request that sent none:
+    // it cannot be the caller's level, so a seat failure as before
+    let unsent = node::compat_play("resp_t9", "voice-1", "m", body("", -1), hosted(), 400, refusal);
+    std::test::assert_eq_str(unsent.refused, "", "no level sent, none refused");
+    // the field as a provider may name it, each sent a level
+    for param in ["reasoning_effort", "reasoning.effort", "reasoning"] {
+        let named = node::compat_play(
+            "resp_t10",
+            "voice-1",
+            "m",
+            body("xhigh", -1),
+            hosted(),
+            400,
+            "{\"error\":{\"message\":\"Unsupported value\",\"param\":" + node::q(param) + "}}",
+        );
+        std::test::assert_eq_str(named.refused, "reasoning.effort", "its param " + param);
+    }
+    // with no param, only a message that names the field
+    let vague = node::compat_play(
+        "resp_t11",
+        "voice-1",
+        "m",
+        body("low", -1),
+        hosted(),
+        400,
+        "{\"error\":{\"message\":\"this model does no reasoning at this effort\"}}",
+    );
+    std::test::assert_eq_str(vague.refused, "", "a message that does not name the field");
+}
+
+// ---- the pinned engines' forcing rules, replayed ------------------------
+//
+// A fixture is an engine's emitted pieces, one a line, each its bytes in
+// hex; `S` and `E` stand for the thinking start and end tokens. The replay
+// says where each block's forced end must begin, and checks that the
+// pieces show it there.
+
+/// llama.cpp's `common_utf8_is_complete` (b12977, common/unicode.cpp) of
+/// one piece: its last character whole, judged from the last bytes alone.
+/// A piece of only continuation bytes is not complete.
+fn utf8_complete(hex: String) -> Bool {
+    let n = len(hex) / 2;
+    if n == 0 { return true; }
+    let mut i = 1;
+    while i <= (if n < 4 { n } else { 4 }) {
+        let c = node::hex_value(hex[(2 * (n - i))..(2 * (n - i) + 2)]);
+        if c / 64 != 2 {
+            let expected = if c >= 240 {
+                4
+            } else if c >= 224 {
+                3
+            } else if c >= 192 {
+                2
+            } else {
+                1
+            };
+            return i >= expected;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// What a replay found: "" when every block's end came where the rule
+/// says, else the first place it did not; each block's thinking pieces,
+/// comma-separated; and their sum.
+type Replay { wrong: String = ""; blocks: String = ""; total: Int = 0; }
+
+fn counted(r: Replay, n: Int) -> Replay {
+    let mut out = r;
+    out.blocks = out.blocks + (if len(out.blocks) > 0 { "," } else { "" }) + to_string(n);
+    out.total = out.total + n;
+    return out;
+}
+
+/// llama.cpp b12977's reasoning-budget sampler over `pieces` at `budget`,
+/// its forced sequence the end token alone (no budget message): a block
+/// counts from its start token; once its count reaches the budget, the
+/// end is forced from the next piece when the piece that reached it ends
+/// a character, else from the piece after the first one that does
+/// (`WAITING_UTF8`). Each new start token re-arms it.
+fn replay_llama(pieces: String, budget: Int) -> Replay {
+    let mut r = Replay { };
+    // idle, counting, waiting, forcing, done
+    let mut state = "idle";
+    let mut remaining = 0;
+    let mut n = 0;
+    let mut at = 0;
+    for p in std::str::split(pieces, "\n") {
+        if len(p) == 0 { continue; }
+        at = at + 1;
+        if state == "idle" || state == "done" {
+            if p == "S" {
+                state = "counting";
+                remaining = budget;
+                n = 0;
+                if remaining <= 0 { state = "forcing"; }
+            }
+        } else if state == "counting" || state == "waiting" {
+            if p == "E" {
+                // its natural end
+                r = counted(r, n);
+                state = "done";
+            } else {
+                n = n + 1;
+                let whole = utf8_complete(p);
+                if state == "waiting" {
+                    if whole { state = "forcing"; }
+                } else {
+                    remaining = remaining - 1;
+                    if remaining <= 0 { state = if whole { "forcing" } else { "waiting" }; }
+                }
+            }
+        } else if state == "forcing" {
+            if p != "E" && len(r.wrong) == 0 {
+                r.wrong = "piece " + to_string(at) + " should be the forced end, and is " + p;
+            }
+            r = counted(r, n);
+            state = "done";
+        }
+    }
+    if (state == "counting" || state == "waiting" || state == "forcing") && n > 0 {
+        r = counted(r, n);
+    }
+    return r;
+}
+
+/// vLLM 0.29.0's thinking-budget tracker over `pieces` at `budget`: each
+/// block, from its start token (or from the first piece, when the prompt
+/// left the model thinking: `open`), holds at most `budget` thinking
+/// pieces, its end forced at once after the last; the countdown starts
+/// again at each block.
+fn replay_vllm(pieces: String, budget: Int, open: Bool) -> Replay {
+    let mut r = Replay { };
+    let mut thinking = open;
+    let mut n = 0;
+    let mut at = 0;
+    for p in std::str::split(pieces, "\n") {
+        if len(p) == 0 { continue; }
+        at = at + 1;
+        if !thinking {
+            if p == "S" {
+                thinking = true;
+                n = 0;
+            }
+        } else if p == "E" {
+            r = counted(r, n);
+            thinking = false;
+        } else {
+            if n >= budget && len(r.wrong) == 0 {
+                r.wrong = "piece " + to_string(at) + " should be the forced end, and is " + p;
+            }
+            n = n + 1;
+        }
+    }
+    if thinking && n > 0 { r = counted(r, n); }
+    return r;
+}
+
+/// ASCII text as a piece's hex.
+fn t(text: String) -> String {
+    let v = std::str::bytes_view(text);
+    let mut out = "";
+    let mut i = 0;
+    while i < v.n {
+        let b = std::str::byte_at(v, i);
+        out = out + substring("0123456789abcdef", b / 16) + substring("0123456789abcdef", b % 16);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn substring(s: String, at: Int) -> String { return std::str::substring(s, at, at + 1); }
+
+/// `n` thinking pieces, a word each.
+fn words(n: Int) -> String {
+    let mut out = "";
+    let mut i = 0;
+    while i < n {
+        out = out + t("w" + to_string(i)) + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+fn forcing_rules() {
+    // two blocks around a tool call, each held to a budget of 4 on its own,
+    // and more than the budget in all
+    let two = "S\n" + words(4) + "E\n" + t("call") + "\nS\n" + words(4) + "E\n" + t("done") + "\n";
+    for engine in ["llama", "vllm"] {
+        let r = if engine == "llama" { replay_llama(two, 4) } else { replay_vllm(two, 4, false) };
+        std::test::assert_eq_str(r.wrong, "", engine + ": each block ends where its rule says");
+        std::test::assert_eq_str(r.blocks, "4,4", engine + ": each block is the budget");
+        std::test::assert(r.total > 4, engine + ": two blocks think more than the budget");
+    }
+    // a block that ends early, then one forced
+    let early = "S\n" + words(2) + "E\n" + t("x") + "\nS\n" + words(4) + "E\n";
+    std::test::assert_eq_str(replay_llama(early, 4).wrong, "", "an early end is the model's own");
+    std::test::assert_eq_str(
+        replay_vllm(early, 4, false).blocks,
+        "2,4",
+        "counted again at each block",
+    );
+    // a block past its budget is caught on each engine
+    let over = "S\n" + words(5) + "E\n";
+    std::test::assert(len(replay_llama(over, 4).wrong) > 0, "llama: one piece too many is caught");
+    std::test::assert(len(replay_vllm(over, 4, false).wrong) > 0, "vLLM: so is it");
+    // a prompt that opened the block: vLLM counts from the first piece
+    std::test::assert_eq_str(
+        replay_vllm(words(3) + "E\n" + t("hi") + "\n", 3, true).wrong,
+        "",
+        "a block the prompt opened",
+    );
+
+    // llama-server, a split character: 思 (e6 80 9d) in two pieces at the
+    // threshold. The piece that reaches the budget leaves it unfinished, the
+    // one that finishes it is continuation bytes alone (not complete by the
+    // sampler's check), so forcing starts after the next whole piece: two
+    // pieces past the threshold
+    let split = "S\n" + t("a") + "\n" + t("b") + "\ne680\n9d\n" + t("c") + "\nE\n";
+    let r = replay_llama(split, 3);
+    std::test::assert_eq_str(r.wrong, "", "forced where the replayed rule says");
+    std::test::assert_eq_str(r.blocks, "5", "two pieces past a budget of 3");
+    std::test::assert(!utf8_complete("e680") && !utf8_complete("9d"), "neither half is whole");
+    std::test::assert(
+        utf8_complete("e6809d") && utf8_complete(t("c")) && utf8_complete("c3a9"),
+        "whole characters are",
+    );
+
+    // the cap the closing sequence fills: a budget of 1, one thinking piece,
+    // the forced end, and the cap of 2 spent
+    let capped = "S\n" + t("Hm") + "\nE\n";
+    std::test::assert_eq_str(replay_llama(capped, 1).wrong, "", "llama: forced after one");
+    std::test::assert_eq_str(replay_vllm(capped, 1, false).wrong, "", "vLLM: forced after one");
+}
+
+fn main() {
+    the_table();
+    high_has_no_budget();
+    half_cap();
+    reports();
+    gpt_oss();
+    cap_filled();
+    refusals();
+    forcing_rules();
+}

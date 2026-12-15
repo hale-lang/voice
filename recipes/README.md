@@ -85,6 +85,46 @@ runs it alone: the fit refuses it beside another seat, and another seat
 beside it. Its server reads DeepSeek's DSML tool calls itself, so its seats
 carry `tools`.
 
+Its variant says the shape its server is started with (`shape`), the
+release's: a window of 7,340,032 positions shared by 32 streams, 32
+requests at once.
+
+`deepseek-v4.1-flash-1214` is hand-made the same way, for
+DeepSeek-V4.1-Flash-1214 on the same runtime: nixlab's EXL3 2.9 bpw quant
+(mul1, integer widths), with the 1214 checkpoint's own Engram shards
+(DeepSeek's card says not to reuse 1017's) and the same kit. Its checkpoint
+is already in the engine's tensor names, so its prepare step
+(`dsv41-tp2-native`) adds the recipe's chat template to the model folder
+and nothing else before the weight file and the token map. Its weight file
+is about 106 GB a rank, 13 GB more than 1017's, so it is served at a
+smaller shape: a window of 2,097,152 positions shared by 16 streams, 16
+requests at once, the shape the TensorFold recipe's v0.7.4 gate passed its
+1M-token prompts at. Its `memory_bytes` gives each node a share of 120 GB,
+as 1017's does. Its `prepared` pins the four files its step makes, as
+each node said them when the variant was first placed with none: the chat
+template and the token map, which both ranks make alike, and each rank's
+weight file (1017's step makes a fifth, `model/serving-1017.safetensors`,
+which a checkpoint already in the engine's names does not need).
+
+The kit's image routing bias (`vision/gate_bias_vl.safetensors`) is
+1017's; 1214's own is in its checkpoint (`ffn.gate.bias_vl`, F32, copied
+from DeepSeek's). Until a variant brings that bias made from 1214's
+weights, this one says `no_image_input`: voice offers its seats no request
+that carries an image, and refuses one to the model (`400
+invalid_request`, its `param` the image's place) rather than have the
+engine route the image's tokens by 1017's bias and answer it badly. Text
+is served as ever. The follow-up that makes 1214's own bias drops the
+field.
+
+A variant whose seats take no image input says so (`no_image_input:
+true`; left out, they take images as the model does): a fact of what
+serves the weights, not a setting. A request that carries an image (an
+`input_image` part on `/v1/responses`, an `image_url` part on
+`/v1/chat/completions`) is never offered such a seat, and when no seat
+serving the model takes images it is refused `400 invalid_request`, its
+`param` naming the image (`input[0].content[1]`,
+`messages[0].content[1]`). Only a variant of a generative recipe says it.
+
 `qwen4-35b-a3b` is hand-made too, for now: llmfit's database does not know
 Qwen4-35B-A3B yet, so the simulation cannot pick it, and the resolver's recipe
 replaces this one when it can. Its one variant is ggml-org's Q8_0 GGUF (the
@@ -109,6 +149,24 @@ same cell count. It fits a 128 GB DGX Spark beside anything under about
 70 GB, and a 64 GB Mac alone. It needs llama-server b12977 or later
 (`runtimes/`): the build before it knows the GGUF's architecture name,
 `qwen4exp`, from Qwen3.8-Flash-Next, but not this model.
+
+Qwen 4 at times samples `<|endoftext|>`, its end of a document, inside its
+thinking while it drafts code, and llama.cpp counts that token as an end
+of generation: a long agent turn ends `stop` mid-thought, with no answer.
+Replayed from one such cut, the model put 96 % on that token. A chat
+turn's own end is `<|im_end|>`, another token. So the variant names the
+one it must never sample (`suppressed_tokens`: its id in the pinned GGUF,
+248044, and its piece, `<|endoftext|>`), and its seats' servers are sent
+every request with that id at -100 in `logit_bias` (`node/compat.hl`):
+the turn ends on `<|im_end|>` as before, and never on the stray end. A
+variant's suppressed tokens are a fact of the weights it pins, which voice
+fixes and no caller sets; the bias is -100 and not a ban, which llama.cpp
+refuses for an end of generation in a request with tools. The piece is
+the check: before a seat is up its node tokenizes it on the seat's server
+and refuses the seat unless it reads as that one id
+([`docs/internals.md`](../docs/internals.md)). Only a gguf or safetensors
+variant (llama-server or vLLM) of a generative recipe names any, at most
+eight. The resolver's recipe, when it replaces this one, must carry it.
 
 `whisper-large-v3-turbo` is hand-made, and the first transcription recipe:
 a model that answers `POST /v1/audio/transcriptions`, which vLLM serves (the
@@ -156,6 +214,7 @@ variant, once a variant may draw its components from a second source.
 | `deepseek-r1-0528-qwen3-8b` | mit | `safetensors-bf16` (16.4 GB) | vLLM, on CUDA |
 | `deepseek-v4-flash-0731` | mit | `gguf-q2_k_s` (98.6 GB), `safetensors-fp8` (166.9 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `deepseek-v4.1-flash-1017` | mit | `exl3-2.5bpw` (388.5 GB) | TensorFold, on CUDA across two nodes |
+| `deepseek-v4.1-flash-1214` | mit | `exl3-2.9bpw` (414.5 GB) | TensorFold, on CUDA across two nodes |
 | `glm-4.7-flash` | mit | `gguf-q8_0` (31.8 GB), `safetensors-bf16` (62.5 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-120b` | apache-2.0 | `gguf-mxfp4` (63.4 GB), `safetensors-mxfp4` (65.3 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-20b` | apache-2.0 | `gguf-mxfp4` (12.1 GB), `safetensors-mxfp4` (13.8 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |

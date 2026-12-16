@@ -15,8 +15,15 @@
 // optional field (a presence pair, `anyOf` of its schema and null) is the
 // contract's nullable field, or one it may leave out.
 //
+// The surface is served as MCP tools too (api/front.hl, `mcp::Rpc`): a
+// member whose request is not an object has no tool there, which hale's
+// description marks with the parameter it would be wrapped under
+// (`param`). Each such member is a gap of its own (`mcp-tool`), read from
+// the description beside the OpenAPI document.
+//
 //   usage: node bundle.mjs <bundled-contract.json> <Voice.openapi.json> <gaps.json> [--write]
 import fs from 'fs';
+import path from 'path';
 
 const [contractPath, bundlePath, gapsPath, mode] = process.argv.slice(2);
 const contract = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
@@ -34,6 +41,7 @@ const WAITS_ON = {
   wire: 'voice: the wire\'s shape differs from the row',
   required: 'voice: the row gives the field a default, so the surface does not require it',
   open: 'voice: the contract admits several shapes there (oneOf/anyOf, or none named); the row carries one',
+  'mcp-tool': 'hale: an rpc whose request is not an object has no tool over mcp::Rpc (spec/api.md, Open points: the wrapped MCP input); or voice: the row takes a record',
 };
 
 // Each row type, and the contract schema it stands for: a component name,
@@ -295,6 +303,11 @@ for (const [row, target] of Object.entries(MAP)) {
   compare(row, c, { $ref: '#/components/schemas/' + row });
 }
 for (const n of Object.keys(bschemas)) if (n.includes('::')) gap('component ' + n, 'name');
+// the members the MCP transport serves no tool for
+const description = JSON.parse(fs.readFileSync(path.join(path.dirname(bundlePath), 'Voice.description.json'), 'utf8'));
+for (const surface of description.surfaces) {
+  for (const m of surface.members) if ('param' in m) gap(`${surface.name}::${m.name} (no MCP tool)`, 'mcp-tool');
+}
 // every exported component is compared, or says why not
 const unaccounted = Object.keys(bschemas).filter(n => !(n in MAP) && !reached.has(n) && !(n in NOT_COMPARED) && !WRAPPERS.has(n) && !NULLABLES.has(n));
 const stale = Object.keys(NOT_COMPARED).filter(n => !(n in bschemas) || n in MAP || reached.has(n));

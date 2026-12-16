@@ -33,6 +33,36 @@ ignore credentials: the exposure judges every credential a request sends
 before it routes it, so a probe as a row refused a project key; the data plane
 answers a probe alike with any `Authorization` header or none.
 
+The same rows are served a second time, as an **MCP server**: hale's
+`mcp::Rpc` on a listener of its own, `POST /mcp` on the api's host at
+`VOICE_MCP_PORT` (8084 unless it is set; `--host` is shared, so it is
+loopback unless the operator gives another), the Streamable HTTP
+transport's plain-JSON form. `initialize` names the surface (`Voice`, its
+digest), `tools/list` is a tool per row the caller may call (`Catalog__list`,
+`Projects__create`, ...: the member with `::` written `__`, its input the
+row's request), and `tools/call` is a call of the row, through the same
+admission as a REST request: the same bearer source, `AdminBearer`, and the
+same role grants, `AdminRoles`. So the operator sees every admin row's tool,
+the scheduler the schedule's alone, and anything else is refused
+`unauthenticated` (`-32004`, HTTP 401) on every method, `initialize`
+included: MCP has no anonymous caller, and a project key, which the admin
+plane does not take, lists nothing. A row the caller may not call is
+refused `unauthorized` (`-32005`) and a handler's failure is `-32001` with
+the `CtlError` variant as its `data`. It has no fallback: what the data plane
+serves (above: the inference wire, the caller plane, the node link, the
+event stream, the board, the admin lists, the hosted tools' settings, the
+probes, the app) is no row, so none of it is a tool. There is no session,
+no event stream (`GET /mcp` is 405) and no resource subscription.
+`initialize` answers the one protocol version the transport speaks,
+`2025-06-18`, whatever the client proposes, and a later message whose
+`MCP-Protocol-Version` names another is refused `400`. A request that
+carries an `Origin` is served only from the app's own origins (`origins`,
+the REST surface's `cors`) and refused `forbidden` (`-32009`, 403) from any
+other before its bearer is read; one with none, a client that is not a
+browser, is served. A request body is at most 12 MiB, as the REST rows'
+(`max_request_bytes`), and 64 requests wait at most (`bound`), past which
+one is refused `full`.
+
 The admin plane takes the **operator token**
 ([`api/operator.hl`](../api/operator.hl)): the exposure's bearer source,
 `AdminBearer` ([`api/ctl.hl`](../api/ctl.hl)), names a request whose
@@ -510,7 +540,10 @@ alone, and off for every project key.
 
 [`api/bundle/`](../api/bundle/) is `hale api export --surface Voice` of the
 api, committed: the surface's description, its OpenAPI, JSON Schema, MCP
-and protobuf forms, and its contract digest, and nothing else. CI exports
+and protobuf forms, and its contract digest, and nothing else. The MCP form
+is the tools the api's MCP server serves the operator (above), but for the
+schedule's, which it serves the scheduler alone; the description lists both
+exposures, `web` (`http::Rest`) and `mcp` (`mcp::Rpc`). CI exports
 it again and fails on any drift (`hale api export --surface Voice --check
 api/bundle api`), and on any file in `api/bundle/` the export does not
 write.
@@ -543,6 +576,7 @@ refuse:
 | `wire` | voice: the wire's shape differs from the row |
 | `map-values` | voice: a map whose values one side says and the other does not, so they are not compared; none today (a map's values are compared as `<field>{}` when both say them) |
 | `open` | voice: the contract admits several shapes there (`oneOf`/`anyOf`); the row carries one, as the reader does |
+| `mcp-tool` | a row whose request is not an object has no MCP tool (hale serves none yet; the description marks it with the `param` it would be wrapped under), or voice gives the row a record; none today: every row takes a record or nothing |
 
 After a change, `npm run bundle -- --write` writes the gaps again; the diff
 is what to review. Friction met along the way is in
@@ -2727,6 +2761,13 @@ that dies with its api instance is recorded as abandoned by the brain.
   environment or a log; `voice-api admin-token` prints it. The api is
   published on the host's address under a habitat placement, so nothing of
   the admin plane rests on loopback. OIDC principals come later.
+- **The MCP server** is the admin plane's rows again, under the same token
+  and role grants, on the api's host (loopback unless `--host` says
+  otherwise). Every message needs a bearer the api names, `initialize`
+  included, so a project key or no credential is refused `401` and sees no
+  tool. Against DNS rebinding, a request from a browser is served only
+  from the app's own origins, the REST surface's `cors`: any other
+  `Origin` is refused `403` before its bearer is read.
 - **The scheduler** presents its own token (`vs-...`) on the one row it
   may call, a placement's schedule; every other admin row refuses it
   `403`, the event stream, the board and the caller plane `401`, and the

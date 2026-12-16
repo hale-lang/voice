@@ -35,7 +35,8 @@ Voice is written in [Hale](https://github.com/hale-lang/hale).
 
 - **api** serves the caller's endpoints and the admin plane: models,
   accounts, projects, keys, budgets, limits, nodes and seats. Its
-  configuration lives in Postgres.
+  configuration lives in Postgres. Most of the admin plane's operations are
+  also MCP tools, on an MCP server of the api's own (below).
 - **node** runs on a machine that can reach a model. It offers that
   machine's engines as **seats**, each pulling requests from its queues:
   - `managed`: a local model voice fetches, verifies and runs, as the
@@ -94,7 +95,7 @@ the habitat provide them instead, and voice's compose then connects to the
 habitat's and starts neither of its own (compose.yaml says how).
 
 This starts Postgres, NATS, the api (on `localhost:8080`, with the admin UI
-at `/`; its live hub on `8085`) and the brain: the coordinator. Nodes serve the models, each on its
+at `/`; its MCP server on `8084`, its live hub on `8085`) and the brain: the coordinator. Nodes serve the models, each on its
 own machine, natively, where its GPU is: in a habitat, `hale habitat organism
 place voice node --host <h>` (`--host local` for the habitat's own machine);
 by hand, [docs/adding-a-node.md](docs/adding-a-node.md), this machine's
@@ -115,6 +116,21 @@ the api with a token of its own. Nothing to do: the brain issues it
 itself, holds it in memory alone, and issues another each time it
 restarts. (`voice-api scheduler-token` is no longer needed; a token it
 writes into the vault the brain reads is used in its place.)
+
+The api is also an **MCP server**, at `POST /mcp` on port 8084
+(`VOICE_MCP_PORT`), on the api's host. Its tools are the admin plane's
+operations that are rows of the api's surface (`Catalog__list`,
+`Projects__create`, `Keys__create`, ...): the catalog, recipes, runtimes,
+placements and arrangements, projects with their budgets, limits and keys,
+accounts, nodes and seats, the change log, usage and peeks. Every message,
+`initialize` included, needs `Authorization: Bearer` with the operator token
+(or the scheduler's), and a call is held to the same roles as over REST: the
+operator sees every tool but the schedule, the scheduler token that one
+alone, and a project key or no token is refused (401); a browser's request
+from any origin but the app's is refused (403). Inference, the caller
+plane (`/v1`), the node plane, the admin event stream, the hub, the board
+(`/admin/v1/queues`), the hosted tools' settings (`/admin/v1/tools`) and the
+admin lists of interests, datasets and fine-tuning jobs are not tools.
 
 ## Nightly builds
 
@@ -359,9 +375,10 @@ The UI (`ui/`, React) against a running api:
 cd ui && npm ci && VOICE_API=http://127.0.0.1:8080 npm run dev
 ```
 
-The api's own ports: `--port` (8080), the hub's `VOICE_HUB_PORT` (8085) and
-the runtime probes' `VOICE_PROBE_PORT` (9090). Two api processes on one host
-need their own of each.
+The api's own ports: `--port` (8080), the MCP server's `VOICE_MCP_PORT`
+(8084), the hub's `VOICE_HUB_PORT` (8085) and the runtime probes'
+`VOICE_PROBE_PORT` (9090), all on `--host` (127.0.0.1 unless given). Two api
+processes on one host need their own of each.
 
 | Path | What |
 |---|---|

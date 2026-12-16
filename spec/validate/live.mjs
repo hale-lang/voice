@@ -1,5 +1,10 @@
 // Call every operation on a running api and validate status, content type,
-// headers and body against the bundled spec.  usage: node live.mjs <bundled.json> <base-url> <token-file>
+// headers and body against the bundled spec.  usage: node live.mjs <bundled.json> <base-url> <token-file> [mcp-url]
+//
+// Then the same surface over MCP (api/front.hl, `mcp::Rpc`) at `mcp-url`,
+// the api's MCP endpoint (`http://host:8084/mcp` by default). It is never
+// inferred from the base: the operator token goes only where it is told, so
+// with no `mcp-url` the MCP probes are skipped, and the run says so.
 //
 // The api starts empty, so the sample world is made first, through the
 // admin plane under the operator token (read from `token-file`, which
@@ -10,7 +15,8 @@
 import fs from 'fs';
 import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
-const [bundlePath, base, tokenFile] = process.argv.slice(2);
+const [bundlePath, base, tokenFile, mcpArg] = process.argv.slice(2);
+const mcpUrl = mcpArg || '';
 const operator = { authorization: `Bearer ${fs.readFileSync(tokenFile, 'utf8').trim()}` };
 const spec = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
 const ajv = new Ajv2020({ strict: false, allErrors: true }); addFormats(ajv); ajv.addKeyword('discriminator');
@@ -123,6 +129,46 @@ let scheduler = {};
   const text = await r.text();
   if (r.status !== 200) { console.log('FAIL setup scheduler token', r.status, text.slice(0, 200)); process.exit(1); }
   scheduler = { authorization: `Bearer ${JSON.parse(text).token}` };
+}
+
+// ---- the surface over MCP: the same rows as tools, under the same tokens,
+// before the operations below remove what the reads name and revoke the key
+const mcp = async (headers, message) => {
+  n++;
+  const r = await fetch(mcpUrl, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', ...message }), headers: { 'content-type': 'application/json', ...headers } });
+  return { status: r.status, body: await r.json().catch(() => null) };
+};
+const tools = r => (r.body?.result?.tools || []).map(t => t.name);
+if (!mcpUrl) console.log('SKIP the MCP probes: no mcp-url given (the 4th argument)');
+else {
+  const init = await mcp(operator, { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live', version: '1' } } });
+  if (init.status !== 200 || init.body?.result?.serverInfo?.name !== 'Voice' || !init.body?.result?.capabilities?.tools) fail('mcp initialize', `${init.status} ${JSON.stringify(init.body).slice(0, 200)}`);
+  // no anonymous caller: every method needs a bearer the api's tokens name
+  for (const [label, headers] of [['no token', {}], ['a project key', auth]]) {
+    for (const method of ['initialize', 'tools/list']) {
+      const r = await mcp(headers, { id: 2, method, params: {} });
+      if (r.status !== 401 || r.body?.error?.code !== -32004) fail(`mcp ${method} with ${label}`, `${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
+    }
+  }
+  // the operator's tools are the admin plane's rows; the scheduler's its one
+  const all = await mcp(operator, { id: 3, method: 'tools/list' });
+  const names = tools(all);
+  if (all.status !== 200 || !names.includes('Catalog__list') || !names.includes('Projects__create') || names.includes('Placements__schedule')) fail('mcp tools/list, operator', `${all.status} ${names.length} tools`);
+  const its = await mcp(scheduler, { id: 4, method: 'tools/list' });
+  if (its.status !== 200 || JSON.stringify(tools(its)) !== '["Placements__schedule"]') fail('mcp tools/list, scheduler', `${its.status} ${JSON.stringify(tools(its))}`);
+  // a read answers the row's response, the contract's shape
+  const listed = await mcp(operator, { id: 5, method: 'tools/call', params: { name: 'Catalog__list', arguments: {} } });
+  const answer = listed.body?.result?.structuredContent;
+  const shape = ajv.compile(strip(spec.paths['/admin/v1/models'].get.responses['200'].content['application/json'].schema));
+  if (listed.status !== 200 || listed.body?.result?.isError !== false || !answer) fail('mcp tools/call Catalog__list', `${listed.status} ${JSON.stringify(listed.body).slice(0, 200)}`);
+  else if (!shape(answer)) fail('mcp tools/call Catalog__list', JSON.stringify(shape.errors.slice(0, 3)));
+  else if (!answer.data.some(m => m.id === 'echo-1')) fail('mcp tools/call Catalog__list', 'echo-1 not listed');
+  // an admin tool is refused to the scheduler, in the error object
+  const refused = await mcp(scheduler, { id: 6, method: 'tools/call', params: { name: 'Catalog__list', arguments: {} } });
+  if (refused.status !== 200 || refused.body?.error?.code !== -32005 || refused.body?.error?.data?.kind !== 'unauthorized') fail('mcp admin tool with the scheduler token', `${refused.status} ${JSON.stringify(refused.body).slice(0, 200)}`);
+  // no event stream: a GET is refused
+  const get = await fetch(mcpUrl, { headers: operator }); n++;
+  if (get.status !== 405) fail('mcp GET', `${get.status}`);
 }
 
 // the bodies the real handlers take; anything else gets the generic one

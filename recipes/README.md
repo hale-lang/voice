@@ -111,24 +111,34 @@ variant leaves out the repository's own `chat_template.jinja`: the step
 writes the recipe's template into the model folder, and a pinned file there
 would be read-only.
 
-The kit's image routing bias (`vision/gate_bias_vl.safetensors`) is
-1017's; 1214's own is in its checkpoint (`ffn.gate.bias_vl`, F32, copied
-from DeepSeek's). Until a variant brings that bias made from 1214's
-weights, this one says `no_image_input`: voice offers its seats no request
-that carries an image, and refuses one to the model (`400
-invalid_request`, its `param` the image's place) rather than have the
-engine route the image's tokens by 1017's bias and answer it badly. Text
-is served as ever. The follow-up that makes 1214's own bias drops the
-field.
+TensorFold takes no images, so 1214's seats take none: a request that
+carries one is refused (`400 invalid_request`, its `param` the image's
+place). The kit's image routing bias (`vision/gate_bias_vl.safetensors`)
+is 1017's in any case; 1214's own is in its checkpoint
+(`ffn.gate.bias_vl`, F32, copied from DeepSeek's).
 
-A variant whose seats take no image input says so (`no_image_input:
-true`; left out, they take images as the model does): a fact of what
-serves the weights, not a setting. A request that carries an image (an
+A variant whose model reads images says so (`image_input: true`; left out,
+its seats take none): a fact of the weights, not a setting, and only a
+safetensors variant of a generative recipe says it, since vLLM is the
+engine voice hands images to. A request that carries an image (an
 `input_image` part on `/v1/responses`, an `image_url` part on
-`/v1/chat/completions`) is never offered such a seat, and when no seat
-serving the model takes images it is refused `400 invalid_request`, its
-`param` naming the image (`input[0].content[1]`,
-`messages[0].content[1]`). Only a variant of a generative recipe says it.
+`/v1/chat/completions`, each inline as a `data:` URI) is offered only seats
+that take images, and when no seat serving the model does it is refused
+`400 invalid_request`, its `param` naming the image
+(`input[0].content[1]`, `messages[0].content[1]`). The node hands vLLM
+each image as an `image_url` part in its place among the message's text.
+
+`qwen3.5-35b-a3b` is hand-made: Qwen's own FP8 checkpoint of
+Qwen3.5-35B-A3B, a mixture of experts (35B, 3B active) with a vision
+encoder, which reads images and makes tool calls. vLLM v0.29.0 serves
+`Qwen3_5MoeForConditionalGeneration`, its thinking taken out with the
+`qwen3` reasoning parser and its tool calls read with `qwen3_coder`, as
+its card says. Its `memory_bytes` (40.1 GB) is the catalog's rule, its
+37.5 GB of files (the vision encoder among them) plus 5% for buffers and
+the KV cache at 32768 tokens; its `kv_bytes_per_token` (20480) is its ten
+full-attention layers of forty (two KV heads of 256), the other thirty
+being linear attention, whose state does not grow with the context. It
+fits one 128 GB DGX Spark beside other seats.
 
 `qwen4-35b-a3b` is hand-made too, for now: llmfit's database does not know
 Qwen4-35B-A3B yet, so the simulation cannot pick it, and the resolver's recipe
@@ -238,6 +248,7 @@ variant, once a variant may draw its components from a second source.
 | `qwen3-235b-a22b` | apache-2.0 | `gguf-q8_0` (249.9 GB) | llama.cpp, on Metal or CUDA |
 | `qwen3-coder-30b-a3b-instruct` | apache-2.0 | `gguf-q8_0` (32.5 GB), `safetensors-bf16` (61.1 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `qwen3-coder-next` | apache-2.0 | `gguf-q8_0` (84.8 GB), `safetensors-bf16` (159.4 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
+| `qwen3.5-35b-a3b` | apache-2.0 | `safetensors-fp8` (37.5 GB) | vLLM, on CUDA |
 | `qwen4-35b-a3b` | apache-2.0 | `gguf-q8_0` (49.0 GB) | llama.cpp, on Metal or CUDA |
 | `whisper-large-v3-turbo` | mit | `safetensors-fp16` (1.6 GB) | vLLM, on CUDA (transcription) |
 | `z-image-turbo` | apache-2.0 | `safetensors-bf16` (20.7 GB) | stable-diffusion.cpp (sd-server), on CUDA |

@@ -3275,6 +3275,7 @@ fn read_inference(raw: String, endpoint: String) -> InferenceRequest fallible(Ap
         }
     }
     reasoning_effort_of(body, endpoint) or raise;
+    images_inline(body, endpoint) or raise;
     let voice = std::json::find_field_raw(body, "voice");
     let has_voice = kind_of(body, "voice") == "object";
     // a Chat body converted now; a Responses body kept as it came, its
@@ -3341,6 +3342,91 @@ fn image_at(body: String, endpoint: String) -> String {
     return "";
 }
 
+/// The media types an image may be sent as, inline: what the engines that
+/// read images decode.
+const IMAGE_TYPES: String = ",image/png,image/jpeg,image/webp,image/gif,";
+
+/// Whether `url` is an image voice takes: inline, as a `data:` URI of one of
+/// `IMAGE_TYPES` in base64, with bytes. Voice fetches no image a request
+/// names by address, and hands none to a node or an engine to fetch.
+fn image_inline(url: String) -> Bool {
+    if !std::str::starts_with(url, "data:") { return false; }
+    let comma = std::str::index_of(url, ",");
+    if comma < 0 || comma + 1 >= len(url) { return false; }
+    let head = std::str::slice(std::str::bytes_view(url), 5, comma);
+    if !std::str::ends_with(head, ";base64") { return false; }
+    let media = std::str::slice(std::str::bytes_view(head), 0, len(head) - 7);
+    return std::str::contains(IMAGE_TYPES, "," + media + ",");
+}
+
+/// Refuses a request one of whose images voice does not take
+/// (`image_inline`): a Chat `image_url` part, a Responses `input_image`
+/// item or part; one by `file_id` is refused too. Each image reaches the
+/// node as an `input_image` with its `data:` URI (`chat_parts` converts a
+/// Chat part), the one form the node hands each engine on in its own.
+fn images_inline(body: String, endpoint: String) -> Bool fallible(ApiError) {
+    let list = if endpoint == "chat" { "messages" } else { "input" };
+    let part = if endpoint == "chat" { "image_url" } else { "input_image" };
+    if kind_of(body, list) != "array" { return true; }
+    let mut i = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, list));
+    while !it.done {
+        let item = std::str::trim(it.element);
+        let at = list + "[" + to_string(i) + "]";
+        if std::json::find_string_field(item, "type") == part {
+            image_taken(item, endpoint, at) or raise;
+        }
+        for member in ["content", "output"] {
+            if kind_of(item, member) == "array" {
+                let mut j = 0;
+                let mut p = std::json::array_first(std::json::find_field_raw(item, member));
+                while !p.done {
+                    let e = std::str::trim(p.element);
+                    if std::json::find_string_field(e, "type") == part {
+                        image_taken(
+                            e,
+                            endpoint,
+                            at + "." + member + "[" + to_string(j) + "]",
+                        ) or raise;
+                    }
+                    j = j + 1;
+                    p = std::json::array_next(p);
+                }
+            }
+        }
+        i = i + 1;
+        it = std::json::array_next(it);
+    }
+    return true;
+}
+
+/// One image part, at `at`: its address, inline (`image_inline`), or the
+/// request is refused naming it.
+fn image_taken(p: String, endpoint: String, at: String) -> Bool fallible(ApiError) {
+    let url = if endpoint == "chat" {
+        if kind_of(p, "image_url") == "string" {
+            std::json::find_string_field(p, "image_url")
+        } else {
+            std::json::find_string_field(std::json::find_field_raw(p, "image_url"), "url")
+        }
+    } else {
+        if kind_of(p, "file_id") == "string" {
+            fail unsupported(
+                "an image by `file_id` is not supported: send it inline, as a data: URI",
+                at
+            );
+        }
+        std::json::find_string_field(p, "image_url")
+    };
+    if !image_inline(url) {
+        fail invalid(
+            "an image is sent inline, as a data: URI of a PNG, JPEG, WebP or GIF in base64; voice fetches no image by its address",
+            at
+        );
+    }
+    return true;
+}
+
 /// A reasoning level the standard names: voice takes all seven, and maps
 /// each to the seat's engine (node/compat.hl `reasoning_sent`).
 fn effort_level(level: String) -> Bool {
@@ -3388,22 +3474,23 @@ fn refused_param(o: ServeOutcome, endpoint: String) -> String {
     if o.error_param == "reasoning.effort" {
         return if endpoint == "chat" { "reasoning_effort" } else { "reasoning.effort" };
     }
+    // an image the seat's engine cannot read (node/compat.hl `run_compat`)
+    if o.error_param == "input" { return if endpoint == "chat" { "messages" } else { "input" }; }
     return "";
 }
 
-/// Whether a seat of config `config` takes a request's images: unless its
-/// variant says it takes no image input (`RecipeVariant.no_image_input`).
+/// Whether a seat of config `config` takes a request's images: a
+/// provider's seat, or a vLLM seat whose variant's model reads them
+/// (lib/work `seat_takes_images`, the rule the node relays them by).
 fn takes_images(config: String) -> Bool {
-    let v = std::json::find_field_raw(config, "variant");
-    return std::str::trim(std::json::find_field_raw(v, "no_image_input")) != "true";
+    return work::seat_takes_images(config);
 }
 
 /// Refuses `r`, which carries an image (`r.image_at`), when seats serve its
 /// model and none of them takes one (`takes_images`): `400
-/// invalid_request`, its `param` the image's place, rather than the model
-/// answering without it or the image's tokens routed wrong. With seats of
-/// both kinds it is not refused: it is offered only those that take it
-/// (`allowed`).
+/// invalid_request`, its `param` the image's place, never the model
+/// answering without it. With seats of both kinds it is not refused: it is
+/// offered only those that take it (`allowed`).
 @bounded_by(seats)
 fn refuse_images(seats: st::SeatRows, r: InferenceRequest) -> Bool fallible(ApiError) {
     if len(r.image_at) == 0 { return true; }

@@ -2328,15 +2328,23 @@ when it cannot reach the coordinator.
    `image_url` part) is found once, when the request is read
    (`InferenceRequest.image_at`, the first one's place: `input[i].content[j]`,
    `input[i].output[j]` in a tool's output, `input[i]` as an item, or
-   `messages[i].content[j]`). A seat whose variant takes no image input
-   (`RecipeVariant.no_image_input`, which its config carries with the rest
-   of the variant) may not take such a request (`allowed`, so neither
+   `messages[i].content[j]`). Every image is inline, a `data:` URI of a
+   PNG, JPEG, WebP or GIF in base64 (`images_inline`): voice fetches none
+   by its address and hands no node an address to fetch. A seat takes
+   images when its engine reads them (lib/work `seat_takes_images`: a
+   provider's seat, or a vLLM seat whose variant says
+   `RecipeVariant.image_input`, which its config carries with the rest of
+   the variant); any other seat may not take such a request (`allowed`, so neither
    admission nor a claim offers it, and an interest does not wait for it),
    and when seats serve the model and none of them takes images the
    request is refused `400 invalid_request`, its `param` that place, before
    anything is looked for to serve it (`refuse_images`): never answered
-   without the image, nor with its tokens routed by a bias made for other
-   weights. With seats of both kinds it goes to those that take images.
+   without the image. With seats of both kinds it goes to those that take
+   images. The node hands the engine each `input_image` as an OpenAI
+   `image_url` part in its place among the message's text
+   (node/compat.hl `chat_content`), and a seat whose engine takes no
+   images refuses a request that carries one, the caller's error naming
+   `input`, rather than drop it (`run_compat`).
 
    **An image request** (`POST /v1/images/generations`,
    [`api/image.hl`](../api/image.hl)) is read into the `ImageBody` its seat

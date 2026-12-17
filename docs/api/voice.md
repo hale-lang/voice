@@ -5072,6 +5072,7 @@ Type: object
 | `voice.available` | boolean | yes | True when at least one enabled seat on a connected node serves it, spending an account this key may spend, and its account has headroom. |  |
 | `voice.contract` | string, one of `generative`, `decision`, `transcription`, `image` |  | What it answers (`CatalogModel.contract`): a decision model answers only a structured request; an image model answers `POST /v1/images/generations` (a prompt in, images out, `createImage`) and nothing else; a transcription model answers `POST /v1/audio/transcriptions` (audio in, text out, `createTranscription`) and nothing else. A request to the wrong surface is refused `400` on `model`, never translated. |  |
 | `voice.capabilities` | object |  | What a seat that could serve this key carries through to the model. |  |
+| `voice.capabilities.images` | boolean | yes | A request's images reach the model (*Images*): a provider's seat, or a vLLM seat whose variant says `RecipeVariant.image_input`, on a node that hands images on. A request carrying an image to a model without it is refused. |  |
 | `voice.capabilities.tools` | boolean | yes | A request's `tools` reach the model and come back as tool calls: an openai-compatible seat, a managed seat under llama-server or TensorFold (which reads DeepSeek's DSML calls itself), one under vLLM whose variant names its tool-call parser (`RecipeVariant.tool_call_parser`), or the static engine's tool-call drill. False under vLLM for a variant that names none. |  |
 
 <a id="schema-modellist"></a>
@@ -6010,6 +6011,7 @@ Type: [CatalogModelCreate](#schema-catalogmodelcreate) & object
 | `available` | boolean | yes | As on `/v1/models`. |  |
 | `tools` | boolean | yes | An enabled seat that serves it carries a request's `tools` through to the model, ready now or not (as `/v1/models`' `voice.capabilities.tools` says of the seats a key could use). |  |
 | `reasoning` | boolean | yes | An enabled seat that serves it plays the model's reasoning back as reasoning (a `reasoning` output item, `reasoning_content` on chat completions) when the model reasons: an openai-compatible seat, which relays its upstream's; a managed seat under llama-server, or under vLLM whose variant names a `reasoning_parser`. The static engine answers text alone. |  |
+| `images` | boolean | yes | An enabled seat that serves it takes a request's images (*Images*): a provider's seat, or a vLLM seat whose variant says `RecipeVariant.image_input`, on a node that hands images on. A request carrying an image to a model without it is refused. |  |
 | `served_context_length` | integer |  | The least context, in tokens, a seat that could serve it now took (`SeatView.context`); left out when none has said. Less than `context_length` when its seats serve less than the model is made for. | ≥ 1 |
 | `created_at` | string (date-time) | yes |  |  |
 

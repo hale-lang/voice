@@ -3,6 +3,7 @@ import { operatorToken } from '../api/token';
 import { ChatStore, browserBacking, newId, type Conversation, type Message } from './store.ts';
 import { apply, isOutput, newAnswer, paceOf, type Answer } from './responses.ts';
 import { isRefused, refusedLine, stream } from './request.ts';
+import { images, NotSent } from './images.ts';
 
 /**
  * Chat's conversations and the answers streaming into them, outside any
@@ -58,7 +59,9 @@ export function save(c: Conversation): void {
 
 export function remove(id: string): void {
   stop(id);
+  const gone = chats.get(id)?.messages.flatMap((m) => (m.images ?? []).map((i) => i.id)) ?? [];
   chats.remove(id);
+  void images.remove(gone);
   changed(true);
 }
 
@@ -108,6 +111,7 @@ export async function answer(id: string, webFetch = false): Promise<void> {
     const pace = paceOf(a, sentAt, firstAt, performance.now());
     if (ctl.signal.aborted) update({ ...fields(a), pace, stopped: true }, true);
     else if (isRefused(e)) update({ ...fields(a), refused: refusedLine(e) }, true);
+    else if (e instanceof NotSent) update({ ...fields(a), refused: e.message }, true);
     else update({ ...fields(a), pace, refused: `the stream broke: ${e instanceof Error ? e.message : String(e)}` }, true);
   } finally {
     running.delete(id);

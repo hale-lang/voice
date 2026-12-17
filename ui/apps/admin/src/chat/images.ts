@@ -1,0 +1,175 @@
+/**
+ * Images in Chat: attached to a user's message, sent inline as `data:` URIs
+ * (`input_image` parts, the one form voice takes: spec/openapi.yaml,
+ * *Images*), and kept in this browser alone, beside the conversations. A
+ * message holds only its images' ids (`ImageRef`); their bytes live in
+ * IndexedDB, which holds far more than the conversations' localStorage
+ * document, or in memory for this visit where the browser keeps nothing.
+ */
+export type ImageRef = { id: string; name: string; media: string };
+
+/** A turn Chat would not send, and why: the operator's to fix, not the api's answer. */
+export class NotSent extends Error {}
+
+/** The media types voice takes inline. */
+export const ACCEPTED = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
+/** The longest side an image is sent at: larger ones are scaled down first. */
+export const MAX_SIDE = 1568;
+
+/** An image under this many bytes, and within `MAX_SIDE`, is sent as it is. */
+export const KEEP_BYTES = 1_500_000;
+
+/**
+ * What a turn's images may add up to, as `data:` URIs: under the api's
+ * 12 MiB request cap, with room for the conversation's words.
+ */
+export const REQUEST_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/** `w`×`h` scaled so its longest side is at most `max`, its shape kept. */
+export function scaled(w: number, h: number, max = MAX_SIDE): { w: number; h: number } {
+  const long = Math.max(w, h);
+  if (long <= max) return { w, h };
+  const f = max / long;
+  return { w: Math.max(1, Math.round(w * f)), h: Math.max(1, Math.round(h * f)) };
+}
+
+/** Why a file is not taken as an image, or "" when it is. */
+export function refusedFile(type: string): string {
+  return ACCEPTED.includes(type) ? '' : `${type || 'this file'} is not an image voice takes (PNG, JPEG, WebP or GIF)`;
+}
+
+/**
+ * A user's message as `/v1/responses` content: its words alone, as a
+ * string, when it carries no image; else its words, then each image as an
+ * `input_image` part. `data` holds each image's `data:` URI by id; an image
+ * whose bytes this browser no longer holds is an error, never left out.
+ */
+export function contentOf(text: string, refs: ImageRef[] | undefined, data: Map<string, string>): string | Record<string, unknown>[] {
+  if (!refs?.length) return text;
+  const parts: Record<string, unknown>[] = [];
+  if (text.trim()) parts.push({ type: 'input_text', text });
+  for (const r of refs) {
+    const url = data.get(r.id);
+    if (!url) throw new NotSent(`image ${r.name} is no longer in this browser: start a new chat, or remove the turn that carried it`);
+    parts.push({ type: 'input_image', image_url: url });
+  }
+  return parts;
+}
+
+/** The bytes a set of `data:` URIs adds to a request. */
+export function urlBytes(urls: Iterable<string>): number {
+  let n = 0;
+  for (const u of urls) n += u.length;
+  return n;
+}
+
+/** Read a blob as a `data:` URI. */
+function dataUrl(b: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(r.error ?? new Error('the image could not be read'));
+    r.readAsDataURL(b);
+  });
+}
+
+/**
+ * A file the operator attached, as the `data:` URI Chat sends: as it is
+ * when small enough, else scaled to `MAX_SIDE` and encoded as JPEG (a
+ * transparent image on white). An animated GIF is sent as its first frame
+ * when it must be scaled.
+ */
+export async function prepare(file: Blob): Promise<{ media: string; url: string }> {
+  const why = refusedFile(file.type);
+  if (why) throw new Error(why);
+  const bitmap = await createImageBitmap(file);
+  try {
+    const size = scaled(bitmap.width, bitmap.height);
+    if (size.w === bitmap.width && size.h === bitmap.height && file.size <= KEEP_BYTES) {
+      return { media: file.type, url: await dataUrl(file) };
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = size.w;
+    canvas.height = size.h;
+    const g = canvas.getContext('2d');
+    if (!g) throw new Error('this browser cannot scale the image');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, size.w, size.h);
+    g.drawImage(bitmap, 0, 0, size.w, size.h);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+    if (!blob) throw new Error('this browser cannot encode the image');
+    return { media: 'image/jpeg', url: await dataUrl(blob) };
+  } finally {
+    bitmap.close();
+  }
+}
+
+const DB = 'voice.chat.images';
+const STORE = 'images';
+
+/** Where an image's bytes are kept: IndexedDB, else memory for this visit. */
+export class ImageStore {
+  private memory = new Map<string, string>();
+  private db: Promise<IDBDatabase | null>;
+
+  constructor(idb: IDBFactory | null = globalThis.indexedDB ?? null) {
+    this.db = new Promise((resolve) => {
+      if (!idb) return resolve(null);
+      try {
+        const open = idb.open(DB, 1);
+        open.onupgradeneeded = () => open.result.createObjectStore(STORE);
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  private async tx<T>(mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
+    const db = await this.db;
+    if (!db) return undefined;
+    return new Promise((resolve) => {
+      try {
+        const r = run(db.transaction(STORE, mode).objectStore(STORE));
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => resolve(undefined);
+      } catch {
+        resolve(undefined);
+      }
+    });
+  }
+
+  async put(id: string, url: string): Promise<void> {
+    this.memory.set(id, url);
+    await this.tx('readwrite', (s) => s.put(url, id));
+  }
+
+  async get(id: string): Promise<string | undefined> {
+    const m = this.memory.get(id);
+    if (m) return m;
+    const v = await this.tx<unknown>('readonly', (s) => s.get(id));
+    if (typeof v === 'string') this.memory.set(id, v);
+    return typeof v === 'string' ? v : undefined;
+  }
+
+  /** Each of `ids` this browser holds, by id. */
+  async many(ids: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    for (const id of ids) {
+      const v = await this.get(id);
+      if (v) out.set(id, v);
+    }
+    return out;
+  }
+
+  async remove(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      this.memory.delete(id);
+      await this.tx('readwrite', (s) => s.delete(id));
+    }
+  }
+}
+
+export const images = new ImageStore();

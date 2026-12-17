@@ -37,7 +37,7 @@ secs() { python3 -c "print(f'{$2 - $1:.0f}')"; }
   echo "## tensorfold $(cat "$e/ENGINE_COMMIT" | cut -c1-12): the prepare step without a GPU or network"
   echo
   echo "Placement: context $TF_DSV41_CONTEXT, $TF_DSV41_SLOTS slots, pool $TF_DSV41_POOL_TOKENS tokens, world $TF_TP_WORLD; \`profile.env\` as shipped."
-  echo "Toolchain: Python $(python3 -c 'import sys; print(sys.version.split()[0])'), Triton $(python3 -c 'import triton; print(triton.__version__)'), $(/usr/local/cuda/bin/ptxas --version | grep -o 'V[0-9.]*'), $(nproc) CPUs."
+  echo "Toolchain: Python $(python3 -c 'import sys; print(sys.version.split()[0])'), Triton $(python3 -c 'import triton; print(triton.__version__)'), $(/usr/local/cuda/bin/ptxas --version | grep -o 'V[0-9][0-9.]*' | head -1), $(nproc) CPUs."
   echo
 } > "$sum"
 

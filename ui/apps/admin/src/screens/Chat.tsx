@@ -226,8 +226,6 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   const fetchOffered = webFetchOffered(tools.data, choices.find((m) => m.id === conv.model));
   const webFetch = fetchOffered && !!conv.options.web_fetch;
 
-  // images: offered where a seat the project may use takes them, as its
-  // own model list says (`voice.capabilities.images`, aliases resolved)
   // images: offered for a model of the project's whose seats take them,
   // up now (its own list says, through its accounts and aliases) or not
   // (the catalog's word, so a seat on standby or restarting still does)
@@ -251,8 +249,9 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   };
   const onPaste = (e: ClipboardEvent<HTMLDivElement>) => {
     // words copied with a picture of them (a document's or a spreadsheet's,
-    // which carry HTML too) paste as words; a copied file's name does not
-    if (e.clipboardData.types.includes('text/html')) return;
+    // HTML and words both) paste as words; a copied file's name alone, or a
+    // web page's image (HTML of the <img>, no words), pastes as the image
+    if (e.clipboardData.types.includes('text/html') && e.clipboardData.getData('text/plain').trim()) return;
     const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
     if (!imagesOffered || !files.length) return;
     e.preventDefault();

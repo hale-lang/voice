@@ -1162,7 +1162,10 @@ node watches for it) on the leader's link address, which must be IPv4.
 Every connection between them proves their placement's key
 (`ClusterPart.rank_secret`): HMAC-SHA256 of the placement's id under
 voice's rank root (32 random bytes the first api mints and keeps, store.md
-migration 64, never rotated; an api that cannot keep it does not start),
+migration 64, never rotated; an api that cannot keep it does not start;
+a standalone api keeps it in its state directory's `rank-root`, so moving a
+voice from standalone onto a database mints a new root, and each pair takes
+its new key at its next assignment and restart),
 derived as the node's assignment is told (api/fleet.hl `told_config`) and
 kept in no row, view or change, and left out of the node's word of its
 inputs; a server kept when its part is told the key anew keeps the newer

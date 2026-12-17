@@ -119,6 +119,16 @@ its own on a runtime that does not make them. A `tensorfold` runtime the
 operator allowed before runtimes named their steps is read as implementing
 these two.
 
+Its successor is upstream TensorFold 1.4.4's own DeepSeek-V4.1 pair, built
+by [`tensorfold-dsv41/build.sh`](tensorfold-dsv41/build.sh), which
+implements `dsv41-assets`: the node readies its inputs with the archive's
+tools and starts rank 0 `tensorfold-dsv41 serve` and rank 1
+`tf-dsv41 follow` with the archive's `profile.env` and the placement's
+settings, its ranks proving a key their placement minted
+([`docs/internals.md`](../docs/internals.md)). Its runtime file,
+`tensorfold-1.4.4.json`, comes with its published archive's digest, and
+this runtime stays until that one qualifies on the pair.
+
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability
 (`compute_capabilities: ["12.1"]`): a placement chooses it only for nodes

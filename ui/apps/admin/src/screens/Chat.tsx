@@ -165,6 +165,18 @@ function reasons(model: string, project: Project | undefined, catalog: CatalogMo
   return catalog.find((m) => m.id === target)?.reasoning;
 }
 
+/**
+ * Whether a model's seats take images, up or not: the catalog's word for
+ * it. A catalog model of the name wins over an alias of it, as the api
+ * resolves one (aliases.hl).
+ */
+function seesImages(model: string, project: Project | undefined, catalog: CatalogModel[] | undefined): boolean {
+  const own = catalog?.find((m) => m.id === model);
+  if (own) return !!own.images;
+  const target = project?.resolved_aliases?.find((a) => a.name === model)?.model;
+  return !!catalog?.find((m) => m.id === target)?.images;
+}
+
 /** An image attached to the draft: its ref, and its bytes to show and keep. */
 type Attached = { ref: ImageRef; url: string };
 
@@ -216,7 +228,11 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
 
   // images: offered where a seat the project may use takes them, as its
   // own model list says (`voice.capabilities.images`, aliases resolved)
-  const imagesOffered = !!choices.find((m) => m.id === conv.model)?.voice.capabilities?.images;
+  // images: offered for a model of the project's whose seats take them,
+  // up now (its own list says, through its accounts and aliases) or not
+  // (the catalog's word, so a seat on standby or restarting still does)
+  const projectModel = choices.find((m) => m.id === conv.model);
+  const imagesOffered = !!projectModel && (!!projectModel.voice.capabilities?.images || seesImages(conv.model, project, catalog.data?.data));
   const earlier = conv.messages.flatMap((m) => m.images ?? []);
   const pending = refBytes(attached.map((a) => a.ref));
   const tooMany = earlier.length + attached.length > 0 && refBytes(earlier) + pending > REQUEST_IMAGE_BYTES;
@@ -234,8 +250,9 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
     setImageErrors(errors);
   };
   const onPaste = (e: ClipboardEvent<HTMLDivElement>) => {
-    // words copied with a picture of them (a spreadsheet's cells) paste as words
-    if (e.clipboardData.types.includes('text/plain')) return;
+    // words copied with a picture of them (a document's or a spreadsheet's,
+    // which carry HTML too) paste as words; a copied file's name does not
+    if (e.clipboardData.types.includes('text/html')) return;
     const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
     if (!imagesOffered || !files.length) return;
     e.preventDefault();
@@ -251,7 +268,7 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   const send = () => {
     const text = draft.trim();
     if ((!text && !attached.length) || busy || !conv.project || !conv.model) return;
-    if ((attached.length || earlier.length) && !imagesOffered) return;
+    if (attached.length && !imagesOffered) return;
     if (tooMany) return;
     const refs = attached.map((a) => a.ref);
     const user: Message = { id: newId('msg'), role: 'user', text, at: Date.now(), ...(refs.length ? { images: refs } : {}) };
@@ -352,7 +369,7 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
           )}
           {(attached.length > 0 || earlier.length > 0) && !imagesOffered && (
             <p className="c-wait" role="status" style={{ margin: 0 }}>
-              ◐ {conv.model} takes no images now{attached.length ? ': remove them, or choose' : ', and this chat carries some: choose'} a model that takes images, or start a new chat
+              ◐ {conv.model} takes no images{attached.length ? ': remove them, or choose' : ', and this chat carries some: choose'} a model that takes images, or start a new chat
             </p>
           )}
           {tooMany && (
@@ -402,7 +419,7 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
               {busy ? (
                 <Button tone="danger" onClick={() => stop(conv.id)}>stop</Button>
               ) : (
-                <Button tone="primary" onClick={send} disabled={(!draft.trim() && !attached.length) || ((attached.length > 0 || earlier.length > 0) && !imagesOffered) || tooMany || !conv.model || !conv.project}>
+                <Button tone="primary" onClick={send} disabled={(!draft.trim() && !attached.length) || (attached.length > 0 && !imagesOffered) || tooMany || !conv.model || !conv.project}>
                   send
                 </Button>
               )}

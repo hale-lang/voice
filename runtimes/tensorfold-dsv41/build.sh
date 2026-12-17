@@ -64,6 +64,11 @@ features() { (cd "$probe" && zig build-exe e.zig "$@" --show-builtin) | sed -n '
 features > "$probe/host"
 features -target aarch64-linux-gnu -mcpu=cortex_x925 > "$probe/x925"
 features -target aarch64-linux-gnu -mcpu=cortex_a725 > "$probe/a725"
+# the cryptographic extensions, optional in both cores and so absent from Zig's models of them: every GB10 core
+# has them (its /proc/cpuinfo: aes pmull sha2 sha3 sm4)
+for core in x925 a725; do
+  printf '%s\n' aes sha2 sha3 sm4 | sort -u - "$probe/$core" -o "$probe/$core"
+done
 # a scheduling hint, not an instruction
 extra=$(comm -12 "$probe/x925" "$probe/a725" | comm -23 "$probe/host" - | grep -vx 'disable_maximize_scalable_bandwidth' || true)
 if [ -n "$extra" ]; then

@@ -38,7 +38,9 @@ release platform (aarch64, glibc 2.28, the baseline CPU). The CPU tools are
 built for the build machine's CPU (upstream's build gives them no other
 target), so `build.sh` refuses to package them unless every CPU feature
 they may use is one both of the GB10's core types (Cortex-X925 and
-Cortex-A725) have. It then runs the engine's host tests that need no GPU:
+Cortex-A725) have: Zig's models of those cores, with the cryptographic
+extensions (AES, SHA-2, SHA-3, SM4) they leave out as optional, which
+every GB10 core has. It then runs the engine's host tests that need no GPU:
 `test-dsv41-assets-host`, `test-dsv41-token-map`, `test-dsv41-shared`,
 `test-dsv41-serve-host` and `test-dsv41-env-host`.
 

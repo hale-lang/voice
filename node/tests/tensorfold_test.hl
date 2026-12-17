@@ -46,6 +46,20 @@ fn variant(weights: String) -> String {
         + sha("0") + "\", \"rank\": 1}]}";
 }
 
+/// A config of upstream TensorFold's runtime, its archive implementing
+/// dsv41-assets.
+fn upstream_config(v: String, archive: String, cluster: String, placement: String) -> String {
+    return std::str::replace(
+        std::str::replace(
+            config(v, archive, cluster, placement),
+            "tensorfold-0.7.5",
+            "tensorfold-1.4.4",
+        ),
+        "\"compute_capabilities\": [\"12.1\"]}",
+        "\"compute_capabilities\": [\"12.1\"], \"prepares\": [\"dsv41-assets\"]}",
+    );
+}
+
 fn config(v: String, archive: String, cluster: String, placement: String) -> String {
     return "{\"placement\": \"" + placement
         + "\", \"model\": \"deepseek-v4.1-flash\", \"context_length\": 1048576, \"variant\": " + v
@@ -515,7 +529,7 @@ fn main() {
         "ln\n-s\n" + made_at + "/model/chat_template.jinja\n" + made_at
             + "/model/weights.safetensors",
     );
-    let measured = node::made_said(made_at, 1);
+    let measured = node::made_said(made_at, 1, "dsv41-tp2-native");
     std::test::assert_eq_str(measured.failure, "", "every file read back: " + measured.failure);
     let told = node::measured_said(measured.lines);
     for want in [
@@ -593,6 +607,7 @@ fn main() {
         made_at + "/model/chat_template.jinja\n" + made_at + "/model/gone.jinja\n" + made_at
             + "/cache/rank-cache/rank1of2-cccc.bin\n",
         1,
+        "dsv41-tp2-native",
     );
     std::test::assert(
         len(gone.lines) == 0
@@ -600,13 +615,469 @@ fn main() {
         "a file gone fails the measurement: " + gone.failure,
     );
     run("rm\n-f\n" + made_at + "/cache/rank-cache/rank1of2-cccc.bin");
-    let partial = node::made_said(made_at, 1);
+    let partial = node::made_said(made_at, 1, "dsv41-tp2-native");
     std::test::assert(
         len(partial.lines) == 0
-            && partial.failure == "its prepare step made no weight file for rank 1",
+            && partial.failure == "its prepare step made no file of rank 1's own",
         "no weight file fails it: " + partial.failure,
     );
+    upstream(data);
     run("rm\n-rf\n" + data);
+}
+
+/// An upstream TensorFold variant (`dsv41-assets`): the weights, the
+/// release's Engram shards as its one set, its shape, and what its step
+/// makes, pinned.
+fn assets_variant() -> String {
+    return "{\"id\": \"exl3-2.9bpw\", \"format\": \"exl3\", \"quantization\": \"2.9bpw\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/w\", \"revision\": \""
+        + sha("1")[0..40]
+        + "\"}, \"files\": [{\"path\": \"config.json\", \"bytes\": 10, \"sha256\": \""
+        + sha("a")
+        + "\"}, {\"path\": \"tokenizer.json\", \"bytes\": 20, \"sha256\": \""
+        + sha("b")
+        + "\"}], \"memory_bytes\": 230600000000, \"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 16}, \"file_sets\": [{\"name\": \"engram\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/orig\", \"revision\": \""
+        + sha("2")[0..40]
+        + "\"}, \"files\": [{\"path\": \"model-00047-of-00048.safetensors\", \"bytes\": 50, \"sha256\": \""
+        + sha("c")
+        + "\"}, {\"path\": \"model-00048-of-00048.safetensors\", \"bytes\": 52, \"sha256\": \""
+        + sha("d")
+        + "\"}]}], \"prepare\": \"dsv41-assets\", \"prepared\": [{\"path\": \"cache/assets/rope.bin\", \"bytes\": 3, \"sha256\": \""
+        + sha("e")
+        + "\"}, {\"path\": \"cache/assets/aot.tar\", \"bytes\": 4, \"sha256\": \""
+        + sha("f")
+        + "\", \"rank\": 0}, {\"path\": \"cache/engram/engram-l1-r0of2.bin\", \"bytes\": 5, \"sha256\": \""
+        + sha("0") + "\", \"rank\": 0}]}";
+}
+
+/// Upstream TensorFold's pair: its prepare step's commands, its ranks'
+/// launches, the link and the key their placement minted.
+fn upstream(data: String) {
+    let v = assets_variant();
+    let secret = sha("7");
+    let lead_part = "{\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501, \"rank_secret\": \""
+        + secret + "\"}";
+    let follow_part = std::str::replace(
+        std::str::replace(lead_part, "\"rank\": 0", "\"rank\": 1"),
+        "node-b",
+        "node-a",
+    );
+    let cfg = upstream_config(v, sha("5"), lead_part, "ds");
+    std::test::assert(
+        node::upstream_pair(cfg)
+            && !node::upstream_pair(config(variant(sha("b")), sha("5"), LEADER, "ds"))
+            && !node::upstream_pair(config(v, sha("5"), lead_part, "ds")),
+        "a runtime whose archive implements dsv41-assets runs upstream's pair, whatever the variant",
+    );
+    // its variant and its runtime go together, or nothing is readied or
+    // started
+    std::test::assert_eq_str(
+        node::pairing_refusal(cfg),
+        "",
+        "upstream's variant on upstream's runtime",
+    );
+    std::test::assert_eq_str(
+        node::pairing_refusal(config(variant(sha("b")), sha("5"), LEADER, "ds")),
+        "",
+        "0.7.5's on 0.7.5's",
+    );
+    std::test::assert(
+        std::str::contains(
+            node::pairing_refusal(upstream_config(variant(sha("b")), sha("5"), LEADER, "ds")),
+            "serves only a variant readied by dsv41-assets",
+        ),
+        "never 0.7.5's argv against upstream's archive",
+    );
+    std::test::assert(
+        std::str::contains(
+            node::pairing_refusal(config(v, sha("5"), lead_part, "ds")),
+            "only upstream TensorFold's archive makes",
+        ),
+        "nor upstream's inputs from 0.7.5's archive",
+    );
+    let stepless = std::str::replace(variant(sha("b")), "\"prepare\": \"dsv41-tp2\", ", "");
+    std::test::assert(
+        len(node::pairing_refusal(upstream_config(stepless, sha("5"), LEADER, "ds"))) > 0,
+        "nor a variant that names no step on upstream's",
+    );
+
+    // ---- its prepare step, as upstream's recipe makes the inputs ------------------
+    std::test::assert_eq_str(
+        node::assets_args(1, 0),
+        "/engine/bin/tf-dsv41-token-map\n--tokenizer\n/work/model/tokenizer.json\n--config\n/work/model/config.json\n--output\n/work/cache/assets/engram-token-map.bin",
+        "Engram's token map from the model's tokenizer and config",
+    );
+    std::test::assert_eq_str(
+        node::assets_args(2, 0),
+        "python3\n/engine/tools/dsv41_rope_tables.py\n--config\n/work/model/config.json\n--out\n/work/cache/assets/rope.bin",
+        "the RoPE tables, as many rows as the context says",
+    );
+    std::test::assert(
+        std::str::contains(node::assets_env(2), "-e\nPYTHONPATH=/engine/reference/src\n")
+            && !std::str::contains(node::assets_env(4), "PYTHONPATH"),
+        "the reference arithmetic for the RoPE tables alone",
+    );
+    std::test::assert_eq_str(
+        node::assets_args(3, 1),
+        "/engine/bin/tf-dsv41-assets\naot-needs\n/engine/tools/aot-sigs.json\n/work/scratch/needs.json",
+        "the engine's own planner says the kernels it can launch",
+    );
+    std::test::assert_eq_str(
+        node::assets_args(4, 1),
+        "python3\n/engine/tools/triton_fill.py\ncompile\n--py\n/engine/reference/src\n--needs\n/work/scratch/needs.json\n--options\n/engine/tools/dsv41_triton_options.json\n--arch\n121\n--out\n/work/scratch/aot",
+        "each compiled for the GB10",
+    );
+    std::test::assert(
+        std::str::contains(
+            node::assets_env(4),
+            "-e\nTRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas\n",
+        ),
+        "with the image's ptxas",
+    );
+    std::test::assert_eq_str(
+        node::assets_args(5, 1),
+        "tar\n--sort=name\n--mtime=@0\n--owner=0\n--group=0\n--numeric-owner\n--mode=a+rX,u+w,go-w\n--format=gnu\n-C\n/work/scratch\n-cf\n/work/cache/assets/aot.tar\naot",
+        "packed into one file, the same bytes on any node",
+    );
+    std::test::assert_eq_str(
+        node::assets_args(6, 1),
+        "/engine/bin/tf-dsv41-engram-pack\npack\n/work/release\n/work/cache/engram\n--rank\n1\n--world\n2",
+        "the rank's half of the release's Engram tables, last",
+    );
+    std::test::assert(node::ASSETS_STEPS == 6, "six steps");
+    let placement = node::dsv41_env(1, 1048576, node::shape_of(cfg));
+    std::test::assert_eq_str(
+        placement,
+        "-e\nTF_TP_WORLD=2\n-e\nTF_TP_RANK=1\n-e\nTF_TP_DEVICE=0\n-e\nTF_COMM_BACKEND=roce\n-e\nTF_DSV41_CONTEXT=1048576\n-e\nTF_DSV41_SLOTS=16\n-e\nTF_DSV41_POOL_TOKENS=2097152\n-e\nTF_DSV41_ASSETS=/assets\n-e\nTF_DSV41_ENGRAM_DIR=/engram\n",
+        "the placement's settings: its rank, context, slots and pool",
+    );
+    std::test::assert_eq_str(
+        node::profile_env("/data/runtimes/e"),
+        "--env-file\n/data/runtimes/e/profile.env\n",
+        "the archive's own engine settings first",
+    );
+    std::test::assert(
+        node::served_tokens_tensorfold(cfg) == 1048576,
+        "served up to the model's context, inside its pool",
+    );
+    // the packer reads the release's shards beside the model's config
+    std::test::assert_eq_str(
+        node::release_layout(data + "/blobs", v),
+        "model-00047-of-00048.safetensors\t" + sha("c") + "\nmodel-00048-of-00048.safetensors\t"
+            + sha("d") + "\nconfig.json\t" + sha("a") + "\n",
+        "the release's Engram shards and the model's config.json",
+    );
+    std::test::assert(node::engram_bytes(v) == 102, "the release's Engram bytes");
+    std::test::assert_eq_str(
+        node::release_layout(data + "/blobs", variant(sha("b"))),
+        "model-00047-of-00048.safetensors\t" + sha("c") + "\nconfig.json\t" + sha("a") + "\n",
+        "any variant's engram set",
+    );
+    std::test::assert(
+        node::prepared_dir(data, cfg) != node::prepared_dir(
+            data,
+            upstream_config(v, sha("5"), follow_part, "ds"),
+        ),
+        "each rank's inputs its own",
+    );
+    // made for the context served, the slots, the pool: any other is other
+    // inputs, and 0.7.5's keys are as they were
+    let shorter = std::str::replace(
+        cfg,
+        "\"context_length\": 1048576",
+        "\"context_length\": 524288",
+    );
+    std::test::assert(
+        node::prepared_dir(data, shorter) != node::prepared_dir(data, cfg),
+        "another context",
+    );
+    std::test::assert(
+        node::prepared_dir(data, std::str::replace(cfg, "\"parallel\": 16}", "\"parallel\": 8}"))
+            != node::prepared_dir(data, cfg)
+            && node::prepared_dir(
+                data,
+                std::str::replace(cfg, "\"window\": 2097152", "\"window\": 4194304"),
+            )
+            != node::prepared_dir(data, cfg),
+        "other slots or another pool",
+    );
+    std::test::assert(
+        std::str::contains(
+            work::prepared_identity(v, "{}", 0, 1048576),
+            "\ncontext 1048576\nslots 16\npool 2097152\nworld 2\n",
+        )
+            && work::prepared_identity(v, "{}", 0, 0) != work::prepared_identity(
+                v,
+                "{}",
+                0,
+                1048576,
+            )
+            && std::str::contains(work::prepared_identity(v, "{}", 0, 0), "\ncontext 2097152\n"),
+        "its settings, the context at most its pool",
+    );
+    let tp2 = variant(sha("b"));
+    std::test::assert_eq_str(
+        work::prepared_identity(tp2, "{}", 0, 1048576),
+        work::prepared_identity(tp2, "{}", 0, 524288),
+        "0.7.5's inputs keyed as before, whatever the context",
+    );
+
+    // what it made: the rank's own its Engram tables and its kernels
+    let made = data + "/assets-made";
+    run("mkdir\n-p\n" + made + "/model\n" + made + "/cache/assets\n" + made + "/cache/engram");
+    std::io::fs::write_file(made + "/cache/assets/rope.bin", "r") or discard;
+    std::io::fs::write_file(made + "/cache/assets/engram-token-map.bin", "tm") or discard;
+    std::io::fs::write_file(made + "/cache/assets/engram-token-map.bin.json", "{}") or discard;
+    std::io::fs::write_file(made + "/cache/assets/aot.tar", "aot") or discard;
+    std::io::fs::write_file(made + "/cache/engram/engram-l1-r1of2.bin", "e1") or discard;
+    std::io::fs::write_file(made + "/cache/engram/engram-manifest.json", "{}") or discard;
+    let said = node::made_said(made, 1, "dsv41-assets");
+    std::test::assert_eq_str(said.failure, "", "every file read back: " + said.failure);
+    for want in [
+        "cache/assets/rope.bin\t1\t",
+        "cache/assets/engram-token-map.bin.json\t2\t",
+        "cache/assets/aot.tar\t3\t",
+        "cache/engram/engram-l1-r1of2.bin\t2\t",
+        "cache/engram/engram-manifest.json\t2\t",
+    ] {
+        std::test::assert(
+            std::str::contains(said.lines, want),
+            "it lists " + want + ": " + said.lines,
+        );
+    }
+    std::test::assert(
+        std::str::contains(said.lines, "cache/assets/rope.bin\t1\t")
+            && node::rank_made("dsv41-assets", "cache/engram/engram-manifest.json")
+            && node::rank_made("dsv41-assets", "cache/assets/aot.tar")
+            && !node::rank_made("dsv41-assets", "cache/assets/rope.bin")
+            && !node::rank_made("dsv41-assets", "cache/assets/engram-token-map.bin")
+            && !node::rank_made("dsv41-tp2", "cache/engram/engram-l1-r1of2.bin"),
+        "the Engram tables and the kernels are the rank's own; the RoPE tables and the token map every rank's",
+    );
+    std::test::assert(
+        node::keep_measured(data + "/assets.measured", said.lines),
+        "a whole inventory",
+    );
+    // kept: read as it is only while its kernels are unpacked beside the
+    // pinned files
+    let kept = data + "/assets-kept";
+    run("mkdir\n-p\n" + kept + "/cache/assets\n" + kept + "/cache/engram");
+    std::io::fs::write_file(kept + "/cache/assets/rope.bin", "rrr") or discard;
+    std::io::fs::write_file(kept + "/cache/assets/aot.tar", "aaaa") or discard;
+    std::io::fs::write_file(kept + "/cache/engram/engram-l1-r0of2.bin", "eeeee") or discard;
+    std::test::assert_eq_str(
+        node::prepared_missing(kept, v, 0),
+        "cache/assets/aot",
+        "its kernels not unpacked",
+    );
+    run("mkdir\n-p\n" + kept + "/cache/assets/aot");
+    std::io::fs::write_file(kept + "/cache/assets/aot/aot.json", "{}") or discard;
+    std::test::assert_eq_str(node::prepared_missing(kept, v, 0), "", "every file and its kernels");
+
+    // ---- its ranks ------------------------------------------------------------------
+    std::test::assert_eq_str(
+        node::roce_env(NODE_A, "node-b"),
+        "-e\nTF_TP_ROCE_HCA=rocep1s0f0:3,roceP2p1s0f0:3\n-e\nNCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0\n-e\nNCCL_SOCKET_IFNAME=enp1s0f0np0\n-e\nNCCL_SOCKET_FAMILY=AF_INET\n-e\nNCCL_IB_GID_INDEX=3\n",
+        "RoCE on both ports' RDMA devices at the link's GID index",
+    );
+    std::test::assert_eq_str(
+        node::roce_env(NO_GID, "node-b"),
+        "-e\nTF_TP_ROCE_HCA=rocep1s0f0\n-e\nNCCL_IB_HCA=rocep1s0f0\n-e\nNCCL_SOCKET_IFNAME=enp1s0f0np0\n-e\nNCCL_SOCKET_FAMILY=AF_INET\n",
+        "a link that declares no GID index leaves the engine to find its RoCE v2 one",
+    );
+    std::test::assert_eq_str(node::roce_env(NODE_A, "node-g"), "", "no link: nothing");
+    // upstream stripes over two devices at most (`TooManyHcas` past them)
+    for ports in [3, 4] {
+        let mut list = "";
+        let mut i = 0;
+        while i < ports {
+            list = list + (if i > 0 { ", " } else { "" }) + "{\"ifname\": \"p" + to_string(i)
+                + "\", \"address\": \"198.51.10" + to_string(i) + ".1\", \"hca\": \"hca"
+                + to_string(i)
+                + "\"}";
+            i = i + 1;
+        }
+        let many = "{\"links\": [{\"peer\": \"node-b\", \"ports\": [" + list
+            + "], \"gid_index\": 3}]}";
+        let env = node::roce_env(many, "node-b");
+        std::test::assert(
+            std::str::contains(env, "-e\nTF_TP_ROCE_HCA=hca0:3,hca1:3\n")
+                && std::str::contains(env, "-e\nNCCL_IB_HCA=hca0,hca1\n")
+                && !std::str::contains(env, "hca2"),
+            "of " + to_string(ports) + " ports, the first two: " + env,
+        );
+    }
+    let lead = node::upstream_launch(
+        lead_part,
+        "deepseek-v4.1-flash-1214",
+        47100,
+        1048576,
+        node::shape_of(cfg),
+    );
+    std::test::assert_eq_str(
+        lead.command,
+        "/engine/bin/tensorfold-dsv41\nserve\n/model\n--host\n127.0.0.1\n--port\n47100\n--name\ndeepseek-v4.1-flash-1214\n--context\n1048576\n--parallel\n16\n--thinking\n--max-tokens\n32768",
+        "rank 0 serves on loopback, its slots its parallel",
+    );
+    std::test::assert(
+        std::str::ends_with(
+            lead.env,
+            "-e\nTF_TP_MASTER=198.51.100.1\n-e\nTF_TP_PORT=29501\n-e\nTF_RANK_SECRET_FILE=/run/voice/rank-secret\n",
+        ) && std::str::starts_with(lead.env, node::dsv41_env(0, 1048576, node::shape_of(cfg))),
+        "its place, where the ranks meet and the key they prove: " + lead.env,
+    );
+    let follow = node::upstream_launch(follow_part, "m", 0, 1048576, node::shape_of(cfg));
+    std::test::assert_eq_str(
+        follow.command,
+        "/engine/bin/tf-dsv41\nfollow\n/model\n/assets",
+        "rank 1 follows rank 0",
+    );
+    std::test::assert(
+        std::str::contains(follow.env, "-e\nTF_TP_RANK=1\n"),
+        "as rank 1, with the same settings",
+    );
+    let argv = node::upstream_argv(
+        "voice.node-a.ds",
+        "node-a",
+        "/data",
+        "/data/models/ds",
+        "/data/prepared/k",
+        node::rank_secret_file("/data", "ds"),
+        "/data/runtimes/e",
+        node::roce_env(NODE_A, "node-b"),
+        "nvcr.io/nvidia/pytorch@sha256:2140",
+        lead,
+    );
+    for want in [
+        "\n--network\nhost\n--ipc\nhost\n--gpus\nall\n--device\n/dev/infiniband\n",
+        "\n-e\nTF_TP_ROCE_HCA=rocep1s0f0:3,roceP2p1s0f0:3\n",
+        "\n--cap-add\nIPC_LOCK\n--env-file\n/data/runtimes/e/profile.env\n-e\nTF_TP_WORLD=2\n",
+        "\n-v\n/data/models/ds:/model:ro\n",
+        "\n-v\n/data/blobs:/data/blobs:ro\n",
+        "\n-v\n/data/prepared/k/cache/assets:/assets:ro\n",
+        "\n-v\n/data/prepared/k/cache/engram:/engram:ro\n",
+        "\n-v\n/data/run/ds.rank.key:/run/voice/rank-secret:ro\n",
+        "\n-v\n/data/runtimes/e:/engine:ro\n",
+        "\nnvcr.io/nvidia/pytorch@sha256:2140\n/engine/bin/tensorfold-dsv41\nserve\n",
+    ] {
+        std::test::assert(std::str::contains(argv, want), "rank 0's container has " + want);
+    }
+    std::test::assert(!std::str::contains(argv, "/kit"), "no kit: " + argv);
+    std::test::assert(!std::str::contains(argv, "\n-p\n"), "it publishes no port");
+    std::test::assert(
+        std::str::ends_with(node::rank_secret_file("/data", "ds"), "/run/ds.rank.key"),
+        "a key file under run/, which a stopped node's sweep removes",
+    );
+    std::test::assert(node::PLAN_PORT_AFTER == 7, "rank 0 listens at its rendezvous port and 7");
+    // the ranks meet on IPv4 alone, proving their placement's key
+    std::test::assert_eq_str(node::upstream_refusal(lead_part), "", "a part it starts");
+    // the part its node starts: upstream's over RoCE, its leader waited for
+    // at its plan port; 0.7.5's over its ring, at its rendezvous
+    let up_part = node::tensorfold_part(cfg, NODE_A, lead_part);
+    std::test::assert(
+        len(up_part.refusal) == 0
+            && up_part.env == node::roce_env(NODE_A, "node-b")
+            && up_part.meet == 29508,
+        "upstream's part: RoCE, and its follower at 29508",
+    );
+    let old_part = node::tensorfold_part(
+        config(variant(sha("b")), sha("5"), LEADER, "ds"),
+        NODE_A,
+        LEADER,
+    );
+    std::test::assert(
+        len(old_part.refusal) == 0
+            && old_part.env == node::lanes_env(NODE_A, "node-b")
+            && old_part.meet == 29501,
+        "0.7.5's as before",
+    );
+    let v6 = std::str::replace(lead_part, "198.51.100.1", "fe80::1");
+    std::test::assert(
+        std::str::contains(
+            node::tensorfold_part(upstream_config(v, sha("5"), v6, "ds"), NODE_A, v6).refusal,
+            "IPv4",
+        ),
+        "a part it does not start says why",
+    );
+    // a run kept when it is told its part's key anew keeps the newer one, so
+    // a start again proves what its peer was told; anything else told anew
+    // is no keep of this kind
+    let told_anew = std::str::replace(cfg, secret, sha("8"));
+    std::test::assert(
+        node::wanted_action(node::serving_identity(cfg), told_anew) == "keep",
+        "kept",
+    );
+    std::test::assert_eq_str(
+        node::kept_config(cfg, told_anew),
+        told_anew,
+        "with the key told last",
+    );
+    let keyless = std::str::replace(cfg, ", \"rank_secret\": \"" + secret + "\"", "");
+    std::test::assert_eq_str(
+        node::kept_config(keyless, cfg),
+        cfg,
+        "and one told a key it had none of",
+    );
+    std::test::assert_eq_str(node::kept_config(cfg, cfg), cfg, "the same, the same");
+    let replaced = std::str::replace(told_anew, "\"placement\": \"ds\"", "\"placement\": \"ds2\"");
+    std::test::assert_eq_str(
+        node::kept_config(cfg, replaced),
+        cfg,
+        "another placement's config is not taken for the key's sake",
+    );
+    // its key in a file only the node's account reads, gone with its server
+    let keyed = node::rank_secret_file(data, "ds");
+    run("mkdir\n-p\n" + data + "/run");
+    std::test::assert(node::write_rank_secret(keyed, lead_part), "its key written");
+    std::test::assert(
+        std::str::starts_with(node::run_out("ls\n-l\n" + keyed), "-rw-------")
+            && (std::io::fs::read_file(keyed) or "") == secret + "\n",
+        "0600, the part's key",
+    );
+    std::test::assert(
+        !node::write_rank_secret(
+            keyed,
+            std::str::replace(lead_part, ", \"rank_secret\": \"" + secret + "\"", ""),
+        ),
+        "a part with no key writes none",
+    );
+    node::stop_run(data, node::Run { seat: "ds", container: "voice.test.none" });
+    std::test::assert(!std::io::fs::file_exists(keyed), "removed with its server");
+    std::test::assert(
+        std::str::contains(
+            node::upstream_refusal(
+                std::str::replace(lead_part, "198.51.100.1", "fe80::1%enp1s0f0np0"),
+            ),
+            "IPv4 address alone",
+        ),
+        "not on IPv6",
+    );
+    std::test::assert(
+        std::str::contains(
+            node::upstream_refusal(
+                std::str::replace(lead_part, ", \"rank_secret\": \"" + secret + "\"", ""),
+            ),
+            "the api that told it is from before it",
+        ),
+        "nor without its placement's key",
+    );
+    // upstream's last words, as fabric/tp/fate.zig and serve_cli.zig say
+    // them: a rank that went down with its peer, or its own end
+    for peer in [
+        "rank 1: rank 0 stopped\n",
+        "warning: [tensorfold] tp fail-fast: rank 0: rank 1 failed in decode: CudaLaunchFailed; exiting (70) in 1000 ms so every rank restarts\n",
+        "[tensorfold] tp fail-fast: rank 1: rank 0 closed the fate channel (it failed, exited or was killed); exiting (70) in 1000 ms so every rank restarts\n",
+        "[tensorfold] tp fail-fast: rank 0: rank 1 sent a failure whose reason was cut short or did not open; exiting (70) in 1000 ms so every rank restarts\n",
+        "[tensorfold] tp fail-fast: rank 1: a peer failed; exiting (70) in 1000 ms so every rank restarts\n",
+    ] {
+        std::test::assert(node::peer_ended(peer), "its peer's end: " + peer);
+    }
+    for own in [
+        "[tensorfold] tp fail-fast: rank 1: rank 1 failed in decode: CudaLaunchFailed; exiting (70) in 1000 ms so every rank restarts\n",
+        "[tensorfold] tp fail-fast: rank 0: rank 0 failed in boot: OutOfMemory; exiting (70) in 1000 ms so every rank restarts\n",
+        "rank 1: following rank 0 failed: PlanLinkClosed\n",
+    ] {
+        std::test::assert(!node::peer_ended(own), "its own end: " + own);
+    }
 }
 
 fn run(argv: String) {

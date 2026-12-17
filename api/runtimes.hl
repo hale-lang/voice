@@ -103,6 +103,40 @@ fn training_method_name(v: TrainingMethod) -> String {
     };
 }
 
+/// The prepare steps a variant may name (`RecipeVariant.prepare`) and a
+/// TensorFold archive may implement (`RuntimeCreate.prepares`): what a node
+/// readies from a variant's files before its server first starts, in the
+/// runtime's image with its engine's tools. A variant that names one is
+/// placed only on a runtime that implements it (placements.hl
+/// `runtime_reading`).
+const PREPARE_DSV41_TP2: String = "dsv41-tp2";
+const PREPARE_DSV41_TP2_NATIVE: String = "dsv41-tp2-native";
+const PREPARE_DSV41_ASSETS: String = "dsv41-assets";
+
+/// True when `step` is a prepare step voice knows (`PREPARE_DSV41_TP2`,
+/// `PREPARE_DSV41_TP2_NATIVE`, `PREPARE_DSV41_ASSETS`).
+fn prepare_step_known(step: String) -> Bool {
+    return step == PREPARE_DSV41_TP2 || step == PREPARE_DSV41_TP2_NATIVE
+        || step == PREPARE_DSV41_ASSETS;
+}
+
+/// True when runtime `r` implements prepare step `step`
+/// (`RuntimeCreate.prepares`). A tensorfold runtime that names none (one
+/// kept before runtimes named theirs) implements dsv41-tp2 and
+/// dsv41-tp2-native, the two every TensorFold archive voice ran then
+/// implemented; no other runtime implements any.
+@bounded_by(r)
+fn implements_prepare(r: Runtime, step: String) -> Bool {
+    if !r.has_prepares {
+        return r.server == "tensorfold"
+            && (step == PREPARE_DSV41_TP2 || step == PREPARE_DSV41_TP2_NATIVE);
+    }
+    for p in r.prepares {
+        if p == step { return true; }
+    }
+    return false;
+}
+
 /// `RuntimeCreate`. `server` is one the node knows how to start (`SERVERS`).
 type RuntimeCreate {
     id: String;
@@ -125,6 +159,11 @@ type RuntimeCreate {
     // for its seat to take the job (training.hl); a trainer's alone
     has_methods: Bool = false;
     methods: bounded[TrainingMethod; 2];
+    // the prepare steps a TensorFold archive implements, which a variant's
+    // (`RecipeVariant.prepare`) must be among for it to be placed on it; a
+    // tensorfold runtime's alone
+    has_prepares: Bool = false;
+    prepares: bounded[String; 8];
 }
 
 /// `Runtime`. A shipped runtime has no `created_at`.
@@ -149,6 +188,8 @@ type Runtime {
     // a field that joins goes last, so the others keep their numbers
     has_methods: Bool = false;
     methods: bounded[TrainingMethod; 2];
+    has_prepares: Bool = false;
+    prepares: bounded[String; 8];
 }
 
 /// Voice's own (at most `SHIPPED_MAX`) and the operator's (the store's 64).
@@ -353,12 +394,22 @@ fn runtime_view(body: String, origin: Origin, dated: Bool, at: Time) -> Runtime 
         adapters: c.adapters,
         has_methods: c.has_methods,
         methods: c.methods,
+        has_prepares: c.has_prepares,
+        prepares: c.prepares,
     };
     // a trainer kept before runtimes named their methods trained
     // supervised alone, as every trainer then did
     if c.server == "unsloth" && !c.has_methods {
         v.has_methods = true;
         v.methods.push(TrainingMethod::supervised) or discard;
+    }
+    // a tensorfold runtime kept before runtimes named their prepare steps
+    // implements the two every TensorFold archive then did
+    // (`implements_prepare`)
+    if c.server == "tensorfold" && !c.has_prepares {
+        v.has_prepares = true;
+        v.prepares.push(PREPARE_DSV41_TP2) or discard;
+        v.prepares.push(PREPARE_DSV41_TP2_NATIVE) or discard;
     }
     return v;
 }
@@ -528,6 +579,30 @@ fn runtime_body(c: RuntimeCreate) -> String {
     if c.server == "tensorfold" && !c.has_compute_capabilities {
         return "!compute_capabilities\ta tensorfold runtime names the compute capabilities its kernels are built for";
     }
+    // the prepare steps its archive implements, each once: a variant that
+    // names one (`RecipeVariant.prepare`) is placed only on a runtime that
+    // implements it. A tensorfold runtime's alone; left out, it implements
+    // dsv41-tp2 and dsv41-tp2-native (`implements_prepare`)
+    if c.has_prepares {
+        if c.server != "tensorfold" {
+            return "!prepares\t`prepares` is a tensorfold runtime's alone";
+        }
+        if c.prepares.count() == 0 {
+            return "!prepares\t`prepares` names at least one prepare step";
+        }
+        let mut i = 0;
+        for p in c.prepares {
+            if !prepare_step_known(p) {
+                return "!prepares\ta prepare step is dsv41-tp2, dsv41-tp2-native or dsv41-assets";
+            }
+            let mut j = 0;
+            for q in c.prepares {
+                if j < i && q == p { return "!prepares\t`prepares` names each step once"; }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
     // a LoRA adapter over the weights, a trained recipe's (trained.hl):
     // vLLM loads one (`--enable-lora`) over safetensors weights; the other
     // servers voice starts load none yet
@@ -556,12 +631,16 @@ fn runtime_body(c: RuntimeCreate) -> String {
         has_compute_capabilities: c.has_compute_capabilities,
         adapters: c.adapters,
         has_methods: c.has_methods,
+        has_prepares: c.has_prepares,
     };
     for cc in c.compute_capabilities {
         r.compute_capabilities.push(cc) or discard;
     }
     for m in c.methods {
         r.methods.push(m) or discard;
+    }
+    for p in c.prepares {
+        r.prepares.push(p) or discard;
     }
     return runtime_create_json(r, c.formats, c.platforms);
 }
@@ -641,7 +720,19 @@ fn runtime_create_json(
                 ""
             }
         ) + compute_capabilities_field(r) + (if r.adapters { ", \"adapters\": true" } else { "" })
-        + methods_field(r) + "}";
+        + methods_field(r) + prepares_field(r) + "}";
+}
+
+/// `, "prepares": [...]` when the runtime names its prepare steps, "" when
+/// not.
+@bounded_by(r)
+fn prepares_field(r: Runtime) -> String {
+    if !r.has_prepares { return ""; }
+    let out = st::JsonList { };
+    for p in r.prepares {
+        out.add(jq(p));
+    }
+    return ", \"prepares\": [" + out.text() + "]";
 }
 
 /// `, "methods": [...]` for a trainer, "" for any other runtime.

@@ -691,6 +691,8 @@ fn recipe_body(
         if n > 8 { return "!variants\ta recipe has at most 8 variants"; }
         let v = variant_body(it.element, n, kind);
         if std::str::starts_with(v, "!") { return v; }
+        let pool = assets_pool_problem(v, context_length);
+        if len(pool) > 0 { return "!variants\tvariants[" + to_string(n - 1) + "]" + pool; }
         if len(v) > VARIANT_MAX {
             return "!variants\tvariants[" + to_string(n - 1) + "] is at most 45 KiB ("
                 + to_string(len(v))
@@ -1023,8 +1025,41 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     };
     if std::str::starts_with(sets, "!") { return sets; }
     let prepare = text_of(v, "prepare");
-    if prepare_given && prepare != "dsv41-tp2" && prepare != "dsv41-tp2-native" {
-        return "!variants\t" + at + ".prepare is dsv41-tp2 or dsv41-tp2-native";
+    // a step voice knows, placed only on a runtime that implements it
+    // (`RuntimeCreate.prepares`, placements.hl `runtime_reading`)
+    if prepare_given && !prepare_step_known(prepare) {
+        return "!variants\t" + at + ".prepare is dsv41-tp2, dsv41-tp2-native or dsv41-assets";
+    }
+    // upstream TensorFold serves at most 16 slots (`TF_DSV41_SLOTS`), its
+    // shape's `parallel`, and has no default shape of its own
+    if prepare == PREPARE_DSV41_ASSETS && !shape_given {
+        return "!variants\t" + at + " names dsv41-assets, so it says its shape";
+    }
+    if prepare == PREPARE_DSV41_ASSETS && std::json::find_int_field(shape, "parallel") > 16 {
+        return "!variants\t" + at
+            + ".shape.parallel is at most 16 for dsv41-assets: upstream TensorFold's slots";
+    }
+    // the pool its slots share (`TF_DSV41_POOL_TOKENS`) is at least 256
+    // positions (and at most what they hold, `assets_pool_problem`); and
+    // what its step reads: the model's config and tokenizer (the token
+    // map, the RoPE tables, the Engram tables' geometry) and the release's
+    // Engram shards (the packer's)
+    if prepare == PREPARE_DSV41_ASSETS && std::json::find_int_field(shape, "window") < 256 {
+        return "!variants\t" + at
+            + ".shape.window is at least 256 for dsv41-assets: upstream TensorFold's pool";
+    }
+    if prepare == PREPARE_DSV41_ASSETS
+        && !(
+            lists_path(std::json::find_field_raw(v, "files"), "config.json")
+                && lists_path(std::json::find_field_raw(v, "files"), "tokenizer.json")
+        )
+    {
+        return "!variants\t" + at
+            + " names dsv41-assets, which reads its config.json and tokenizer.json: it lists both";
+    }
+    if prepare == PREPARE_DSV41_ASSETS && !std::str::contains(sets, "{\"name\": \"engram\"") {
+        return "!variants\t" + at
+            + " names dsv41-assets, which packs the release's Engram tables: it names an engram set";
     }
     // a step's files are pinned once it has made them: named without them,
     // its node makes them, says their digests and serves nothing
@@ -1063,6 +1098,22 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         + (if prepared_given { ", \"prepared\": [" + prepared + "]" } else { "" })
         + (if shape_given { ", \"shape\": " + shape } else { "" })
         + (if training_given { ", \"training\": " + training } else { "" }) + "}";
+}
+
+/// Why a `dsv41-assets` variant's pool cannot be upstream TensorFold's
+/// (`TF_DSV41_POOL_TOKENS`, at most its slots times the context each is
+/// served: its `parallel` times the recipe's `context_length`, at most the
+/// pool itself; lib/work `served_context`), as the rest of a refusal; ""
+/// when it can, and for any other variant.
+fn assets_pool_problem(v: String, context_length: Int) -> String {
+    if std::json::find_string_field(v, "prepare") != PREPARE_DSV41_ASSETS { return ""; }
+    let shape = std::json::find_field_raw(v, "shape");
+    let window = std::json::find_int_field(shape, "window");
+    let parallel = std::json::find_int_field(shape, "parallel");
+    if window <= parallel * work::served_context(context_length, window) { return ""; }
+    return ".shape.window is at most its parallel times the context it serves ("
+        + to_string(parallel * work::served_context(context_length, window))
+        + "): upstream TensorFold's pool holds no more than its slots take";
 }
 
 /// The most tokens a variant suppresses: a model's stray ends are a few.

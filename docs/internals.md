@@ -1120,7 +1120,61 @@ the leader listens for on its link address alone) and waits for it as long
 as its seat is assigned, since each node starts its rank when its own
 inputs are ready. The leader, `tensorfold-native serve`, answers on
 loopback, and its seat is `up` once `/v1/models` answers, which it does
-once both ranks have joined and loaded. A seat that leaves the
+once both ranks have joined and loaded.
+
+A seat whose runtime implements `dsv41-assets` (`RuntimeCreate.prepares`,
+lib/work `upstream_tensorfold`) is upstream TensorFold's pair instead: its
+node starts that pair, and refuses a variant not readied by that step, as
+it refuses that step on any other runtime (the coordinator places neither);
+[`runtimes/tensorfold-dsv41`](../runtimes/tensorfold-dsv41) builds its
+archive. Its inputs are made as upstream's recipe makes them
+(`docs/recipes/deepseek-v41-cuda.md`), in six steps in the runtime's image
+with the archive's tools, no GPU and no network, each with the archive's
+engine settings (`profile.env`, handed to docker as an env file) and the
+placement's: the rank, the context the seat serves, its shape's slots (its
+`parallel`, at most 16) and the paged pool they share (its `window`), RoCE
+as the transport (`dsv41_env`). Engram's token map from the model's
+tokenizer and config (`tf-dsv41-token-map`); the RoPE tables for the
+context and the 2,048 rows a prefill reads past it
+(`dsv41_rope_tables.py`); the Triton variants the engine's own planner can
+launch at those settings as that rank (`tf-dsv41-assets aot-needs`), each
+compiled for the GB10 with the image's Triton and ptxas
+(`triton_fill.py compile`), packed into one file (`cache/assets/aot.tar`,
+sorted, owned by root and dated 0, so both nodes make the same bytes of the
+same kernels and the variant pins it as one file); and the rank's half of
+each of the release's Engram tables, packed from the `engram` set beside
+the model's config.json and read back against the release's own bytes
+(`tf-dsv41-engram-pack`, about 101 GB a rank), the step whose progress the
+seat says. The kernels and the Engram tables are each rank's own, the
+token map and the RoPE tables both ranks'. Its kept folder's key adds the
+settings those are made for: the context served, the slots, the pool and
+the two ranks (lib/work `prepared_identity`), so a placement of another
+context or shape makes its own. Once checked against the pins, the kernels
+are unpacked from their file into `cache/assets/aot/`, and a kept folder
+whose kernels are not there is made again. Rank 0,
+`tensorfold-dsv41 serve`, and rank 1, `tf-dsv41 follow /model /assets`,
+run as 0.7.5's do, the readied inputs at `/assets` and the rank's Engram
+tables at `/engram`, with no kit; the tensors cross the link by RoCE on its
+first two ports' RDMA devices (upstream stripes over two at most) at the GID
+index it declares (`TF_TP_ROCE_HCA`), and
+rank 1 connects to rank 0's plan port (its rendezvous port and 7, where the
+node watches for it) on the leader's link address, which must be IPv4.
+Every connection between them proves their placement's key
+(`ClusterPart.rank_secret`): HMAC-SHA256 of the placement's id under
+voice's rank root (32 random bytes the first api mints and keeps, store.md
+migration 64, never rotated; an api that cannot keep it does not start;
+a standalone api keeps it in its state directory's `rank-root`, so moving a
+voice from standalone onto a database mints a new root, and each pair takes
+its new key at its next assignment and restart),
+derived as the node's assignment is told (api/fleet.hl `told_config`) and
+kept in no row, view or change, and left out of the node's word of its
+inputs; a server kept when its part is told the key anew keeps the newer
+for its next start (node/run.hl `kept_config`). The
+node writes it to `run/<seat>.rank.key` (0600, mounted read-only,
+`TF_RANK_SECRET_FILE`) as the rank starts and removes it when it stops; a
+part that carries none is not started. A rank that ended because its peer
+did (`rank 0 stopped`, or a fail-fast line whose reason is the other
+rank's) is not counted as the seat's own end. A seat that leaves the
 assignment has its server stopped; one a stopped node left running is
 stopped when the node starts. It serves its
 local API from `node.yaml` (status, capabilities, local controls). It
@@ -1387,12 +1441,19 @@ down with the node's reason (node/fetch.hl `pull_image`); a set pinned by a mani
 and, apart, what it lists (its `bytes`, whose files the recipe does not
 name, so no report can say they are held), so a manifest held from a fetch
 cut off is no set held (`unheld_bytes`); and what a variant's prepare step
-makes counts (a step whose outputs are not pinned yet at its rank's half of
-the variant's weights, its weight file) unless a seat there readied the
+makes counts (a step whose outputs are not pinned yet at what its rank
+makes: half the variant's weights, its weight file, for `dsv41-tp2`; half
+its Engram set, its RoPE tables at its pool's rows and a 64 MiB allowance
+for its kernels (the archive's dry run compiled 1214's to about 12.3 MB),
+packed and unpacked, for `dsv41-assets`, whose pinned kernels count
+twice too)
+unless a seat there readied the
 same inputs (`readying_bytes`,
 lib/work `prepared_key`, the one the node keeps them under: the step, the
 runtime's image and engine, every file by its name and digest, every
-output pinned, and the rank), since the node checks its readied inputs
+output pinned, the rank, and for `dsv41-assets` the context, slots and pool
+its inputs are made for, the recipe's context threaded to the judgment for
+it), since the node checks its readied inputs
 apart from its store and makes again what is missing. A seat counts as
 having fetched and readied what its config names only when its node says
 it has verified the inputs of that very config (`SeatState.verified`, kept
@@ -2714,10 +2775,11 @@ newest 16 adoptions), the
 archives it unpacked (`runtimes/<sha256>`), each running server's log and,
 for an archive's process, its pid file (`run/<seat>.log`, `run/<seat>.pid`),
 an sd-server seat's key file (`run/<seat>.key`, 0600, mounted read-only
-into its container and gone when its server is), a TensorFold seat's file sets
-laid out (`sets/<seat>/`) and the inputs its rank readied
-(`prepared/<key>/`, about 93 GB, kept for the next seat that would make
-the same), and what its servers keep between starts: a vLLM seat's compiled
+into its container and gone when its server is), an upstream TensorFold
+rank's placement key (`run/<seat>.rank.key`, the same), a TensorFold seat's
+file sets laid out (`sets/<seat>/`) and the inputs its rank readied
+(`prepared/<key>/`, about 93 GB, or about 102 GB for upstream's, kept for
+the next seat that would make the same), and what its servers keep between starts: a vLLM seat's compiled
 graphs and FlashInfer's kernel autotune, `cache/<runtime>/`, one directory
 per runtime, tens of megabytes, so a vLLM seat started again skips most of
 its warm-up: on a DGX Spark serving gpt-oss-120b, the engine's

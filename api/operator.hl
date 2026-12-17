@@ -99,11 +99,17 @@ fn private_state(state: String) -> Bool fallible(TokenError) {
 /// The token kept at `path`: "" when there is none; refused when the file
 /// is readable by other users.
 fn kept_token(path: String) -> String fallible(TokenError) {
+    return kept_secret(path, "the operator token") or raise;
+}
+
+/// The secret (`what`) kept at `path`: "" when there is none; refused when
+/// the file is readable by other users.
+fn kept_secret(path: String, what: String) -> String fallible(TokenError) {
     if !std::io::fs::file_exists(path) { return ""; }
     let mode = mode_of(path);
     if mode < 0 || (mode & 63) != 0 {
         fail TokenError {
-            message: "the operator token's file " + path
+            message: what + "'s file " + path
                 + " is readable by other users, or its mode cannot be read: make it 600",
         };
     }
@@ -130,9 +136,20 @@ fn operator_token_file(state: String) -> String fallible(TokenError) {
 /// is there: the token kept under the name afterwards, `fresh` or the
 /// winner's.
 fn publish_operator_token(state: String, fresh: String) -> String fallible(TokenError) {
-    let path = state + "/" + OPERATOR_TOKEN_FILE;
-    let draft = std::io::fs::mktemp(state + "/.operator-token-", "") or fail TokenError {
-        message: "the operator token could not be written in " + state,
+    return publish_secret(state, OPERATOR_TOKEN_FILE, fresh, "the operator token") or raise;
+}
+
+/// Publish `fresh` as the state directory's secret `name` (`what`, as
+/// refusals say it) unless another is there, as `publish_operator_token`.
+fn publish_secret(
+    state: String,
+    name: String,
+    fresh: String,
+    what: String
+) -> String fallible(TokenError) {
+    let path = state + "/" + name;
+    let draft = std::io::fs::mktemp(state + "/." + name + "-", "") or fail TokenError {
+        message: what + " could not be written in " + state,
     };
     let mut written = true;
     std::io::fs::write_file(draft, fresh) or { written = false; };
@@ -149,10 +166,8 @@ fn publish_operator_token(state: String, fresh: String) -> String fallible(Token
     std::io::fs::unlink(draft) or discard;
     if linked { return fresh; }
     // another caller's token won the name: read back its whole value
-    let won = kept_token(path) or raise;
-    if len(won) == 0 {
-        fail TokenError { message: "the operator token could not be kept in " + path };
-    }
+    let won = kept_secret(path, what) or raise;
+    if len(won) == 0 { fail TokenError { message: what + " could not be kept in " + path }; }
     return won;
 }
 
@@ -237,6 +252,89 @@ locus OperatorKeys {
         };
         return thought_keys_of(token);
     }
+
+}
+
+// ---- the rank root ------------------------------------------------------
+//
+// The key placements' rank secrets are derived under (link.hl
+// `rank_secret_of`, protocol.yaml `ClusterPart.rank_secret`): 32 random
+// bytes, minted by the first api to start without one and kept, never
+// rotated, so every api over the store, and every restart, derives the same
+// secret for a placement for as long as it lives. It is voice's own, apart
+// from the operator token (which a habitat may rotate), and needs no
+// operator step: over a database its row (store.md migration 64), the
+// first writer's; standalone, a file in the state directory, as the
+// operator token's.
+
+/// The file a standalone api keeps its rank root in, in its state
+/// directory.
+const RANK_ROOT_FILE: String = "rank-root";
+
+/// A new rank root: 32 random bytes from the kernel, in hex.
+fn mint_rank_root() -> String fallible(TokenError) {
+    let b = std::os::getrandom(32) or fail TokenError { message: "no randomness from the kernel" };
+    return std::hex::encode(b);
+}
+
+/// The rank root over store `store`: the one kept, or one minted and kept
+/// now; refused when none is kept after.
+fn rank_root_kept(store: st::Store) -> String fallible(TokenError) {
+    let fresh = mint_rank_root() or raise;
+    let root = store.rank_root(fresh) or fail TokenError {
+        message: "the store could not keep the rank root: " + err.message,
+    };
+    if !rank_root_whole(root) { fail TokenError { message: "the store kept no rank root" }; }
+    return root;
+}
+
+/// A standalone api's rank root, from its state directory: the one kept
+/// there, or one minted and kept now (`publish_secret`).
+fn rank_root_file(state: String) -> String fallible(TokenError) {
+    private_state(state) or raise;
+    let kept = kept_secret(state + "/" + RANK_ROOT_FILE, "the rank root") or raise;
+    if rank_root_whole(kept) { return kept; }
+    if len(kept) > 0 {
+        fail TokenError { message: "the rank root's file in " + state + " is not 64 hex digits" };
+    }
+    let fresh = mint_rank_root() or raise;
+    let root = publish_secret(state, RANK_ROOT_FILE, fresh, "the rank root") or raise;
+    if !rank_root_whole(root) { fail TokenError { message: "the rank root could not be kept" }; }
+    return root;
+}
+
+/// Whether `root` is a rank root: 64 hex digits.
+fn rank_root_whole(root: String) -> Bool {
+    if len(root) != 64 { return false; }
+    let v = std::str::bytes_view(root);
+    let mut i = 0;
+    while i < 64 {
+        let b = std::str::byte_at(v, i);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The rank root as the api starts, as the key it derives with: over a
+/// database, its row; standalone, its state directory's. The process ends
+/// when there is none: an api without it would tell upstream TensorFold's
+/// pairs no key, and their ranks would not start.
+fn rank_root_at_start(database: String, state: String) -> Bytes {
+    let root = if len(database) > 0 {
+        rank_root_kept(st::PgStore { url: database }) or {
+            log_error("the rank root could not be kept", std::log::kv("why", err.message));
+            std::process::exit(1);
+            return b"";
+        }
+    } else {
+        rank_root_file(state_dir_or(state)) or {
+            log_error("the rank root could not be kept", std::log::kv("why", err.message));
+            std::process::exit(1);
+            return b"";
+        }
+    };
+    return std::bytes::from_string(root);
 }
 
 /// The operator token as the api starts: minted when none is kept. Over a

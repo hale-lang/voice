@@ -601,9 +601,11 @@ locus Placements {
                 }
                 continue;
             }
+            let mut at = judging;
+            at.context_length = recipe.context_length;
             let judged = judge_on(
                 recipe.variants.text,
-                judging,
+                at,
                 usable,
                 model_contract_name(recipe.contract),
             );
@@ -1400,6 +1402,7 @@ locus Placements {
                             held,
                             counted,
                             readied,
+                            std::json::find_int_field(seat.config, "context_length"),
                         );
                 }
                 continue;
@@ -1417,6 +1420,7 @@ locus Placements {
                         held,
                         counted,
                         readied,
+                        recipe.context_length,
                     );
             }
         }
@@ -1433,6 +1437,7 @@ locus Placements {
                     held,
                     counted,
                     readied,
+                    recipe.context_length,
                 );
         }
         let free = std::json::find_int_field(hw, "disk_free_bytes");
@@ -2845,7 +2850,13 @@ fn readied_at(store: st::Store, node: String) -> String fallible(st::StoreError)
                 0
             };
             out = out + "prepared "
-                + prepared_key(v, std::json::find_field_raw(seat.config, "runtime"), rank) + "\n";
+                + prepared_key(
+                    v,
+                    std::json::find_field_raw(seat.config, "runtime"),
+                    rank,
+                    std::json::find_int_field(seat.config, "context_length"),
+                )
+                + "\n";
         }
     }
     return out;
@@ -2875,7 +2886,7 @@ fn trainer_on(all: RuntimeList, hw: String, has: Bool, named: String, node: Stri
     if has && !known {
         return "!no runtime " + named + ": voice ships none, nor has the operator allowed one";
     }
-    let picked = runtime_reading("safetensors", hw, rts, work::TRAINING, false);
+    let picked = runtime_reading("safetensors", hw, rts, work::TRAINING, false, "");
     if len(picked) > 0 { return picked; }
     if has {
         return "!runtime " + named
@@ -3030,12 +3041,19 @@ fn not_held(sha: String, bytes: Int, held: HeldBlobs, counted: HeldBlobs) -> Int
 /// readied inputs apart from its store and makes again what is missing, so
 /// its inputs held are no inputs readied.
 @unbounded
-fn disk_now(v: String, runtime: String, rank: Int, stored: String, readied: String) -> Int {
+fn disk_now(
+    v: String,
+    runtime: String,
+    rank: Int,
+    stored: String,
+    readied: String,
+    context: Int
+) -> Int {
     let held = HeldBlobs { };
     hold_blobs(held, stored);
     let counted = HeldBlobs { };
     return unheld_bytes(v, held, counted, readied) + unheld_runtime(runtime, held, counted)
-        + readying_bytes(v, runtime, rank, readied);
+        + readying_bytes(v, runtime, rank, readied, context);
 }
 
 /// What runtime `runtime` (its `RuntimeCreate` JSON) fetches to a node's
@@ -3064,7 +3082,8 @@ fn unheld_runtime(runtime: String, held: HeldBlobs, counted: HeldBlobs) -> Int {
 /// disk beside what is counted already (`counted`, which this adds to): its
 /// files and its set's payloads not held (`unheld_bytes`), its runtime's
 /// archive not held (`unheld_runtime`), and what readying its inputs makes
-/// unless the node is known to hold it (`readying_bytes`), once by its key.
+/// unless the node is known to hold it (`readying_bytes`, its recipe's
+/// `context` among the key), once by its key.
 @unbounded
 fn disk_once(
     v: String,
@@ -3072,13 +3091,19 @@ fn disk_once(
     rank: Int,
     held: HeldBlobs,
     counted: HeldBlobs,
-    readied: String
+    readied: String,
+    context: Int
 ) -> Int {
-    let made = readying_bytes(v, runtime, rank, readied);
+    let made = readying_bytes(v, runtime, rank, readied, context);
     return unheld_bytes(v, held, counted, readied) + unheld_runtime(runtime, held, counted)
         + (
             if made > 0 {
-                not_held("prepared " + prepared_key(v, runtime, rank), made, HeldBlobs { }, counted)
+                not_held(
+                    "prepared " + prepared_key(v, runtime, rank, context),
+                    made,
+                    HeldBlobs { },
+                    counted,
+                )
             } else {
                 0
             }
@@ -3101,26 +3126,27 @@ fn rank_on(body: String, node: String) -> Int {
 
 /// What variant `v`'s prepare step makes on a node as rank `rank` under
 /// runtime `runtime` (`disk_need` past its files): none when a seat there
-/// readied the same inputs (`prepared <key>` in `readied`, `prepared_key`).
+/// readied the same inputs (`prepared <key>` in `readied`, `prepared_key`,
+/// with its recipe's `context`).
 @unbounded
-fn readying_bytes(v: String, runtime: String, rank: Int, readied: String) -> Int {
+fn readying_bytes(v: String, runtime: String, rank: Int, readied: String, context: Int) -> Int {
     let made = disk_need(v, rank) - fetched_bytes(v);
     if made <= 0 { return 0; }
-    if std::str::contains(readied, "\nprepared " + prepared_key(v, runtime, rank) + "\n") {
+    if std::str::contains(readied, "\nprepared " + prepared_key(v, runtime, rank, context) + "\n") {
         return 0;
     }
     return made;
 }
 
 /// What a seat's readied inputs are made from, as a key: lib/work
-/// `prepared_key` of variant `v`, runtime `runtime`'s artifact and the
-/// rank, the one the node keeps them under (node/tensorfold.hl
+/// `prepared_key` of variant `v`, runtime `runtime`'s artifact, the rank and
+/// the context its recipe says (`context`, a config's `context_length`), the one the node keeps them under (node/tensorfold.hl
 /// `prepared_dir`), every file by its name and digest among it. Two seats
 /// with the same key read the same inputs; a file renamed, kept whole, is
 /// read by the node from inputs of their own.
 @unbounded
-fn prepared_key(v: String, runtime: String, rank: Int) -> String {
-    return work::prepared_key(v, std::json::find_field_raw(runtime, "artifact"), rank);
+fn prepared_key(v: String, runtime: String, rank: Int, context: Int) -> String {
+    return work::prepared_key(v, std::json::find_field_raw(runtime, "artifact"), rank, context);
 }
 
 /// `j` with what its next node holds (in the order `judging_add` added
@@ -3213,7 +3239,9 @@ type PlacementFit {
 /// its requests served as `contract`'s (`ModelContract`, as named); with
 /// the variant voice picks reserved there.
 fn fit_recipe(recipe: Recipe, j: Judging, usable: RuntimeList, contract: String) -> PlacementFit {
-    let judged = judge_on(recipe.variants.text, j, usable, contract);
+    let mut at = j;
+    at.context_length = recipe.context_length;
+    let judged = judge_on(recipe.variants.text, at, usable, contract);
     let out = PlacementFit { judged: judged };
     if judged.best < 0 { return out; }
     let chosen = judged.fit.at(judged.best) or VariantFit { };
@@ -3418,7 +3446,8 @@ fn managed_config(
 /// the other node, where the ranks meet, the leader's address on the link
 /// (`master`) as this node reaches it at voice's rendezvous port (links.hl
 /// `SPAN_PORT`), and this node's end of the link (`link`, its `Link` JSON;
-/// cabling.hl `reached_from`).
+/// cabling.hl `reached_from`). Its `rank_secret` is never kept here: it is
+/// derived as the node is told (fleet.hl `told_config`).
 fn cluster_json(rank: Int, peer: String, master: String, link: String) -> String {
     return "{\"size\": 2, \"rank\": " + to_string(rank) + ", \"peer\": " + jq(peer)
         + ", \"master_addr\": " + jq(reached_from(master, link)) + ", \"master_port\": "
@@ -3496,19 +3525,25 @@ fn accelerator_rank(on: String) -> Int {
 /// (`RuntimeCreate.methods`); "" when none does.
 @bounded_by(rts)
 fn runtime_for(format: String, hw: String, rts: RuntimeList, contract: String) -> String {
-    return runtime_reading(format, hw, rts, contract, false);
+    return runtime_reading(format, hw, rts, contract, false, "");
 }
 
 /// `runtime_for`, among the runtimes that load adapters
 /// (`RuntimeCreate.adapters`) alone when `adapters`: a trained recipe's
-/// variant is served by one.
+/// variant is served by one; and, for a variant that names a prepare step
+/// (`prepare`, its `RecipeVariant.prepare`), among the runtimes that
+/// implement it alone (`implements_prepare`). A variant that names none is
+/// served by any but upstream TensorFold's pair (a runtime that implements
+/// `dsv41-assets`), which serves only a variant readied by that step.
+/// `ANY_PREPARE` asks which runtime reads it whatever its step.
 @bounded_by(rts)
 fn runtime_reading(
     format: String,
     hw: String,
     rts: RuntimeList,
     contract: String,
-    adapters: Bool
+    adapters: Bool,
+    prepare: String
 ) -> String {
     let os = std::json::find_string_field(hw, "os");
     let arch = std::json::find_string_field(hw, "arch");
@@ -3521,6 +3556,12 @@ fn runtime_reading(
         // decision models and only those, vLLM text and transcription
         if !work::serves_contract(r.server, contract) { continue; }
         if adapters && !r.adapters { continue; }
+        if prepare != ANY_PREPARE {
+            if len(prepare) > 0 && !implements_prepare(r, prepare) { continue; }
+            if prepare != PREPARE_DSV41_ASSETS && implements_prepare(r, PREPARE_DSV41_ASSETS) {
+                continue;
+            }
+        }
         let mut reads = false;
         for f in r.formats {
             if model_format_name(f) == format { reads = true; }
@@ -3592,6 +3633,27 @@ fn other_gpu(rts: RuntimeList, rt: String, j: Judging) -> String {
         }
     }
     return "";
+}
+
+/// `runtime_reading`'s word for a variant's prepare step, whatever it is.
+const ANY_PREPARE: String = "*";
+
+/// The prepare steps the runtime `id` implements (`implements_prepare`), as
+/// a reason says them: "dsv41-tp2 and dsv41-tp2-native", or "none".
+@bounded_by(rts)
+fn prepares_said(rts: RuntimeList, id: String) -> String {
+    let mut out = "";
+    let mut last = "";
+    for r in rts.data {
+        if r.id != id { continue; }
+        for step in [PREPARE_DSV41_TP2, PREPARE_DSV41_TP2_NATIVE, PREPARE_DSV41_ASSETS] {
+            if !implements_prepare(r, step) { continue; }
+            if len(last) > 0 { out = if len(out) > 0 { out + ", " + last } else { last }; }
+            last = step;
+        }
+    }
+    if len(last) == 0 { return "none"; }
+    return if len(out) > 0 { out + " and " + last } else { last };
 }
 
 /// True when the runtime `id` runs on processors, not an accelerator.
@@ -3725,6 +3787,10 @@ type Judging {
     // counts every variant's every file
     stored: bounded[String; 2];
     readied: bounded[String; 2];
+    // the context the judged recipe says (`Recipe.context_length`), which a
+    // prepare step's inputs are made for (lib/work `prepared_identity`); 0
+    // when not said
+    context_length: Int = 0;
 }
 
 /// `j` with node `name` added: its hardware `hw`, and `held` of its memory
@@ -3895,7 +3961,31 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
                 + contract,
         };
     }
-    let rt = runtime_reading(format, hw, rts, contract, trained);
+    // a variant that names a prepare step (`RecipeVariant.prepare`) only on a
+    // runtime that implements it (`RuntimeCreate.prepares`)
+    let prepare = std::json::find_string_field(v, "prepare");
+    let rt = runtime_reading(format, hw, rts, contract, trained, prepare);
+    let reads = if len(rt) == 0 {
+        runtime_reading(format, hw, rts, contract, trained, ANY_PREPARE)
+    } else {
+        ""
+    };
+    if len(reads) > 0 {
+        return VariantFit {
+            variant: id,
+            fits: false,
+            reason: (
+                if len(prepare) > 0 {
+                    "no runtime implements its prepare step " + prepare + ": "
+                } else {
+                    "it names no prepare step, and upstream TensorFold's pair serves only a variant readied by dsv41-assets: "
+                }
+            )
+                + reads + ", which reads " + format + " on " + runtime_on(rts, reads)
+                + (if parts > 1 { " across " + to_string(parts) + " nodes" } else { "" })
+                + ", implements " + prepares_said(rts, reads),
+        };
+    }
     if len(rt) == 0 {
         return VariantFit {
             variant: id,
@@ -3973,7 +4063,7 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
         let stored = j.stored.at(i) or "";
         let readied = j.readied.at(i) or "";
         let size = if len(stored) > 0 || len(readied) > 0 {
-            disk_now(v, runtime_body_of(rts, rt), i, stored, readied)
+            disk_now(v, runtime_body_of(rts, rt), i, stored, readied, j.context_length)
         } else {
             whole
         };
@@ -4021,25 +4111,73 @@ fn accelerators_said(hw: String) -> String {
 /// `rank`: every file it fetches (`fetched_bytes`), and what that node's
 /// prepare step makes (`prepared`: each file every rank makes, and its own
 /// rank's). A step named before its files are pinned makes them once, to
-/// say their digests, and is counted at its rank's weight file: half the
-/// variant's own files, which the two ranks split between them.
+/// say their digests, and is counted at what its rank makes: for
+/// dsv41-tp2 and dsv41-tp2-native its weight file, half the variant's own
+/// files, which the two ranks split between them; for dsv41-assets its
+/// packed Engram tables (half its `engram` set's), its RoPE tables (at most
+/// its pool's rows, `assets_rope_bytes`) and its kernels, twice
+/// (`AOT_ALLOWANCE`). A dsv41-assets step's pinned kernels count twice too:
+/// the file pinned and the folder unpacked beside it.
 @bounded_by(v)
 fn disk_need(v: String, rank: Int) -> Int {
     let mut size = fetched_bytes(v);
+    let assets = std::json::find_string_field(v, "prepare") == PREPARE_DSV41_ASSETS;
     if len(std::json::find_field_raw(v, "prepare")) > 0
         && len(std::json::find_field_raw(v, "prepared")) == 0
     {
+        if assets {
+            return size + (engram_bytes(v) + 1) / 2
+                + assets_rope_bytes(
+                    std::json::find_int_field(std::json::find_field_raw(v, "shape"), "window"),
+                )
+                + 2 * AOT_ALLOWANCE;
+        }
         return size + (files_bytes(std::json::find_field_raw(v, "files")) + 1) / 2;
     }
     let mut p = std::json::array_first(std::json::find_field_raw(v, "prepared"));
     while !p.done {
         let ranked = len(std::json::find_field_raw(p.element, "rank")) > 0;
         if !ranked || std::json::find_int_field(p.element, "rank") == rank {
-            size = size + std::json::find_int_field(p.element, "bytes");
+            let bytes = std::json::find_int_field(p.element, "bytes");
+            size = size + bytes;
+            if assets && std::json::find_string_field(p.element, "path") == AOT_PACK {
+                size = size + bytes;
+            }
         }
         p = std::json::array_next(p);
     }
     return size;
+}
+
+/// Where a dsv41-assets step packs its kernels (node/tensorfold.hl
+/// `AOT_PACK`), which its node unpacks beside the pinned file.
+const AOT_PACK: String = "cache/assets/aot.tar";
+
+/// What a dsv41-assets step's compiled kernels are allowed before its pins
+/// say what they take, held twice, packed and unpacked: the archive's own
+/// dry run compiled the 135 Triton variants upstream's planner names at
+/// 1214's shape (a pool of 2,097,152, 16 slots, context 1,048,576) to 135
+/// cubins of about 12.3 MB, so 64 MiB leaves room for a larger shape's.
+const AOT_ALLOWANCE: Int = 67108864;
+
+/// The bytes of the RoPE tables for a pool of `window` positions, at most:
+/// two fp32 tables of 64 columns, a row a position served and the 2,048 a
+/// prefill reads past it (`DSV41RP1`, its header beside).
+fn assets_rope_bytes(window: Int) -> Int {
+    return 2 * (window + 2048) * 64 * 4 + 64;
+}
+
+/// The bytes of variant `v`'s `engram` set's files, 0 for none.
+@bounded_by(v)
+fn engram_bytes(v: String) -> Int {
+    let mut it = std::json::array_first(std::json::find_field_raw(v, "file_sets"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "name") == "engram" {
+            return files_bytes(std::json::find_field_raw(it.element, "files"));
+        }
+        it = std::json::array_next(it);
+    }
+    return 0;
 }
 
 /// What a node fetches of variant `v`: its own files, and its file sets'

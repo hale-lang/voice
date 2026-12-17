@@ -369,7 +369,7 @@ locus NodePlane {
         // the answer carries it, at the version it moved on to
         self.store.reconcile_adopt(n.id) or fail store_failed(err);
         let current = self.own(ctx) or raise;
-        let a = assignment_of(self.store, current) or fail store_failed(err);
+        let a = assignment_of(self.store, self.link, current) or fail store_failed(err);
         return RegisteredRead {
             protocol: r.protocol,
             heartbeat_interval_ms: HEARTBEAT_MS,
@@ -382,7 +382,7 @@ locus NodePlane {
     /// `getAssignment`.
     fn assignment_read(ctx: std::api::Context) -> AssignmentRead fallible(ApiError) {
         let n = self.own(ctx) or raise;
-        return assignment_of(self.store, n) or fail store_failed(err);
+        return assignment_of(self.store, self.link, n) or fail store_failed(err);
     }
 
     /// `nodeHeartbeat`: alive, its load, and its seats. A node that says
@@ -726,8 +726,14 @@ fn is_seat_status(s: String) -> Bool {
 /// registered `standby` (`standby_unknown`), which would start it, and a
 /// training seat to one that has not registered `training`
 /// (`training_unknown`), and a seat that serves a trained recipe's adapter
-/// to one that has not registered `adapters` (`adapter_unknown`).
-fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st::StoreError) {
+/// to one that has not registered `adapters` (`adapter_unknown`). A part of
+/// upstream TensorFold's pair carries the key its ranks prove to each
+/// other, derived as it is told (`told_config`) and kept nowhere.
+fn assignment_of(
+    store: st::Store,
+    link: Link,
+    n: st::NodeRow
+) -> AssignmentRead fallible(st::StoreError) {
     let f = store.fleet(n.id) or raise;
     let mut out = AssignmentRead { version: n.assignment_version };
     if n.revoked { return out; }
@@ -746,7 +752,7 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
                 account: s.account,
                 concurrency: seat_concurrency(s),
                 enabled: len(assigned_disabled(f, s)) == 0,
-                config: s.config,
+                config: told_config(link, s.config),
             };
             a.serves = s.serves.items;
             a.data_classes = s.data_classes.items;
@@ -759,6 +765,25 @@ fn assignment_of(store: st::Store, n: st::NodeRow) -> AssignmentRead fallible(st
     // (datasets.hl)
     out.adopt = store.adopt_sent(n.id) or raise;
     return out;
+}
+
+/// A seat's `config` as its node is told it: a part of upstream TensorFold's
+/// pair (lib/work `upstream_tensorfold`) with its placement's rank secret
+/// (`Link.rank_secret`, protocol.yaml `ClusterPart.rank_secret`) as its
+/// part's last member, derived now from the placement's id and kept in no
+/// row, view or change; any other as it is stored. The node's word of its
+/// inputs leaves the secret out (lib/work `serving_identity`), so it is
+/// judged against the config as stored.
+fn told_config(link: Link, config: String) -> String {
+    let cluster = std::str::trim(std::json::find_field_raw(config, "cluster"));
+    if len(cluster) == 0
+        || !work::upstream_tensorfold(std::json::find_field_raw(config, "runtime"))
+    {
+        return config;
+    }
+    let secret = link.rank_secret(std::json::find_string_field(config, "placement"));
+    if len(secret) == 0 { return config; }
+    return std::str::replace(config, cluster, work::with_rank_secret(cluster, secret));
 }
 
 /// Why seat `s` is assigned disabled to its node, as it last registered
@@ -1586,6 +1611,6 @@ fn tell_assignment(store: st::Store, link: Link, node: String) fallible(st::Stor
     if !n.present || n.revoked { return; }
     let f = store.fleet(node) or raise;
     if !f.present { return; }
-    let a = assignment_of(store, n) or raise;
+    let a = assignment_of(store, link, n) or raise;
     link.assign(node, assign_message(a));
 }

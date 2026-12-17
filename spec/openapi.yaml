@@ -8558,8 +8558,10 @@ components:
                 enum: [engram, kit]
                 description: |
                   `engram`: a DeepSeek-V4.1 checkpoint's Engram tables, which
-                  TensorFold reads at /engram. `kit`: TensorFold's kernel kit
-                  for the model, which it reads at /kit.
+                  TensorFold 0.7.5 reads at /engram, and from which upstream
+                  TensorFold's prepare step (`dsv41-assets`) packs each rank's
+                  half. `kit`: TensorFold 0.7.5's kernel kit for the model,
+                  which it reads at /kit.
               source:
                 type: object
                 required: [hub, repo, revision]
@@ -8610,26 +8612,47 @@ components:
                 not: { required: [files] }
         prepare:
           type: string
-          enum: [dsv41-tp2, dsv41-tp2-native]
+          enum: [dsv41-tp2, dsv41-tp2-native, dsv41-assets]
           description: |
             What its node readies from its files before its server first
-            starts, once, and keeps (`prepared`). `dsv41-tp2`: TensorFold's
-            inputs for DeepSeek-V4.1 across two nodes, made in the runtime's
-            image with the engine's tools (no GPU, no network): the model
-            folder's two added files (the recipe's `serving_1017.py`, for a
-            checkpoint in its converter's tensor names), then the node's
-            rank's weight file and Engram's token map (`node_inputs.sh`).
+            starts, once, and keeps (`prepared`), in the runtime's image with
+            the engine's tools (no GPU, no network). A variant that names a
+            step is placed only on a runtime that implements it
+            (`RuntimeCreate.prepares`). `dsv41-tp2`: TensorFold 0.7.5's
+            inputs for DeepSeek-V4.1 across two nodes: the model folder's two
+            added files (the recipe's `serving_1017.py`, for a checkpoint in
+            its converter's tensor names), then the node's rank's weight file
+            and Engram's token map (`node_inputs.sh`).
             `dsv41-tp2-native`: the same for a checkpoint already in the
             engine's names (DSpark's Markov head as `markov_head.embed` and
             `markov_head.head`, Engram's q and k in F32), whose model folder
-            takes the recipe's chat template alone. A seat is `starting`
-            meanwhile, its `reason` the step and how far. Only an `exl3`
-            variant names one.
+            takes the recipe's chat template alone. `dsv41-assets`: upstream
+            TensorFold's inputs for DeepSeek-V4.1 across two nodes, as its
+            recipe makes them (`docs/recipes/deepseek-v41-cuda.md`): Engram's
+            token map from the model's tokenizer and config, with its
+            provenance beside it (`cache/assets/engram-token-map.bin`,
+            `.json`); the RoPE tables for the context the seat serves and the
+            2,048 rows a prefill reads past it (`cache/assets/rope.bin`); the
+            Triton kernels the engine's planner can launch at the seat's
+            settings and rank, compiled for the GPU and packed into one file
+            (`cache/assets/aot.tar`, unpacked beside it once checked); and the
+            rank's half of the release's Engram tables, packed from the
+            `engram` set, with their manifest (`cache/engram/`). Its variant
+            says its shape (`shape`): its `parallel` at most 16, its
+            `window` at least 256 and at most its `parallel` times the
+            context it serves; it lists its `config.json` and
+            `tokenizer.json`, and names an `engram` set. Only upstream
+            TensorFold's pair (a runtime that implements the step) serves
+            it, and that pair serves no other variant. A seat is
+            `starting` meanwhile, its `reason` the step and how far. Only an
+            `exl3` variant names one.
 
             Named before what it makes is pinned (no `prepared`), its node
             makes the files once to say them, and serves nothing: its seat is
-            `down`, its `reason` each file's path, size and sha256 (a rank's
-            weight file with its rank), for the operator to pin in
+            `down`, its `reason` each file's path, size and sha256, each
+            file of its rank's own with its rank (`dsv41-tp2`'s weight
+            file; `dsv41-assets`'s Engram tables, their manifest and
+            `aot.tar`), for the operator to pin in
             `prepared` and place the variant again. What it made is not
             kept; voice never serves a file it has not pinned.
         prepared:
@@ -8646,8 +8669,13 @@ components:
             node's data directory, keyed by everything they are made from and
             must be: the prepare step, the image and the engine, every file of
             the variant and its sets by name and digest, these pins and the
-            rank. A seat placed again with the same reads them at once, while
-            every file is there at its size; one gone, they are made again.
+            rank, and for `dsv41-assets` the settings its kernels and RoPE
+            tables are made for (the context served, the recipe's
+            `context_length` at most the shape's `window`; the shape's
+            `parallel` and `window`; two ranks). A seat placed again with the
+            same reads them at once, while every file is there at its size
+            (and `dsv41-assets`'s kernels unpacked); one gone, they are made
+            again.
           items:
             type: object
             required: [path, bytes, sha256]
@@ -8675,7 +8703,12 @@ components:
             `context_length` or the window, whichever is less. Only an
             `exl3` variant says one; one that says none is served at
             DeepSeek-V4.1-Flash-1017's release shape (7,340,032 positions,
-            32 streams, 32 requests at once).
+            32 streams, 32 requests at once). On upstream TensorFold (a
+            variant that names `dsv41-assets`, which says its shape always)
+            the window is the paged pool its slots share
+            (`TF_DSV41_POOL_TOKENS`) and `parallel` its slots
+            (`TF_DSV41_SLOTS`, at most 16), each serving one request; its
+            engine reads no `streams`.
           properties:
             window: { type: integer, minimum: 1, maximum: 134217728 }
             streams: { type: integer, minimum: 1, maximum: 32 }
@@ -8683,7 +8716,7 @@ components:
               type: integer
               minimum: 1
               maximum: 32
-              description: At most its `streams`.
+              description: At most its `streams`, and at most 16 for a variant that names `dsv41-assets`.
         training:
           $ref: '#/components/schemas/RecipeVariantTraining'
         adapter:
@@ -8905,7 +8938,11 @@ components:
             serving vLLM across two DGX Sparks runs it. `lanes`:
             TensorFold's two ranks, the leader serving (`tensorfold-native
             serve`) and the follower running its lanes (`tf-dsv41-lanes`),
-            meeting at the leader's address on the link; a `lanes` runtime
+            meeting at the leader's address on the link (upstream
+            TensorFold's, a runtime that implements `dsv41-assets`: the
+            leader `tensorfold-dsv41 serve` and the follower `tf-dsv41
+            follow`, proving a key both hold to each other before anything
+            else crosses, protocol.yaml `ClusterPart.rank_secret`); a `lanes` runtime
             runs only across two nodes, and a placement on one never chooses
             it.
         compute_capabilities:
@@ -8971,6 +9008,29 @@ components:
           items:
             type: string
             enum: [supervised, dpo]
+        prepares:
+          type: array
+          minItems: 1
+          maxItems: 3
+          uniqueItems: true
+          description: |
+            The prepare steps its engine archive implements
+            (`RecipeVariant.prepare`), each once: a fact of the archive, which
+            a `tensorfold` runtime names and no other runtime does. A
+            variant that names a step is placed only on a runtime that
+            implements it, and a variant that names none on any that reads
+            its format but upstream TensorFold's pair. `tensorfold-0.7.5`
+            implements `dsv41-tp2` and `dsv41-tp2-native`, the inputs its
+            fork's engine reads; upstream TensorFold 1.4.4's archive
+            implements `dsv41-assets`, and a runtime that does is upstream's
+            pair, which its node starts for it (and serves only a variant
+            readied by that step). A
+            `tensorfold` runtime the operator allowed before runtimes named
+            their steps is answered as implementing `dsv41-tp2` and
+            `dsv41-tp2-native`, as every TensorFold archive voice ran then did.
+          items:
+            type: string
+            enum: [dsv41-tp2, dsv41-tp2-native, dsv41-assets]
       allOf:
         # an unsloth runtime: voice's trainer image, reading safetensors,
         # on one node, naming the methods it trains
@@ -8999,6 +9059,12 @@ components:
           then:
             properties:
               server: { const: unsloth }
+        # prepare steps are a tensorfold archive's alone
+        - if:
+            required: [prepares]
+          then:
+            properties:
+              server: { const: tensorfold }
 
     Runtime:
       allOf:

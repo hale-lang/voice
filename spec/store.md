@@ -2523,3 +2523,27 @@ again.
 update node set assignment_version = assignment_version + 1 where id in (select seat.node from seat where seat.config->'variant'->>'format' = 'gguf' and seat.config->'variant'->'source'->>'repo' = 'ggml-org/Qwen4-35B-A3B-GGUF' and seat.config->'variant'->'source'->>'revision' = 'd41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e' and seat.config->'variant'->'suppressed_tokens' is null);
 update seat set config = jsonb_set(seat.config, '{variant,suppressed_tokens}', '[{"id": 248044, "piece": "<|endoftext|>"}]'::jsonb), config_version = node.assignment_version from node where node.id = seat.node and seat.config->'variant'->>'format' = 'gguf' and seat.config->'variant'->'source'->>'repo' = 'ggml-org/Qwen4-35B-A3B-GGUF' and seat.config->'variant'->'source'->>'revision' = 'd41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e' and seat.config->'variant'->'suppressed_tokens' is null;
 ```
+
+### Migration 64: the rank root
+
+The key placements' rank secrets are derived under (protocol.yaml
+`ClusterPart.rank_secret`): 32 random bytes, in hex, minted by the first
+api to start over the store without one and kept in one row, never
+rotated, so every api instance, whenever it started, derives the same
+secret for a placement and both ranks of an upstream TensorFold pair prove
+the same key. It is voice's own, apart from the operator token, which a
+habitat may rotate. An api keeps it as the first writer wins, and reads
+back the row kept; one that cannot does not start. A standalone api keeps
+its own in its state directory, as its operator token.
+
+```sql
+create table rank_root (
+  id   boolean primary key default true check (id),
+  root text not null
+);
+```
+
+```sql
+insert into rank_root (root) values ($fresh)
+on conflict (id) do nothing;
+```

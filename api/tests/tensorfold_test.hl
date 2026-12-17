@@ -7,6 +7,7 @@
 // node's disk counted with what it keeps, and refuses it beside other seats.
 import ".." as api;
 import "../../lib/work" as work;
+import "../../store" as st;
 
 const H: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -44,6 +45,17 @@ fn tensorfold() -> api::RuntimeCreate {
     return c;
 }
 
+/// Upstream TensorFold 1.4.4's runtime: the same image, its own archive,
+/// implementing the prepare step its recipe's inputs are made by.
+fn upstream() -> api::RuntimeCreate {
+    let mut c = tensorfold();
+    c.id = "tensorfold-1.4.4";
+    c.artifact.archive.url = "https://example.com/tf-1.4.4.tar.gz";
+    c.has_prepares = true;
+    c.prepares.push("dsv41-assets") or discard;
+    return c;
+}
+
 fn view(c: api::RuntimeCreate) -> api::Runtime {
     let mut r = api::Runtime {
         id: c.id,
@@ -53,9 +65,13 @@ fn view(c: api::RuntimeCreate) -> api::Runtime {
         has_multi_node: c.has_multi_node,
         multi_node: c.multi_node,
         has_compute_capabilities: c.has_compute_capabilities,
+        has_prepares: c.has_prepares,
     };
     for cc in c.compute_capabilities {
         r.compute_capabilities.push(cc) or discard;
+    }
+    for p in c.prepares {
+        r.prepares.push(p) or discard;
     }
     for f in c.formats {
         r.formats.push(f) or discard;
@@ -274,7 +290,7 @@ fn main() {
     );
     refused(
         std::str::replace(v, "\"prepare\": \"dsv41-tp2\"", "\"prepare\": \"convert\""),
-        ".prepare is dsv41-tp2 or dsv41-tp2-native",
+        ".prepare is dsv41-tp2, dsv41-tp2-native or dsv41-assets",
     );
     // a step named before its files are pinned: its node makes them to say
     // their digests, and serves nothing
@@ -463,6 +479,318 @@ fn main() {
         "a TensorFold seat carries tools",
     );
 
+    // ---- the prepare steps a runtime implements ---------------------------------
+    let up_body = api::runtime_body(upstream());
+    std::test::assert(
+        std::str::ends_with(up_body, ", \"prepares\": [\"dsv41-assets\"]}"),
+        "a tensorfold runtime is kept with the steps it implements: " + up_body,
+    );
+    std::test::assert(
+        !std::str::contains(api::runtime_body(tensorfold()), "prepares"),
+        "one that names none is kept as it came",
+    );
+    let mut unknown_step = upstream();
+    unknown_step.prepares.push("convert") or discard;
+    let mut twice = upstream();
+    twice.prepares.push("dsv41-assets") or discard;
+    let mut none_named = tensorfold();
+    none_named.has_prepares = true;
+    let mut vllm_steps = api::RuntimeCreate {
+        id: "vllm-steps",
+        license: api::License { name: "apache-2.0", url: "https://github.com/vllm-project/vllm" },
+        server: "vllm",
+        accelerator: api::RuntimeAccelerator::cuda,
+        artifact: api::RuntimeArtifact {
+            kind: api::ArtifactKind::container,
+            has_image: true,
+            image: "nvcr.io/nvidia/vllm",
+            has_digest: true,
+            digest: "sha256:" + H,
+        },
+        has_prepares: true,
+    };
+    vllm_steps.formats.push(api::ModelFormat::safetensors) or discard;
+    vllm_steps.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    vllm_steps.prepares.push("dsv41-assets") or discard;
+    std::test::assert_eq_str(
+        api::runtime_body(unknown_step),
+        "!prepares\ta prepare step is dsv41-tp2, dsv41-tp2-native or dsv41-assets",
+        "a step voice knows",
+    );
+    std::test::assert_eq_str(
+        api::runtime_body(twice),
+        "!prepares\t`prepares` names each step once",
+        "each once",
+    );
+    std::test::assert_eq_str(
+        api::runtime_body(none_named),
+        "!prepares\t`prepares` names at least one prepare step",
+        "at least one",
+    );
+    std::test::assert_eq_str(
+        api::runtime_body(vllm_steps),
+        "!prepares\t`prepares` is a tensorfold runtime's alone",
+        "a tensorfold archive's alone",
+    );
+    // a tensorfold runtime kept before runtimes named their steps
+    // implements the two every archive voice ran then did
+    let older = api::runtime_view(
+        api::runtime_body(tensorfold()),
+        api::Origin::operator,
+        false,
+        `1970-01-01T00:00:00Z`,
+    ) or api::Runtime { };
+    std::test::assert(
+        older.has_prepares && older.prepares.count() == 2
+            && api::implements_prepare(older, "dsv41-tp2")
+            && api::implements_prepare(older, "dsv41-tp2-native")
+            && !api::implements_prepare(older, "dsv41-assets"),
+        "an older tensorfold runtime implements dsv41-tp2 and dsv41-tp2-native",
+    );
+    std::test::assert(
+        api::implements_prepare(view(upstream()), "dsv41-assets")
+            && !api::implements_prepare(view(upstream()), "dsv41-tp2"),
+        "upstream's implements dsv41-assets alone",
+    );
+
+    // a variant is placed on a runtime that implements its step, whichever
+    // reads its format first; one that names none, on any
+    // (its model's config and tokenizer listed, which its step reads)
+    let assets_v = std::str::replace(
+        std::str::replace(
+            std::str::replace(
+                v[0..std::str::index_of(v, ", \"prepared\": [")] + "}",
+                "\"prepare\": \"dsv41-tp2\"",
+                "\"prepare\": \"dsv41-assets\"",
+            ),
+            "\"memory_bytes\": 217000000000,",
+            "\"memory_bytes\": 217000000000, \"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 16},",
+        ),
+        "{\"path\": \"model-00001-of-00001.safetensors\"",
+        "{\"path\": \"config.json\", \"bytes\": 1, \"sha256\": \"" + H
+            + "\"}, {\"path\": \"tokenizer.json\", \"bytes\": 1, \"sha256\": \"" + H
+            + "\"}, {\"path\": \"model-00001-of-00001.safetensors\"",
+    );
+    std::test::assert(
+        api::disk_need(assets_v, 0)
+            == 2 + 184720354763 + 101535150936 + 101537926640 + 65046 + 720379156
+            + 101536538788 + api::assets_rope_bytes(2097152) + 2 * api::AOT_ALLOWANCE,
+        "an unpinned dsv41-assets step is counted at its rank's half of the Engram tables, its RoPE tables and its kernels",
+    );
+    // pinned, its kernels count twice: the file, and the folder beside it
+    let pinned_assets = assets_v[0..(len(assets_v) - 1)]
+        + ", \"prepared\": [{\"path\": \"cache/assets/rope.bin\", \"bytes\": 100, \"sha256\": \""
+        + H
+        + "\"}, {\"path\": \"cache/assets/aot.tar\", \"bytes\": 10, \"sha256\": \"" + H
+        + "\", \"rank\": 0}, {\"path\": \"cache/engram/engram-l1-r0of2.bin\", \"bytes\": 1000, \"sha256\": \""
+        + H + "\", \"rank\": 0}]}";
+    std::test::assert(
+        api::disk_need(pinned_assets, 0) - api::disk_need(pinned_assets, 1) == 1020
+            && api::disk_need(pinned_assets, 1) == api::fetched_bytes(pinned_assets) + 100,
+        "its rank's kernels twice, its Engram tables, and the RoPE tables every rank makes",
+    );
+    let on_old = api::judge_on("[" + assets_v + "]", pair, rts, "generative");
+    let not_old = on_old.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        on_old.best < 0
+            && std::str::starts_with(
+                not_old.reason,
+                "no runtime implements its prepare step dsv41-assets: tensorfold-0.7.5, which reads exl3 on cuda across 2 nodes, implements dsv41-tp2 and dsv41-tp2-native",
+            ),
+        "not on a runtime that does not implement its step: " + not_old.reason,
+    );
+    let mut steps = api::RuntimeList { };
+    steps.data.push(view(tensorfold())) or discard;
+    steps.data.push(view(upstream())) or discard;
+    let on_new = api::judge_on("[" + assets_v + "]", pair, steps, "generative");
+    let fits_new = on_new.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        on_new.best == 0 && fits_new.runtime == "tensorfold-1.4.4",
+        "on the runtime that implements it: " + fits_new.reason,
+    );
+    let mut upstream_first = api::RuntimeList { };
+    upstream_first.data.push(view(upstream())) or discard;
+    upstream_first.data.push(view(tensorfold())) or discard;
+    let tp2_fit = api::judge_on("[" + v + "]", pair, upstream_first, "generative");
+    let tp2_on = tp2_fit.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        tp2_fit.best == 0 && tp2_on.runtime == "tensorfold-0.7.5",
+        "a dsv41-tp2 variant on the runtime that implements it, listed after another: "
+            + tp2_on.reason,
+    );
+    // a variant that names dsv41-assets says its shape, at most 16 slots
+    let assets_kept = api::recipe_body(
+        "r",
+        api::License { name: "mit", url: "https://x.org/l" },
+        1048576,
+        0,
+        "",
+        "[" + assets_v + "]",
+    );
+    std::test::assert(
+        !std::str::starts_with(assets_kept, "!")
+            && std::str::contains(assets_kept, "\"prepare\": \"dsv41-assets\""),
+        "a dsv41-assets variant is taken: " + assets_kept,
+    );
+    refused(
+        std::str::replace(
+            assets_v,
+            " \"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 16},",
+            "",
+        ),
+        "names dsv41-assets, so it says its shape",
+    );
+    refused(
+        std::str::replace(
+            assets_v,
+            "\"streams\": 16, \"parallel\": 16}",
+            "\"streams\": 32, \"parallel\": 24}",
+        ),
+        ".shape.parallel is at most 16 for dsv41-assets",
+    );
+
+    // a variant that names no step is never upstream's: its pair reads only
+    // what dsv41-assets readies
+    let stepless = v[0..std::str::index_of(v, ", \"prepare\": ")] + "}";
+    let mut upstream_only = api::RuntimeList { };
+    upstream_only.data.push(view(upstream())) or discard;
+    let on_upstream = api::judge_on("[" + stepless + "]", pair, upstream_only, "generative");
+    let not_upstream = on_upstream.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        on_upstream.best < 0
+            && std::str::starts_with(
+                not_upstream.reason,
+                "it names no prepare step, and upstream TensorFold's pair serves only a variant readied by dsv41-assets: tensorfold-1.4.4",
+            ),
+        "a step-less variant is not placed on upstream's pair: " + not_upstream.reason,
+    );
+    let on_both = api::judge_on("[" + stepless + "]", pair, steps, "generative");
+    let stepless_fit = on_both.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        on_both.best == 0 && stepless_fit.runtime == "tensorfold-0.7.5",
+        "but on 0.7.5's beside it: " + stepless_fit.reason,
+    );
+    // what its step reads, and a pool its slots can hold
+    refused(
+        std::str::replace(
+            assets_v,
+            "{\"path\": \"config.json\", \"bytes\": 1, \"sha256\": \"" + H + "\"}, ",
+            "",
+        ),
+        "which reads its config.json and tokenizer.json",
+    );
+    let readable = assets_v;
+    let engramless = std::str::replace(
+        readable,
+        "{\"name\": \"engram\", \"source\": " + src("o/orig"),
+        "{\"name\": \"kit\", \"source\": " + src("o/orig"),
+    );
+    refused(
+        std::str::replace(
+            engramless,
+            "}, {\"name\": \"kit\", \"source\": " + src("o/kit")
+                + ", \"manifest\": {\"path\": \"kit/MANIFEST\", \"bytes\": 65046, \"sha256\": \""
+                + H
+                + "\"}, \"bytes\": 720379156}",
+            "}",
+        ),
+        "it names an engram set",
+    );
+    refused(
+        std::str::replace(readable, "\"window\": 2097152", "\"window\": 255"),
+        ".shape.window is at least 256 for dsv41-assets",
+    );
+    std::test::assert(
+        std::str::contains(
+            api::recipe_body(
+                "r",
+                api::License { name: "mit", url: "https://x.org/l" },
+                65536,
+                0,
+                "",
+                "[" + readable + "]",
+            ),
+            ".shape.window is at most its parallel times the context it serves (1048576)",
+        ),
+        "a pool larger than its 16 slots of the recipe's context hold is refused",
+    );
+
+    // ---- the key its ranks prove, derived as its node is told -------------------
+    let up_runtime = api::runtime_body(upstream());
+    let part = "{\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501}";
+    let stored = "{\"placement\": \"ds\", \"model\": \"m\", \"runtime\": " + up_runtime
+        + ", \"cluster\": " + part + "}";
+    // the root: voice's own, minted once over the store and read back by
+    // every api after, so two apis derive the same key for a placement
+    let store = st::MemoryStore { };
+    let first = api::rank_root_kept(store) or "";
+    let second = api::rank_root_kept(store) or "";
+    std::test::assert(
+        api::rank_root_whole(first) && first == second,
+        "minted once, 64 hex digits, and read back by a second api: " + first + " " + second,
+    );
+    let root = std::bytes::from_string(first);
+    std::test::assert_eq_str(
+        api::NatsLink { rank_root: std::bytes::from_string(second) }.rank_secret("ds"),
+        api::NatsLink { rank_root: root }.rank_secret("ds"),
+        "two apis over one store derive the same secret",
+    );
+    std::test::assert(api::rank_secret_of(b"", "ds") == "", "none without a root");
+    // standalone, kept in the state directory, private, the same each start
+    let state = "/tmp/voice-rank-root-test-" + to_string(std::process::pid());
+    let kept = api::rank_root_file(state) or "";
+    std::test::assert(
+        api::rank_root_whole(kept) && (api::rank_root_file(state) or "") == kept
+            && api::mode_of(state + "/rank-root") == 384,
+        "a standalone api's, kept 0600 and read back: " + kept,
+    );
+    std::io::fs::write_file(state + "/rank-root", "not a root") or discard;
+    let mut refused = "";
+    api::rank_root_file(state) or { refused = err.message; };
+    std::test::assert(len(refused) > 0, "a file that holds no root is refused, never replaced");
+    std::process::run("rm\n-rf\n" + state) or discard;
+    let link = api::NatsLink { rank_root: root };
+    let told = api::told_config(link, stored);
+    let secret = api::rank_secret_of(root, "ds");
+    std::test::assert(len(secret) == 64, "32 bytes in hex: " + secret);
+    std::test::assert_eq_str(
+        std::str::trim(std::json::find_field_raw(told, "cluster")),
+        "{\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501, \"rank_secret\": \""
+            + secret + "\"}",
+        "an upstream part is told its placement's key, last",
+    );
+    std::test::assert_eq_str(
+        api::told_config(link, stored),
+        told,
+        "the same each time it is told, by any api of this voice",
+    );
+    std::test::assert(
+        api::rank_secret_of(root, "ds2") != secret
+            && api::rank_secret_of(std::bytes::from_string(api::mint_rank_root() or ""), "ds")
+            != secret,
+        "another placement's, or another voice's, is its own",
+    );
+    std::test::assert_eq_str(
+        work::inputs_key(told),
+        work::inputs_key(stored),
+        "its node's word of its inputs is judged against the config as kept",
+    );
+    let old_runtime = std::str::replace(stored, up_runtime, api::runtime_body(tensorfold()));
+    std::test::assert_eq_str(
+        api::told_config(link, old_runtime),
+        old_runtime,
+        "0.7.5's parts are told none",
+    );
+    let vllm_part = std::str::replace(stored, up_runtime, "{\"server\": \"vllm\"}");
+    std::test::assert_eq_str(api::told_config(link, vllm_part), vllm_part, "nor vLLM's");
+    std::test::assert_eq_str(
+        api::told_config(api::NatsLink { }, stored),
+        stored,
+        "an api with no root tells none",
+    );
+
     // ---- what voice ships -------------------------------------------------------
     let recipes = api::shipped_recipes(here("recipes"));
     let runtimes = api::shipped_runtimes(here("runtimes"));
@@ -507,6 +835,44 @@ fn main() {
     std::test::assert(
         api::judge_recipe(later_variants, GB10, shipped, 122494755840, 0, "generative").best < 0,
         "and no Spark alone",
+    );
+    // its variant for upstream TensorFold, readied by dsv41-assets with
+    // nothing pinned yet: never on 0.7.5, which does not make its inputs
+    let upstream_fit = later_placed.fit.at(1) or api::VariantFit { };
+    std::test::assert(
+        upstream_fit.variant == "exl3-2.9bpw-upstream" && !upstream_fit.fits
+            && std::str::starts_with(
+                upstream_fit.reason,
+                "no runtime implements its prepare step dsv41-assets: tensorfold-0.7.5",
+            ),
+        "its upstream variant waits for a runtime that implements its step: "
+            + upstream_fit.reason,
+    );
+    let upstream_variant = std::json::array_first(later_variants);
+    let second = std::json::array_next(upstream_variant).element;
+    std::test::assert(
+        std::str::contains(second, "\"prepare\": \"dsv41-assets\"")
+            && std::str::contains(
+                second,
+                "\"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 16}",
+            )
+            && !std::str::contains(second, "\"prepared\"")
+            && !std::str::contains(second, "\"kit\"")
+            && !std::str::contains(second, "image_input"),
+        "upstream's: its own step, 16 slots, nothing pinned yet, no kit, no images: " + second,
+    );
+    // with upstream's runtime beside 0.7.5: each variant on its own, and
+    // 0.7.5's still the one chosen, listed first at the same need
+    let mut both_tf = api::RuntimeList { };
+    both_tf.data.push(made) or discard;
+    both_tf.data.push(view(upstream())) or discard;
+    let beside = api::judge_on(later_variants, pair, both_tf, "generative");
+    let on_old = beside.fit.at(0) or api::VariantFit { };
+    let on_up = beside.fit.at(1) or api::VariantFit { };
+    std::test::assert(
+        beside.best == 0 && on_old.runtime == "tensorfold-0.7.5" && on_up.fits
+            && on_up.runtime == "tensorfold-1.4.4",
+        "both fit, each on its runtime, and 0.7.5's is chosen: " + on_up.reason,
     );
 
     // ---- a link's check runs in vLLM's image still --------------------------------

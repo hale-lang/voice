@@ -14,7 +14,9 @@
 // serves. The key reaches the server in its environment, never on a
 // command line; sd-server, which reads no environment, reads it from a
 // file of the seat's own (`key_file`, mode 0600, under `run/`), mounted
-// read-only into its container, and gone when its server is.
+// read-only into its container, and gone when its server is. A rank of
+// upstream TensorFold's pair reads its placement's key the same way
+// (`rank_secret_file`), the one both ranks prove to each other.
 //
 // A seat's server is started and checked by what its requests are, its
 // config's contract (lib/work `seat_contract`): a generative seat's as
@@ -354,9 +356,19 @@ locus Runner {
         if self.stands(j.seat) { return; }
         let mut next = Runs { };
         let mut replaced = false;
+        let mut i = 0;
         for r in self.runs.items {
+            i = i + 1;
             if r.seat == j.seat {
                 if wanted_action(r.identity, j.config) == "keep" {
+                    // kept with the key its part was told last, so a start
+                    // again proves the one its peer holds (`kept_config`)
+                    let kept = kept_config(r.config, j.config);
+                    if kept != r.config {
+                        let mut told = r;
+                        told.config = kept;
+                        self.runs.items.set(i - 1, told) or discard;
+                    }
                     // asked for again when an assignment changes: the
                     // fetcher just said `starting` of it, so it is told up
                     // again (one still starting says so when it answers)
@@ -514,8 +526,10 @@ locus Runner {
     /// else its seat down, with what it wrote last.
     @unbounded
     fn ended(r: Run) {
-        // its key goes with it: a start again draws a fresh one
+        // its key goes with it: a start again draws a fresh one (and writes
+        // its placement's again)
         std::io::fs::unlink(key_file(self.data, r.seat)) or discard;
+        std::io::fs::unlink(rank_secret_file(self.data, r.seat)) or discard;
         let wrote = last_of(std::io::fs::read_file(r.log) or "", 1500);
         if self.draining || !self.heard || !self.holds(r.seat) || len(r.config) == 0 {
             self.tell(r.seat, "down", "its server ended: " + ended_line(wrote), "");
@@ -636,7 +650,17 @@ locus Runner {
                 self.capabilities,
                 std::json::find_field_raw(cluster, "link"),
             );
-            env = if server == "tensorfold" { lanes_env(caps, peer) } else { link_env(caps, peer) };
+            if server == "tensorfold" {
+                // TensorFold's pair, 0.7.5's or upstream's as its runtime says
+                let part = tensorfold_part(config, caps, cluster);
+                if len(part.refusal) > 0 {
+                    self.tell(seat, "down", part.refusal, "");
+                    return;
+                }
+                env = part.env;
+            } else {
+                env = link_env(caps, peer);
+            }
         } else if server == "tensorfold" {
             self.tell(
                 seat,
@@ -691,7 +715,11 @@ locus Runner {
         } else if spans && server == "tensorfold" {
             // a TensorFold leader, whose follower joins it at its rendezvous
             r.peer = std::json::find_string_field(cluster, "peer");
-            r.meet = std::json::find_int_field(cluster, "master_port");
+            r.meet = tensorfold_part(
+                config,
+                with_sent_link(self.capabilities, std::json::find_field_raw(cluster, "link")),
+                cluster,
+            ).meet;
         }
         let mut argv = "";
         if std::json::find_string_field(artifact, "kind") == "container" {
@@ -717,7 +745,33 @@ locus Runner {
                 return;
             }
             run_out("docker\nrm\n-f\n" + r.container);
-            argv = if server == "tensorfold" {
+            argv = if server == "tensorfold" && upstream_pair(config) {
+                upstream_argv(
+                    r.container,
+                    self.id,
+                    self.data,
+                    models,
+                    prepared,
+                    rank_secret_file(self.data, seat),
+                    unpack_archive(
+                        self.data,
+                        std::json::find_string_field(
+                            std::json::find_field_raw(artifact, "archive"),
+                            "sha256",
+                        ),
+                    ),
+                    env + handed,
+                    std::json::find_string_field(artifact, "image") + "@"
+                        + std::json::find_string_field(artifact, "digest"),
+                    upstream_launch(
+                        cluster,
+                        std::json::find_string_field(config, "model"),
+                        port,
+                        served_tokens_tensorfold(config),
+                        shape_of(config),
+                    ),
+                )
+            } else if server == "tensorfold" {
                 tensorfold_argv(
                     r.container,
                     self.id,
@@ -852,9 +906,16 @@ locus Runner {
             self.tell(seat, "down", "its key could not be written to " + keyed, "");
             return;
         }
+        // upstream TensorFold's placement key, in the file its rank mounts
+        let ranked = rank_secret_file(self.data, seat);
+        if server == "tensorfold" && upstream_pair(config) && !write_rank_secret(ranked, cluster) {
+            self.tell(seat, "down", "its placement's key could not be written to " + ranked, "");
+            return;
+        }
         let pid = launch(self.data, r.log, argv, server, key);
         if pid <= 0 {
             std::io::fs::unlink(keyed) or discard;
+            std::io::fs::unlink(ranked) or discard;
             self.tell(seat, "down", "its server could not be started", "");
             return;
         }
@@ -1241,11 +1302,44 @@ fn ended_line(wrote: String) -> String {
 
 /// True when a part across two nodes ended because the other's did, as its
 /// last words say: TensorFold's follower stops following with `PeerDown`,
-/// its leader stops when a follower's line closes.
+/// its leader stops when a follower's line closes; upstream's follower says
+/// `rank 0 stopped` once its leader has, and a rank of upstream's that went
+/// down with its peer says so on its fate channel's line
+/// (`fate_from_peer`).
 fn peer_ended(wrote: String) -> Bool {
     return std::str::contains(wrote, "PeerDown")
         || std::str::contains(wrote, "another rank's process ended")
-        || std::str::contains(wrote, "its link to rank");
+        || std::str::contains(wrote, "its link to rank")
+        || std::str::contains(wrote, "rank 0 stopped")
+        || fate_from_peer(wrote);
+}
+
+/// What an upstream rank's fail-fast line starts with (fabric/tp/fate.zig
+/// `dieWith`): `tp fail-fast: rank <its own>: <reason>; exiting (70) ...`.
+const FAIL_FAST: String = "tp fail-fast: rank ";
+
+/// True when an upstream rank's last fail-fast line (`FAIL_FAST`) gives a
+/// reason that is another rank's: its peer's failure relayed on the fate
+/// channel (`rank <peer> failed in <where>: <error>`, as fate.zig `fatal`
+/// words it), its peer gone (`rank <peer> closed the fate channel ...`), its
+/// peer's failure cut short (`rank <peer> sent a failure ...`), or a peer's
+/// with no words (`a peer failed`). A reason of its own rank (`rank <own>
+/// failed in ...`) is its own end, counted as the seat's.
+@bounded_by(wrote)
+fn fate_from_peer(wrote: String) -> Bool {
+    let at = std::str::last_index_of(wrote, FAIL_FAST);
+    if at < 0 { return false; }
+    let rest = wrote[(at + len(FAIL_FAST))..len(wrote)];
+    let colon = std::str::index_of(rest, ": ");
+    if colon < 1 { return false; }
+    let own = rest[0..colon];
+    let reason = rest[(colon + 2)..len(rest)];
+    if std::str::starts_with(reason, "a peer failed") { return true; }
+    if !std::str::starts_with(reason, "rank ") { return false; }
+    let after = reason[5..len(reason)];
+    let space = std::str::index_of(after, " ");
+    if space < 1 { return false; }
+    return after[0..space] != own;
 }
 
 /// True when a leader waits for its follower at its rendezvous, port
@@ -2118,6 +2212,22 @@ fn wanted_in(wanted: String, seat: String, config: String) -> Bool {
     return key == wanted_key(config);
 }
 
+/// The config a kept run (`wanted_action` "keep") holds once it is asked
+/// for with `config`: `config` when it differs from the run's own
+/// (`run_config`) in its part's `rank_secret` alone (the coordinator
+/// derives it as it tells the node, and it is no part of what is served),
+/// so a start again writes the key its peer was told too; else the run's
+/// own, as before.
+fn kept_config(run_config: String, config: String) -> String {
+    if run_config == config { return run_config; }
+    let mine = std::str::trim(std::json::find_field_raw(run_config, "cluster"));
+    let told = std::str::trim(std::json::find_field_raw(config, "cluster"));
+    if len(mine) == 0 || len(told) == 0 { return run_config; }
+    let bare_mine = std::str::replace(run_config, mine, work::without_rank_secret(mine));
+    let bare_told = std::str::replace(config, told, work::without_rank_secret(told));
+    return if bare_mine == bare_told { config } else { run_config };
+}
+
 /// What a running seat does when it is asked for with `config`: "keep" it
 /// serving when it serves the same (`serving_identity`), else "replace" it.
 fn wanted_action(identity: String, config: String) -> String {
@@ -2157,6 +2267,7 @@ fn stop_run(data: String, r: Run) {
         std::io::fs::unlink(data + "/run/" + r.seat + ".pid") or discard;
     }
     std::io::fs::unlink(key_file(data, r.seat)) or discard;
+    std::io::fs::unlink(rank_secret_file(data, r.seat)) or discard;
 }
 
 /// A process ended: asked to stop (TERM), then, if it is still there after

@@ -734,6 +734,8 @@ type Datum {
     // an error answer's: the request member it refused, when it is one the
     // caller set and another seat would refuse too (`error_datum`), else ""
     refused: String = "";
+    // an error answer's: it was a 400, the request refused as it was sent
+    bad_request: Bool = false;
 }
 
 /// What the stream held framed: an event (`found`, `d`), or none yet,
@@ -939,6 +941,7 @@ fn error_datum(status: Int, body: String) -> Datum {
             + (if len(kind) > 0 { " (" + kind + ")" } else { "" })
             + (if len(err) > 0 { ": " + err } else { "" }),
         refused: if reasoning_refusal(status, e) { "reasoning.effort" } else { "" },
+        bad_request: status == 400,
     };
 }
 
@@ -1118,6 +1121,14 @@ locus Upstream {
             // carried none cannot have had one refused
             if !self.cfg.managed && len(reasoning_sent(self.req, self.cfg).members) > 0 {
                 self.refused = d.refused;
+            }
+            // a hosted seat's provider refusing a request that carries an
+            // image (its model reads none, or not this one): the caller's
+            // error, which another seat of the model would make too
+            if !self.cfg.managed && len(self.refused) == 0 && d.bad_request
+                && carries_image(self.req)
+            {
+                self.refused = "input";
             }
             self.done = true;
             return "";
@@ -1733,6 +1744,19 @@ fn upstream_sending(
     request: String,
     c: CompatConfig
 ) -> Upstream {
+    // an image its engine cannot read is refused, never dropped or sent: the
+    // caller's own error (`input`), which the api names as its place
+    if !c.images && carries_image(body) {
+        return Upstream {
+            cfg: c,
+            id: id,
+            model: model,
+            req: body,
+            done: true,
+            failure: "model " + model + " takes no image input on this seat: send it text alone",
+            refused: "input",
+        };
+    }
     let up = Upstream {
         cfg: c,
         id: id,
@@ -1753,15 +1777,6 @@ fn upstream_sending(
 /// Answer one request on the upstream, collecting the events: asked once
 /// more, as `compat_again` asks it, when it answers nothing.
 fn run_compat(id: String, model: String, body: String, c: CompatConfig) -> StaticRun {
-    // an image its engine cannot read is refused, never dropped: the
-    // caller's own error (`input`), which the api names as its place
-    if !c.images && carries_image(body) {
-        return StaticRun {
-            outcome: "failed",
-            failure: "model " + model + " takes no image input on this seat: send it text alone",
-            refused: "input",
-        };
-    }
     let up = upstream_over_wire(id, model, body, c);
     let run = drain(up);
     if !up.answered_nothing() { return run; }

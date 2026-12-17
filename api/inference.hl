@@ -2146,7 +2146,7 @@ locus Inference {
                         engine_kind_of(f.capabilities, s.engine),
                         s.config,
                     ),
-                    allowed: allowed(s, p, k, r),
+                    allowed: allowed(s, p, k, r) && images_known(f, r),
                     used: fullest_window(windows),
                     exhausted: window_full(windows),
                     until_ns: spent_until_ns(windows),
@@ -2207,6 +2207,10 @@ locus Inference {
         r: InferenceRequest
     ) -> Bool fallible(ApiError) {
         if !allowed(s, p, k, r) { return false; }
+        if len(r.image_at) > 0 {
+            let f = self.store.fleet(s.node) or fail metering_failed(err);
+            if !images_known(f, r) { return false; }
+        }
         let windows = self.store.windows(s.account) or fail metering_failed(err);
         if window_full(windows) { return false; }
         return seat_ready(self.store, s) or fail metering_failed(err);
@@ -3344,7 +3348,7 @@ fn image_at(body: String, endpoint: String) -> String {
 
 /// The media types an image may be sent as, inline: what the engines that
 /// read images decode.
-const IMAGE_TYPES: String = ",image/png,image/jpeg,image/webp,image/gif,";
+const IMAGE_TYPES: String = ",image/png,image/jpeg,image/jpg,image/webp,image/gif,";
 
 /// Whether `url` is an image voice takes: inline, as a `data:` URI of one of
 /// `IMAGE_TYPES` in base64, with bytes. Voice fetches no image a request
@@ -3382,12 +3386,27 @@ fn images_inline(body: String, endpoint: String) -> Bool fallible(ApiError) {
                 let mut p = std::json::array_first(std::json::find_field_raw(item, member));
                 while !p.done {
                     let e = std::str::trim(p.element);
+                    let here = at + "." + member + "[" + to_string(j) + "]";
+                    // an engine reads an image a user sends, never one in a
+                    // tool's output or the assistant's own turn: refused, as
+                    // Chat refuses one there, rather than dropped
+                    if endpoint == "responses" && std::json::find_string_field(e, "type") == part
+                        && (
+                            member == "output"
+                                || std::json::find_string_field(item, "role") == "assistant"
+                        )
+                    {
+                        fail unsupported(
+                            if member == "output" {
+                                "an image in a tool's output is not supported: send it in a user's message"
+                            } else {
+                                "an image in an assistant's message is not supported"
+                            },
+                            here
+                        );
+                    }
                     if std::json::find_string_field(e, "type") == part {
-                        image_taken(
-                            e,
-                            endpoint,
-                            at + "." + member + "[" + to_string(j) + "]",
-                        ) or raise;
+                        image_taken(e, endpoint, here) or raise;
                     }
                     j = j + 1;
                     p = std::json::array_next(p);
@@ -3479,6 +3498,14 @@ fn refused_param(o: ServeOutcome, endpoint: String) -> String {
     return "";
 }
 
+/// Whether a seat's node, as it last registered (`f`), may be given `r`:
+/// any request, or one that carries an image when the node said it hands
+/// images on (`Registration.features` `images`); a node from before drops
+/// them and would answer the text alone.
+fn images_known(f: st::FleetRow, r: InferenceRequest) -> Bool {
+    return len(r.image_at) == 0 || work::has_feature(f.features, "images");
+}
+
 /// Whether a seat of config `config` takes a request's images: a
 /// provider's seat, or a vLLM seat whose variant's model reads them
 /// (lib/work `seat_takes_images`, the rule the node relays them by).
@@ -3509,15 +3536,20 @@ fn refuse_images(seats: st::SeatRows, r: InferenceRequest) -> Bool fallible(ApiE
     );
 }
 
-/// A level the seat's provider refused: the caller's error, which another
-/// seat would make too, told with the provider's message and the member
-/// it names.
+/// A member the seat refused (`refused_param`): the reasoning level its
+/// provider refused, or an image its engine reads none of: the caller's
+/// error, which another seat would make too, told with the seat's message
+/// and the member it names.
 fn level_refused(message: String, param: String, voice: ErrorVoice) -> ApiError {
     return ApiError {
         status: 400,
         kind: "invalid_request",
         code: ErrorCode::invalid_request,
-        message: "the provider refused the request's reasoning level: " + message,
+        message: if param == "reasoning_effort" || param == "reasoning.effort" {
+            "the provider refused the request's reasoning level: " + message
+        } else {
+            "the seat refused the request's image: " + message
+        },
         has_param: true,
         param: param,
         has_voice: true,

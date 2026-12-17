@@ -135,6 +135,7 @@ fn main() {
     for good in [
         "data:image/png;base64,iVBORw0KGgo=",
         "data:image/jpeg;base64,/9j/",
+        "data:image/jpg;base64,/9j/",
         "data:image/webp;base64,UklG",
         "data:image/gif;base64,R0lG"
     ] {
@@ -251,5 +252,56 @@ fn main() {
         refusal(ask(e, "/v1/responses", key, byid)),
         "unsupported input[0].content[0] an image by `file_id` is not supported: send it inline, as a data: URI",
         "an image by file_id",
+    );
+    // an image in a tool's output or an assistant's turn is refused, never
+    // dropped
+    let tool = "{\"model\": \"seer-1\", \"input\": [{\"type\": \"function_call_output\", \"call_id\": \"c\", \"output\": [{\"type\": \"input_image\", \"image_url\": \"data:image/png;base64,iVBORw0KGgo=\"}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/responses", key, tool)),
+        "unsupported input[0].output[0] an image in a tool's output is not supported: send it in a user's message",
+        "an image in a tool's output",
+    );
+    let said = "{\"model\": \"seer-1\", \"input\": [{\"type\": \"message\", \"role\": \"assistant\", \"content\": [{\"type\": \"input_image\", \"image_url\": \"data:image/png;base64,iVBORw0KGgo=\"}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/responses", key, said)),
+        "unsupported input[0].content[0] an image in an assistant's message is not supported",
+        "an image in an assistant's turn",
+    );
+    // Chat's image_url as a plain string is read as its object form is
+    let bare = "{\"model\": \"seer-1\", \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": \"https://example.test/a.png\"}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/chat/completions", key, bare)),
+        "invalid_request messages[0].content[0] an image is sent inline, as a data: URI of a PNG, JPEG, WebP or GIF in base64; voice fetches no image by its address",
+        "a string image_url by address",
+    );
+
+    // a node is given an image only once it says it hands images on
+    let r1 = api::InferenceRequest { image_at: "input[0].content[1]" };
+    std::test::assert(
+        !api::images_known(st::FleetRow { }, r1),
+        "a node from before is not given images",
+    );
+    std::test::assert(
+        api::images_known(st::FleetRow { features: "[\"images\"]" }, r1),
+        "one that says images is",
+    );
+    std::test::assert(
+        api::images_known(st::FleetRow { }, api::InferenceRequest { }),
+        "text goes anywhere",
+    );
+
+    // a refused image, as the api tells the caller: in the endpoint's terms
+    let o = api::ServeOutcome {
+        outcome: "failed",
+        retryable: false,
+        error_code: "invalid_request",
+        error_param: "input",
+    };
+    std::test::assert_eq_str(api::refused_param(o, "chat"), "messages", "on Chat, messages");
+    std::test::assert_eq_str(api::refused_param(o, "responses"), "input", "on Responses, input");
+    std::test::assert_eq_str(
+        api::level_refused("no images here", "messages", api::ErrorVoice { }).message,
+        "the seat refused the request's image: no images here",
+        "told as the image's refusal, not a reasoning level's",
     );
 }

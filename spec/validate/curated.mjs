@@ -8,10 +8,11 @@
 // rounds 248044.00000000001 to 248044 and 1e-400 to 0 before the schema
 // sees them; the api reads the text, `whole_number` in api/recipes.hl), a
 // variant's shape's numbers whole as their text says and its `parallel` at
-// most its `streams` (a limit across two fields the schema cannot say), and
-// no trained recipe (voice ships none). With --refused, every file
-// must be refused instead: the fixtures in recipes/refused and
-// runtimes/refused say what curation keeps out.
+// most its `streams` (a limit across two fields the schema cannot say), a
+// variant that names dsv41-assets saying its shape at most 16 in parallel
+// (a limit on another field's value), and no trained recipe (voice ships
+// none). With --refused, every file must be refused instead: the fixtures
+// in recipes/refused and runtimes/refused say what curation keeps out.
 //
 //   usage: node curated.mjs <bundled-contract.json> <RecipeCreate|RuntimeCreate> <dir> [--refused]
 import fs from 'fs';
@@ -104,6 +105,12 @@ function problems(file) {
           if (read[k] < 1) out.push(`variant ${v.id}'s shape.${k} ${texts[k]} is no whole number 1 to ${max}`);
         }
         if (read.parallel > read.streams) out.push(`variant ${v.id}'s shape.parallel ${read.parallel} is more than its streams ${read.streams}`);
+      }
+      // upstream TensorFold's inputs (`dsv41-assets`, api/recipes.hl): its
+      // variant says its shape, at most 16 slots (its `parallel`)
+      if (v && v.prepare === 'dsv41-assets') {
+        if (!shape) out.push(`variant ${v.id} names dsv41-assets and says no shape`);
+        else if (shape.parallel > 16) out.push(`variant ${v.id}'s shape.parallel ${shape.parallel} is more than upstream TensorFold's 16 slots`);
       }
     }
   }

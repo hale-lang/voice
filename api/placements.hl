@@ -2875,7 +2875,7 @@ fn trainer_on(all: RuntimeList, hw: String, has: Bool, named: String, node: Stri
     if has && !known {
         return "!no runtime " + named + ": voice ships none, nor has the operator allowed one";
     }
-    let picked = runtime_reading("safetensors", hw, rts, work::TRAINING, false);
+    let picked = runtime_reading("safetensors", hw, rts, work::TRAINING, false, "");
     if len(picked) > 0 { return picked; }
     if has {
         return "!runtime " + named
@@ -3496,19 +3496,23 @@ fn accelerator_rank(on: String) -> Int {
 /// (`RuntimeCreate.methods`); "" when none does.
 @bounded_by(rts)
 fn runtime_for(format: String, hw: String, rts: RuntimeList, contract: String) -> String {
-    return runtime_reading(format, hw, rts, contract, false);
+    return runtime_reading(format, hw, rts, contract, false, "");
 }
 
 /// `runtime_for`, among the runtimes that load adapters
 /// (`RuntimeCreate.adapters`) alone when `adapters`: a trained recipe's
-/// variant is served by one.
+/// variant is served by one; and, for a variant that names a prepare step
+/// (`prepare`, its `RecipeVariant.prepare`), among the runtimes that
+/// implement it alone (`implements_prepare`): a variant that names none
+/// is served by any, whatever steps it implements.
 @bounded_by(rts)
 fn runtime_reading(
     format: String,
     hw: String,
     rts: RuntimeList,
     contract: String,
-    adapters: Bool
+    adapters: Bool,
+    prepare: String
 ) -> String {
     let os = std::json::find_string_field(hw, "os");
     let arch = std::json::find_string_field(hw, "arch");
@@ -3521,6 +3525,7 @@ fn runtime_reading(
         // decision models and only those, vLLM text and transcription
         if !work::serves_contract(r.server, contract) { continue; }
         if adapters && !r.adapters { continue; }
+        if len(prepare) > 0 && !implements_prepare(r, prepare) { continue; }
         let mut reads = false;
         for f in r.formats {
             if model_format_name(f) == format { reads = true; }
@@ -3592,6 +3597,24 @@ fn other_gpu(rts: RuntimeList, rt: String, j: Judging) -> String {
         }
     }
     return "";
+}
+
+/// The prepare steps the runtime `id` implements (`implements_prepare`), as
+/// a reason says them: "dsv41-tp2 and dsv41-tp2-native", or "none".
+@bounded_by(rts)
+fn prepares_said(rts: RuntimeList, id: String) -> String {
+    let mut out = "";
+    let mut last = "";
+    for r in rts.data {
+        if r.id != id { continue; }
+        for step in [PREPARE_DSV41_TP2, PREPARE_DSV41_TP2_NATIVE, PREPARE_DSV41_ASSETS] {
+            if !implements_prepare(r, step) { continue; }
+            if len(last) > 0 { out = if len(out) > 0 { out + ", " + last } else { last }; }
+            last = step;
+        }
+    }
+    if len(last) == 0 { return "none"; }
+    return if len(out) > 0 { out + " and " + last } else { last };
 }
 
 /// True when the runtime `id` runs on processors, not an accelerator.
@@ -3895,7 +3918,25 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
                 + contract,
         };
     }
-    let rt = runtime_reading(format, hw, rts, contract, trained);
+    // a variant that names a prepare step (`RecipeVariant.prepare`) only on a
+    // runtime that implements it (`RuntimeCreate.prepares`)
+    let prepare = std::json::find_string_field(v, "prepare");
+    let rt = runtime_reading(format, hw, rts, contract, trained, prepare);
+    let reads = if len(rt) == 0 && len(prepare) > 0 {
+        runtime_reading(format, hw, rts, contract, trained, "")
+    } else {
+        ""
+    };
+    if len(reads) > 0 {
+        return VariantFit {
+            variant: id,
+            fits: false,
+            reason: "no runtime implements its prepare step " + prepare + ": " + reads
+                + ", which reads " + format + " on " + runtime_on(rts, reads)
+                + (if parts > 1 { " across " + to_string(parts) + " nodes" } else { "" })
+                + ", implements " + prepares_said(rts, reads),
+        };
+    }
     if len(rt) == 0 {
         return VariantFit {
             variant: id,
@@ -4021,14 +4062,19 @@ fn accelerators_said(hw: String) -> String {
 /// `rank`: every file it fetches (`fetched_bytes`), and what that node's
 /// prepare step makes (`prepared`: each file every rank makes, and its own
 /// rank's). A step named before its files are pinned makes them once, to
-/// say their digests, and is counted at its rank's weight file: half the
-/// variant's own files, which the two ranks split between them.
+/// say their digests, and is counted at what its rank makes most of: for
+/// dsv41-tp2 and dsv41-tp2-native its weight file, half the variant's own
+/// files, which the two ranks split between them; for dsv41-assets its
+/// packed Engram tables, half its `engram` set's.
 @bounded_by(v)
 fn disk_need(v: String, rank: Int) -> Int {
     let mut size = fetched_bytes(v);
     if len(std::json::find_field_raw(v, "prepare")) > 0
         && len(std::json::find_field_raw(v, "prepared")) == 0
     {
+        if std::json::find_string_field(v, "prepare") == PREPARE_DSV41_ASSETS {
+            return size + (engram_bytes(v) + 1) / 2;
+        }
         return size + (files_bytes(std::json::find_field_raw(v, "files")) + 1) / 2;
     }
     let mut p = std::json::array_first(std::json::find_field_raw(v, "prepared"));
@@ -4040,6 +4086,19 @@ fn disk_need(v: String, rank: Int) -> Int {
         p = std::json::array_next(p);
     }
     return size;
+}
+
+/// The bytes of variant `v`'s `engram` set's files, 0 for none.
+@bounded_by(v)
+fn engram_bytes(v: String) -> Int {
+    let mut it = std::json::array_first(std::json::find_field_raw(v, "file_sets"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "name") == "engram" {
+            return files_bytes(std::json::find_field_raw(it.element, "files"));
+        }
+        it = std::json::array_next(it);
+    }
+    return 0;
 }
 
 /// What a node fetches of variant `v`: its own files, and its file sets'

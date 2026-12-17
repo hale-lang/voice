@@ -111,6 +111,14 @@ beside the weights on a Spark is the weights' to say: 1017's 93 GB weight
 file leaves room for the release's 7,340,032 positions and 32 streams,
 1214's 106 GB one less.
 
+It names the prepare steps its archive implements (`prepares`:
+`dsv41-tp2` and `dsv41-tp2-native`): a variant that names a step is placed
+only on a runtime that implements it, so a variant made for upstream
+TensorFold's inputs (`dsv41-assets`) is never placed on this one, nor one of
+its own on a runtime that does not make them. A `tensorfold` runtime the
+operator allowed before runtimes named their steps is read as implementing
+these two.
+
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability
 (`compute_capabilities: ["12.1"]`): a placement chooses it only for nodes

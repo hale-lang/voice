@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentOf, NotSent, refusedFile, scaled, urlBytes } from './images.ts';
+import { contentOf, NotSent, refBytes, refusedFile, scaled, urlBytes } from './images.ts';
 import { bodyOf } from './request.ts';
 import { newConversation } from './store.ts';
 
@@ -47,4 +47,9 @@ test("the request carries a user's images as input_image parts, an answer's word
     { type: 'message', role: 'user', content: 'and now?' },
   ]);
   assert.equal(urlBytes([PNG, PNG]), PNG.length * 2);
+});
+
+test("a chat's images are counted from their refs, before any is sent", () => {
+  assert.equal(refBytes([{ id: 'a', name: 'a', media: 'image/png', bytes: 100 }, { id: 'b', name: 'b', media: 'image/png' }]), 100);
+  assert.equal(refBytes([]), 0);
 });

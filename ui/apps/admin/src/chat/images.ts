@@ -6,7 +6,7 @@
  * IndexedDB, which holds far more than the conversations' localStorage
  * document, or in memory for this visit where the browser keeps nothing.
  */
-export type ImageRef = { id: string; name: string; media: string };
+export type ImageRef = { id: string; name: string; media: string; /** its `data:` URI's length, what it adds to a request */ bytes?: number };
 
 /** A turn Chat would not send, and why: the operator's to fix, not the api's answer. */
 export class NotSent extends Error {}
@@ -51,10 +51,17 @@ export function contentOf(text: string, refs: ImageRef[] | undefined, data: Map<
   if (text.trim()) parts.push({ type: 'input_text', text });
   for (const r of refs) {
     const url = data.get(r.id);
-    if (!url) throw new NotSent(`image ${r.name} is no longer in this browser: start a new chat, or remove the turn that carried it`);
+    if (!url) throw new NotSent(`image ${r.name} is no longer in this browser: start a new chat to go on`);
     parts.push({ type: 'input_image', image_url: url });
   }
   return parts;
+}
+
+/** What a conversation's images add to each request, as their refs say. */
+export function refBytes(refs: Iterable<ImageRef>): number {
+  let n = 0;
+  for (const r of refs) n += r.bytes ?? 0;
+  return n;
 }
 
 /** The bytes a set of `data:` URIs adds to a request. */
@@ -108,48 +115,79 @@ export async function prepare(file: Blob): Promise<{ media: string; url: string 
 const DB = 'voice.chat.images';
 const STORE = 'images';
 
-/** Where an image's bytes are kept: IndexedDB, else memory for this visit. */
+/**
+ * Where an image's bytes are kept: IndexedDB, else memory for this visit.
+ * `kept` turns false once a write is not kept (no IndexedDB, or a write
+ * refused or aborted, its quota full): those images are for this visit.
+ */
 export class ImageStore {
   private memory = new Map<string, string>();
   private db: Promise<IDBDatabase | null>;
+  kept = true;
 
   constructor(idb: IDBFactory | null = globalThis.indexedDB ?? null) {
     this.db = new Promise((resolve) => {
-      if (!idb) return resolve(null);
+      if (!idb) {
+        this.kept = false;
+        return resolve(null);
+      }
       try {
         const open = idb.open(DB, 1);
         open.onupgradeneeded = () => open.result.createObjectStore(STORE);
-        open.onsuccess = () => resolve(open.result);
-        open.onerror = () => resolve(null);
+        open.onsuccess = () => {
+          // a later version opened elsewhere is let through, not blocked
+          open.result.onversionchange = () => open.result.close();
+          resolve(open.result);
+        };
+        open.onerror = () => {
+          this.kept = false;
+          resolve(null);
+        };
+        open.onblocked = () => {
+          this.kept = false;
+          resolve(null);
+        };
       } catch {
+        this.kept = false;
         resolve(null);
       }
     });
   }
 
-  private async tx<T>(mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
+  /** Run one request; its result once its transaction completes, `ok` false if it did not. */
+  private async tx<T>(mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest<T>): Promise<{ ok: boolean; value?: T }> {
     const db = await this.db;
-    if (!db) return undefined;
+    if (!db) return { ok: false };
     return new Promise((resolve) => {
       try {
-        const r = run(db.transaction(STORE, mode).objectStore(STORE));
-        r.onsuccess = () => resolve(r.result);
-        r.onerror = () => resolve(undefined);
+        const t = db.transaction(STORE, mode);
+        const r = run(t.objectStore(STORE));
+        t.oncomplete = () => resolve({ ok: true, value: r.result });
+        t.onabort = () => resolve({ ok: false });
+        t.onerror = () => resolve({ ok: false });
       } catch {
-        resolve(undefined);
+        resolve({ ok: false });
       }
     });
   }
 
-  async put(id: string, url: string): Promise<void> {
+  /**
+   * Keep an image: in memory at once (a turn may be sent before IndexedDB
+   * has it), then in IndexedDB. Resolves whether it was kept beyond this visit.
+   */
+  put(id: string, url: string): Promise<boolean> {
     this.memory.set(id, url);
-    await this.tx('readwrite', (s) => s.put(url, id));
+    return this.tx('readwrite', (s) => s.put(url, id)).then((r) => {
+      if (!r.ok) this.kept = false;
+      return r.ok;
+    });
   }
 
   async get(id: string): Promise<string | undefined> {
     const m = this.memory.get(id);
     if (m) return m;
-    const v = await this.tx<unknown>('readonly', (s) => s.get(id));
+    const r = await this.tx<unknown>('readonly', (s) => s.get(id));
+    const v = r.value;
     if (typeof v === 'string') this.memory.set(id, v);
     return typeof v === 'string' ? v : undefined;
   }

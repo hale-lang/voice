@@ -10,7 +10,7 @@ import { chats, useChats, isRunning, save, remove, stop, answer } from '../chat/
 import { newConversation, newId, titleFrom, type Conversation, type Message, type Options } from '../chat/store';
 import { Markdown, CopyButton } from '../chat/MarkdownView';
 import { webFetchOffered } from '../chat/tools';
-import { ACCEPTED, images, prepare, type ImageRef } from '../chat/images';
+import { ACCEPTED, images, prepare, refBytes, REQUEST_IMAGE_BYTES, type ImageRef } from '../chat/images';
 import type { FetchStep } from '../chat/responses';
 import s from '../chat/Chat.module.css';
 
@@ -165,26 +165,22 @@ function reasons(model: string, project: Project | undefined, catalog: CatalogMo
   return catalog.find((m) => m.id === target)?.reasoning;
 }
 
-/** Whether a model takes images: the catalog's word for it, through the project's alias when it is one. */
-function seesImages(model: string, project: Project | undefined, catalog: CatalogModel[] | undefined): boolean {
-  const target = project?.resolved_aliases?.find((a) => a.name === model)?.model ?? model;
-  return !!catalog?.find((m) => m.id === target)?.images;
-}
-
 /** An image attached to the draft: its ref, and its bytes to show and keep. */
 type Attached = { ref: ImageRef; url: string };
 
 /** A message's image, read back from this browser's store. */
 function Thumb({ r }: { r: ImageRef }) {
-  const [url, setUrl] = useState<string | undefined>();
+  // undefined while it is read, null when this browser does not hold it
+  const [url, setUrl] = useState<string | null | undefined>();
   useEffect(() => {
     let live = true;
-    void images.get(r.id).then((u) => live && setUrl(u));
+    void images.get(r.id).then((u) => live && setUrl(u ?? null));
     return () => {
       live = false;
     };
   }, [r.id]);
-  return url ? <img className={s.thumb} src={url} alt={r.name} title={r.name} /> : <span className={`${s.thumb} faint`} title={r.name}>{r.name} · not in this browser</span>;
+  if (url) return <img className={s.thumb} src={url} alt={r.name} title={r.name} />;
+  return <span className={`${s.thumb} faint`} title={r.name}>{url === null ? `${r.name} · not in this browser` : r.name}</span>;
 }
 
 function Thread({ conv, projects }: { conv: Conversation; projects: Project[] }) {
@@ -195,7 +191,9 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   const busy = isRunning(conv.id);
   const [draft, setDraft] = useState('');
   const [attached, setAttached] = useState<Attached[]>([]);
-  const [imageError, setImageError] = useState('');
+  const [imageErrors, setImageErrors] = useState<string[]>([]);
+  // images kept for this visit alone (IndexedDB refused a write, or is absent)
+  const [imagesKept, setImagesKept] = useState(images.kept);
   const picker = useRef<HTMLInputElement>(null);
   const pane = useRef<HTMLDivElement>(null);
   const last = conv.messages.at(-1);
@@ -216,47 +214,60 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   const fetchOffered = webFetchOffered(tools.data, choices.find((m) => m.id === conv.model));
   const webFetch = fetchOffered && !!conv.options.web_fetch;
 
-  // images: offered where a seat of the model takes them (`CatalogModel.images`)
-  const imagesOffered = seesImages(conv.model, project, catalog.data?.data);
-  const attach = async (files: Iterable<File>) => {
-    setImageError('');
+  // images: offered where a seat the project may use takes them, as its
+  // own model list says (`voice.capabilities.images`, aliases resolved)
+  const imagesOffered = !!choices.find((m) => m.id === conv.model)?.voice.capabilities?.images;
+  const earlier = conv.messages.flatMap((m) => m.images ?? []);
+  const pending = refBytes(attached.map((a) => a.ref));
+  const tooMany = earlier.length + attached.length > 0 && refBytes(earlier) + pending > REQUEST_IMAGE_BYTES;
+  const attach = async (files: File[]) => {
+    const errors: string[] = [];
     for (const f of files) {
       try {
         const p = await prepare(f);
-        const ref: ImageRef = { id: newId('img'), name: f.name || 'pasted image', media: p.media };
+        const ref: ImageRef = { id: newId('img'), name: f.name || 'pasted image', media: p.media, bytes: p.url.length };
         setAttached((a) => [...a, { ref, url: p.url }]);
       } catch (e) {
-        setImageError(e instanceof Error ? e.message : String(e));
+        errors.push(`${f.name || 'pasted image'}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
+    setImageErrors(errors);
   };
   const onPaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    // words copied with a picture of them (a spreadsheet's cells) paste as words
+    if (e.clipboardData.types.includes('text/plain')) return;
     const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
     if (!imagesOffered || !files.length) return;
     e.preventDefault();
     void attach(files);
   };
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
-    if (!imagesOffered || !e.dataTransfer.files.length) return;
+    const files = [...e.dataTransfer.files];
+    if (!imagesOffered || !files.length) return;
     e.preventDefault();
-    void attach(e.dataTransfer.files);
+    void attach(files);
   };
 
   const send = () => {
     const text = draft.trim();
     if ((!text && !attached.length) || busy || !conv.project || !conv.model) return;
-    if (attached.length && !imagesOffered) return;
+    if ((attached.length || earlier.length) && !imagesOffered) return;
+    if (tooMany) return;
     const refs = attached.map((a) => a.ref);
     const user: Message = { id: newId('msg'), role: 'user', text, at: Date.now(), ...(refs.length ? { images: refs } : {}) };
     const first = !conv.messages.some((m) => m.role === 'user');
-    const go = () => {
-      save({ ...conv, title: first && conv.title === 'new chat' ? titleFrom(text || refs[0]!.name) : conv.title, messages: [...conv.messages, user] });
-      setDraft('');
-      setAttached([]);
-      void answer(conv.id, webFetch);
-    };
-    if (!attached.length) return go();
-    void Promise.all(attached.map((a) => images.put(a.ref.id, a.url))).then(go);
+    // the store holds each image in memory at once, so the turn goes now;
+    // whether IndexedDB kept it beyond this visit is said when it answers
+    for (const a of attached) {
+      void images.put(a.ref.id, a.url).then((ok) => {
+        if (!ok) setImagesKept(false);
+      });
+    }
+    save({ ...conv, title: first && conv.title === 'new chat' ? titleFrom(text || refs[0]?.name || '') : conv.title, messages: [...conv.messages, user] });
+    setDraft('');
+    setAttached([]);
+    setImageErrors([]);
+    void answer(conv.id, webFetch);
   };
   const regenerate = () => {
     if (busy || last?.role !== 'assistant') return;
@@ -339,8 +350,26 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
               ))}
             </div>
           )}
-          {attached.length > 0 && !imagesOffered && <p className="c-wait" style={{ margin: 0 }}>◐ {conv.model} takes no images: remove them, or choose a model that takes images</p>}
-          {imageError && <p className="c-fail" role="alert" style={{ margin: 0 }}>✕ {imageError}</p>}
+          {(attached.length > 0 || earlier.length > 0) && !imagesOffered && (
+            <p className="c-wait" role="status" style={{ margin: 0 }}>
+              ◐ {conv.model} takes no images now{attached.length ? ': remove them, or choose' : ', and this chat carries some: choose'} a model that takes images, or start a new chat
+            </p>
+          )}
+          {tooMany && (
+            <p className="c-wait" role="status" style={{ margin: 0 }}>
+              ◐ this chat's images are more than one request carries: remove some, or start a new chat
+            </p>
+          )}
+          {!imagesKept && (attached.length > 0 || earlier.length > 0) && (
+            <p className="c-wait" role="status" style={{ margin: 0 }}>
+              ◐ this browser did not keep the images: they last this visit
+            </p>
+          )}
+          {imageErrors.map((e) => (
+            <p key={e} className="c-fail" role="alert" style={{ margin: 0 }}>
+              ✕ {e}
+            </p>
+          ))}
           <TextArea
             value={draft}
             onChange={setDraft}
@@ -366,14 +395,14 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
                     }}
                   />
                   <Button onClick={() => picker.current?.click()} disabled={busy}>
-                    image
+                    attach image
                   </Button>
                 </>
               )}
               {busy ? (
                 <Button tone="danger" onClick={() => stop(conv.id)}>stop</Button>
               ) : (
-                <Button tone="primary" onClick={send} disabled={(!draft.trim() && !attached.length) || (attached.length > 0 && !imagesOffered) || !conv.model || !conv.project}>
+                <Button tone="primary" onClick={send} disabled={(!draft.trim() && !attached.length) || ((attached.length > 0 || earlier.length > 0) && !imagesOffered) || tooMany || !conv.model || !conv.project}>
                   send
                 </Button>
               )}

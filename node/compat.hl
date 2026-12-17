@@ -39,6 +39,10 @@ type CompatConfig {
     server: String = "";
     parser: Bool = false;
     gpt_oss: Bool = false;
+    // whether its engine takes a request's images (lib/work
+    // `seat_takes_images`): a provider's seat, whose model decides; a
+    // managed seat when its server and variant read them
+    images: Bool = false;
     // micros per million tokens, as a catalog model's price; 0 for local
     input_per_mtok_micros: Int = 0;
     output_per_mtok_micros: Int = 0;
@@ -62,7 +66,7 @@ fn compat_config(config: String) -> CompatConfig {
     if model.kind != "string" || len(model.text) == 0 {
         return CompatConfig { problem: "config needs model, a non-empty string" };
     }
-    let mut c = CompatConfig { base_url: base.text, model: model.text };
+    let mut c = CompatConfig { base_url: base.text, model: model.text, images: true };
     while std::str::ends_with(c.base_url, "/") {
         c.base_url = c.base_url[0..(len(c.base_url) - 1)];
     }
@@ -90,6 +94,7 @@ fn managed_compat(endpoint: String, model: String, key: String) -> CompatConfig 
     let mut c = compat_config("{\"base_url\": " + q(endpoint) + ", \"model\": " + q(model) + "}");
     c.engine_key = key;
     c.managed = true;
+    c.images = false;
     return c;
 }
 
@@ -102,6 +107,7 @@ fn managed_seat(endpoint: String, config: String, key: String) -> CompatConfig {
     c.suppressed = suppressed_bias(config);
     c.server = std::json::find_string_field(std::json::find_field_raw(config, "runtime"), "server");
     c.parser = len(reasoning_parser(std::json::find_field_raw(config, "variant"))) > 0;
+    c.images = work::seat_takes_images(config);
     return c;
 }
 
@@ -195,6 +201,62 @@ fn content_text(content: String) -> String {
 
 fn chat_message(role: String, text: String) -> String {
     return "{\"role\":" + q(role) + ",\"content\":" + q(text) + "}";
+}
+
+/// A message's `content` as the chat wire carries it: its text alone
+/// (`content_text`) when it carries no image; otherwise its parts in order,
+/// each text a `text` part and each `input_image` an `image_url` part of
+/// its `data:` URI, the form vLLM and a provider's OpenAI-compatible
+/// server read. The api takes only inline images and offers a request that
+/// carries one only to a seat that takes it (lib/work `seat_takes_images`).
+@unbounded
+fn chat_content(content: String) -> String {
+    let raw = std::str::trim(content);
+    if !std::str::starts_with(raw, "[") || !std::str::contains(raw, "\"input_image\"") {
+        return q(content_text(content));
+    }
+    let mut out = "";
+    let mut it = std::json::array_first(raw);
+    while !it.done {
+        let p = std::str::trim(it.element);
+        let kind = std::json::find_string_field(p, "type");
+        let part = if kind == "input_image" {
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":"
+                + q(std::json::find_string_field(p, "image_url")) + "}}"
+        } else {
+            let t = std::json::string_field(p, "text");
+            if t.kind == "string" { "{\"type\":\"text\",\"text\":" + q(t.text) + "}" } else { "" }
+        };
+        if len(part) > 0 { out = out + (if len(out) > 0 { "," } else { "" }) + part; }
+        it = std::json::array_next(it);
+    }
+    return "[" + out + "]";
+}
+
+/// Whether a standard request carries an image: an `input_image` item, or
+/// one among a message's or a tool output's parts.
+@unbounded
+fn carries_image(body: String) -> Bool {
+    let input = std::str::trim(std::json::find_field_raw(body, "input"));
+    if !std::str::starts_with(input, "[") { return false; }
+    let mut it = std::json::array_first(input);
+    while !it.done {
+        if std::json::find_string_field(it.element, "type") == "input_image" { return true; }
+        for member in ["content", "output"] {
+            let parts = std::str::trim(std::json::find_field_raw(it.element, member));
+            if std::str::starts_with(parts, "[") {
+                let mut p = std::json::array_first(parts);
+                while !p.done {
+                    if std::json::find_string_field(p.element, "type") == "input_image" {
+                        return true;
+                    }
+                    p = std::json::array_next(p);
+                }
+            }
+        }
+        it = std::json::array_next(it);
+    }
+    return false;
 }
 
 /// Whether a standard request carries `tools`: only an engine that
@@ -547,8 +609,18 @@ fn compat_request(body: String, c: CompatConfig) -> String {
                             + ",\"content\":" + q(text) + "}",
                     );
                 } else if role.kind == "string" {
-                    let text = content_text(std::json::find_field_raw(it.element, "content"));
-                    messages = add_message(messages, chat_message(role.text, text));
+                    messages = add_message(
+                        messages,
+                        "{\"role\":" + q(role.text) + ",\"content\":"
+                            + chat_content(std::json::find_field_raw(it.element, "content")) + "}",
+                    );
+                } else if kind == "input_image" {
+                    // an image on its own as an input item: a user's
+                    messages = add_message(
+                        messages,
+                        "{\"role\":\"user\",\"content\":" + chat_content("[" + it.element + "]")
+                            + "}",
+                    );
                 }
             }
             it = std::json::array_next(it);
@@ -662,6 +734,9 @@ type Datum {
     // an error answer's: the request member it refused, when it is one the
     // caller set and another seat would refuse too (`error_datum`), else ""
     refused: String = "";
+    // an error answer's: a 400 that may be a refusal of the request's image
+    // (`image_refusal`), which the upstream counts only when it sent one
+    image_refused: Bool = false;
 }
 
 /// What the stream held framed: an event (`found`, `d`), or none yet,
@@ -862,12 +937,33 @@ fn error_datum(status: Int, body: String) -> Datum {
         ""
     };
     let kind = if len(code) > 0 { code } else { std::json::find_string_field(e, "type") };
+    let failure = "the upstream answered " + to_string(status)
+        + (if len(kind) > 0 { " (" + kind + ")" } else { "" })
+        + (if len(err) > 0 { ": " + err } else { "" });
     return Datum {
-        failure: "the upstream answered " + to_string(status)
-            + (if len(kind) > 0 { " (" + kind + ")" } else { "" })
-            + (if len(err) > 0 { ": " + err } else { "" }),
+        failure: failure,
         refused: if reasoning_refusal(status, e) { "reasoning.effort" } else { "" },
+        image_refused: image_refusal(status, e, failure),
     };
+}
+
+/// True when an upstream's error answer (`status`, its `error` object `e`,
+/// worded as the seat's `failure`) may refuse a request's image: a 400
+/// that is no context overflow (lib/work `context_overflow`, by its code,
+/// type or message, as the api fails over by: another seat with a longer
+/// window may hold it) and names no `param` but the messages, an image, or
+/// the content they carry. Counted only for a hosted seat sent an image
+/// (Upstream `refused`): a provider whose model reads none answers so, and
+/// another seat of the model would too.
+fn image_refusal(status: Int, e: String, failure: String) -> Bool {
+    if status != 400 || work::context_overflow(failure) { return false; }
+    let param = std::json::string_field(e, "param");
+    if param.kind == "string" && len(std::str::trim(param.text)) > 0 {
+        let p = std::str::lower(std::str::trim(param.text));
+        return std::str::starts_with(p, "messages") || std::str::starts_with(p, "input")
+            || std::str::contains(p, "image") || std::str::contains(p, "content");
+    }
+    return true;
 }
 
 /// True when an upstream's error answer (`status`, its `error` object `e`)
@@ -1046,6 +1142,14 @@ locus Upstream {
             // carried none cannot have had one refused
             if !self.cfg.managed && len(reasoning_sent(self.req, self.cfg).members) > 0 {
                 self.refused = d.refused;
+            }
+            // a hosted seat's provider refusing a request that carries an
+            // image (its model reads none, or not this one): the caller's
+            // error, which another seat of the model would make too
+            if !self.cfg.managed && len(self.refused) == 0 && d.image_refused
+                && carries_image(self.req)
+            {
+                self.refused = "input";
             }
             self.done = true;
             return "";
@@ -1661,6 +1765,19 @@ fn upstream_sending(
     request: String,
     c: CompatConfig
 ) -> Upstream {
+    // an image its engine cannot read is refused, never dropped or sent: the
+    // caller's own error (`input`), which the api names as its place
+    if !c.images && carries_image(body) {
+        return Upstream {
+            cfg: c,
+            id: id,
+            model: model,
+            req: body,
+            done: true,
+            failure: "model " + model + " takes no image input on this seat: send it text alone",
+            refused: "input",
+        };
+    }
     let up = Upstream {
         cfg: c,
         id: id,

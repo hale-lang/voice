@@ -1,9 +1,9 @@
-// Image input: a request that carries an image goes only to a seat that
-// takes one, and a model none of whose seats does (their variant's
-// `no_image_input`) refuses it where it is admitted, `400
-// invalid_request` on the image's place, on /v1/responses and
-// /v1/chat/completions alike; the same request with text alone is not
-// refused, and a model whose seats say nothing is as before.
+// Image input: an image is sent inline, as a `data:` URI, and a request
+// that carries one goes only to a seat that takes images (a provider's, or
+// vLLM's whose variant says `image_input`); a model none of whose seats
+// does refuses it where it is admitted, `400 invalid_request` on the
+// image's place, on /v1/responses and /v1/chat/completions alike; the same
+// request with text alone is not refused.
 import ".." as api;
 import "../../store" as st;
 
@@ -31,7 +31,7 @@ fn responses(model: String, image: Bool) -> String {
         + "\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"what is this?\"}"
         + (
             if image {
-                ", {\"type\": \"input_image\", \"image_url\": \"https://example.test/a.png\"}"
+                ", {\"type\": \"input_image\", \"image_url\": \"data:image/png;base64,iVBORw0KGgo=\"}"
             } else {
                 ""
             }
@@ -45,7 +45,7 @@ fn chat(model: String, image: Bool) -> String {
         + "\", \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"what is this?\"}"
         + (
             if image {
-                ", {\"type\": \"image_url\", \"image_url\": {\"url\": \"https://example.test/a.png\"}}"
+                ", {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,iVBORw0KGgo=\"}}"
             } else {
                 ""
             }
@@ -68,8 +68,8 @@ fn seat(seats: api::Seats, id: String, model: String, config: String) {
     std::test::assert_eq_str(made.id, id, "seat " + id);
 }
 
-const BLIND: String = "{\"text\": \"hi\", \"variant\": {\"id\": \"exl3\", \"no_image_input\": true}}";
-const SEEING: String = "{\"text\": \"hi\", \"variant\": {\"id\": \"exl3\"}}";
+const BLIND: String = "{\"text\": \"hi\", \"runtime\": {\"server\": \"tensorfold\"}, \"variant\": {\"id\": \"exl3\"}}";
+const SEEING: String = "{\"text\": \"hi\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"id\": \"bf16\", \"image_input\": true}}";
 
 fn main() {
     // where a request's first image is, as its refusal names it
@@ -109,8 +109,48 @@ fn main() {
         "",
         "nor parts of text",
     );
-    std::test::assert(!api::takes_images(BLIND), "a variant that says no_image_input takes none");
-    std::test::assert(api::takes_images(SEEING), "one that says nothing takes images");
+    std::test::assert(!api::takes_images(BLIND), "a TensorFold seat takes none");
+    std::test::assert(
+        api::takes_images(SEEING),
+        "a vLLM seat whose variant says image_input takes them",
+    );
+    std::test::assert(
+        !api::takes_images(
+            "{\"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"id\": \"bf16\"}}",
+        ),
+        "a vLLM seat whose variant says nothing takes none",
+    );
+    std::test::assert(
+        !api::takes_images(
+            "{\"runtime\": {\"server\": \"llama-server\"}, \"variant\": {\"id\": \"q8\", \"image_input\": true}}",
+        ),
+        "nor a llama-server seat",
+    );
+    std::test::assert(
+        api::takes_images("{\"base_url\": \"https://provider.test/v1\", \"model\": \"m\"}"),
+        "a provider's seat takes them: its model decides",
+    );
+    std::test::assert(!api::takes_images("{\"text\": \"hi\"}"), "nor a static seat");
+    // an image is inline, a data: URI of an image type in base64
+    for good in [
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image/jpeg;base64,/9j/",
+        "data:image/jpg;base64,/9j/",
+        "data:image/webp;base64,UklG",
+        "data:image/gif;base64,R0lG"
+    ] {
+        std::test::assert(api::image_inline(good), "inline: " + good);
+    }
+    for bad in [
+        "https://example.test/a.png",
+        "data:image/png,raw",
+        "data:text/plain;base64,aGk=",
+        "data:image/png;base64,",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        ""
+    ] {
+        std::test::assert(!api::image_inline(bad), "not inline: " + bad);
+    }
 
     let e = api::DataPlane { };
     let catalog = api::Catalog { store: e.store };
@@ -177,5 +217,114 @@ fn main() {
         refusal(ask(e, "/v1/chat/completions", key, chat("mixed-1", true))),
         "no_eligible_seat null the node of seat s4 (laptop) is pending",
         "an image to a model one of whose seats takes it, that seat alone",
+    );
+
+    // an image by its address, or by file_id, is refused wherever it is
+    let far = std::str::replace(
+        responses("seer-1", true),
+        "data:image/png;base64,iVBORw0KGgo=",
+        "https://example.test/a.png",
+    );
+    let fr = ask(e, "/v1/responses", key, far);
+    std::test::assert_eq_int(fr.status, 400, "an image by address refused: " + fr.body);
+    std::test::assert_eq_str(
+        refusal(fr),
+        "invalid_request input[0].content[1] an image is sent inline, as a data: URI of a PNG, JPEG, WebP or GIF in base64; voice fetches no image by its address",
+        "naming its place",
+    );
+    let fc = ask(
+        e,
+        "/v1/chat/completions",
+        key,
+        std::str::replace(
+            chat("seer-1", true),
+            "data:image/png;base64,iVBORw0KGgo=",
+            "https://example.test/a.png",
+        ),
+    );
+    std::test::assert_eq_str(
+        refusal(fc),
+        "invalid_request messages[0].content[1] an image is sent inline, as a data: URI of a PNG, JPEG, WebP or GIF in base64; voice fetches no image by its address",
+        "and among the messages",
+    );
+    let byid = "{\"model\": \"seer-1\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_image\", \"file_id\": \"file-1\"}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/responses", key, byid)),
+        "unsupported input[0].content[0] an image by `file_id` is not supported: send it inline, as a data: URI",
+        "an image by file_id",
+    );
+    // an image in a tool's output or an assistant's turn is refused, never
+    // dropped
+    let tool = "{\"model\": \"seer-1\", \"input\": [{\"type\": \"function_call_output\", \"call_id\": \"c\", \"output\": [{\"type\": \"input_image\", \"image_url\": \"data:image/png;base64,iVBORw0KGgo=\"}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/responses", key, tool)),
+        "unsupported input[0].output[0] an image in a tool's output is not supported: send it in a user's message",
+        "an image in a tool's output",
+    );
+    let said = "{\"model\": \"seer-1\", \"input\": [{\"type\": \"message\", \"role\": \"assistant\", \"content\": [{\"type\": \"input_image\", \"image_url\": \"data:image/png;base64,iVBORw0KGgo=\"}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/responses", key, said)),
+        "unsupported input[0].content[0] an image in an assistant's message is not supported",
+        "an image in an assistant's turn",
+    );
+    // Chat's image_url as a plain string is read as its object form is
+    let bare = "{\"model\": \"seer-1\", \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": \"https://example.test/a.png\"}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/chat/completions", key, bare)),
+        "invalid_request messages[0].content[0] an image is sent inline, as a data: URI of a PNG, JPEG, WebP or GIF in base64; voice fetches no image by its address",
+        "a string image_url by address",
+    );
+
+    // a node is given an image only once it says it hands images on
+    let r1 = api::InferenceRequest { image_at: "input[0].content[1]" };
+    std::test::assert(
+        !api::images_known(st::FleetRow { }, r1),
+        "a node from before is not given images",
+    );
+    std::test::assert(
+        api::images_known(st::FleetRow { features: "[\"images\"]" }, r1),
+        "one that says images is",
+    );
+    std::test::assert(
+        api::images_known(st::FleetRow { }, api::InferenceRequest { }),
+        "text goes anywhere",
+    );
+
+    // a refused image, as the api tells the caller: in the endpoint's terms
+    let o = api::ServeOutcome {
+        outcome: "failed",
+        retryable: false,
+        error_code: "invalid_request",
+        error_param: "input",
+    };
+    std::test::assert_eq_str(api::refused_param(o, "chat"), "messages", "on Chat, messages");
+    std::test::assert_eq_str(api::refused_param(o, "responses"), "input", "on Responses, input");
+    std::test::assert_eq_str(
+        api::level_refused("no images here", "messages", api::ErrorVoice { }).message,
+        "the seat refused the request's image: no images here",
+        "told as the image's refusal, not a reasoning level's",
+    );
+    // a node registered from before `images`: its seats are not offered an
+    // image, and the caller is told whose upgrade it waits on, not to retry
+    e.store.put_fleet(
+        st::FleetRow {
+            node: "laptop",
+            version: "0.1.0",
+            protocol: 3,
+            present: true,
+            features: "[\"standby\"]",
+        },
+    ) or discard;
+    let late = refusal(ask(e, "/v1/responses", key, responses("seer-1", true)));
+    std::test::assert_eq_str(
+        late,
+        "no_eligible_seat null node laptop predates images: upgrade it to send model seer-1 an image",
+        "naming the node to upgrade",
+    );
+    std::test::assert(
+        !api::fleet_for_now(
+            "node laptop predates images: upgrade it to send model seer-1 an image",
+        ),
+        "not the fleet's for now",
     );
 }

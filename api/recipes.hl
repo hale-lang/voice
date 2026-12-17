@@ -828,7 +828,7 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     let at = "variants[" + to_string(n - 1) + "]";
     let keys = only_keys(
         v,
-        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,suppressed_tokens,no_image_input,file_sets,prepare,prepared,shape,training,",
+        ",id,format,quantization,source,files,memory_bytes,components,kv_cache_dtype,kv_bytes_per_token,reasoning_parser,tool_call_parser,tokenizer_class,suppressed_tokens,image_input,file_sets,prepare,prepared,shape,training,",
     );
     if len(keys) > 0 { return "!variants\t" + at + " has no field " + keys; }
     let id = text_of(v, "id");
@@ -906,7 +906,7 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
     let parser_given = len(std::json::find_field_raw(v, "reasoning_parser")) > 0;
     let parser = text_of(v, "reasoning_parser");
     if parser_given && !reasoning_parser_known(parser) {
-        return "!variants\t" + at + ".reasoning_parser is deepseek_v4, deepseek_r1 or glm47";
+        return "!variants\t" + at + ".reasoning_parser is deepseek_v4, deepseek_r1, glm47 or qwen3";
     }
     if parser_given && format != "safetensors" {
         return "!variants\t" + at
@@ -946,18 +946,22 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         ""
     };
     if std::str::starts_with(suppressed, "!") { return suppressed; }
-    // that its seats take no image input, a fact of what serves the weights
-    // (DeepSeek-V4.1-Flash-1214's kit routes an image's tokens with 1017's
-    // bias until its own is made): a request that carries an image is not
-    // offered its seats, and refused when no seat of the model takes one
-    // (inference.hl `refuse_images`). `true`, or left out
-    let imageless = std::str::trim(std::json::find_field_raw(v, "no_image_input"));
-    let imageless_given = len(imageless) > 0;
-    if imageless_given && imageless != "true" {
-        return "!variants\t" + at + ".no_image_input is true, or left out";
+    // that its model reads images: a vLLM seat of it then takes a request's
+    // images (lib/work `seat_takes_images`); a request that carries one is
+    // offered only seats that take it, and refused when no seat of the
+    // model does (inference.hl `refuse_images`). `true`, or left out: a
+    // fact of the weights, not a setting
+    let images = std::str::trim(std::json::find_field_raw(v, "image_input"));
+    let images_given = len(images) > 0;
+    if images_given && images != "true" {
+        return "!variants\t" + at + ".image_input is true, or left out";
     }
-    if imageless_given && contract != "generative" {
-        return "!variants\t" + at + ".no_image_input is a generative variant's";
+    if images_given && contract != "generative" {
+        return "!variants\t" + at + ".image_input is a generative variant's";
+    }
+    if images_given && format != "safetensors" {
+        return "!variants\t" + at
+            + ".image_input is a safetensors variant's: vLLM reads a model's images";
     }
     let files = files_body(std::json::find_field_raw(v, "files"), at + ".files", true);
     if std::str::starts_with(files, "!") { return files; }
@@ -1053,7 +1057,7 @@ fn variant_body(v: String, n: Int, contract: String) -> String {
         + (if tools_given { ", \"tool_call_parser\": " + jq(tools) } else { "" })
         + (if class_given { ", \"tokenizer_class\": " + jq(class) } else { "" })
         + (if suppressed_given { ", \"suppressed_tokens\": [" + suppressed + "]" } else { "" })
-        + (if imageless_given { ", \"no_image_input\": true" } else { "" })
+        + (if images_given { ", \"image_input\": true" } else { "" })
         + (if sets_given { ", \"file_sets\": [" + sets + "]" } else { "" })
         + (if prepare_given { ", \"prepare\": " + jq(prepare) } else { "" })
         + (if prepared_given { ", \"prepared\": [" + prepared + "]" } else { "" })
@@ -1503,9 +1507,11 @@ const TOOL_CALL_PARSERS: String = "deepseek_v4, openai, glm47, qwen3_coder, gran
 
 /// A reasoning parser a variant may name (`RecipeVariant.reasoning_parser`),
 /// as vLLM v0.29.0 names it (`vllm/reasoning/__init__.py`): DeepSeek-V4's,
-/// and DeepSeek-R1's, which its distills think with too.
+/// DeepSeek-R1's, which its distills think with too, GLM-4.7's and
+/// Qwen3's, which Qwen3.5 thinks with.
 fn reasoning_parser_known(parser: String) -> Bool {
-    return parser == "deepseek_v4" || parser == "deepseek_r1" || parser == "glm47";
+    return parser == "deepseek_v4" || parser == "deepseek_r1" || parser == "glm47"
+        || parser == "qwen3";
 }
 
 /// A tokenizer class a variant may name (`RecipeVariant.tokenizer_class`):

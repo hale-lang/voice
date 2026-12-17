@@ -173,7 +173,7 @@ On a chat request it does three things:
   ([config/reasoning.py](https://github.com/vllm-project/vllm/blob/v0.29.0/vllm/config/reasoning.py);
   [reasoning_outputs.md, "Thinking Budget Control"](https://github.com/vllm-project/vllm/blob/v0.29.0/docs/features/reasoning_outputs.md#thinking-budget-control)).
   Voice already starts vLLM with `--reasoning-parser` whenever a variant
-  names one (`deepseek_v4`, `deepseek_r1`, `glm47`;
+  names one (`deepseek_v4`, `deepseek_r1`, `glm47`, `qwen3`;
   [node/run.hl#L1696-L1700](https://github.com/hale-lang/voice/blob/3cd0ca5f/node/run.hl#L1696-L1700)),
   so no new server flag is needed.
 - **The budget is per thinking block.** The tracker restores the full

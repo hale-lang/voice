@@ -148,11 +148,13 @@ A node tells the api what it does beyond its engines when it registers
 placement's, fetched and verified and not started) and `training` seats,
 takes them on demand (`training-on-demand`: a training placement's one
 seat, idle until a job's base is given it) and serves `adapters` (a
-trained recipe's LoRA adapter over its base). Every node of this release
-says all four; one installed from before is refused a seat that needs one, naming
-it, and a seat it already has is sent to it disabled (a training seat
-once its run under way there ends: the node runs that to its end, and is
-given no other). Install it again at the api's revision.
+trained recipe's LoRA adapter over its base), and hands a request's
+`images` to an engine that reads them. Every node of this release says
+all five; one installed from before is refused a seat that needs one,
+naming it, and a seat it already has is sent to it disabled (a training
+seat once its run under way there ends: the node runs that to its end,
+and is given no other). A node from before is offered no request that
+carries an image. Install it again at the api's revision.
 
 A training placement needs a Linux node with an NVIDIA GPU of a compute
 capability the trainer's runtime names, on a host driver of R580 or later

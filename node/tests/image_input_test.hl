@@ -1,0 +1,138 @@
+// A request's images handed to the seat's engine in its own form: each
+// `input_image` an OpenAI `image_url` part of its `data:` URI, in its place
+// among the message's text, the form vLLM and a provider's server read; a
+// message of text alone keeps its plain string. A seat whose engine takes
+// no images refuses the request, the caller's error naming `input`, never
+// answering without them.
+import ".." as node;
+
+const IMG: String = "data:image/png;base64,iVBORw0KGgo=";
+
+fn vllm(images: Bool) -> node::CompatConfig {
+    return node::managed_seat(
+        "http://127.0.0.1:1/v1",
+        "{\"model\": \"seer\", \"runtime\": {\"server\": \"vllm\"}, \"variant\": {\"id\": \"bf16\""
+            + (if images { ", \"image_input\": true" } else { "" }) + "}}",
+        "k",
+    );
+}
+
+fn main() {
+    let ask = "{\"model\": \"seer\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"what is \"}, {\"type\": \"input_image\", \"image_url\": \""
+        + IMG + "\", \"detail\": \"auto\"}, {\"type\": \"input_text\", \"text\": \"this?\"}]}]}";
+    let sent = node::compat_request(ask, vllm(true));
+    std::test::assert(
+        std::str::contains(
+            sent,
+            "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what is \"},{\"type\":\"image_url\",\"image_url\":{\"url\":\""
+                + IMG + "\"}},{\"type\":\"text\",\"text\":\"this?\"}]}]",
+        ),
+        "the image reaches the engine in its place, as an image_url part: " + sent,
+    );
+    let plain = node::compat_request(
+        "{\"model\": \"seer\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hi\"}]}]}",
+        vllm(true),
+    );
+    std::test::assert(
+        std::str::contains(plain, "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"),
+        "text alone stays a plain string: " + plain,
+    );
+    let alone = node::compat_request(
+        "{\"model\": \"seer\", \"input\": [{\"type\": \"input_image\", \"image_url\": \"" + IMG
+            + "\"}]}",
+        vllm(true),
+    );
+    std::test::assert(
+        std::str::contains(
+            alone,
+            "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\""
+                + IMG + "\"}}]}",
+        ),
+        "an image as an input item is a user's: " + alone,
+    );
+
+    std::test::assert(node::carries_image(ask), "the request carries an image");
+    std::test::assert(
+        node::carries_image(
+            "{\"input\": [{\"type\": \"function_call_output\", \"call_id\": \"c\", \"output\": [{\"type\": \"input_image\", \"image_url\": \""
+                + IMG + "\"}]}]}",
+        ),
+        "a tool's output carries one",
+    );
+    std::test::assert(!node::carries_image("{\"input\": \"hi\"}"), "text carries none");
+
+    std::test::assert(vllm(true).images, "a vLLM seat whose variant says image_input takes images");
+    std::test::assert(!vllm(false).images, "one that says nothing takes none");
+    std::test::assert(
+        node::compat_config(
+            "{\"base_url\": \"https://provider.test/v1\", \"model\": \"m\"}",
+        ).images,
+        "a provider's seat takes them",
+    );
+
+    // refused on a seat that takes none, before any engine is asked
+    let r = node::run_compat("resp_1", "seer", ask, vllm(false));
+    std::test::assert_eq_str(r.outcome, "failed", "refused");
+    std::test::assert_eq_str(r.refused, "input", "the caller's error, naming input");
+    std::test::assert_eq_str(
+        r.failure,
+        "model seer takes no image input on this seat: send it text alone",
+        "saying why",
+    );
+    // on the serving path too, before any engine is asked: the upstream
+    // the node relays is refused as it is made
+    let up = node::upstream_over_wire("resp_2", "seer", ask, vllm(false));
+    std::test::assert(up.done && up.refused == "input", "the relayed upstream is refused too");
+
+    // a provider that answers 400 to a request carrying an image: the
+    // caller's error, not the seat's
+    let hosted = node::compat_config("{\"base_url\": \"http://127.0.0.1:1/v1\", \"model\": \"m\"}");
+    let no = node::drain(
+        node::upstream_for(
+            "resp_3",
+            "m",
+            ask,
+            hosted,
+            400,
+            "{\"error\": {\"message\": \"this model does not support image input\", \"type\": \"invalid_request_error\"}}",
+        ),
+    );
+    std::test::assert_eq_str(
+        no.refused,
+        "input",
+        "a provider refusing the image: the caller's: " + no.failure,
+    );
+    let text = node::drain(
+        node::upstream_for(
+            "resp_4",
+            "m",
+            "{\"model\": \"m\", \"input\": \"hi\"}",
+            hosted,
+            400,
+            "{\"error\": {\"message\": \"bad\", \"type\": \"invalid_request_error\"}}",
+        ),
+    );
+    std::test::assert_eq_str(text.refused, "", "a 400 to text alone is the seat's, as before");
+    // a 400 that is not the image's stays the seat's: a window another seat
+    // may hold, a member other than the messages
+    for other in [
+        "{\"error\": {\"message\": \"too long\", \"code\": \"context_length_exceeded\", \"type\": \"invalid_request_error\"}}",
+        "{\"error\": {\"message\": \"too long\", \"type\": \"exceed_context_size_error\"}}",
+        "{\"error\": {\"message\": \"This model's maximum context length is 32768 tokens. However, you requested 40000 tokens.\"}}",
+        "{\"error\": {\"message\": \"bad schema\", \"param\": \"tools[0].function.parameters\", \"type\": \"invalid_request_error\"}}",
+    ] {
+        let r = node::drain(node::upstream_for("resp_5", "m", ask, hosted, 400, other));
+        std::test::assert_eq_str(r.refused, "", "not the image's: " + other);
+    }
+    let named = node::drain(
+        node::upstream_for(
+            "resp_6",
+            "m",
+            ask,
+            hosted,
+            400,
+            "{\"error\": {\"message\": \"image input is not supported\", \"param\": \"messages[0].content[1]\", \"type\": \"invalid_request_error\"}}",
+        ),
+    );
+    std::test::assert_eq_str(named.refused, "input", "one naming the image's message is");
+}

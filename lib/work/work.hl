@@ -79,8 +79,11 @@ fn endpoints_json(list: String) -> String {
 /// `training-on-demand`: it takes a training seat whose config names no
 /// base (`seat_idle`), fetching its trainer alone, and the base a job's run
 /// is given with, fetched before the run starts; a node with `training`
-/// alone refuses such a config. A feature joins here once the node does it.
-const FEATURES: String = "standby\ntraining\nadapters\ntraining-on-demand";
+/// alone refuses such a config. `images`: it hands a request's images to an
+/// engine that reads them (`seat_takes_images`) and refuses them on any
+/// other seat; a node from before drops them and answers the text alone.
+/// A feature joins here once the node does it.
+const FEATURES: String = "standby\ntraining\nadapters\ntraining-on-demand\nimages";
 
 /// True when a node that registered `declared` (`Registration.features`, the
 /// JSON list as the store keeps it, `node_state.features`; "" or `null` for
@@ -618,6 +621,38 @@ fn carries_tools(kind: String, config: String) -> Bool {
         );
     }
     return false;
+}
+
+/// True when an engine's error, as the node words a seat's failure
+/// ("the upstream answered 400 (<code or type>): <message>"), says the
+/// request overflowed the seat's context window: OpenAI's and vLLM's
+/// `context_length_exceeded` or message, llama-server's
+/// `exceed_context_size_error` or message. Another seat with a longer window
+/// may hold it. The rule the api fails over by (api/inference.hl) and the
+/// node tells it from a refused image by (node/compat.hl `image_refusal`).
+fn context_overflow(reason: String) -> Bool {
+    return std::str::contains(reason, "exceeds the available context size")
+        || std::str::contains(reason, "maximum context length")
+        || std::str::contains(reason, "context_length_exceeded")
+        || std::str::contains(reason, "exceed_context_size_error");
+}
+
+/// Whether a seat of config `config` takes a request's images: a
+/// provider's seat (`openai-compatible`, its `base_url`), whose model
+/// decides; a managed seat under vLLM whose variant's model reads them
+/// (`RecipeVariant.image_input`); never another (llama-server, TensorFold,
+/// a static seat, a seat of any other contract). The rule the api offers
+/// a request's images by (api/inference.hl `allowed`) and the node relays
+/// them by (node/compat.hl).
+fn seat_takes_images(config: String) -> Bool {
+    let server = std::json::find_string_field(
+        std::json::find_field_raw(config, "runtime"),
+        "server",
+    );
+    if len(server) == 0 { return std::json::string_field(config, "base_url").kind == "string"; }
+    if server != "vllm" || seat_contract(config) != "generative" { return false; }
+    let v = std::json::find_field_raw(config, "variant");
+    return std::str::trim(std::json::find_field_raw(v, "image_input")) == "true";
 }
 
 /// A tool-call parser vLLM is started with (`RecipeVariant.tool_call_parser`),

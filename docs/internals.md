@@ -1334,7 +1334,7 @@ what a server serves (`serving_identity`), so a flip is a start or a stop,
 never a replacement: the fetcher finds every file held and downloads
 nothing. A node from before would start every seat, so the node registers
 what it does beyond its endpoints (`Registration.features`, lib/work
-`FEATURES`: `standby`, `training`, `adapters` and `training-on-demand`, each below), and the api keeps the features it knows with the
+`FEATURES`: `standby`, `training`, `adapters`, `training-on-demand` and `images`, each below), and the api keeps the features it knows with the
 node (`node_state.features`; one it does not know is read past, so a node
 upgraded first still registers). A seat on standby is refused `409` on a
 node that has not registered `standby` (api/nodes.hl `check_standby`,
@@ -2327,16 +2327,32 @@ when it cannot reach the coordinator.
    **An image in a request** (an `input_image` content part, on Chat an
    `image_url` part) is found once, when the request is read
    (`InferenceRequest.image_at`, the first one's place: `input[i].content[j]`,
-   `input[i].output[j]` in a tool's output, `input[i]` as an item, or
-   `messages[i].content[j]`). A seat whose variant takes no image input
-   (`RecipeVariant.no_image_input`, which its config carries with the rest
-   of the variant) may not take such a request (`allowed`, so neither
-   admission nor a claim offers it, and an interest does not wait for it),
-   and when seats serve the model and none of them takes images the
-   request is refused `400 invalid_request`, its `param` that place, before
-   anything is looked for to serve it (`refuse_images`): never answered
-   without the image, nor with its tokens routed by a bias made for other
-   weights. With seats of both kinds it goes to those that take images.
+   `input[i]` as an item, or `messages[i].content[j]`). Every image is
+   inline, a `data:` URI of a PNG, JPEG, WebP or GIF in base64
+   (`images_inline`): voice fetches none by its address and hands no node
+   an address to fetch. An image in a tool's output or an assistant's turn
+   is refused `400 unsupported` (Chat refuses one there in `chat_parts`):
+   no engine reads one there. A seat takes images when its engine reads
+   them (lib/work `seat_takes_images`: a provider's seat, or a vLLM seat
+   whose variant says `RecipeVariant.image_input`, which its config carries
+   with the rest of the variant) and its node registered `images`
+   (`images_known`; a node from before drops them, and when every seat
+   that could take the image is on such a node the request is refused
+   `503 no_eligible_seat` naming the nodes to upgrade, not as the fleet's
+   for now: `unmet`). Any other seat may not
+   take such a request (`allowed`, `images_known`, so neither admission nor
+   a claim offers it, and an interest does not wait for it), and when seats
+   serve the model and none of them takes images the request is refused
+   `400 invalid_request`, its `param` that place, before anything is looked
+   for to serve it (`refuse_images`): never answered without the image.
+   With seats of both kinds it goes to those that take images. The node
+   hands the engine each `input_image` as an OpenAI `image_url` part in its
+   place among the message's text (node/compat.hl `chat_content`). A seat
+   whose engine takes no images refuses a request that carries one before
+   any engine is asked (`upstream_sending`), and a hosted seat whose
+   provider answers 400 to one says so too: either is the caller's error
+   (`Result.error.param` `input`), which the api tells the caller as the
+   image's refusal (`refused_param`, `level_refused`), not a failover.
 
    **An image request** (`POST /v1/images/generations`,
    [`api/image.hl`](../api/image.hl)) is read into the `ImageBody` its seat

@@ -29,6 +29,19 @@
 // patch of voice's to the engine, runtimes/tensorfold/patches), and the
 // RDMA ring opens the GID index the link declares (`TF_RDMA_GID_INDEX`,
 // another), as NCCL does.
+//
+// A variant readied by `dsv41-assets` is served by upstream TensorFold's
+// pair instead (runtimes/tensorfold-dsv41, its docs/recipes/deepseek-v41-cuda.md):
+// rank 0 `tensorfold-dsv41 serve`, rank 1 `tf-dsv41 follow`, each with the
+// archive's engine settings (`profile.env`) and the placement's (`dsv41_env`).
+// Its node readies the inputs the engine reads (`TF_DSV41_ASSETS`): Engram's
+// token map, the RoPE tables for the context it serves, the Triton kernels
+// its planner can launch at those settings and that rank, compiled for the
+// GPU and packed into one file, and the rank's half of the Engram tables,
+// packed from the release's own (`TF_DSV41_ENGRAM_DIR`). The tensors cross
+// the link by RoCE on its RDMA devices (`TF_TP_ROCE_HCA`); every connection
+// between the ranks first proves the key their placement minted
+// (`rank_secret`, in a file only the node's account reads).
 
 /// The prepare steps a variant may name (`RecipeVariant.prepare`):
 /// `dsv41-tp2` for a checkpoint in its converter's names, whose model
@@ -38,6 +51,16 @@
 /// chat template alone.
 const PREPARE_DSV41: String = "dsv41-tp2";
 const PREPARE_DSV41_NATIVE: String = "dsv41-tp2-native";
+
+/// Upstream TensorFold's inputs (`dsv41-assets`), whose seat runs its pair.
+const PREPARE_DSV41_ASSETS: String = "dsv41-assets";
+
+/// True when a seat's config's variant is readied by `dsv41-assets`: its
+/// server is upstream TensorFold's pair, not TensorFold 0.7.5's.
+fn upstream_pair(config: String) -> Bool {
+    return std::json::find_string_field(std::json::find_field_raw(config, "variant"), "prepare")
+        == PREPARE_DSV41_ASSETS;
+}
 
 /// The shape both ranks are started with (`RecipeVariant.shape`): a request
 /// of up to the model's context in a window of `window` positions shared by
@@ -151,6 +174,12 @@ fn prepared_missing(dir: String, variant: String, rank: Int) -> String {
         let size = std::io::fs::file_size(dir + "/" + path) or - 1;
         if size != (std::str::parse_int(tab_field(line, 2)) or 0) { return path; }
     }
+    // upstream's kernels, unpacked from their pinned file when it was kept
+    if std::json::find_string_field(variant, "prepare") == PREPARE_DSV41_ASSETS
+        && !std::io::fs::file_exists(dir + "/" + AOT_DIR + "/aot.json")
+    {
+        return AOT_DIR;
+    }
     return "";
 }
 
@@ -251,25 +280,39 @@ const MEASURED_SAID: String = "its variant pins none of what its prepare step ma
 /// format and version. Its lines follow, then `sha256 <hex>` of them.
 const MEASURED_FORMAT: String = "voice-measured 1";
 
-/// What a prepare step whose variant pins nothing made under `work`
-/// (`model/`, `cache/`): each regular file there (the weights it read are
-/// links), as `measure_listed` reads them.
+/// What a prepare step (`step`) whose variant pins nothing made under
+/// `work` (`model/`, `cache/`): each regular file there (the weights it
+/// read are links), as `measure_listed` reads them.
 @unbounded
-fn made_said(work: String, rank: Int) -> Measured {
+fn made_said(work: String, rank: Int, step: String) -> Measured {
     return measure_listed(
         work,
         run_out("find\n" + work + "/model\n" + work + "/cache\n-type\nf"),
         rank,
+        step,
     );
 }
 
+/// True when prepare step `step` makes the file at `path` (under its work
+/// folder) for its own rank alone: TensorFold 0.7.5's weight file, a rank
+/// of its own (`cache/rank-cache/`); upstream's Engram tables and their
+/// manifest, the rank's half (`cache/engram/`), and the kernels its planner
+/// launches as that rank (`AOT_PACK`).
+fn rank_made(step: String, path: String) -> Bool {
+    if step == PREPARE_DSV41_ASSETS {
+        return std::str::starts_with(path, ENGRAM_OUT + "/") || path == AOT_PACK;
+    }
+    return std::str::starts_with(path, "cache/rank-cache/");
+}
+
 /// The files `listed` names under `work` (a path a line), each by its path
-/// there, size and sha256, the rank's weight file named its rank's
-/// (`Measured.lines`), for the operator to pin in the variant's `prepared`.
-/// Complete only when every file was read back and the rank's weight file
-/// is among them; else a failure, which is never kept.
+/// there, size and sha256, each file the step (`step`) makes for the rank
+/// alone named its rank's (`Measured.lines`, `rank_made`), for the operator
+/// to pin in the variant's `prepared`. Complete only when every file was
+/// read back and one of the rank's own is among them; else a failure, which
+/// is never kept.
 @unbounded
-fn measure_listed(work: String, listed: String, rank: Int) -> Measured {
+fn measure_listed(work: String, listed: String, rank: Int, step: String) -> Measured {
     let v = std::str::bytes_view(listed);
     let mut from = 0;
     let mut out = "";
@@ -292,14 +335,14 @@ fn measure_listed(work: String, listed: String, rank: Int) -> Measured {
                     + err.detail,
             };
         };
-        let ranked = std::str::starts_with(path, "cache/rank-cache/");
+        let ranked = rank_made(step, path);
         weights = weights || ranked;
         out = out + path + "\t" + to_string(bytes) + "\t" + std::hex::encode(digest) + "\t"
             + (if ranked { to_string(rank) } else { "-" }) + "\n";
     }
     if !weights {
         return Measured {
-            failure: "its prepare step made no weight file for rank " + to_string(rank),
+            failure: "its prepare step made no file of rank " + to_string(rank) + "'s own",
         };
     }
     return Measured { lines: out };
@@ -372,7 +415,7 @@ fn tabs(line: String) -> Int {
 
 /// Whether `lines` is a complete inventory: each line a path, its size, a
 /// sha256 of 64 lowercase hex digits and its rank (`-` for none), and one
-/// a rank's weight file.
+/// a rank's own (`rank_made`).
 @unbounded
 fn inventory_whole(lines: String) -> Bool {
     let v = std::str::bytes_view(lines);
@@ -390,7 +433,7 @@ fn inventory_whole(lines: String) -> Bool {
         {
             return false;
         }
-        weights = weights || (std::str::starts_with(path, "cache/rank-cache/") && rank != "-");
+        weights = weights || rank != "-";
     }
     return weights;
 }
@@ -683,6 +726,285 @@ fn file_set(variant: String, name: String) -> String {
             return std::str::trim(it.element);
         }
         it = std::json::array_next(it);
+    }
+    return "";
+}
+
+// ---- upstream TensorFold's pair (`dsv41-assets`) ------------------------------
+//
+// As upstream's recipe makes and serves it (docs/recipes/deepseek-v41-cuda.md),
+// with the archive's tools (runtimes/tensorfold-dsv41): every step runs in
+// the runtime's image as the node's own account, with no GPU and no
+// network, the store and the engine read-only, its work folder the one place
+// it writes. The weights are linked under /work/model; the release's Engram
+// shards, with the variant's config.json (the geometry the engine reads),
+// under /work/release; what is made goes under /work/cache, and what is not
+// kept (the kernels' needs, their compiled folder) under /work/scratch.
+
+/// Where the engine finds its inputs in a kept folder: rope.bin,
+/// engram-token-map.bin and aot/ (`TF_DSV41_ASSETS`).
+const ASSETS_OUT: String = "cache/assets";
+
+/// The rank's packed Engram tables and their manifest in a kept folder
+/// (`TF_DSV41_ENGRAM_DIR`).
+const ENGRAM_OUT: String = "cache/engram";
+
+/// The compiled kernels, packed into one file so they are pinned as one
+/// (`prepared` holds at most 16), and the folder the engine reads them from,
+/// unpacked from it once it is checked.
+const AOT_PACK: String = "cache/assets/aot.tar";
+const AOT_DIR: String = "cache/assets/aot";
+
+/// The steps of `dsv41-assets`, in order: what each says as it runs, and
+/// its command (the image's entrypoint runs it), one argument a line, its
+/// rank's where it needs one (`assets_args`). The token map and the RoPE
+/// tables read the model's own config.json; the RoPE tables are as many
+/// rows as the context the seat serves and the 2,048 a prefill reads past
+/// it (`TF_DSV41_CONTEXT`, in `dsv41_env`); the planner enumerates the
+/// Triton variants the engine can launch at the seat's settings and rank,
+/// and `triton_fill.py` compiles each for the GB10 (sm_121) with the image's
+/// Triton and ptxas, as the archive's dry run proves offline; the pack is
+/// deterministic (sorted, owned by root, dated 0), so both nodes make the
+/// same bytes of the same kernels; and the Engram packer writes the rank's
+/// half of each table, then reads a sample of rows back against the
+/// release's own bytes.
+const ASSETS_STEPS: Int = 6;
+
+/// Step `i`'s (1 to `ASSETS_STEPS`) command for rank `rank`.
+fn assets_args(i: Int, rank: Int) -> String {
+    if i == 1 {
+        return "/engine/bin/tf-dsv41-token-map\n--tokenizer\n/work/model/tokenizer.json\n--config\n/work/model/config.json\n--output\n/work/"
+            + ASSETS_OUT + "/engram-token-map.bin";
+    }
+    if i == 2 {
+        return "python3\n/engine/tools/dsv41_rope_tables.py\n--config\n/work/model/config.json\n--out\n/work/"
+            + ASSETS_OUT + "/rope.bin";
+    }
+    if i == 3 {
+        return "/engine/bin/tf-dsv41-assets\naot-needs\n/engine/tools/aot-sigs.json\n/work/scratch/needs.json";
+    }
+    if i == 4 {
+        return "python3\n/engine/tools/triton_fill.py\ncompile\n--py\n/engine/reference/src\n--needs\n/work/scratch/needs.json\n--options\n/engine/tools/dsv41_triton_options.json\n--arch\n121\n--out\n/work/scratch/aot";
+    }
+    if i == 5 {
+        return "tar\n--sort=name\n--mtime=@0\n--owner=0\n--group=0\n--numeric-owner\n--mode=a+rX,u+w,go-w\n--format=gnu\n-C\n/work/scratch\n-cf\n/work/"
+            + AOT_PACK + "\naot";
+    }
+    return "/engine/bin/tf-dsv41-engram-pack\npack\n/work/release\n/work/" + ENGRAM_OUT
+        + "\n--rank\n" + to_string(rank) + "\n--world\n2";
+}
+
+/// What step `i` makes, as its seat says it.
+fn assets_said(i: Int, rank: Int) -> String {
+    if i == 1 { return "Engram's token map"; }
+    if i == 2 { return "the RoPE tables"; }
+    if i == 3 { return "the kernels its engine can launch"; }
+    if i == 4 { return "those kernels, compiled for the GPU"; }
+    if i == 5 { return "those kernels, packed"; }
+    return "rank " + to_string(rank) + "'s Engram tables";
+}
+
+/// The steps' environment beyond the placement's, as the archive's dry run
+/// sets it: Triton's assembler the image's own for every GPU, as the served
+/// kernels were compiled, no bytecode written into the read-only engine,
+/// and, for the RoPE tables (step 2), the reference arithmetic they import.
+fn assets_env(i: Int) -> String {
+    return "-e\nTRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas\n-e\nTRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas\n-e\nPYTHONDONTWRITEBYTECODE=1\n"
+        + (if i == 2 { "-e\nPYTHONPATH=/engine/reference/src\n" } else { "" });
+}
+
+/// The archive's engine settings (`profile.env`, under the unpacked engine
+/// `engine`), which docker reads into the container's environment first.
+fn profile_env(engine: String) -> String {
+    return "--env-file\n" + engine + "/profile.env\n";
+}
+
+/// Every rank's engine settings beyond the archive's own, as `-e` lines:
+/// its place in the pair, the context a request is served up to
+/// (`context`), its shape's slots (its `parallel`, at most 16) and the
+/// paged pool they share (its `window`), RoCE as the tensors' transport,
+/// and where its inputs are mounted. The prepare step's planner reads the
+/// same, so the kernels it compiles are the ones the served rank launches.
+fn dsv41_env(rank: Int, context: Int, shape: TfShape) -> String {
+    return "-e\nTF_TP_WORLD=2\n-e\nTF_TP_RANK=" + to_string(rank)
+        + "\n-e\nTF_TP_DEVICE=0\n-e\nTF_COMM_BACKEND=roce\n-e\nTF_DSV41_CONTEXT="
+        + to_string(context) + "\n-e\nTF_DSV41_SLOTS=" + to_string(shape.parallel)
+        + "\n-e\nTF_DSV41_POOL_TOKENS="
+        + to_string(shape.window)
+        + "\n-e\nTF_DSV41_ASSETS=/assets\n-e\nTF_DSV41_ENGRAM_DIR=/engram\n";
+}
+
+/// The release's Engram shards (the variant's `engram` set) and the
+/// variant's config.json, `path\tsha256` a line, as the packer reads them
+/// under /work/release; "" when the variant has no such set or file.
+@bounded_by(variant)
+fn release_layout(blobs: String, variant: String) -> String {
+    let set = file_set(variant, "engram");
+    if len(set) == 0 { return ""; }
+    let shards = set_layout(blobs, set);
+    let mut it = std::json::array_first(std::json::find_field_raw(variant, "files"));
+    while !it.done {
+        if std::json::find_string_field(it.element, "path") == "config.json" {
+            return shards + "config.json\t" + std::json::find_string_field(it.element, "sha256")
+                + "\n";
+        }
+        it = std::json::array_next(it);
+    }
+    return "";
+}
+
+/// The bytes of the variant's `engram` set's files: the rank's packed half
+/// is about half of them, which its step's progress is said against.
+@bounded_by(variant)
+fn engram_bytes(variant: String) -> Int {
+    let mut size = 0;
+    let mut it = std::json::array_first(
+        std::json::find_field_raw(file_set(variant, "engram"), "files"),
+    );
+    while !it.done {
+        size = size + std::json::find_int_field(it.element, "bytes");
+        it = std::json::array_next(it);
+    }
+    return size;
+}
+
+/// What `docker run` sets in a rank's environment for the link to `peer`,
+/// one argument a line: the RDMA devices the engine's RoCE transport
+/// stripes over, each at the GID index the link declares (else the one the
+/// engine finds, a RoCE v2 IPv4 address's), and NCCL on the same devices
+/// and the first port's interface, should the engine fall back to it; ""
+/// when this node declares no link to `peer`, or one with no RDMA device.
+@bounded_by(capabilities)
+fn roce_env(capabilities: String, peer: String) -> String {
+    let end = link_end(capabilities, peer);
+    let first = std::json::array_first(end.ports);
+    if first.done { return ""; }
+    let gid = if end.gid_index >= 0 { ":" + to_string(end.gid_index) } else { "" };
+    let mut hcas = "";
+    let mut specs = "";
+    let mut it = first;
+    while !it.done {
+        let hca = std::json::find_string_field(it.element, "hca");
+        if len(hca) > 0 {
+            hcas = if len(hcas) > 0 { hcas + "," + hca } else { hca };
+            specs = if len(specs) > 0 { specs + "," + hca + gid } else { hca + gid };
+        }
+        it = std::json::array_next(it);
+    }
+    if len(hcas) == 0 { return ""; }
+    return "-e\nTF_TP_ROCE_HCA=" + specs + "\n-e\nNCCL_IB_HCA=" + hcas + "\n-e\nNCCL_SOCKET_IFNAME="
+        + std::json::find_string_field(first.element, "ifname") + "\n"
+        + socket_family(std::json::find_string_field(first.element, "address"))
+        + (
+            if end.gid_index >= 0 {
+                "-e\nNCCL_IB_GID_INDEX=" + to_string(end.gid_index) + "\n"
+            } else {
+                ""
+            }
+        );
+}
+
+/// Where rank 0 listens for rank 1 (upstream's plan port, `TF_TP_PLAN_PORT`,
+/// left to the engine): its rendezvous port and 7, which the node watches
+/// for its follower as it does 0.7.5's.
+const PLAN_PORT_AFTER: Int = 7;
+
+/// Where a rank's container finds its placement's key
+/// (`TF_RANK_SECRET_FILE`), mounted read-only from `rank_secret_file`.
+const RANK_SECRET_MOUNT: String = "/run/voice/rank-secret";
+
+/// Rank `cluster.rank`'s launch on upstream's pair, for its part
+/// (`cluster`), with its engine settings (`dsv41_env`) at shape `shape`,
+/// serving `name` at `port` on loopback (rank 0) a request of up to
+/// `context` tokens. Rank 0 listens for rank 1 on its link address (an
+/// IPv4 address: the engine meets its ranks on no other) and serves; rank
+/// 1 follows it. The model thinks unless a request says not to, and a
+/// reply is at most 32,768 tokens unless it asks for fewer, as 0.7.5's are;
+/// every other setting is the engine's own.
+fn upstream_launch(
+    cluster: String,
+    name: String,
+    port: Int,
+    context: Int,
+    shape: TfShape
+) -> RankLaunch {
+    let rank = std::json::find_int_field(cluster, "rank");
+    let env = dsv41_env(rank, context, shape) + "-e\nTF_TP_MASTER="
+        + std::json::find_string_field(cluster, "master_addr")
+        + "\n-e\nTF_TP_PORT="
+        + to_string(std::json::find_int_field(cluster, "master_port"))
+        + "\n-e\nTF_RANK_SECRET_FILE="
+        + RANK_SECRET_MOUNT + "\n";
+    if rank > 0 {
+        return RankLaunch { env: env, command: "/engine/bin/tf-dsv41\nfollow\n/model\n/assets" };
+    }
+    return RankLaunch {
+        env: env,
+        command: "/engine/bin/tensorfold-dsv41\nserve\n/model\n--host\n127.0.0.1\n--port\n"
+            + to_string(port) + "\n--name\n" + name + "\n--context\n" + to_string(context)
+            + "\n--parallel\n"
+            + to_string(shape.parallel) + "\n--thinking\n--max-tokens\n32768",
+    };
+}
+
+/// `docker run` for a rank of upstream's pair, one argument a line: on the
+/// host's network and IPC with the GPUs and the RDMA devices, its locked
+/// memory as RoCE registers it (`span_docker`, and `IPC_LOCK`), the link's
+/// environment (`env`), the archive's engine settings and the rank's own;
+/// the weights (`models`), the store they link into, its readied inputs
+/// (`prepared`: the assets at /assets, the rank's Engram tables at
+/// /engram), its placement's key (`secret`) and the engine, all read-only;
+/// then the rank's command, which the image's own entrypoint runs.
+fn upstream_argv(
+    name: String,
+    owner: String,
+    data: String,
+    models: String,
+    prepared: String,
+    secret: String,
+    engine: String,
+    env: String,
+    image: String,
+    rank: RankLaunch
+) -> String {
+    return span_docker(
+        name,
+        owner,
+        env,
+        "--cap-add\nIPC_LOCK\n" + profile_env(engine) + rank.env + "-v\n" + models
+            + ":/model:ro\n-v\n"
+            + data
+            + "/blobs:"
+            + data
+            + "/blobs:ro\n-v\n" + prepared + "/" + ASSETS_OUT + ":/assets:ro\n-v\n" + prepared + "/"
+            + ENGRAM_OUT
+            + ":/engram:ro\n-v\n" + secret + ":" + RANK_SECRET_MOUNT + ":ro\n-v\n" + engine
+            + ":/engine:ro\n",
+        image,
+    ) + rank.command;
+}
+
+/// The file a part of upstream's pair keeps its placement's key in
+/// (`ClusterPart.rank_secret`), under the node's data: `run/<seat>.rank.key`,
+/// readable by the node's account alone. Written as its server starts, and
+/// gone when its server is, with the seat's key file (a `.key` file under
+/// `run/`, which a stopped node's leftovers sweep removes too).
+fn rank_secret_file(data: String, seat: String) -> String {
+    return data + "/run/" + seat + ".rank.key";
+}
+
+/// Why a part of upstream's pair (`cluster`) is not started, "" when it
+/// is: the engine meets its ranks on an IPv4 address alone, and on another
+/// host only with a key both hold, which its placement mints
+/// (`rank_secret`); a part from a coordinator before it carries none.
+fn upstream_refusal(cluster: String) -> String {
+    let master = std::json::find_string_field(cluster, "master_addr");
+    if !ipv4(master) {
+        return "upstream TensorFold's ranks meet on an IPv4 address alone, and its link's first port is at "
+            + master;
+    }
+    if !lower_hex(std::json::find_string_field(cluster, "rank_secret"), 64) {
+        return "its part carries no key for its ranks to prove to each other (rank_secret): its placement was made by a coordinator from before it, so place it again";
     }
     return "";
 }

@@ -535,8 +535,8 @@ locus Fetcher {
     @unbounded
     fn prepare(seat: String, config: String, done: Int, total: Int) -> String {
         let variant = std::json::find_field_raw(config, "variant");
-        let model_args = prepare_model_args(std::json::find_string_field(variant, "prepare"));
-        if len(model_args) == 0 {
+        let step = std::json::find_string_field(variant, "prepare");
+        if len(prepare_model_args(step)) == 0 && step != PREPARE_DSV41_ASSETS {
             return "its variant's prepare step is not one this node knows";
         }
         let dir = prepared_dir(self.data, config);
@@ -574,73 +574,23 @@ locus Fetcher {
         if len(link_files(self.data, tmp + "/work/model", variant_layout(variant))) > 0 {
             return dropped(tmp, "its weights could not be linked for its prepare step");
         }
-        let user = std::str::trim(run_out("id\n-u")) + ":" + std::str::trim(run_out("id\n-g"));
-        let name = "voice." + self.id + "." + seat + ".prepare";
-        let blobs = self.data + "/blobs";
-        self.blobs.tell(
-            seat,
-            "starting",
-            "readying its inputs: the model folder's two files (step 1 of 2)",
-            done,
-            total,
-        );
-        let one = self.prepare_step(
-            seat,
-            name,
-            prepare_argv(
-                name,
-                self.id,
-                user,
-                blobs,
-                engine,
-                tmp + "/work",
-                "",
-                image,
-                model_args,
-            ),
-            "",
-            "",
-            0,
-            done,
-            total,
-        );
-        if len(one) > 0 {
-            return dropped(tmp, "its model folder's files could not be readied: " + one);
-        }
-        let own = rank_file(variant, rank);
-        // an unpinned step's weight file, until it is made: its rank's half
-        // of the weights
-        let own_bytes = if unpinned {
-            weights_bytes(variant) / 2
-        } else {
-            std::str::parse_int(tab_field(own, 2)) or 0
+        let steps = PrepareSteps {
+            seat: seat,
+            name: "voice." + self.id + "." + seat + ".prepare",
+            user: std::str::trim(run_out("id\n-u")) + ":" + std::str::trim(run_out("id\n-g")),
+            engine: engine,
+            image: image,
+            work: tmp + "/work",
+            rank: rank,
+            done: done,
+            total: total,
         };
-        let two = self.prepare_step(
-            seat,
-            name,
-            prepare_argv(
-                name,
-                self.id,
-                user,
-                blobs,
-                engine,
-                tmp + "/work",
-                PREPARE_INPUTS_ENV,
-                image,
-                prepare_inputs_args(rank),
-            ),
-            "rank " + to_string(rank) + "'s weight file",
-            tmp + "/work/cache/rank-cache",
-            own_bytes,
-            done,
-            total,
-        );
-        if len(two) > 0 {
-            return dropped(
-                tmp,
-                "rank " + to_string(rank) + "'s inputs could not be readied: " + two,
-            );
-        }
+        let made = if step == PREPARE_DSV41_ASSETS {
+            self.prepare_assets(steps, config)
+        } else {
+            self.prepare_ranks(steps, variant, step, unpinned)
+        };
+        if len(made) > 0 { return dropped(tmp, made); }
         if unpinned {
             self.blobs.tell(
                 seat,
@@ -649,7 +599,7 @@ locus Fetcher {
                 done,
                 total,
             );
-            let measured = made_said(tmp + "/work", rank);
+            let measured = made_said(tmp + "/work", rank, step);
             if len(measured.failure) > 0 { return dropped(tmp, measured.failure); }
             // kept whole or not at all: a seat placed again with the same
             // says it without making it again
@@ -688,27 +638,165 @@ locus Fetcher {
             }
         }
         run_out("rm\n-rf\n" + tmp + "/work");
+        // upstream's kernels, read from the pinned file they were checked as
+        if step == PREPARE_DSV41_ASSETS {
+            let unpacked = run_full(
+                "tar\n-xf\n" + tmp + "/" + AOT_PACK + "\n-C\n" + tmp + "/" + ASSETS_OUT,
+            );
+            if unpacked.code != 0 || !std::io::fs::file_exists(tmp + "/" + AOT_DIR + "/aot.json") {
+                return dropped(
+                    tmp,
+                    "its kernels could not be unpacked from " + AOT_PACK + ": "
+                        + std::str::trim(unpacked.stderr),
+                );
+            }
+        }
         std::io::fs::rename(tmp, dir) or {
             return dropped(tmp, "its readied inputs could not be kept: " + err.detail);
         };
         return "";
     }
 
-    /// One prepare step's container (`argv`, named `name`), run to its end
-    /// and removed; "" when it ended well, else what it said last. While it
-    /// runs, a file it writes under `watch` (`what`, `bytes` when done) says
-    /// how far, every ten seconds; a stop of the node removes it.
+    /// TensorFold 0.7.5's two steps (`dsv41-tp2`, `dsv41-tp2-native`), run
+    /// under `s.work`: the model folder's files, then the rank's weight file
+    /// and Engram's token map, its size said as it grows; "" when both ended
+    /// well, else why not.
+    @unbounded
+    fn prepare_ranks(s: PrepareSteps, variant: String, step: String, unpinned: Bool) -> String {
+        self.blobs.tell(
+            s.seat,
+            "starting",
+            "readying its inputs: the model folder's two files (step 1 of 2)",
+            s.done,
+            s.total,
+        );
+        let one = self.prepare_step(
+            s,
+            prepare_argv(
+                s.name,
+                self.id,
+                s.user,
+                self.data + "/blobs",
+                s.engine,
+                s.work,
+                "",
+                s.image,
+                prepare_model_args(step),
+            ),
+            "",
+            "",
+            0,
+            "step 1 of 2",
+        );
+        if len(one) > 0 { return "its model folder's files could not be readied: " + one; }
+        let own = rank_file(variant, s.rank);
+        // an unpinned step's weight file, until it is made: its rank's half
+        // of the weights
+        let own_bytes = if unpinned {
+            weights_bytes(variant) / 2
+        } else {
+            std::str::parse_int(tab_field(own, 2)) or 0
+        };
+        let two = self.prepare_step(
+            s,
+            prepare_argv(
+                s.name,
+                self.id,
+                s.user,
+                self.data + "/blobs",
+                s.engine,
+                s.work,
+                PREPARE_INPUTS_ENV,
+                s.image,
+                prepare_inputs_args(s.rank),
+            ),
+            "rank " + to_string(s.rank) + "'s weight file",
+            s.work + "/cache/rank-cache",
+            own_bytes,
+            "step 2 of 2",
+        );
+        if len(two) > 0 {
+            return "rank " + to_string(s.rank) + "'s inputs could not be readied: " + two;
+        }
+        return "";
+    }
+
+    /// Upstream TensorFold's steps (`dsv41-assets`, tensorfold.hl
+    /// `assets_args`), run under `s.work` in order, each in the runtime's
+    /// image with the archive's engine settings and the placement's
+    /// (`dsv41_env`, from its `config`); the Engram tables' size said as
+    /// they grow. "" when every step ended well, else the first that did
+    /// not, and why.
+    @unbounded
+    fn prepare_assets(s: PrepareSteps, config: String) -> String {
+        let variant = std::json::find_field_raw(config, "variant");
+        let release = release_layout(self.data + "/blobs", variant);
+        if len(release) == 0 {
+            return "its variant names no engram set and config.json for its Engram tables to be packed from";
+        }
+        if len(link_files(self.data, s.work + "/release", release)) > 0 {
+            return "the release's Engram shards could not be linked for its prepare step";
+        }
+        run_out("mkdir\n-p\n" + s.work + "/" + ASSETS_OUT + "\n" + s.work + "/scratch");
+        let env = profile_env(s.engine)
+            + dsv41_env(s.rank, served_tokens_tensorfold(config), shape_of(config));
+        let mut i = 1;
+        while i <= ASSETS_STEPS {
+            let what = assets_said(i, s.rank);
+            let stage = "step " + to_string(i) + " of " + to_string(ASSETS_STEPS);
+            self.blobs.tell(
+                s.seat,
+                "starting",
+                "readying its inputs: " + what + " (" + stage + ")",
+                s.done,
+                s.total,
+            );
+            // the Engram tables, the one long step, said as they grow: the
+            // rank's half of the release's
+            let last = i == ASSETS_STEPS;
+            let ended = self.prepare_step(
+                s,
+                prepare_argv(
+                    s.name,
+                    self.id,
+                    s.user,
+                    self.data + "/blobs",
+                    s.engine,
+                    s.work,
+                    env + assets_env(i),
+                    s.image,
+                    assets_args(i, s.rank),
+                ),
+                if last { what } else { "" },
+                if last { s.work + "/" + ENGRAM_OUT } else { "" },
+                if last { engram_bytes(variant) / 2 } else { 0 },
+                stage,
+            );
+            if len(ended) > 0 { return what + " could not be readied: " + ended; }
+            i = i + 1;
+        }
+        run_out("rm\n-rf\n" + s.work + "/scratch\n" + s.work + "/release");
+        return "";
+    }
+
+    /// One prepare step's container (`argv`, named `s.name`), run to its
+    /// end and removed; "" when it ended well, else what it said last.
+    /// While it runs, a folder it writes (`watch`: `what`, `bytes` when
+    /// done) says how far, every ten seconds, as step `stage` of its seat's;
+    /// a stop of the node removes it.
     @unbounded
     fn prepare_step(
-        seat: String,
-        name: String,
+        s: PrepareSteps,
         argv: String,
         what: String,
         watch: String,
         bytes: Int,
-        done: Int,
-        total: Int
+        stage: String
     ) -> String {
+        let seat = s.seat;
+        let name = s.name;
+        let done = s.done;
+        let total = s.total;
         run_out("docker\nrm\n-f\n" + name);
         let started = std::process::run(argv) or std::process::ProcessOutput {
             code: 127,
@@ -734,7 +822,7 @@ locus Fetcher {
                     seat,
                     "starting",
                     "readying its inputs: " + what + ", " + gib(made) + " of " + gib(bytes)
-                        + " (step 2 of 2)",
+                        + " (" + stage + ")",
                     done,
                     total,
                 );
@@ -760,6 +848,23 @@ locus Fetcher {
             + (if len(said) > 0 { ": " + said } else { "" });
     }
 
+}
+
+/// What every step of a seat's prepare runs with (`Fetcher.prepare`): its
+/// seat, the name its containers take (one at a time), the node's account
+/// they run as, the unpacked engine and the image, the work folder they
+/// write (`work`, at /work), its rank, and the seat's fetch, `done` of
+/// `total` bytes, said with each word.
+type PrepareSteps {
+    seat: String = "";
+    name: String = "";
+    user: String = "";
+    engine: String = "";
+    image: String = "";
+    work: String = "";
+    rank: Int = 0;
+    done: Int = 0;
+    total: Int = 0;
 }
 
 /// `why`, once a prepare step's work folder `tmp` that will not be kept is

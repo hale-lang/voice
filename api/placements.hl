@@ -833,6 +833,19 @@ locus Placements {
         };
         let lead_link = if parts == 2 { link_to(lead.capabilities, follower) } else { "" };
         let follow_link = if parts == 2 { link_to(follow.capabilities, leader) } else { "" };
+        // the key its ranks prove to each other before anything else crosses
+        // their link, minted for this placement alone and handed to both
+        // (protocol.yaml `ClusterPart.rank_secret`)
+        let secret = if parts == 2 {
+            random_hex(RANK_SECRET_BYTES) or fail CtlError::Unavailable(
+                Problem {
+                    code: ErrorCode::internal_error,
+                    message: "no randomness from the kernel for the key its ranks prove to each other",
+                },
+            )
+        } else {
+            ""
+        };
         let seat = SeatMade {
             placement: c.id,
             node: leader,
@@ -845,7 +858,11 @@ locus Placements {
             runtime: out.runtime,
             cache_tokens: out.cache_tokens,
             reserved_bytes: out.reserved_bytes,
-            cluster: if parts == 2 { cluster_json(0, follower, master, lead_link) } else { "" },
+            cluster: if parts == 2 {
+                cluster_json(0, follower, master, lead_link, secret)
+            } else {
+                ""
+            },
         };
         out.has_seat = true;
         out.seat = leader + "/" + c.id;
@@ -856,7 +873,7 @@ locus Placements {
             let mut part = seat;
             part.node = follower;
             part.engine = follow.managed;
-            part.cluster = cluster_json(1, leader, master, follow_link);
+            part.cluster = cluster_json(1, leader, master, follow_link, secret);
             self.make_seat(part, recipe, all) or {
                 self.seats.remove_placed(SeatRef { node: leader, seat: c.id }, c.id) or discard;
                 fail err;
@@ -3417,13 +3434,20 @@ fn managed_config(
 /// A seat's part of a placement across two nodes (`ClusterPart`): its rank,
 /// the other node, where the ranks meet, the leader's address on the link
 /// (`master`) as this node reaches it at voice's rendezvous port (links.hl
-/// `SPAN_PORT`), and this node's end of the link (`link`, its `Link` JSON;
-/// cabling.hl `reached_from`).
-fn cluster_json(rank: Int, peer: String, master: String, link: String) -> String {
+/// `SPAN_PORT`), this node's end of the link (`link`, its `Link` JSON;
+/// cabling.hl `reached_from`), and the key both ranks prove to each other
+/// (`secret`, `rank_secret`), the same in both parts.
+fn cluster_json(rank: Int, peer: String, master: String, link: String, secret: String) -> String {
     return "{\"size\": 2, \"rank\": " + to_string(rank) + ", \"peer\": " + jq(peer)
         + ", \"master_addr\": " + jq(reached_from(master, link)) + ", \"master_port\": "
-        + to_string(SPAN_PORT) + (if len(link) > 0 { ", \"link\": " + link } else { "" }) + "}";
+        + to_string(SPAN_PORT) + (if len(link) > 0 { ", \"link\": " + link } else { "" })
+        + (if len(secret) > 0 { ", \"rank_secret\": " + jq(secret) } else { "" }) + "}";
 }
+
+/// The bytes of randomness in a placement's rank secret (`cluster_json`),
+/// written as twice as many hex digits: TensorFold takes a key of 32 bytes
+/// to 4 KiB.
+const RANK_SECRET_BYTES: Int = 32;
 
 /// The node a placement is on, of those it names: its leader, and across
 /// two nodes its follower too (`body` its row's body).

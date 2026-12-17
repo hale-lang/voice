@@ -7,6 +7,7 @@
 // node's disk counted with what it keeps, and refuses it beside other seats.
 import ".." as api;
 import "../../lib/work" as work;
+import "../../store" as st;
 
 const H: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -721,12 +722,35 @@ fn main() {
     let part = "{\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501}";
     let stored = "{\"placement\": \"ds\", \"model\": \"m\", \"runtime\": " + up_runtime
         + ", \"cluster\": " + part + "}";
-    let root = api::rank_root_of(std::bytes::from_string("va-the operator token"));
-    std::test::assert(len(root) == 32, "a root of 32 bytes from the operator token");
+    // the root: voice's own, minted once over the store and read back by
+    // every api after, so two apis derive the same key for a placement
+    let store = st::MemoryStore { };
+    let first = api::rank_root_kept(store) or "";
+    let second = api::rank_root_kept(store) or "";
     std::test::assert(
-        len(api::rank_root_of(b"")) == 0 && api::rank_secret_of(b"", "ds") == "",
-        "none without a token",
+        api::rank_root_whole(first) && first == second,
+        "minted once, 64 hex digits, and read back by a second api: " + first + " " + second,
     );
+    let root = std::bytes::from_string(first);
+    std::test::assert_eq_str(
+        api::NatsLink { rank_root: std::bytes::from_string(second) }.rank_secret("ds"),
+        api::NatsLink { rank_root: root }.rank_secret("ds"),
+        "two apis over one store derive the same secret",
+    );
+    std::test::assert(api::rank_secret_of(b"", "ds") == "", "none without a root");
+    // standalone, kept in the state directory, private, the same each start
+    let state = "/tmp/voice-rank-root-test-" + to_string(std::process::pid());
+    let kept = api::rank_root_file(state) or "";
+    std::test::assert(
+        api::rank_root_whole(kept) && (api::rank_root_file(state) or "") == kept
+            && api::mode_of(state + "/rank-root") == 384,
+        "a standalone api's, kept 0600 and read back: " + kept,
+    );
+    std::io::fs::write_file(state + "/rank-root", "not a root") or discard;
+    let mut refused = "";
+    api::rank_root_file(state) or { refused = err.message; };
+    std::test::assert(len(refused) > 0, "a file that holds no root is refused, never replaced");
+    std::process::run("rm\n-rf\n" + state) or discard;
     let link = api::NatsLink { rank_root: root };
     let told = api::told_config(link, stored);
     let secret = api::rank_secret_of(root, "ds");
@@ -744,7 +768,7 @@ fn main() {
     );
     std::test::assert(
         api::rank_secret_of(root, "ds2") != secret
-            && api::rank_secret_of(api::rank_root_of(std::bytes::from_string("va-another")), "ds")
+            && api::rank_secret_of(std::bytes::from_string(api::mint_rank_root() or ""), "ds")
             != secret,
         "another placement's, or another voice's, is its own",
     );

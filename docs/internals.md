@@ -1160,10 +1160,13 @@ index it declares (`TF_TP_ROCE_HCA`), and
 rank 1 connects to rank 0's plan port (its rendezvous port and 7, where the
 node watches for it) on the leader's link address, which must be IPv4.
 Every connection between them proves their placement's key
-(`ClusterPart.rank_secret`): HMAC-SHA256 of the placement's id under a key
-the api draws from the operator token (as carried thinking's is), derived
-as the node's assignment is told (api/fleet.hl `told_config`) and kept in
-no row, view or change, and left out of the node's word of its inputs. The
+(`ClusterPart.rank_secret`): HMAC-SHA256 of the placement's id under
+voice's rank root (32 random bytes the first api mints and keeps, store.md
+migration 64, never rotated; an api that cannot keep it does not start),
+derived as the node's assignment is told (api/fleet.hl `told_config`) and
+kept in no row, view or change, and left out of the node's word of its
+inputs; a server kept when its part is told the key anew keeps the newer
+for its next start (node/run.hl `kept_config`). The
 node writes it to `run/<seat>.rank.key` (0600, mounted read-only,
 `TF_RANK_SECRET_FILE`) as the rank starts and removes it when it stops; a
 part that carries none is not started. A rank that ended because its peer
@@ -1437,8 +1440,9 @@ name, so no report can say they are held), so a manifest held from a fetch
 cut off is no set held (`unheld_bytes`); and what a variant's prepare step
 makes counts (a step whose outputs are not pinned yet at what its rank
 makes: half the variant's weights, its weight file, for `dsv41-tp2`; half
-its Engram set, its RoPE tables at its pool's rows and an allowance for its
-kernels, packed and unpacked, for `dsv41-assets`, whose pinned kernels count
+its Engram set, its RoPE tables at its pool's rows and a 64 MiB allowance
+for its kernels (the archive's dry run compiled 1214's to about 12.3 MB),
+packed and unpacked, for `dsv41-assets`, whose pinned kernels count
 twice too)
 unless a seat there readied the
 same inputs (`readying_bytes`,

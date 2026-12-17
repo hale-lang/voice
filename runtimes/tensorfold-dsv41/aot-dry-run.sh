@@ -66,6 +66,7 @@ for r in 0 1; do
   set -e
   t2=$(now)
   cat "$out/compile-r$r.json"
+  [ -d "$out/aot-r$r/cubins" ] || { echo "rank $r: the compile made no kernels (exit $rc)" >&2; cat "$sum"; exit 1; }
   read -r variants compiled failed < <(python3 -c "
 import json; r = json.load(open('$out/compile-r$r.json')); print(r['needs'], r['compiled'], len(r['failed']))")
   bytes=$(du -sb "$out/aot-r$r/cubins" | cut -f1)

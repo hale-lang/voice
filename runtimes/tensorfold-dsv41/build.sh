@@ -70,22 +70,31 @@ for core in x925 a725; do
   printf '%s\n' aes sha2 sha3 sm4 | sort -u - "$probe/$core" -o "$probe/$core"
 done
 # what the build host has beyond both cores, less the tuning hints (no instruction comes of them)
-extra=$(comm -12 "$probe/x925" "$probe/a725" | comm -23 "$probe/host" - \
-  | grep -vxE 'disable_maximize_scalable_bandwidth|avoid_[a-z0-9_]+|max_interleave_factor_[0-9]+|use_[a-z0-9_]+|fuse_[a-z0-9_]+|predictable_select_expensive|alu_lsl_fast|cmp_bcc_fusion|enable_select_opt|use_postra_scheduler' || true)
+comm -12 "$probe/x925" "$probe/a725" > "$probe/both"
+comm -23 "$probe/host" "$probe/both" > "$probe/beyond"
+# grep's "no line kept" alone is not a failure; a failing comm above is, by set -e
+extra=$({ grep -vxE 'disable_maximize_scalable_bandwidth|avoid_[a-z0-9_]+|max_interleave_factor_[0-9]+|use_[a-z0-9_]+|fuse_[a-z0-9_]+|predictable_select_expensive|alu_lsl_fast|cmp_bcc_fusion|enable_select_opt|use_postra_scheduler' "$probe/beyond" || [ $? -eq 1 ]; })
 # each such feature, refused unless the tools hold none of its instructions: a compiler emits these only where the
 # code asks for them by name, so their absence from the disassembly is the proof. A feature not listed is refused.
 tools="zig-out/bin/tf-dsv41-assets zig-out/bin/tf-dsv41-token-map zig-out/bin/tf-dsv41-engram-pack"
-dis=$(for t in $tools; do objdump -d --no-show-raw-insn "$t"; done)
+# into a file, every objdump's failure its own: a pipe into grep -q would die of SIGPIPE at the first match, and
+# under pipefail read as no match
+for t in $tools; do objdump -d --no-show-raw-insn "$t"; done > "$probe/tools.dis"
 lacking=""
 for f in $extra; do
   case "$f" in
     rand) pat='rndr|rndrrs|s3_3_c2_c4_[01]' ;;
     ls64) pat='ld64b|st64b' ;;
-    brbe) pat='brb[[:space:]]|s1_1_c7_c2_[45]' ;;
+    brbe) pat='brb[[:space:]]|sys[[:space:]]+#1,[[:space:]]*c7,[[:space:]]*c2,[[:space:]]*#[45]' ;;
     *) lacking="$lacking $f"; continue ;;
   esac
-  if printf '%s\n' "$dis" | grep -qiE "[[:space:]]($pat)"; then lacking="$lacking $f"; fi
+  if grep -qiE "[[:space:]]($pat)" "$probe/tools.dis"; then
+    lacking="$lacking $f"
+  else
+    echo "the build host has $f, a GB10 core lacks it: none of its instructions is in the CPU tools"
+  fi
 done
+[ -z "$extra" ] && echo "the build host has no instruction set feature a GB10 core lacks"
 if [ -n "$lacking" ]; then
   echo "the CPU tools may use features a GB10 core lacks:$lacking" >&2
   exit 1
@@ -122,7 +131,7 @@ cp -r "$ref/src" "$ref/LICENSES" "$stage/reference/"
 install -m 0644 "$ref/LICENSE" "$ref/NOTICE" "$ref/THIRD_PARTY_NOTICES.md" "$stage/reference/"
 {
   echo "upstream https://github.com/ashhart/TensorFold $(git -C "$ref" rev-parse HEAD)"
-  echo "recipe https://github.com/jayleaton/deepseek-v41-tensorfold-spark 391d677b300d9b53e64f4265a261c0b329ea58e0"
+  echo "recipe https://github.com/jayleaton/deepseek-v41-tensorfold-spark $PATCHES_COMMIT"
   (cd "$recipe" && sha256sum patches/*.patch)
 } > "$stage/reference/REFERENCE-SOURCE.txt"
 find "$stage/reference" -name '__pycache__' -prune -exec rm -rf {} +
@@ -134,6 +143,8 @@ install -m 0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md "$stage/LICENSES/"
 cp -r LICENSES/. "$stage/LICENSES/"
 install -m 0644 "$xg/LICENSE" "$stage/LICENSES/xgrammar-Apache-2.0.txt"
 install -m 0644 "$xg/NOTICE" "$stage/LICENSES/xgrammar-NOTICE.txt"
+# dlpack's headers are compiled in beside xgrammar's, as upstream's own grammar build ships them (zig/build/grammar.zig)
+install -m 0644 "$xg/3rdparty/dlpack/LICENSE" "$stage/LICENSES/dlpack-Apache-2.0.txt"
 install -m 0644 "$recipe/LICENSE" "$stage/LICENSES/recipe-Apache-2.0.txt"
 install -m 0644 "$recipe/NOTICE" "$stage/LICENSES/recipe-NOTICE.txt"
 install -m 0644 "$recipe/engine/zig/NOTICE" "$stage/LICENSES/recipe-engine-NOTICE.txt"

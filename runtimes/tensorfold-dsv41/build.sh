@@ -55,8 +55,8 @@ target=-Dtarget=aarch64-linux-gnu.2.28
 zig build dsv41-serve "$target" -Doptimize=ReleaseSafe -Dnvcc="$nvcc" -Ddsv41-nvcc="$nvcc" -Dsm=121
 zig build grammar "$target" -Dxgrammar="$xg"
 # The CPU tools build for the host whatever -Dtarget says (zig/build/dsv41_assets.zig, dsv41_shared.zig): ReleaseSafe,
-# for the CPU of the machine building them. They run on the Spark's cores (Cortex-X925 and Cortex-A725), so every
-# feature that CPU has must be one both of them have.
+# for the CPU of the machine building them, which differs from one runner to the next. They run on the Spark's cores
+# (Cortex-X925 and Cortex-A725), so the tools may use no instruction one of them lacks.
 zig build dsv41-assets dsv41-engram-pack
 probe=$(mktemp -d)
 printf 'pub fn main() void {}\n' > "$probe/e.zig"
@@ -69,10 +69,25 @@ features -target aarch64-linux-gnu -mcpu=cortex_a725 > "$probe/a725"
 for core in x925 a725; do
   printf '%s\n' aes sha2 sha3 sm4 | sort -u - "$probe/$core" -o "$probe/$core"
 done
-# a scheduling hint, not an instruction
-extra=$(comm -12 "$probe/x925" "$probe/a725" | comm -23 "$probe/host" - | grep -vx 'disable_maximize_scalable_bandwidth' || true)
-if [ -n "$extra" ]; then
-  echo "the build host's CPU has features a GB10 core lacks: $extra" >&2
+# what the build host has beyond both cores, less the tuning hints (no instruction comes of them)
+extra=$(comm -12 "$probe/x925" "$probe/a725" | comm -23 "$probe/host" - \
+  | grep -vxE 'disable_maximize_scalable_bandwidth|avoid_[a-z0-9_]+|max_interleave_factor_[0-9]+|use_[a-z0-9_]+|fuse_[a-z0-9_]+|predictable_select_expensive|alu_lsl_fast|cmp_bcc_fusion|enable_select_opt|use_postra_scheduler' || true)
+# each such feature, refused unless the tools hold none of its instructions: a compiler emits these only where the
+# code asks for them by name, so their absence from the disassembly is the proof. A feature not listed is refused.
+tools="zig-out/bin/tf-dsv41-assets zig-out/bin/tf-dsv41-token-map zig-out/bin/tf-dsv41-engram-pack"
+dis=$(for t in $tools; do objdump -d --no-show-raw-insn "$t"; done)
+lacking=""
+for f in $extra; do
+  case "$f" in
+    rand) pat='rndr|rndrrs|s3_3_c2_c4_[01]' ;;
+    ls64) pat='ld64b|st64b' ;;
+    brbe) pat='brb[[:space:]]|s1_1_c7_c2_[45]' ;;
+    *) lacking="$lacking $f"; continue ;;
+  esac
+  if printf '%s\n' "$dis" | grep -qiE "[[:space:]]($pat)"; then lacking="$lacking $f"; fi
+done
+if [ -n "$lacking" ]; then
+  echo "the CPU tools may use features a GB10 core lacks:$lacking" >&2
   exit 1
 fi
 

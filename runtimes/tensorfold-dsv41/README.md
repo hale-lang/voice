@@ -36,11 +36,14 @@ From `ashhart/TensorFold@ede0ee29` (tag v1.4.4), unmodified, with Zig 0.17.0
 The pair, the grammar library and the mailbox kernels target upstream's
 release platform (aarch64, glibc 2.28, the baseline CPU). The CPU tools are
 built for the build machine's CPU (upstream's build gives them no other
-target), so `build.sh` refuses to package them unless every CPU feature
-they may use is one both of the GB10's core types (Cortex-X925 and
-Cortex-A725) have: Zig's models of those cores, with the cryptographic
-extensions (AES, SHA-2, SHA-3, SM4) they leave out as optional, which
-every GB10 core has. It then runs the engine's host tests that need no GPU:
+target), and GitHub's arm64 runners differ from one run to the next, so
+`build.sh` refuses to package them if they may use an instruction a GB10
+core (Cortex-X925 or Cortex-A725) lacks. A feature the runner has beyond
+both cores (Zig's models of them, with the cryptographic extensions AES,
+SHA-2, SHA-3 and SM4 that every GB10 core has) is let through only when it
+is a tuning hint, or when the tools' disassembly holds none of its
+instructions (`rand`, `ls64`, `brbe`: a compiler emits them only where the
+code names them); any other is refused. It then runs the engine's host tests that need no GPU:
 `test-dsv41-assets-host`, `test-dsv41-token-map`, `test-dsv41-shared`,
 `test-dsv41-serve-host` and `test-dsv41-env-host`.
 

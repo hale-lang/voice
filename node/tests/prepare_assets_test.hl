@@ -1,0 +1,309 @@
+// Upstream TensorFold's inputs readied (fetch.hl `Fetcher.prepare`,
+// `prepare_assets`), with a stand-in for docker that keeps its contract
+// (`Fetcher.docker`): each step a container run detached, inspected until it
+// has exited, its last words read and removed. The stand-in makes what each
+// step's command makes, under the work folder it is handed at /work, and
+// packs the kernels as the test says (a whole pack, one with no aot.json, or
+// bytes that are no tar).
+//
+// A variant that pins nothing has every step run, in order, with the
+// archive's engine settings and the placement's, and says what it made, the
+// rank's own files named its rank's; one pinned to what is made is kept, its
+// kernels unpacked beside their file; a pack that will not unpack, or holds
+// no aot.json, is refused and nothing is kept.
+import ".." as node;
+
+const REVISION: String = "0123456789abcdef0123456789abcdef01234567";
+
+const CONFIG: String = "{\"engram_vocab_size\": 1}";
+const TOKENIZER: String = "{\"model\": {}}";
+const WEIGHTS: String = "the weights";
+const SHARD_47: String = "engram shard 47";
+const SHARD_48: String = "engram shard 48";
+const ENGINE: String = "the engine archive";
+
+// what the stand-in makes for each step
+const TOKEN_MAP: String = "token map";
+const TOKEN_MAP_JSON: String = "{\"source\": \"stand-in\"}";
+const ROPE: String = "rope tables";
+const ENGRAM_L1: String = "engram layer 1, rank 0";
+const ENGRAM_L14: String = "engram layer 14, rank 0";
+const ENGRAM_MANIFEST: String = "{\"tables\": 2}";
+
+fn sha(s: String) -> String {
+    return std::hex::encode(std::crypto::sha256(std::bytes::from_string(s)));
+}
+
+/// The stand-in for docker: `pull` and `rm` succeed; `run` records its
+/// arguments and does what its command's step makes; `inspect` says each
+/// container exited, with its code; `logs` says nothing.
+const STUB: String = "#!/bin/sh
+here=$(dirname \"$0\")
+case \"$1\" in
+  pull|rm) exit 0 ;;
+  inspect)
+    if [ \"$3\" = '{{.State.Status}}' ]; then echo exited; else cat \"$here/code\" 2>/dev/null || echo 0; fi
+    exit 0 ;;
+  logs) exit 0 ;;
+  run) ;;
+  *) exit 1 ;;
+esac
+shift
+echo \"$*\" >> \"$here/calls\"
+work=''
+while [ $# -gt 0 ]; do
+  case \"$1\" in
+    -d) shift ;;
+    --name|--label|--network|--user|-e|--env-file) shift; shift ;;
+    -v) case \"$2\" in *:/work) work=${2%:/work} ;; esac; shift; shift ;;
+    *) break ;;
+  esac
+done
+shift
+echo 0 > \"$here/code\"
+case \"$*\" in
+  *tf-dsv41-token-map*) printf 'token map' > \"$work/cache/assets/engram-token-map.bin\"; printf '{\"source\": \"stand-in\"}' > \"$work/cache/assets/engram-token-map.bin.json\" ;;
+  *dsv41_rope_tables.py*) printf 'rope tables' > \"$work/cache/assets/rope.bin\" ;;
+  *aot-needs*) printf '{}' > \"$work/scratch/needs.json\" ;;
+  *triton_fill.py*) mkdir -p \"$work/scratch/aot\" ;;
+  tar*) cp \"$here/aot-$(cat \"$here/plan\").tar\" \"$work/cache/assets/aot.tar\" ;;
+  *tf-dsv41-engram-pack*) mkdir -p \"$work/cache/engram\"; printf 'engram layer 1, rank 0' > \"$work/cache/engram/engram-l1-r0of2.bin\"; printf 'engram layer 14, rank 0' > \"$work/cache/engram/engram-l14-r0of2.bin\"; printf '{\"tables\": 2}' > \"$work/cache/engram/engram-manifest.json\" ;;
+  *) echo 3 > \"$here/code\" ;;
+esac
+exit 0
+";
+
+/// An upstream variant, its files and its Engram set, and what its step
+/// makes pinned as `prepared` (none: "").
+fn variant(prepared: String) -> String {
+    return "{\"id\": \"exl3\", \"format\": \"exl3\", \"quantization\": \"2.9bpw\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/w\", \"revision\": \""
+        + REVISION + "\"}, \"files\": [" + file("config.json", CONFIG) + ", "
+        + file("tokenizer.json", TOKENIZER)
+        + ", "
+        + file("model-00001-of-00001.safetensors", WEIGHTS)
+        + "], \"memory_bytes\": 230600000000, \"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 16}, \"file_sets\": [{\"name\": \"engram\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/orig\", \"revision\": \""
+        + REVISION + "\"}, \"files\": [" + file("model-00047-of-00048.safetensors", SHARD_47)
+        + ", "
+        + file("model-00048-of-00048.safetensors", SHARD_48)
+        + "]}], \"prepare\": \"dsv41-assets\""
+        + (if len(prepared) > 0 { ", \"prepared\": [" + prepared + "]" } else { "" }) + "}";
+}
+
+fn file(path: String, content: String) -> String {
+    return "{\"path\": \"" + path + "\", \"bytes\": " + to_string(len(content)) + ", \"sha256\": \""
+        + sha(content) + "\"}";
+}
+
+/// What a rank 0 step makes, pinned, the kernels' pack `pack` (its bytes
+/// and sha256 as `file` gives them).
+fn pins(pack: String) -> String {
+    return "{\"path\": \"cache/assets/rope.bin\", \"bytes\": " + to_string(len(ROPE))
+        + ", \"sha256\": \"" + sha(ROPE)
+        + "\"}, {\"path\": \"cache/assets/engram-token-map.bin\", \"bytes\": "
+        + to_string(len(TOKEN_MAP)) + ", \"sha256\": \"" + sha(TOKEN_MAP)
+        + "\"}, {\"path\": \"cache/assets/engram-token-map.bin.json\", \"bytes\": "
+        + to_string(len(TOKEN_MAP_JSON)) + ", \"sha256\": \"" + sha(TOKEN_MAP_JSON) + "\"}, "
+        + pack + ", {\"path\": \"cache/engram/engram-l1-r0of2.bin\", \"bytes\": "
+        + to_string(len(ENGRAM_L1)) + ", \"sha256\": \"" + sha(ENGRAM_L1)
+        + "\", \"rank\": 0}, {\"path\": \"cache/engram/engram-l14-r0of2.bin\", \"bytes\": "
+        + to_string(len(ENGRAM_L14)) + ", \"sha256\": \"" + sha(ENGRAM_L14)
+        + "\", \"rank\": 0}, {\"path\": \"cache/engram/engram-manifest.json\", \"bytes\": "
+        + to_string(len(ENGRAM_MANIFEST)) + ", \"sha256\": \"" + sha(ENGRAM_MANIFEST)
+        + "\", \"rank\": 0}";
+}
+
+/// The pack at `path` pinned as rank 0's kernels.
+fn pack_pin(path: String) -> String {
+    let bytes = std::io::fs::file_size(path) or 0;
+    let digest = std::hex::encode(std::crypto::sha256_file(path) or b"");
+    return "{\"path\": \"cache/assets/aot.tar\", \"bytes\": " + to_string(bytes)
+        + ", \"sha256\": \"" + digest + "\", \"rank\": 0}";
+}
+
+/// Rank 0's config of upstream's pair, on runtime tensorfold-1.4.4.
+fn config(v: String) -> String {
+    return "{\"placement\": \"ds\", \"model\": \"m\", \"context_length\": 1048576, \"variant\": "
+        + v
+        + ", \"runtime\": {\"id\": \"tensorfold-1.4.4\", \"server\": \"tensorfold\", \"accelerator\": \"cuda\", \"artifact\": {\"kind\": \"container\", \"image\": \"nvcr.io/nvidia/pytorch\", \"digest\": \"sha256:"
+        + sha("image")
+        + "\", \"archive\": {\"url\": \"https://example.invalid/tf.tar.gz\", \"sha256\": \""
+        + sha(ENGINE) + "\", \"bytes\": " + to_string(len(ENGINE))
+        + "}}, \"multi_node\": \"lanes\", \"compute_capabilities\": [\"12.1\"], \"prepares\": [\"dsv41-assets\"]}, \"cluster\": {\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501}}";
+}
+
+/// What the fetcher said of its seats, a line each: the seat, its status
+/// and why.
+locus Told {
+    params { file: String = ""; }
+    bus { subscribe node::FetchUpdated as on_told; }
+    fn on_told(f: node::FetchState) {
+        std::io::fs::write_file_append(self.file, f.seat + "\t" + f.status + "\t" + f.reason + "\n")
+        or discard;
+    }
+}
+
+main locus App {
+    params {
+        fetcher: node::Fetcher = node::Fetcher { };
+        data: String = "";
+    }
+    placement { fetcher: pinned; }
+    bus { publish node::FetchWanted; }
+    run() {
+        let data = self.data;
+        // ---- nothing pinned: every step run, what they made said ----------------
+        std::io::fs::write_file(data + "/plan", "good") or discard;
+        let unpinned = config(variant(""));
+        let said = self.prepared("a", unpinned, "down\t");
+        for want in [
+            node::MEASURED_SAID,
+            "cache/assets/rope.bin " + to_string(len(ROPE)) + " bytes sha256 " + sha(ROPE),
+            "cache/assets/engram-token-map.bin.json ",
+            "cache/assets/aot.tar ",
+            "cache/engram/engram-l1-r0of2.bin " + to_string(len(ENGRAM_L1)) + " bytes sha256 "
+                + sha(ENGRAM_L1) + " rank 0",
+            "cache/engram/engram-manifest.json ",
+        ] {
+            std::test::assert(std::str::contains(said, want), "it says " + want + ": " + said);
+        }
+        std::test::assert(
+            !std::str::contains(
+                said,
+                "cache/assets/rope.bin " + to_string(len(ROPE)) + " bytes sha256 " + sha(ROPE)
+                    + " rank",
+            ),
+            "the RoPE tables are every rank's: " + said,
+        );
+        let calls = std::io::fs::read_file(data + "/calls") or "";
+        let order = [
+            "tf-dsv41-token-map",
+            "dsv41_rope_tables.py",
+            "aot-needs",
+            "triton_fill.py",
+            "tar",
+            "tf-dsv41-engram-pack",
+        ];
+        let mut from = 0;
+        for step in order {
+            let at = std::str::index_of(calls[from..len(calls)], step);
+            std::test::assert(at >= 0, "step " + step + " ran, in order: " + calls);
+            from = from + at;
+        }
+        for want in [
+            "--env-file " + data + "/runtimes/" + sha(ENGINE) + "/profile.env",
+            "-e TF_TP_RANK=0 ",
+            "-e TF_DSV41_CONTEXT=1048576 ",
+            "-e TF_DSV41_SLOTS=16 ",
+            "-e TF_DSV41_POOL_TOKENS=2097152 ",
+            "--network none",
+            "/work/release /work/cache/engram --rank 0 --world 2",
+        ] {
+            std::test::assert(
+                std::str::contains(calls, want),
+                "its steps run with " + want + ": " + calls,
+            );
+        }
+        std::test::assert(
+            !std::io::fs::file_exists(node::prepared_dir(data, unpinned)),
+            "nothing unpinned is kept",
+        );
+
+        // ---- pinned to what it makes: kept, its kernels unpacked ----------------
+        let pinned = config(variant(pins(pack_pin(data + "/aot-good.tar"))));
+        let started = self.prepared("b", pinned, "starting\t");
+        std::test::assert(std::str::starts_with(started, "starting\t"), "readied: " + started);
+        let kept = node::prepared_dir(data, pinned);
+        std::test::assert(
+            std::io::fs::file_exists(kept + "/cache/assets/aot.tar")
+                && std::io::fs::file_exists(kept + "/cache/assets/aot/aot.json")
+                && std::io::fs::file_exists(kept + "/cache/engram/engram-l1-r0of2.bin")
+                && !std::io::fs::file_exists(kept + "/work")
+                && !std::io::fs::file_exists(kept + ".part"),
+            "kept, its kernels unpacked beside their file, no work folder left",
+        );
+        std::test::assert_eq_str(
+            node::prepared_missing(kept, std::json::find_field_raw(pinned, "variant"), 0),
+            "",
+            "whole",
+        );
+
+        // ---- a pack that is no tar, or holds no aot.json: refused ---------------
+        for plan in ["bad", "noaot"] {
+            std::io::fs::write_file(data + "/plan", plan) or discard;
+            let broken = config(variant(pins(pack_pin(data + "/aot-" + plan + ".tar"))));
+            let refused = self.prepared("c-" + plan, broken, "down\t");
+            std::test::assert(
+                std::str::contains(
+                    refused,
+                    "its kernels could not be unpacked from cache/assets/aot.tar",
+                ),
+                "a pack of " + plan + " is refused: " + refused,
+            );
+            let dir = node::prepared_dir(data, broken);
+            std::test::assert(
+                !std::io::fs::file_exists(dir) && !std::io::fs::file_exists(dir + ".part"),
+                "and nothing of it kept",
+            );
+        }
+    }
+
+    /// Seat `seat` fetched with `config`, its store holding every file: its
+    /// first word of status `ending` that is no step's progress, waited for.
+    fn prepared(seat: String, config: String, ending: String) -> String {
+        node::FetchWanted <- node::FetchJob { seat: seat, config: config };
+        let mut i = 0;
+        while i < 200 {
+            std::time::sleep(100ms);
+            i = i + 1;
+            let told = std::io::fs::read_file(self.data + "/told") or "";
+            let it = std::iter::Lines { };
+            let mut from = 0;
+            while from >= 0 {
+                let line = it.line_at(told, from);
+                from = it.next_idx(told, from);
+                if std::str::starts_with(line, seat + "\t" + ending)
+                    && !std::str::starts_with(line, seat + "\t" + ending + "readying its inputs")
+                {
+                    return line[(len(seat) + 1)..len(line)];
+                }
+            }
+        }
+        return "never said: " + (std::io::fs::read_file(self.data + "/told") or "");
+    }
+}
+
+fn main() {
+    let data = "/tmp/voice-prepare-assets-test-" + to_string(std::process::pid());
+    node::run_out("rm\n-rf\n" + data);
+    node::run_out("mkdir\n-p\n" + data + "/blobs\n" + data + "/runtimes/" + sha(ENGINE) + "/bin");
+    for content in [CONFIG, TOKENIZER, WEIGHTS, SHARD_47, SHARD_48, ENGINE] {
+        std::io::fs::write_file(data + "/blobs/" + sha(content), content) or discard;
+    }
+    // the unpacked engine, its settings among it
+    std::io::fs::write_file(
+        data + "/runtimes/" + sha(ENGINE) + "/profile.env",
+        "TF_EXPERIMENTAL=deepseek\n",
+    ) or discard;
+    // the kernels' packs: whole, with no aot.json, and bytes that are no tar
+    node::run_out("mkdir\n-p\n" + data + "/pack/aot\n" + data + "/bare/aot");
+    std::io::fs::write_file(data + "/pack/aot/aot.json", "{\"kernels\": []}") or discard;
+    std::io::fs::write_file(data + "/pack/aot/k.cubin", "cubin") or discard;
+    std::io::fs::write_file(data + "/bare/aot/k.cubin", "cubin") or discard;
+    node::run_out("tar\n-cf\n" + data + "/aot-good.tar\n-C\n" + data + "/pack\naot");
+    node::run_out("tar\n-cf\n" + data + "/aot-noaot.tar\n-C\n" + data + "/bare\naot");
+    std::io::fs::write_file(data + "/aot-bad.tar", "these bytes are no tar") or discard;
+    let stub = data + "/stub-docker";
+    std::io::fs::write_file(stub, STUB) or discard;
+    node::run_out("chmod\n+x\n" + stub);
+    let sink = Told { file: data + "/told" };
+    App {
+        fetcher: node::Fetcher {
+            id: "prepare-test",
+            data: data,
+            file: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"local\": {\"hub_url\": \"http://127.0.0.1:9\"}}]}",
+            docker: stub,
+        },
+        data: data,
+    };
+    node::run_out("rm\n-rf\n" + data);
+}

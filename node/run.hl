@@ -640,21 +640,16 @@ locus Runner {
                 self.capabilities,
                 std::json::find_field_raw(cluster, "link"),
             );
-            env = if server == "tensorfold" && upstream_pair(config) {
-                roce_env(caps, peer)
-            } else if server == "tensorfold" {
-                lanes_env(caps, peer)
-            } else {
-                link_env(caps, peer)
-            };
-            // upstream TensorFold's pair: its ranks meet on IPv4 alone, and
-            // prove their placement's key to each other
-            if server == "tensorfold" && upstream_pair(config) {
-                let refused_pair = upstream_refusal(cluster);
-                if len(refused_pair) > 0 {
-                    self.tell(seat, "down", refused_pair, "");
+            if server == "tensorfold" {
+                // TensorFold's pair, 0.7.5's or upstream's as its runtime says
+                let part = tensorfold_part(config, caps, cluster);
+                if len(part.refusal) > 0 {
+                    self.tell(seat, "down", part.refusal, "");
                     return;
                 }
+                env = part.env;
+            } else {
+                env = link_env(caps, peer);
             }
         } else if server == "tensorfold" {
             self.tell(
@@ -710,8 +705,11 @@ locus Runner {
         } else if spans && server == "tensorfold" {
             // a TensorFold leader, whose follower joins it at its rendezvous
             r.peer = std::json::find_string_field(cluster, "peer");
-            r.meet = std::json::find_int_field(cluster, "master_port")
-                + (if upstream_pair(config) { PLAN_PORT_AFTER } else { 0 });
+            r.meet = tensorfold_part(
+                config,
+                with_sent_link(self.capabilities, std::json::find_field_raw(cluster, "link")),
+                cluster,
+            ).meet;
         }
         let mut argv = "";
         if std::json::find_string_field(artifact, "kind") == "container" {
@@ -900,9 +898,7 @@ locus Runner {
         }
         // upstream TensorFold's placement key, in the file its rank mounts
         let ranked = rank_secret_file(self.data, seat);
-        if server == "tensorfold" && upstream_pair(config)
-            && !write_key_file(ranked, std::json::find_string_field(cluster, "rank_secret"))
-        {
+        if server == "tensorfold" && upstream_pair(config) && !write_rank_secret(ranked, cluster) {
             self.tell(seat, "down", "its placement's key could not be written to " + ranked, "");
             return;
         }
@@ -1297,14 +1293,43 @@ fn ended_line(wrote: String) -> String {
 /// True when a part across two nodes ended because the other's did, as its
 /// last words say: TensorFold's follower stops following with `PeerDown`,
 /// its leader stops when a follower's line closes; upstream's follower says
-/// `rank 0 stopped` once its leader has, and a rank whose peer went away
-/// says it `closed the fate channel`.
+/// `rank 0 stopped` once its leader has, and a rank of upstream's that went
+/// down with its peer says so on its fate channel's line
+/// (`fate_from_peer`).
 fn peer_ended(wrote: String) -> Bool {
     return std::str::contains(wrote, "PeerDown")
         || std::str::contains(wrote, "another rank's process ended")
         || std::str::contains(wrote, "its link to rank")
         || std::str::contains(wrote, "rank 0 stopped")
-        || std::str::contains(wrote, "closed the fate channel");
+        || fate_from_peer(wrote);
+}
+
+/// What an upstream rank's fail-fast line starts with (fabric/tp/fate.zig
+/// `dieWith`): `tp fail-fast: rank <its own>: <reason>; exiting (70) ...`.
+const FAIL_FAST: String = "tp fail-fast: rank ";
+
+/// True when an upstream rank's last fail-fast line (`FAIL_FAST`) gives a
+/// reason that is another rank's: its peer's failure relayed on the fate
+/// channel (`rank <peer> failed in <where>: <error>`, as fate.zig `fatal`
+/// words it), its peer gone (`rank <peer> closed the fate channel ...`), its
+/// peer's failure cut short (`rank <peer> sent a failure ...`), or a peer's
+/// with no words (`a peer failed`). A reason of its own rank (`rank <own>
+/// failed in ...`) is its own end, counted as the seat's.
+@bounded_by(wrote)
+fn fate_from_peer(wrote: String) -> Bool {
+    let at = std::str::last_index_of(wrote, FAIL_FAST);
+    if at < 0 { return false; }
+    let rest = wrote[(at + len(FAIL_FAST))..len(wrote)];
+    let colon = std::str::index_of(rest, ": ");
+    if colon < 1 { return false; }
+    let own = rest[0..colon];
+    let reason = rest[(colon + 2)..len(rest)];
+    if std::str::starts_with(reason, "a peer failed") { return true; }
+    if !std::str::starts_with(reason, "rank ") { return false; }
+    let after = reason[5..len(reason)];
+    let space = std::str::index_of(after, " ");
+    if space < 1 { return false; }
+    return after[0..space] != own;
 }
 
 /// True when a leader waits for its follower at its rendezvous, port

@@ -82,6 +82,11 @@ interface Link {
     /// once each wait on theirs, with no copy of its ticket published yet
     /// (`Offer.put`).
     fn queue(request_id: String, attempt: Int, reply_to: String) -> Offer;
+    /// The key the ranks of placement `placement` across two nodes prove to
+    /// each other (protocol.yaml `ClusterPart.rank_secret`), derived as the
+    /// node's assignment is told and never kept (`rank_secret_of`); "" where
+    /// this api has no key to derive it from.
+    fn rank_secret(placement: String) -> String;
 }
 
 /// One attempt of a request, from its first copy published to its finish.
@@ -239,6 +244,9 @@ locus NatsLink {
         // the instance's book (queue.hl): the work stream as its keeper last
         // saw it, and the claims left over
         book: QueueBook = QueueBook { };
+        // the key placements' rank secrets are derived from (operator.hl
+        // `OperatorKeys.rank_root`); empty for none
+        rank_root: Bytes = b"";
     }
 
     fn place() -> String { return if len(self.node_url) > 0 { self.node_url } else { self.url }; }
@@ -275,6 +283,10 @@ locus NatsLink {
     }
 
     fn queues() -> Int { return incarnation_in(self.book); }
+
+    fn rank_secret(placement: String) -> String {
+        return rank_secret_of(self.rank_root, placement);
+    }
 
     /// Listen on the attempt's replies first, then publish its copies
     /// (`put`), so no claim can come before the api listens. Each attempt
@@ -715,4 +727,19 @@ fn take_result(o: ServeOutcome, result: String) -> ServeOutcome {
         ""
     };
     return out;
+}
+
+/// What a placement's rank secret is drawn under: one placement's alone,
+/// as a placement id is never reused.
+const RANK_SECRET_LABEL: String = "voice rank secret 1\n";
+
+/// Placement `placement`'s rank secret (protocol.yaml
+/// `ClusterPart.rank_secret`): HMAC-SHA256 of its id under `root` (the
+/// operator token's, `OperatorKeys.rank_root`), in hex, so every api of
+/// this voice derives the same and none keeps it; "" with no root.
+fn rank_secret_of(root: Bytes, placement: String) -> String {
+    if len(root) == 0 || len(placement) == 0 { return ""; }
+    return std::hex::encode(
+        std::crypto::hmac_sha256(root, std::bytes::from_string(RANK_SECRET_LABEL + placement)),
+    );
 }

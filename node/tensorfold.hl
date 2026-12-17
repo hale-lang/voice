@@ -55,11 +55,31 @@ const PREPARE_DSV41_NATIVE: String = "dsv41-tp2-native";
 /// Upstream TensorFold's inputs (`dsv41-assets`), whose seat runs its pair.
 const PREPARE_DSV41_ASSETS: String = "dsv41-assets";
 
-/// True when a seat's config's variant is readied by `dsv41-assets`: its
-/// server is upstream TensorFold's pair, not TensorFold 0.7.5's.
+/// True when a seat's config's runtime is upstream TensorFold's pair (lib/work
+/// `upstream_tensorfold`: its archive implements `dsv41-assets`), not
+/// TensorFold 0.7.5's: what its node starts is the runtime's to say.
 fn upstream_pair(config: String) -> Bool {
-    return std::json::find_string_field(std::json::find_field_raw(config, "variant"), "prepare")
+    return work::upstream_tensorfold(std::json::find_field_raw(config, "runtime"));
+}
+
+/// Why a TensorFold seat's variant and runtime do not go together, "" when
+/// they do: upstream's pair serves only a variant readied by `dsv41-assets`,
+/// and only its archive makes those inputs. The coordinator places none
+/// other (api/placements.hl `runtime_reading`); a config from elsewhere is
+/// refused here before anything is readied or started.
+fn pairing_refusal(config: String) -> String {
+    let assets = std::json::find_string_field(
+        std::json::find_field_raw(config, "variant"),
+        "prepare",
+    )
         == PREPARE_DSV41_ASSETS;
+    if upstream_pair(config) && !assets {
+        return "its runtime is upstream TensorFold's pair, which serves only a variant readied by dsv41-assets";
+    }
+    if assets && !upstream_pair(config) {
+        return "its variant is readied by dsv41-assets, which only upstream TensorFold's archive makes, and its runtime is not that";
+    }
+    return "";
 }
 
 /// The shape both ranks are started with (`RecipeVariant.shape`): a request
@@ -193,6 +213,7 @@ fn prepared_dir(data: String, config: String) -> String {
             std::json::find_field_raw(config, "variant"),
             std::json::find_field_raw(std::json::find_field_raw(config, "runtime"), "artifact"),
             rank_of(config),
+            std::json::find_int_field(config, "context_length"),
         );
 }
 
@@ -868,12 +889,17 @@ fn engram_bytes(variant: String) -> Int {
     return size;
 }
 
+/// The most RDMA devices upstream's RoCE transport stripes over
+/// (`roce_guard.zig` `max_hcas`): it refuses more (`TooManyHcas`).
+const ROCE_HCAS_MAX: Int = 2;
+
 /// What `docker run` sets in a rank's environment for the link to `peer`,
 /// one argument a line: the RDMA devices the engine's RoCE transport
-/// stripes over, each at the GID index the link declares (else the one the
-/// engine finds, a RoCE v2 IPv4 address's), and NCCL on the same devices
-/// and the first port's interface, should the engine fall back to it; ""
-/// when this node declares no link to `peer`, or one with no RDMA device.
+/// stripes over, the first `ROCE_HCAS_MAX` of the link's ports that name
+/// one, each at the GID index the link declares (else the one the engine
+/// finds, a RoCE v2 IPv4 address's), and NCCL on the same devices and the
+/// first port's interface, should the engine fall back to it; "" when this
+/// node declares no link to `peer`, or one with no RDMA device.
 @bounded_by(capabilities)
 fn roce_env(capabilities: String, peer: String) -> String {
     let end = link_end(capabilities, peer);
@@ -882,10 +908,12 @@ fn roce_env(capabilities: String, peer: String) -> String {
     let gid = if end.gid_index >= 0 { ":" + to_string(end.gid_index) } else { "" };
     let mut hcas = "";
     let mut specs = "";
+    let mut taken = 0;
     let mut it = first;
-    while !it.done {
+    while !it.done && taken < ROCE_HCAS_MAX {
         let hca = std::json::find_string_field(it.element, "hca");
         if len(hca) > 0 {
+            taken = taken + 1;
             hcas = if len(hcas) > 0 { hcas + "," + hca } else { hca };
             specs = if len(specs) > 0 { specs + "," + hca + gid } else { hca + gid };
         }
@@ -1007,4 +1035,36 @@ fn upstream_refusal(cluster: String) -> String {
         return "its part carries no key for its ranks to prove to each other (rank_secret): its placement was made by a coordinator from before it, so place it again";
     }
     return "";
+}
+
+/// A TensorFold seat's part across two nodes as its node starts it: the
+/// link's environment (`env`), the port its leader waits for its follower
+/// at (`meet`), or why it is not started (`refusal`, the rest unset).
+type TfPart { env: String = ""; meet: Int = 0; refusal: String = ""; }
+
+/// Part `cluster` of a TensorFold seat of `config`, over this node's link
+/// as `capabilities` declare it (with the link its coordinator sent):
+/// upstream's pair (`upstream_pair`) over RoCE (`roce_env`), its leader
+/// listening for its follower at its plan port, once its variant and
+/// runtime go together (`pairing_refusal`) and the part is one it meets on
+/// (`upstream_refusal`); 0.7.5's over its RDMA ring (`lanes_env`), at its
+/// rendezvous.
+fn tensorfold_part(config: String, capabilities: String, cluster: String) -> TfPart {
+    let peer = std::json::find_string_field(cluster, "peer");
+    let port = std::json::find_int_field(cluster, "master_port");
+    let paired = pairing_refusal(config);
+    if len(paired) > 0 { return TfPart { refusal: paired }; }
+    if !upstream_pair(config) { return TfPart { env: lanes_env(capabilities, peer), meet: port }; }
+    let refused = upstream_refusal(cluster);
+    if len(refused) > 0 { return TfPart { refusal: refused }; }
+    return TfPart { env: roce_env(capabilities, peer), meet: port + PLAN_PORT_AFTER };
+}
+
+/// Part `cluster`'s key (`rank_secret`) written to `path`
+/// (`rank_secret_file`), readable by the node's account alone
+/// (`write_key_file`); false when it carries none or it could not be.
+fn write_rank_secret(path: String, cluster: String) -> Bool {
+    let secret = std::json::find_string_field(cluster, "rank_secret");
+    if !lower_hex(secret, 64) { return false; }
+    return write_key_file(path, secret);
 }

@@ -556,19 +556,39 @@ fn main() {
 
     // a variant is placed on a runtime that implements its step, whichever
     // reads its format first; one that names none, on any
+    // (its model's config and tokenizer listed, which its step reads)
     let assets_v = std::str::replace(
         std::str::replace(
-            v[0..std::str::index_of(v, ", \"prepared\": [")] + "}",
-            "\"prepare\": \"dsv41-tp2\"",
-            "\"prepare\": \"dsv41-assets\"",
+            std::str::replace(
+                v[0..std::str::index_of(v, ", \"prepared\": [")] + "}",
+                "\"prepare\": \"dsv41-tp2\"",
+                "\"prepare\": \"dsv41-assets\"",
+            ),
+            "\"memory_bytes\": 217000000000,",
+            "\"memory_bytes\": 217000000000, \"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 16},",
         ),
-        "\"memory_bytes\": 217000000000,",
-        "\"memory_bytes\": 217000000000, \"shape\": {\"window\": 2097152, \"streams\": 16, \"parallel\": 16},",
+        "{\"path\": \"model-00001-of-00001.safetensors\"",
+        "{\"path\": \"config.json\", \"bytes\": 1, \"sha256\": \"" + H
+            + "\"}, {\"path\": \"tokenizer.json\", \"bytes\": 1, \"sha256\": \"" + H
+            + "\"}, {\"path\": \"model-00001-of-00001.safetensors\"",
     );
     std::test::assert(
         api::disk_need(assets_v, 0)
-            == 184720354763 + 101535150936 + 101537926640 + 65046 + 720379156 + 101536538788,
-        "an unpinned dsv41-assets step is counted at its rank's half of the Engram tables",
+            == 2 + 184720354763 + 101535150936 + 101537926640 + 65046 + 720379156
+            + 101536538788 + api::assets_rope_bytes(2097152) + 2 * api::AOT_ALLOWANCE,
+        "an unpinned dsv41-assets step is counted at its rank's half of the Engram tables, its RoPE tables and its kernels",
+    );
+    // pinned, its kernels count twice: the file, and the folder beside it
+    let pinned_assets = assets_v[0..(len(assets_v) - 1)]
+        + ", \"prepared\": [{\"path\": \"cache/assets/rope.bin\", \"bytes\": 100, \"sha256\": \""
+        + H
+        + "\"}, {\"path\": \"cache/assets/aot.tar\", \"bytes\": 10, \"sha256\": \"" + H
+        + "\", \"rank\": 0}, {\"path\": \"cache/engram/engram-l1-r0of2.bin\", \"bytes\": 1000, \"sha256\": \""
+        + H + "\", \"rank\": 0}]}";
+    std::test::assert(
+        api::disk_need(pinned_assets, 0) - api::disk_need(pinned_assets, 1) == 1020
+            && api::disk_need(pinned_assets, 1) == api::fetched_bytes(pinned_assets) + 100,
+        "its rank's kernels twice, its Engram tables, and the RoPE tables every rank makes",
     );
     let on_old = api::judge_on("[" + assets_v + "]", pair, rts, "generative");
     let not_old = on_old.fit.at(0) or api::VariantFit { };
@@ -628,6 +648,123 @@ fn main() {
             "\"streams\": 32, \"parallel\": 24}",
         ),
         ".shape.parallel is at most 16 for dsv41-assets",
+    );
+
+    // a variant that names no step is never upstream's: its pair reads only
+    // what dsv41-assets readies
+    let stepless = v[0..std::str::index_of(v, ", \"prepare\": ")] + "}";
+    let mut upstream_only = api::RuntimeList { };
+    upstream_only.data.push(view(upstream())) or discard;
+    let on_upstream = api::judge_on("[" + stepless + "]", pair, upstream_only, "generative");
+    let not_upstream = on_upstream.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        on_upstream.best < 0
+            && std::str::starts_with(
+                not_upstream.reason,
+                "it names no prepare step, and upstream TensorFold's pair serves only a variant readied by dsv41-assets: tensorfold-1.4.4",
+            ),
+        "a step-less variant is not placed on upstream's pair: " + not_upstream.reason,
+    );
+    let on_both = api::judge_on("[" + stepless + "]", pair, steps, "generative");
+    let stepless_fit = on_both.fit.at(0) or api::VariantFit { };
+    std::test::assert(
+        on_both.best == 0 && stepless_fit.runtime == "tensorfold-0.7.5",
+        "but on 0.7.5's beside it: " + stepless_fit.reason,
+    );
+    // what its step reads, and a pool its slots can hold
+    refused(
+        std::str::replace(
+            assets_v,
+            "{\"path\": \"config.json\", \"bytes\": 1, \"sha256\": \"" + H + "\"}, ",
+            "",
+        ),
+        "which reads its config.json and tokenizer.json",
+    );
+    let readable = assets_v;
+    let engramless = std::str::replace(
+        readable,
+        "{\"name\": \"engram\", \"source\": " + src("o/orig"),
+        "{\"name\": \"kit\", \"source\": " + src("o/orig"),
+    );
+    refused(
+        std::str::replace(
+            engramless,
+            "}, {\"name\": \"kit\", \"source\": " + src("o/kit")
+                + ", \"manifest\": {\"path\": \"kit/MANIFEST\", \"bytes\": 65046, \"sha256\": \""
+                + H
+                + "\"}, \"bytes\": 720379156}",
+            "}",
+        ),
+        "it names an engram set",
+    );
+    refused(
+        std::str::replace(readable, "\"window\": 2097152", "\"window\": 255"),
+        ".shape.window is at least 256 for dsv41-assets",
+    );
+    std::test::assert(
+        std::str::contains(
+            api::recipe_body(
+                "r",
+                api::License { name: "mit", url: "https://x.org/l" },
+                65536,
+                0,
+                "",
+                "[" + readable + "]",
+            ),
+            ".shape.window is at most its parallel times the context it serves (1048576)",
+        ),
+        "a pool larger than its 16 slots of the recipe's context hold is refused",
+    );
+
+    // ---- the key its ranks prove, derived as its node is told -------------------
+    let up_runtime = api::runtime_body(upstream());
+    let part = "{\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501}";
+    let stored = "{\"placement\": \"ds\", \"model\": \"m\", \"runtime\": " + up_runtime
+        + ", \"cluster\": " + part + "}";
+    let root = api::rank_root_of(std::bytes::from_string("va-the operator token"));
+    std::test::assert(len(root) == 32, "a root of 32 bytes from the operator token");
+    std::test::assert(
+        len(api::rank_root_of(b"")) == 0 && api::rank_secret_of(b"", "ds") == "",
+        "none without a token",
+    );
+    let link = api::NatsLink { rank_root: root };
+    let told = api::told_config(link, stored);
+    let secret = api::rank_secret_of(root, "ds");
+    std::test::assert(len(secret) == 64, "32 bytes in hex: " + secret);
+    std::test::assert_eq_str(
+        std::str::trim(std::json::find_field_raw(told, "cluster")),
+        "{\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501, \"rank_secret\": \""
+            + secret + "\"}",
+        "an upstream part is told its placement's key, last",
+    );
+    std::test::assert_eq_str(
+        api::told_config(link, stored),
+        told,
+        "the same each time it is told, by any api of this voice",
+    );
+    std::test::assert(
+        api::rank_secret_of(root, "ds2") != secret
+            && api::rank_secret_of(api::rank_root_of(std::bytes::from_string("va-another")), "ds")
+            != secret,
+        "another placement's, or another voice's, is its own",
+    );
+    std::test::assert_eq_str(
+        work::inputs_key(told),
+        work::inputs_key(stored),
+        "its node's word of its inputs is judged against the config as kept",
+    );
+    let old_runtime = std::str::replace(stored, up_runtime, api::runtime_body(tensorfold()));
+    std::test::assert_eq_str(
+        api::told_config(link, old_runtime),
+        old_runtime,
+        "0.7.5's parts are told none",
+    );
+    let vllm_part = std::str::replace(stored, up_runtime, "{\"server\": \"vllm\"}");
+    std::test::assert_eq_str(api::told_config(link, vllm_part), vllm_part, "nor vLLM's");
+    std::test::assert_eq_str(
+        api::told_config(api::NatsLink { }, stored),
+        stored,
+        "an api with no root tells none",
     );
 
     // ---- what voice ships -------------------------------------------------------

@@ -297,6 +297,9 @@ locus Fetcher {
         queue: String = "";
         // the store the files go into, which fetches and verifies each
         blobs: Blobs = Blobs { data: self.data, file: self.file };
+        // the program a seat's image is pulled and its prepare steps' containers
+        // run with: docker, or a stand-in that keeps its contract (tests)
+        docker: String = "docker";
     }
 
     bus {
@@ -440,7 +443,7 @@ locus Fetcher {
     /// never read.
     @unbounded
     fn pull_image(image: String) -> String {
-        let pulled = run_full(pull_argv(image));
+        let pulled = run_full(docker_as(self.docker, pull_argv(image)));
         if pulled.code == 0 { return ""; }
         if !pull_refused(pulled.stderr) {
             return "!its runtime's image could not be pulled: " + std::str::trim(pulled.stderr);
@@ -539,6 +542,8 @@ locus Fetcher {
         if len(prepare_model_args(step)) == 0 && step != PREPARE_DSV41_ASSETS {
             return "its variant's prepare step is not one this node knows";
         }
+        let paired = pairing_refusal(config);
+        if len(paired) > 0 { return paired; }
         let dir = prepared_dir(self.data, config);
         let unpinned = len(std::json::find_field_raw(variant, "prepared")) == 0;
         if unpinned {
@@ -734,6 +739,7 @@ locus Fetcher {
         if len(release) == 0 {
             return "its variant names no engram set and config.json for its Engram tables to be packed from";
         }
+        run_out("mkdir\n-p\n" + s.work + "/release");
         if len(link_files(self.data, s.work + "/release", release)) > 0 {
             return "the release's Engram shards could not be linked for its prepare step";
         }
@@ -797,8 +803,10 @@ locus Fetcher {
         let name = s.name;
         let done = s.done;
         let total = s.total;
-        run_out("docker\nrm\n-f\n" + name);
-        let started = std::process::run(argv) or std::process::ProcessOutput {
+        run_out(self.docker + "\nrm\n-f\n" + name);
+        let started = std::process::run(
+            docker_as(self.docker, argv),
+        ) or std::process::ProcessOutput {
             code: 127,
             signal: 0,
             stdout: "",
@@ -807,7 +815,9 @@ locus Fetcher {
         if started.code != 0 { return std::str::trim(started.stderr); }
         let mut turns = 0;
         while !self.draining {
-            let state = std::str::trim(run_out("docker\ninspect\n-f\n{{.State.Status}}\n" + name));
+            let state = std::str::trim(
+                run_out(self.docker + "\ninspect\n-f\n{{.State.Status}}\n" + name),
+            );
             if state != "running" && state != "created" { break; }
             std::time::sleep(1000ms);
             turns = turns + 1;
@@ -829,25 +839,34 @@ locus Fetcher {
             }
         }
         if self.draining {
-            run_out("docker\nrm\n-f\n" + name);
+            run_out(self.docker + "\nrm\n-f\n" + name);
             return "the node stopped";
         }
-        let code = std::str::trim(run_out("docker\ninspect\n-f\n{{.State.ExitCode}}\n" + name));
+        let code = std::str::trim(
+            run_out(self.docker + "\ninspect\n-f\n{{.State.ExitCode}}\n" + name),
+        );
         let o = std::process::run(
-            "docker\nlogs\n--tail\n20\n" + name,
+            self.docker + "\nlogs\n--tail\n20\n" + name,
         ) or std::process::ProcessOutput {
             code: 1,
             signal: 0,
             stdout: "",
             stderr: "",
         };
-        run_out("docker\nrm\n-f\n" + name);
+        run_out(self.docker + "\nrm\n-f\n" + name);
         if code == "0" { return ""; }
         let said = last_line(last_of(o.stdout + "\n" + o.stderr, 1500));
         return "it ended with " + (if len(code) > 0 { code } else { "no exit code" })
             + (if len(said) > 0 { ": " + said } else { "" });
     }
 
+}
+
+/// `argv` (one argument a line, `docker` first) run by `docker` instead:
+/// the program a fetcher runs containers with (`Fetcher.docker`).
+fn docker_as(docker: String, argv: String) -> String {
+    if docker == "docker" || !std::str::starts_with(argv, "docker\n") { return argv; }
+    return docker + argv[6..len(argv)];
 }
 
 /// What every step of a seat's prepare runs with (`Fetcher.prepare`): its

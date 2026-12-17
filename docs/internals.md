@@ -2336,7 +2336,10 @@ when it cannot reach the coordinator.
    them (lib/work `seat_takes_images`: a provider's seat, or a vLLM seat
    whose variant says `RecipeVariant.image_input`, which its config carries
    with the rest of the variant) and its node registered `images`
-   (`images_known`; a node from before drops them). Any other seat may not
+   (`images_known`; a node from before drops them, and when every seat
+   that could take the image is on such a node the request is refused
+   `503 no_eligible_seat` naming the nodes to upgrade, not as the fleet's
+   for now: `unmet`). Any other seat may not
    take such a request (`allowed`, `images_known`, so neither admission nor
    a claim offers it, and an interest does not wait for it), and when seats
    serve the model and none of them takes images the request is refused

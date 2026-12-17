@@ -12,6 +12,7 @@ URL and sha256. A runtime names no command.
 |---|---|---|---|
 | `vllm-26.09` | safetensors, and a trained recipe's LoRA adapter over them | CUDA, linux arm64 and x86_64 | `nvcr.io/nvidia/vllm:26.09-py3` |
 | `tensorfold-0.7.5` | exl3, DeepSeek-V4.1-Flash across two nodes | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and voice's engine archive, built by [`tensorfold/build.sh`](tensorfold/build.sh) |
+| `tensorfold-1.4.4` | exl3, DeepSeek-V4.1-Flash across two nodes, its inputs readied by `dsv41-assets` | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and upstream TensorFold 1.4.4's DeepSeek pair, built by [`tensorfold-dsv41/build.sh`](tensorfold-dsv41/build.sh) |
 | `llama-server-b12977-cuda` | gguf | CUDA, linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-cuda-v1.1.1` |
 | `llama-server-b12977-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-v1.1.1` |
 | `llama-server-b12977-vulkan` | gguf | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-vulkan-v1.1.1` |
@@ -126,8 +127,10 @@ tools and starts rank 0 `tensorfold-dsv41 serve` and rank 1
 `tf-dsv41 follow` with the archive's `profile.env` and the placement's
 settings, its ranks proving a key derived for their placement
 ([`docs/internals.md`](../docs/internals.md)). Its runtime file,
-`tensorfold-1.4.4.json`, comes with its published archive's digest, and
-this runtime stays until that one qualifies on the pair.
+[`tensorfold-1.4.4.json`](tensorfold-1.4.4.json), pins that archive as
+published (`runtime-tensorfold-1.4.4`, built in the same PyTorch 26.07
+image it runs in), and this runtime stays until that one qualifies on the
+pair.
 
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability

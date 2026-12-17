@@ -143,6 +143,13 @@ the overview, its Tools under Conversations.
   less) or the day, from a second summary grouped by the bucket too. A
   project's, model's or account's row filters the request list by it; a
   node's or seat's opens it on Nodes.
+- **Chat:** asks a model as a project's caller would (`/v1/responses`,
+  streamed, charged to the project). Its conversations are this browser's
+  alone (localStorage). For a model whose seats take images
+  (`CatalogModel.images`) it offers an image button, paste and drop: an
+  image is sent inline as a `data:` URI, scaled to 1568 px on its longest
+  side when larger (`chat/images.ts`), and its bytes are kept in this
+  browser's IndexedDB beside the conversation, removed with it.
 - **Placements:** what is placed where and its seats' state, pinned,
   dynamic or training (a training one ready while its one seat stands
   by, idle or keeping its last run's base, and saying how far its node

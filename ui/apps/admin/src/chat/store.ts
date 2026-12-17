@@ -1,4 +1,5 @@
 import type { Answer, Pace } from './responses.ts';
+import type { ImageRef } from './images.ts';
 
 /**
  * Chat's conversations, kept in this browser alone: voice stores none.
@@ -21,6 +22,8 @@ export type Message = {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  /** a user's: the images it carries, their bytes kept apart (chat/images.ts) */
+  images?: ImageRef[];
   /** an answer's: the model's thinking */
   reasoning?: string;
   /** an answer's: what the api said of it, and its pace */

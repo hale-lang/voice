@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Panel, Field, TextArea, TextInput, NumberInput, Select, Checkbox, Button, Confirm, Empty, Mono, micros, count, ago, bytes } from '@hale/components';
 import { api, describe, useGet, type CatalogModel, type Project } from '../api/client';
@@ -10,6 +10,7 @@ import { chats, useChats, isRunning, save, remove, stop, answer } from '../chat/
 import { newConversation, newId, titleFrom, type Conversation, type Message, type Options } from '../chat/store';
 import { Markdown, CopyButton } from '../chat/MarkdownView';
 import { webFetchOffered } from '../chat/tools';
+import { ACCEPTED, images, prepare, refBytes, REQUEST_IMAGE_BYTES, type ImageRef } from '../chat/images';
 import type { FetchStep } from '../chat/responses';
 import s from '../chat/Chat.module.css';
 
@@ -164,6 +165,36 @@ function reasons(model: string, project: Project | undefined, catalog: CatalogMo
   return catalog.find((m) => m.id === target)?.reasoning;
 }
 
+/**
+ * Whether a model's seats take images, up or not: the catalog's word for
+ * it. A catalog model of the name wins over an alias of it, as the api
+ * resolves one (aliases.hl).
+ */
+function seesImages(model: string, project: Project | undefined, catalog: CatalogModel[] | undefined): boolean {
+  const own = catalog?.find((m) => m.id === model);
+  if (own) return !!own.images;
+  const target = project?.resolved_aliases?.find((a) => a.name === model)?.model;
+  return !!catalog?.find((m) => m.id === target)?.images;
+}
+
+/** An image attached to the draft: its ref, and its bytes to show and keep. */
+type Attached = { ref: ImageRef; url: string };
+
+/** A message's image, read back from this browser's store. */
+function Thumb({ r }: { r: ImageRef }) {
+  // undefined while it is read, null when this browser does not hold it
+  const [url, setUrl] = useState<string | null | undefined>();
+  useEffect(() => {
+    let live = true;
+    void images.get(r.id).then((u) => live && setUrl(u ?? null));
+    return () => {
+      live = false;
+    };
+  }, [r.id]);
+  if (url) return <img className={s.thumb} src={url} alt={r.name} title={r.name} />;
+  return <span className={`${s.thumb} faint`} title={r.name}>{url === null ? `${r.name} · not in this browser` : r.name}</span>;
+}
+
 function Thread({ conv, projects }: { conv: Conversation; projects: Project[] }) {
   const models = useProjectModels(conv.project);
   const catalog = useGet('/admin/v1/models');
@@ -171,6 +202,11 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   const project = projects.find((p) => p.id === conv.project);
   const busy = isRunning(conv.id);
   const [draft, setDraft] = useState('');
+  const [attached, setAttached] = useState<Attached[]>([]);
+  const [imageErrors, setImageErrors] = useState<string[]>([]);
+  // images kept for this visit alone (IndexedDB refused a write, or is absent)
+  const [imagesKept, setImagesKept] = useState(images.kept);
+  const picker = useRef<HTMLInputElement>(null);
   const pane = useRef<HTMLDivElement>(null);
   const last = conv.messages.at(-1);
 
@@ -190,13 +226,63 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   const fetchOffered = webFetchOffered(tools.data, choices.find((m) => m.id === conv.model));
   const webFetch = fetchOffered && !!conv.options.web_fetch;
 
+  // images: offered for a model of the project's whose seats take them,
+  // up now (its own list says, through its accounts and aliases) or not
+  // (the catalog's word, so a seat on standby or restarting still does)
+  const projectModel = choices.find((m) => m.id === conv.model);
+  const imagesOffered = !!projectModel && (!!projectModel.voice.capabilities?.images || seesImages(conv.model, project, catalog.data?.data));
+  const earlier = conv.messages.flatMap((m) => m.images ?? []);
+  const pending = refBytes(attached.map((a) => a.ref));
+  const tooMany = earlier.length + attached.length > 0 && refBytes(earlier) + pending > REQUEST_IMAGE_BYTES;
+  const attach = async (files: File[]) => {
+    const errors: string[] = [];
+    for (const f of files) {
+      try {
+        const p = await prepare(f);
+        const ref: ImageRef = { id: newId('img'), name: f.name || 'pasted image', media: p.media, bytes: p.url.length };
+        setAttached((a) => [...a, { ref, url: p.url }]);
+      } catch (e) {
+        errors.push(`${f.name || 'pasted image'}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    setImageErrors(errors);
+  };
+  const onPaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    // words copied with a picture of them (a document's or a spreadsheet's,
+    // HTML and words both) paste as words; a copied file's name alone, or a
+    // web page's image (HTML of the <img>, no words), pastes as the image
+    if (e.clipboardData.types.includes('text/html') && e.clipboardData.getData('text/plain').trim()) return;
+    const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
+    if (!imagesOffered || !files.length) return;
+    e.preventDefault();
+    void attach(files);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    const files = [...e.dataTransfer.files];
+    if (!imagesOffered || !files.length) return;
+    e.preventDefault();
+    void attach(files);
+  };
+
   const send = () => {
     const text = draft.trim();
-    if (!text || busy || !conv.project || !conv.model) return;
-    const user: Message = { id: newId('msg'), role: 'user', text, at: Date.now() };
+    if ((!text && !attached.length) || busy || !conv.project || !conv.model) return;
+    if (attached.length && !imagesOffered) return;
+    if (tooMany) return;
+    const refs = attached.map((a) => a.ref);
+    const user: Message = { id: newId('msg'), role: 'user', text, at: Date.now(), ...(refs.length ? { images: refs } : {}) };
     const first = !conv.messages.some((m) => m.role === 'user');
-    save({ ...conv, title: first && conv.title === 'new chat' ? titleFrom(text) : conv.title, messages: [...conv.messages, user] });
+    // the store holds each image in memory at once, so the turn goes now;
+    // whether IndexedDB kept it beyond this visit is said when it answers
+    for (const a of attached) {
+      void images.put(a.ref.id, a.url).then((ok) => {
+        if (!ok) setImagesKept(false);
+      });
+    }
+    save({ ...conv, title: first && conv.title === 'new chat' ? titleFrom(text || refs[0]?.name || '') : conv.title, messages: [...conv.messages, user] });
     setDraft('');
+    setAttached([]);
+    setImageErrors([]);
     void answer(conv.id, webFetch);
   };
   const regenerate = () => {
@@ -253,24 +339,90 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
           {conv.messages.map((m, i) =>
             m.role === 'user' ? (
               <div key={m.id} className={`${s.bubble} ${s.user}`}>
-                <div className={s.plain}>{m.text}</div>
+                {!!m.images?.length && (
+                  <div className={s.thumbs}>
+                    {m.images.map((r) => (
+                      <Thumb key={r.id} r={r} />
+                    ))}
+                  </div>
+                )}
+                {m.text && <div className={s.plain}>{m.text}</div>}
               </div>
             ) : (
               <AnswerView key={m.id} m={m} streaming={busy && i === conv.messages.length - 1} last={i === conv.messages.length - 1} onRegenerate={regenerate} busy={busy} />
             ),
           )}
         </div>
-        <div className={s.composer} onKeyDown={onKey}>
-          <TextArea value={draft} onChange={setDraft} rows={3} placeholder={conv.model ? `Message ${conv.model} · Enter sends, Shift+Enter a new line` : 'choose a model first'} />
+        <div className={s.composer} onKeyDown={onKey} onPaste={onPaste} onDragOver={(e) => imagesOffered && e.preventDefault()} onDrop={onDrop}>
+          {!!attached.length && (
+            <div className={s.thumbs}>
+              {attached.map((a) => (
+                <span key={a.ref.id} className={s.attached}>
+                  <img className={s.thumb} src={a.url} alt={a.ref.name} title={a.ref.name} />
+                  <button type="button" className={s.unattach} aria-label={`remove ${a.ref.name}`} onClick={() => setAttached((x) => x.filter((y) => y.ref.id !== a.ref.id))}>
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {(attached.length > 0 || earlier.length > 0) && !imagesOffered && (
+            <p className="c-wait" role="status" style={{ margin: 0 }}>
+              ◐ {conv.model} takes no images{attached.length ? ': remove them, or choose' : ', and this chat carries some: choose'} a model that takes images, or start a new chat
+            </p>
+          )}
+          {tooMany && (
+            <p className="c-wait" role="status" style={{ margin: 0 }}>
+              ◐ this chat's images are more than one request carries: remove some, or start a new chat
+            </p>
+          )}
+          {!imagesKept && (attached.length > 0 || earlier.length > 0) && (
+            <p className="c-wait" role="status" style={{ margin: 0 }}>
+              ◐ this browser did not keep the images: they last this visit
+            </p>
+          )}
+          {imageErrors.map((e) => (
+            <p key={e} className="c-fail" role="alert" style={{ margin: 0 }}>
+              ✕ {e}
+            </p>
+          ))}
+          <TextArea
+            value={draft}
+            onChange={setDraft}
+            rows={3}
+            placeholder={conv.model ? `Message ${conv.model} · Enter sends, Shift+Enter a new line${imagesOffered ? ' · paste or drop images' : ''}` : 'choose a model first'}
+          />
           <div className={s.composerRow}>
             <span className="faint" style={{ fontSize: 'var(--size-xs)' }}>
               charged to <Mono>{conv.project || '–'}</Mono> as its operator key
             </span>
-            {busy ? (
-              <Button tone="danger" onClick={() => stop(conv.id)}>stop</Button>
-            ) : (
-              <Button tone="primary" onClick={send} disabled={!draft.trim() || !conv.model || !conv.project}>send</Button>
-            )}
+            <span className={s.composerActions}>
+              {imagesOffered && (
+                <>
+                  <input
+                    ref={picker}
+                    type="file"
+                    accept={ACCEPTED.join(',')}
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      if (e.target.files) void attach([...e.target.files]);
+                      e.target.value = '';
+                    }}
+                  />
+                  <Button onClick={() => picker.current?.click()} disabled={busy}>
+                    attach image
+                  </Button>
+                </>
+              )}
+              {busy ? (
+                <Button tone="danger" onClick={() => stop(conv.id)}>stop</Button>
+              ) : (
+                <Button tone="primary" onClick={send} disabled={(!draft.trim() && !attached.length) || (attached.length > 0 && !imagesOffered) || tooMany || !conv.model || !conv.project}>
+                  send
+                </Button>
+              )}
+            </span>
           </div>
         </div>
       </div>

@@ -1,6 +1,7 @@
 import { SseReader, type SseEvent } from './sse.ts';
 import type { Conversation } from './store.ts';
 import { WEB_FETCH_TOOLS } from './tools.ts';
+import { contentOf, images, NotSent, REQUEST_IMAGE_BYTES, urlBytes } from './images.ts';
 
 /**
  * How Chat reaches inference: the caller plane's own `/v1/responses`,
@@ -18,15 +19,18 @@ export function chargedTo(token: string, project: string): Record<string, string
 
 /**
  * The `/v1/responses` body for the conversation's next answer: every turn
- * so far, then the stream. With `webFetch` (the chat turned it on, where it
- * is offered) it lists the hosted `web_fetch` tool.
+ * so far, a user's images among its words (`data`, each image's `data:`
+ * URI by id: chat/images.ts), then the stream. With `webFetch` (the chat
+ * turned it on, where it is offered) it lists the hosted `web_fetch` tool.
  */
-export function bodyOf(c: Conversation, webFetch = false): Record<string, unknown> {
+export function bodyOf(c: Conversation, webFetch = false, data: Map<string, string> = new Map()): Record<string, unknown> {
   const o = c.options;
   const body: Record<string, unknown> = {
     model: c.model,
     stream: true,
-    input: c.messages.filter((m) => m.text.trim() !== '' || m.role === 'user').map((m) => ({ type: 'message', role: m.role, content: m.text })),
+    input: c.messages
+      .filter((m) => m.text.trim() !== '' || m.role === 'user')
+      .map((m) => ({ type: 'message', role: m.role, content: m.role === 'user' ? contentOf(m.text, m.images, data) : m.text })),
     // one conversation, one cache key: its seat's prompt cache holds what it said
     prompt_cache_key: c.id,
   };
@@ -72,10 +76,14 @@ export function refusedLine(r: Refused): string {
  * before the stream is thrown as `Refused`.
  */
 export async function stream(c: Conversation, token: string, signal: AbortSignal, onEvent: (ev: SseEvent) => void, webFetch = false): Promise<void> {
+  const data = await images.many(c.messages.flatMap((m) => (m.images ?? []).map((i) => i.id)));
+  if (urlBytes(data.values()) > REQUEST_IMAGE_BYTES) {
+    throw new NotSent("this chat's images are more than one request carries: start a new chat for more images");
+  }
   const r = await fetch('/v1/responses', {
     method: 'POST',
     headers: { ...chargedTo(token, c.project), 'content-type': 'application/json', accept: 'text/event-stream' },
-    body: JSON.stringify(bodyOf(c, webFetch)),
+    body: JSON.stringify(bodyOf(c, webFetch, data)),
     signal,
   });
   if (!r.ok || !r.body) {

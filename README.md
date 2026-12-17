@@ -346,7 +346,8 @@ screens in layers:
   tokens and spend over the last 24 hours, 7 days or 30 days, and its
   keys' and models' share);
 - **Conversations**: **Chat** (talk to a model as a project's caller, with
-  the hosted **web fetch** where its model takes tool calls) and
+  the hosted **web fetch** where its model takes tool calls, and images,
+  attached, pasted or dropped, where its model takes them) and
   **Conversations** (the ledger by conversation; one opened reads as one,
   its context beside the back and forth) and **Tools** (web fetch on or
   off, its limits and its denylist,

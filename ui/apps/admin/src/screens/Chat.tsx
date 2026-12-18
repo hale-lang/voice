@@ -10,7 +10,7 @@ import { chats, useChats, isRunning, save, remove, stop, answer } from '../chat/
 import { newConversation, newId, titleFrom, type Conversation, type Message, type Options } from '../chat/store';
 import { Markdown, CopyButton } from '../chat/MarkdownView';
 import { webFetchOffered } from '../chat/tools';
-import { ACCEPTED, images, prepare, refBytes, REQUEST_IMAGE_BYTES, type ImageRef } from '../chat/images';
+import { ACCEPTED, images, imageReaders, prepare, refBytes, REQUEST_IMAGE_BYTES, takesImages, type ImageRef } from '../chat/images';
 import type { FetchStep } from '../chat/responses';
 import s from '../chat/Chat.module.css';
 
@@ -165,17 +165,6 @@ function reasons(model: string, project: Project | undefined, catalog: CatalogMo
   return catalog.find((m) => m.id === target)?.reasoning;
 }
 
-/**
- * Whether a model's seats take images, up or not: the catalog's word for
- * it. A catalog model of the name wins over an alias of it, as the api
- * resolves one (aliases.hl).
- */
-function seesImages(model: string, project: Project | undefined, catalog: CatalogModel[] | undefined): boolean {
-  const own = catalog?.find((m) => m.id === model);
-  if (own) return !!own.images;
-  const target = project?.resolved_aliases?.find((a) => a.name === model)?.model;
-  return !!catalog?.find((m) => m.id === target)?.images;
-}
 
 /** An image attached to the draft: its ref, and its bytes to show and keep. */
 type Attached = { ref: ImageRef; url: string };
@@ -230,7 +219,9 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   // up now (its own list says, through its accounts and aliases) or not
   // (the catalog's word, so a seat on standby or restarting still does)
   const projectModel = choices.find((m) => m.id === conv.model);
-  const imagesOffered = !!projectModel && (!!projectModel.voice.capabilities?.images || seesImages(conv.model, project, catalog.data?.data));
+  const imagesOffered = !!projectModel && takesImages(projectModel, project, catalog.data?.data);
+  // where they are not, the models of the project's that would take them
+  const readers = imagesOffered ? [] : imageReaders(choices, project, catalog.data?.data);
   const earlier = conv.messages.flatMap((m) => m.images ?? []);
   const pending = refBytes(attached.map((a) => a.ref));
   const tooMany = earlier.length + attached.length > 0 && refBytes(earlier) + pending > REQUEST_IMAGE_BYTES;
@@ -397,6 +388,11 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
               charged to <Mono>{conv.project || '–'}</Mono> as its operator key
             </span>
             <span className={s.composerActions}>
+              {!imagesOffered && conv.model && (
+                <span className="faint" style={{ fontSize: 'var(--size-xs)' }} title={readers.length ? `choose ${readers.join(' or ')} to attach images` : undefined}>
+                  {readers.length ? <>no images with {conv.model} · <Mono>{readers.join(', ')}</Mono> take{readers.length === 1 ? 's' : ''} them</> : <>no model here takes images</>}
+                </span>
+              )}
               {imagesOffered && (
                 <>
                   <input

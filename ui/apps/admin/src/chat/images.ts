@@ -211,3 +211,30 @@ export class ImageStore {
 }
 
 export const images = new ImageStore();
+
+type Catalog = { id: string; images?: boolean }[] | undefined;
+type Aliases = { resolved_aliases?: { name: string; model: string }[] } | undefined;
+type Choice = { id: string; voice: { capabilities?: { images?: boolean } } };
+
+/**
+ * Whether a model of the project's takes images, its seats up or not: its
+ * own list says so (through its accounts and aliases), else the catalog's
+ * word, so a seat on standby or restarting still does. A catalog model of
+ * the name wins over an alias of it, as the api resolves one (aliases.hl).
+ */
+export function takesImages(m: Choice, project: Aliases, catalog: Catalog): boolean {
+  if (m.voice.capabilities?.images) return true;
+  const own = catalog?.find((c) => c.id === m.id);
+  if (own) return !!own.images;
+  const target = project?.resolved_aliases?.find((a) => a.name === m.id)?.model;
+  return !!catalog?.find((c) => c.id === target)?.images;
+}
+
+/** The project's models that take images, for a chat on one that does not to name: its aliases first, as shorter to choose. */
+export function imageReaders(choices: Choice[], project: Aliases, catalog: Catalog): string[] {
+  const aliases = new Set((project?.resolved_aliases ?? []).map((a) => a.name));
+  return choices
+    .filter((m) => takesImages(m, project, catalog))
+    .map((m) => m.id)
+    .sort((a, b) => Number(aliases.has(b)) - Number(aliases.has(a)) || a.localeCompare(b));
+}

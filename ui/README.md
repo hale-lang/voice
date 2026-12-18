@@ -149,7 +149,9 @@ the overview, its Tools under Conversations.
   (`CatalogModel.images`) it offers an image button, paste and drop: an
   image is sent inline as a `data:` URI, scaled to 1568 px on its longest
   side when larger (`chat/images.ts`), and its bytes are kept in this
-  browser's IndexedDB beside the conversation, removed with it.
+  browser's IndexedDB beside the conversation, removed with it. For one
+  whose seats take none it says so and names the project's models that
+  do, aliases first.
 - **Placements:** what is placed where and its seats' state, pinned,
   dynamic or training (a training one ready while its one seat stands
   by, idle or keeping its last run's base, and saying how far its node

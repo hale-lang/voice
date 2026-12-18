@@ -38,6 +38,15 @@ export type MemoryCardProps = {
 
 const MARK_SAID: Record<MemoryMark, string> = { kept: 'kept', added: 'added', removed: 'removed' };
 
+/**
+ * What a held-back cell and a free cell say when hovered, in place of a
+ * block's key: so every cell says what it is. Neither lights anything nor
+ * can be chosen.
+ */
+export const RESERVE_CELL = ':held back';
+export const FREE_CELL = ':free';
+const isBlock = (k: string | null): k is string => k != null && k !== RESERVE_CELL && k !== FREE_CELL;
+
 /** One cell's class and colour. */
 function cellLook(c: MemoryCell, highlight: string | null | undefined, selected: string | null | undefined, hueOf: (k: string) => number): { className: string; style?: CSSProperties } {
   const cls = [s.cell];
@@ -109,11 +118,11 @@ export const MemoryCard = memo(function MemoryCard(p: MemoryCardProps) {
           aria-label={said}
           onMouseMove={p.onHover ? (e) => { const b = blockAt(e.target); p.onHover!(b, b ? { x: e.clientX, y: e.clientY } : undefined); } : undefined}
           onMouseLeave={p.onHover ? () => p.onHover!(null) : undefined}
-          onClick={p.onSelect ? (e) => { const b = blockAt(e.target); if (b) p.onSelect!(b); } : undefined}
+          onClick={p.onSelect ? (e) => { const b = blockAt(e.target); if (isBlock(b)) p.onSelect!(b); } : undefined}
         >
           {cells.map((c, i) => {
             const look = cellLook(c, lit, p.selected, hueOf);
-            return <span key={i} className={look.className} style={look.style} data-block={c.block ?? c.was ?? undefined} />;
+            return <span key={i} className={look.className} style={look.style} data-block={c.block ?? c.was ?? (c.kind === 'reserve' ? RESERVE_CELL : FREE_CELL)} />;
           })}
         </div>
         <div className={s.totals}>

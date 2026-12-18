@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { diskModel, diskKeys, OTHER_KEY } from './disk-memory.ts';
+import { diskModel, diskKeys, diskSaid, OTHER_KEY } from './disk-memory.ts';
 
 const placements = [{ id: 'big-pair', model: 'big', nodes: ['node-a', 'node-b'] }];
 const downloads = {
@@ -41,4 +41,21 @@ test("a node's disk: each model once, its prepared inputs as its overhead, the r
 test('a node from before says no disk', () => {
   assert.equal(diskModel({ ...downloads, disk_total_bytes: undefined }, placements), null);
   assert.equal(diskModel(undefined, placements), null);
+});
+
+test('every disk block says what it is and what it takes on each node that has it', () => {
+  const a = diskModel(downloads, placements);
+  const b = diskModel({ ...downloads, node: 'node-b', prepared: [] }, placements);
+  const models = { 'node-a': a, 'node-b': b, 'node-c': null };
+  assert.deepEqual(diskSaid('big-pair', models), {
+    label: 'big',
+    on: [
+      { node: 'node-a', bytes: 3_000, files: 2_000, prepared: 1_000 },
+      { node: 'node-b', bytes: 2_000, files: 2_000, prepared: 0 },
+    ],
+  });
+  assert.deepEqual(diskSaid('prepared: big · old', models), { label: 'big · old (prepared)', on: [{ node: 'node-a', bytes: 700, files: 0, prepared: 700 }] }, "a removed placement's folder, which no placement describes");
+  assert.equal(diskSaid(OTHER_KEY, models)?.label, 'other voice files');
+  assert.equal(diskSaid('qwen/gguf', models)?.on.length, 2, 'a model on disk and not placed');
+  assert.equal(diskSaid('nothing', models), null);
 });

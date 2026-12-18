@@ -5,7 +5,10 @@ upstream [TensorFold](https://github.com/ashhart/TensorFold)'s native CUDA
 pair, tensor parallel across two DGX Sparks, at the commit
 [Mia's AI Lab's two-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)
 pins, with that recipe's patch series applied, served with that recipe's
-settings. It is built from source for the GB10 (`sm_121`, linux arm64) in
+engine settings (its environment; not its command line: voice's node
+starts rank 0 with `--thinking` and its own `--max-tokens`, not the
+recipe's `--reasoning-effort high`, so a request that names no level gets
+the template's default). It is built from source for the GB10 (`sm_121`, linux arm64) in
 the layout of [`tensorfold-dsv41`](../tensorfold-dsv41), so the node
 readies and starts it exactly as it does `tensorfold-1.4.4`: the runtime
 names `dsv41-assets` (`prepares`), rank 0 runs `tensorfold-dsv41 serve`,

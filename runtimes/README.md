@@ -138,8 +138,8 @@ at 8). [`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh)
 builds the engine [Mia's AI Lab's two-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)
 serves a pack of that size with: upstream at the commit that recipe pins,
 its 109 patches applied, in `tensorfold-dsv41`'s layout and with the
-recipe's serving settings as its `profile.env` (its memory floors among
-them), so the node readies and starts it as it does 1.4.4's. Its runtime,
+recipe's engine settings as its `profile.env` (its memory floors among
+them; its environment, not its command-line flags), so the node readies and starts it as it does 1.4.4's. Its runtime,
 `tensorfold-mia-1.4.5`, gets its file once its archive is published
 (`runtime-tensorfold-mia-1.4.5`); a variant for it serves at the recipe's
 shape, a pool of 1,572,864 tokens shared by 4 slots.

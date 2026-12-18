@@ -237,7 +237,8 @@ export function takesImages(m: Choice, project: Aliases, catalog: Catalog): bool
  */
 export function imageReaders(choices: Choice[], project: Aliases, catalog: Catalog): string[] {
   const readers = choices.filter((m) => takesImages(m, project, catalog)).map((m) => m.id);
-  const named = new Map((project?.resolved_aliases ?? []).filter((a) => readers.includes(a.name)).map((a) => [a.name, a.model]));
+  // an alias a catalog model's name shadows is no alias: the api serves the catalog model
+  const named = new Map((project?.resolved_aliases ?? []).filter((a) => readers.includes(a.name) && !catalog?.some((c) => c.id === a.name)).map((a) => [a.name, a.model]));
   const aliased = new Set(named.values());
   return readers
     .filter((id) => named.has(id) || !aliased.has(id))

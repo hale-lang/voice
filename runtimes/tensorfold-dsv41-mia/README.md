@@ -10,7 +10,7 @@ starts rank 0 with `--thinking` and its own `--max-tokens`, not the
 recipe's `--reasoning-effort high`, so a request that names no level gets
 the template's default). It is built from source for the GB10 (`sm_121`, linux arm64) in
 the layout of [`tensorfold-dsv41`](../tensorfold-dsv41), so the node
-readies and starts it exactly as it does `tensorfold-1.4.4`: the runtime
+readies and starts it exactly as it does upstream 1.4.4's: the runtime
 names `dsv41-assets` (`prepares`), rank 0 runs `tensorfold-dsv41 serve`,
 rank 1 `tf-dsv41 follow /model /assets`. Like that one, the runtime is two
 pins: NVIDIA's PyTorch 26.07 image by digest, which the engine is built in
@@ -24,8 +24,11 @@ serving dip above its 4 GiB hard floor, even at 8 slots. Mia's recipe
 serves a pack of the same size on two Sparks with about 5 to 6 GiB free
 after load, with this engine and these settings.
 
-The runtime's file (`runtimes/tensorfold-mia-1.4.5.json`) comes with the
-archive's digest once the archive is published.
+The runtime's file, [`runtimes/tensorfold-mia-1.4.5.json`](../tensorfold-mia-1.4.5.json),
+pins the archive as published (`runtime-tensorfold-mia-1.4.5`, from main at
+`055d77f5`). On the pair it boots DeepSeek-V4.1-Flash-1214's 2.9 bpw pack
+with 4.4 to 4.7 GiB to spare at the worst serving point, where upstream's
+own defaults fall short.
 
 | File | What it is |
 |---|---|
@@ -70,7 +73,7 @@ It then runs the engine's host tests that need no GPU on the patched tree:
 
 Not built: the recipe's vision sidecar and the image codecs it builds
 (libjpeg-turbo, libwebp; the engine loads them only for images). Its seats
-are text alone, as `tensorfold-1.4.4`'s are.
+are text alone, as upstream 1.4.4's are.
 
 ## The engine's settings
 

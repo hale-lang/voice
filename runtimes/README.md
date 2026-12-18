@@ -12,7 +12,7 @@ URL and sha256. A runtime names no command.
 |---|---|---|---|
 | `vllm-26.09` | safetensors, and a trained recipe's LoRA adapter over them | CUDA, linux arm64 and x86_64 | `nvcr.io/nvidia/vllm:26.09-py3` |
 | `tensorfold-0.7.5` | exl3, DeepSeek-V4.1-Flash across two nodes | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and voice's engine archive, built by [`tensorfold/build.sh`](tensorfold/build.sh) |
-| `tensorfold-1.4.4` | exl3, DeepSeek-V4.1-Flash across two nodes, its inputs readied by `dsv41-assets` | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and upstream TensorFold 1.4.4's DeepSeek pair, built by [`tensorfold-dsv41/build.sh`](tensorfold-dsv41/build.sh) |
+| `tensorfold-mia-1.4.5` | exl3, DeepSeek-V4.1-Flash across two nodes, its inputs readied by `dsv41-assets` | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and upstream TensorFold's DeepSeek pair with Mia's AI Lab's two-Spark patches, built by [`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh) |
 | `llama-server-b12977-cuda` | gguf | CUDA, linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-cuda-v1.1.1` |
 | `llama-server-b12977-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-v1.1.1` |
 | `llama-server-b12977-vulkan` | gguf | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-vulkan-v1.1.1` |
@@ -120,29 +120,30 @@ its own on a runtime that does not make them. A `tensorfold` runtime the
 operator allowed before runtimes named their steps is read as implementing
 these two.
 
-Its successor is upstream TensorFold 1.4.4's own DeepSeek-V4.1 pair, built
-by [`tensorfold-dsv41/build.sh`](tensorfold-dsv41/build.sh), which
+Its successor is upstream TensorFold's own DeepSeek-V4.1 pair, which
 implements `dsv41-assets`: the node readies its inputs with the archive's
 tools and starts rank 0 `tensorfold-dsv41 serve` and rank 1
 `tf-dsv41 follow` with the archive's `profile.env` and the placement's
 settings, its ranks proving a key derived for their placement
-([`docs/internals.md`](../docs/internals.md)). Its runtime file,
-[`tensorfold-1.4.4.json`](tensorfold-1.4.4.json), pins that archive as
-published (`runtime-tensorfold-1.4.4`, built in the same PyTorch 26.07
-image it runs in), and this runtime stays until that one qualifies on the
-pair.
-
-At its own defaults upstream 1.4.4 does not fit DeepSeek-V4.1-Flash-1214's
-2.9 bpw pack on a Spark (its boot check, `PoolDoesNotFit`, at 16 slots and
-at 8). [`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh)
-builds the engine [Mia's AI Lab's two-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)
+([`docs/internals.md`](../docs/internals.md)).
+[`tensorfold-dsv41/build.sh`](tensorfold-dsv41/build.sh) builds upstream
+1.4.4's, but at its own defaults it does not fit DeepSeek-V4.1-Flash-1214's
+2.9 bpw packs on a Spark (its boot check, `PoolDoesNotFit`, short by about
+4 GiB a rank at 16 slots and at 8), so voice ships no runtime of it.
+[`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh) builds the
+engine [Mia's AI Lab's two-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)
 serves a pack of that size with: upstream at the commit that recipe pins,
 its 109 patches applied, in `tensorfold-dsv41`'s layout and with the
 recipe's engine settings as its `profile.env` (its memory floors among
-them; its environment, not its command-line flags), so the node readies and starts it as it does 1.4.4's. Its runtime,
-`tensorfold-mia-1.4.5`, gets its file once its archive is published
-(`runtime-tensorfold-mia-1.4.5`); a variant for it serves at the recipe's
-shape, a pool of 1,572,864 tokens shared by 4 slots.
+them; its environment, not its command-line flags). Its runtime,
+[`tensorfold-mia-1.4.5.json`](tensorfold-mia-1.4.5.json), pins that
+archive as published (`runtime-tensorfold-mia-1.4.5`); a variant for it
+serves at the recipe's shape, a pool of 1,572,864 tokens shared by 4 slots.
+On the pair, 1214's 2.9 bpw pack boots with 4.4 to 4.7 GiB to spare at the
+worst serving point (each rank's 99.3 GiB of weights, a 2.62 GiB pool, 3.0
+to 3.5 GiB of boot growth), answers 17 × 23 and a tool call, and decodes
+about 61 tokens a second for one request. `tensorfold-0.7.5` stays for
+1017 and for 1214's first variant.
 
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability

@@ -6,9 +6,12 @@ pair, tensor parallel across two DGX Sparks, built from source for the GB10
 (`sm_121`, linux arm64). Like `tensorfold-0.7.5` the runtime will be two
 pins: NVIDIA's PyTorch 26.07 image by digest, which the engine is built in
 and runs in, and this archive, which the node fetches, checks and mounts
-read-only at `/engine`. The runtime's file (`runtimes/tensorfold-1.4.4.json`)
-comes with the archive's digest once the archive is published;
-`tensorfold-0.7.5` stays until this one qualifies.
+read-only at `/engine`. It was published (`runtime-tensorfold-1.4.4`) and
+did not qualify on the pair: at its own defaults it does not fit
+DeepSeek-V4.1-Flash-1214's 2.9 bpw packs on a Spark (its boot check,
+`PoolDoesNotFit`), so voice ships no runtime of it. The same build with
+Mia's AI Lab's two-Spark patches does, as `tensorfold-mia-1.4.5`
+([`../tensorfold-dsv41-mia`](../tensorfold-dsv41-mia)).
 
 | File | What it is |
 |---|---|

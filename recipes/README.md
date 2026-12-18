@@ -111,21 +111,20 @@ variant leaves out the repository's own `chat_template.jinja`: the step
 writes the recipe's template into the model folder, and a pinned file there
 would be read-only.
 
-Its second variant, `exl3-2.9bpw-upstream`, is the same weights for
-upstream TensorFold 1.4.4's own DeepSeek-V4.1 pair (`runtimes/tensorfold-dsv41`),
-which voice moves to from the 0.7.5 fork once it qualifies on the pair. It
-brings the same Engram shards and no kit (upstream builds its kernels in
-and compiles the Triton ones its planner needs), and its prepare step is
-upstream's own (`dsv41-assets`): Engram's token map, the RoPE tables, the
-Triton kernels for its settings and rank, and each rank's half of the
-Engram tables, about 101 GB. It is served at the same shape, a pool of
-2,097,152 positions shared by 16 slots, 16 requests at once (upstream
-serves at most 16), and text alone: upstream's CUDA pair has no image
-encoder. It pins nothing its step makes yet, so a node it is placed on
-makes its inputs once to say them, and serves nothing until they are
-pinned; it is placed only on a runtime that implements its step, and none
-that voice ships does until upstream's archive is published as one, so a
-placement of the recipe chooses `exl3-2.9bpw` as before.
+Its second variant, `exl3-2.9bpw-ablit`, is Mia's AI Lab's EXL3 v3 2.9
+bpw pack of 1214 with its 104 `wo_b` attention tensors of layers 10 to 35
+abliterated (`zerozik/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit`): it
+refuses far less, and its card says it removes the model's usual
+guardrails. Its experts, Engram, drafter and the rest are Mia's bit for
+bit. It is served by upstream TensorFold with Mia's two-Spark patches
+(`tensorfold-mia-1.4.5`), the engine that recipe serves the pack with, at
+that recipe's shape, a pool of 1,572,864 positions shared by 4 slots, and
+text alone. It brings the same Engram shards and no kit, and its prepare
+step is upstream's (`dsv41-assets`): Engram's token map, the RoPE tables,
+the Triton kernels for its settings and rank, and each rank's half of the
+Engram tables, about 101 GB a node, all pinned as a node on the pair made
+them. Upstream's own 1.4.4 does not fit a 2.9 bpw pack on a Spark at its
+defaults, and voice ships no runtime of it.
 
 TensorFold takes no images, so 1214's seats take none: a request that
 carries one is refused (`400 invalid_request`, its `param` the image's
@@ -245,7 +244,7 @@ variant, once a variant may draw its components from a second source.
 | `deepseek-r1-0528-qwen3-8b` | mit | `safetensors-bf16` (16.4 GB) | vLLM, on CUDA |
 | `deepseek-v4-flash-0731` | mit | `gguf-q2_k_s` (98.6 GB), `safetensors-fp8` (166.9 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `deepseek-v4.1-flash-1017` | mit | `exl3-2.5bpw` (388.5 GB) | TensorFold, on CUDA across two nodes |
-| `deepseek-v4.1-flash-1214` | mit | `exl3-2.9bpw` (415.2 GB), `exl3-2.9bpw-upstream` (414.5 GB) | TensorFold, on CUDA across two nodes |
+| `deepseek-v4.1-flash-1214` | mit | `exl3-2.9bpw` (415.2 GB), `exl3-2.9bpw-ablit` (416.0 GB) | TensorFold, on CUDA across two nodes |
 | `glm-4.7-flash` | mit | `gguf-q8_0` (31.8 GB), `safetensors-bf16` (62.5 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-120b` | apache-2.0 | `gguf-mxfp4` (63.4 GB), `safetensors-mxfp4` (65.3 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-20b` | apache-2.0 | `gguf-mxfp4` (12.1 GB), `safetensors-mxfp4` (13.8 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |

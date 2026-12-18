@@ -111,20 +111,29 @@ variant leaves out the repository's own `chat_template.jinja`: the step
 writes the recipe's template into the model folder, and a pinned file there
 would be read-only.
 
-Its second variant, `exl3-2.9bpw-ablit`, is Mia's AI Lab's EXL3 v3 2.9
-bpw pack of 1214 with its 104 `wo_b` attention tensors of layers 10 to 35
-abliterated (`zerozik/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit`): it
-refuses far less, and its card says it removes the model's usual
-guardrails. Its experts, Engram, drafter and the rest are Mia's bit for
-bit. It is served by upstream TensorFold with Mia's two-Spark patches
-(`tensorfold-mia-1.4.5`), the engine that recipe serves the pack with, at
-that recipe's shape, a pool of 1,572,864 positions shared by 4 slots, and
-text alone. It brings the same Engram shards and no kit, and its prepare
-step is upstream's (`dsv41-assets`): Engram's token map, the RoPE tables,
-the Triton kernels for its settings and rank, and each rank's half of the
-Engram tables, about 101 GB a node, all pinned as a node on the pair made
-them. Upstream's own 1.4.4 does not fit a 2.9 bpw pack on a Spark at its
-defaults, and voice ships no runtime of it.
+Its second variant, `exl3-2.9bpw-ablit`, is zerozik's
+`DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit`: Mia's AI Lab's EXL3 v3 2.9
+bpw pack of 1214 with the attention output projection (`wo_b`) of layers 10
+to 35 replaced by an abliterated one, stored as 104 tensors. Its card says
+it refuses far less and removes the model's usual guardrails, and that
+everything else is Mia's pack unchanged; of its 41 shards, the 15 without
+those layers are byte for byte Mia's, as are its config, tokenizer and
+chat template. It is served by `tensorfold-mia-1.4.5` (upstream TensorFold
+with the patch series of Mia's AI Lab's two-Spark recipe, the engine that
+recipe serves Mia's pack with) at that recipe's shape, a pool of 1,572,864
+positions shared by 4 slots, and text alone. It brings the same Engram
+shards and no kit, and keeps the repository's `chat_template.jinja`: its
+prepare step (`dsv41-assets`, upstream's) writes nothing into the model
+folder, unlike 0.7.5's. That step makes Engram's token map, the RoPE
+tables, the Triton kernels for its settings and rank, and each rank's half
+of the Engram tables, about 101 GB a node, all pinned as a node on the
+pair made them. Its `memory_bytes` is the first variant's (230.6 GB): on
+the pair each rank boots with 4.4 to 4.7 GiB to spare at the worst serving
+point, and a node runs it alone. A placement that names no variant still
+gets `exl3-2.9bpw` on 0.7.5 (the same need, listed first), so the
+abliterated pack is served only where a placement names it. Upstream's own
+1.4.4 does not fit a 2.9 bpw pack on a Spark at its defaults, and voice
+ships no runtime of it.
 
 TensorFold takes no images, so 1214's seats take none: a request that
 carries one is refused (`400 invalid_request`, its `param` the image's

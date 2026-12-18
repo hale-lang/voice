@@ -230,11 +230,16 @@ export function takesImages(m: Choice, project: Aliases, catalog: Catalog): bool
   return !!catalog?.find((c) => c.id === target)?.images;
 }
 
-/** The project's models that take images, for a chat on one that does not to name: its aliases first, as shorter to choose. */
+/**
+ * The project's models that take images, for a chat on one that does not
+ * to name: each once, by its alias where one of the project's names it
+ * (shorter to choose), aliases first.
+ */
 export function imageReaders(choices: Choice[], project: Aliases, catalog: Catalog): string[] {
-  const aliases = new Set((project?.resolved_aliases ?? []).map((a) => a.name));
-  return choices
-    .filter((m) => takesImages(m, project, catalog))
-    .map((m) => m.id)
-    .sort((a, b) => Number(aliases.has(b)) - Number(aliases.has(a)) || a.localeCompare(b));
+  const readers = choices.filter((m) => takesImages(m, project, catalog)).map((m) => m.id);
+  const named = new Map((project?.resolved_aliases ?? []).filter((a) => readers.includes(a.name)).map((a) => [a.name, a.model]));
+  const aliased = new Set(named.values());
+  return readers
+    .filter((id) => named.has(id) || !aliased.has(id))
+    .sort((a, b) => Number(named.has(b)) - Number(named.has(a)) || a.localeCompare(b));
 }

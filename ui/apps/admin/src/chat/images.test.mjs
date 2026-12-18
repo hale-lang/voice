@@ -62,6 +62,6 @@ test('a chat names the models that take images, aliases first, when its own does
   assert.equal(takesImages(m('coder'), project, catalog), false);
   assert.equal(takesImages(m('vision'), project, catalog), true, "an alias by the catalog's word for what it names");
   assert.equal(takesImages(m('hosted-eyes', true), project, catalog), true, 'its own list says so');
-  assert.deepEqual(imageReaders(choices, project, catalog), ['vision', 'eyes', 'hosted-eyes']);
+  assert.deepEqual(imageReaders(choices, project, catalog), ['vision', 'hosted-eyes'], 'a model its alias names is named once, by the alias');
   assert.deepEqual(imageReaders([m('coder')], project, catalog), []);
 });

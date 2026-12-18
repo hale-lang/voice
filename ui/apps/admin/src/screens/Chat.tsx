@@ -220,8 +220,10 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
   // (the catalog's word, so a seat on standby or restarting still does)
   const projectModel = choices.find((m) => m.id === conv.model);
   const imagesOffered = !!projectModel && takesImages(projectModel, project, catalog.data?.data);
-  // where they are not, the models of the project's that would take them
-  const readers = imagesOffered ? [] : imageReaders(choices, project, catalog.data?.data);
+  // where they are not, the models of the project's that would take them;
+  // said only once both lists are in, so it never says none while they load
+  const listsIn = !!models.data && !!catalog.data;
+  const readers = imagesOffered || !listsIn ? [] : imageReaders(choices, project, catalog.data?.data);
   const earlier = conv.messages.flatMap((m) => m.images ?? []);
   const pending = refBytes(attached.map((a) => a.ref));
   const tooMany = earlier.length + attached.length > 0 && refBytes(earlier) + pending > REQUEST_IMAGE_BYTES;
@@ -388,7 +390,7 @@ function Thread({ conv, projects }: { conv: Conversation; projects: Project[] })
               charged to <Mono>{conv.project || '–'}</Mono> as its operator key
             </span>
             <span className={s.composerActions}>
-              {!imagesOffered && conv.model && (
+              {!imagesOffered && listsIn && conv.model && (
                 <span className="faint" style={{ fontSize: 'var(--size-xs)' }} title={readers.length ? `choose ${readers.join(' or ')} to attach images` : undefined}>
                   {readers.length ? <>no images with {conv.model} · <Mono>{readers.join(', ')}</Mono> take{readers.length === 1 ? 's' : ''} them</> : <>no model here takes images</>}
                 </span>

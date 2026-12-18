@@ -235,12 +235,14 @@ export const HUE_SLOTS = Array.from({ length: 11 }, (_, i) => 25 + i * 30);
  * A hue for each of `keys`, shown together, so no two of them look alike:
  * each takes the slot of `HUE_SLOTS` its key hashes to, or the next one no
  * other has taken, the keys in sorted order; past eleven, they share. The
- * same keys get the same hues every time.
+ * same keys get the same hues every time. With `fixed`, those keys keep
+ * the hues it gives them and the others take the slots left, so a view
+ * that adds keys to another's leaves its hues as they were.
  */
-export function huesFor(keys: Iterable<string>): Map<string, number> {
-  const out = new Map<string, number>();
-  const taken = new Set<number>();
-  for (const k of [...new Set(keys)].sort()) {
+export function huesFor(keys: Iterable<string>, fixed?: Map<string, number>): Map<string, number> {
+  const out = new Map<string, number>(fixed ?? []);
+  const taken = new Set<number>([...out.values()].map((h) => HUE_SLOTS.indexOf(h)).filter((i) => i >= 0));
+  for (const k of [...new Set(keys)].filter((k) => !out.has(k)).sort()) {
     let slot = hash(k) % HUE_SLOTS.length;
     if (taken.size < HUE_SLOTS.length) while (taken.has(slot)) slot = (slot + 1) % HUE_SLOTS.length;
     taken.add(slot);

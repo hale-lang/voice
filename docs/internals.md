@@ -2796,8 +2796,9 @@ What of the disk is voice's, the node says with its store's files
 (`Inventory`): the data directory's disk as a whole (`disk`: its size and
 what is free of it, from `df`) and each prepared folder it kept
 (`prepared`: its key, its size from `du`, and the seat its `.for` names),
-looked at again every twelve heartbeats and told when it changed
-(node/plane.hl `INVENTORY_BEATS`). A coordinator from before refuses both,
+its free space to the whole GiB, looked at again every twelve heartbeats
+and told when it changed (node/plane.hl `INVENTORY_BEATS`), and at once
+when a prepare step keeps or reads a folder (fetch.hl `disk_changed`). A coordinator from before refuses both,
 and the node then reports without them until it registers again. The api
 keeps them with the store's files (`node_inventory.disk_total`,
 `disk_free`, `prepared`, migration 65) and says them with what the node

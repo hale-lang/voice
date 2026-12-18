@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { Panel, Table, Status, Loading, Unavailable, Missing, Contained, Kv, Mono, Form, Field, TextInput, NumberInput, Select, ListInput, Checkbox, Button, Confirm, Secret, SchemaForm, ago, bytes, huesFor, type JsonObject, type JsonSchema, type MemoryModel } from '@hale/components';
 import { api, describe, useGet, useNodes, type Node, type NodeSummary, type SeatSummary, type SeatView, type Schemas } from '../api/client';
-import { useRefetchInterval } from '../api/live';
 import { diskKeys, diskModel } from '../disk-memory';
 import { loadTime, sinceExact, withLasted } from '../seat-since';
 import { capacityOf } from '../api/fleet-reads';
@@ -135,19 +134,20 @@ function FleetPanel({ current }: { current?: string }) {
     setWhat(v);
     try { sessionStorage.setItem('voice.fleet.drawn', v); } catch { /* storage can be disabled */ }
   };
-  const disks = useNodeDisks(f.nodes.map((n) => n.id));
   const shown = source === 'demo' ? { ...DEMO, links: demoLink } : f;
   const disk = source === 'fleet' && what === 'disk';
-  // one hue map for both views, so a placed model keeps its hue
+  const disks = useNodeDisks(f.nodes.map((n) => n.id), disk);
+  // the disk's blocks in the hues memory gives the placements, every other
+  // block in a slot they leave, so a placed model keeps its hue on every page
   const hues = useMemo(
-    () => huesFor([...shown.now.map((b) => b.key), ...(source === 'fleet' ? diskKeys(disks, f.placements) : [])]),
-    [shown.now, disks, f.placements, source],
+    () => (disk ? huesFor(diskKeys(disks.data, f.placements), huesFor(shown.now.map((b) => b.key))) : undefined),
+    [disk, disks.data, f.placements, shown.now],
   );
   const models = useMemo(() => {
     const out: Record<string, MemoryModel | null> = {};
-    f.nodes.forEach((n, i) => { out[n.id] = diskModel(disks[i], f.placements); });
+    f.nodes.forEach((n, i) => { out[n.id] = diskModel(disks.data[i], f.placements); });
     return out;
-  }, [f.nodes, disks, f.placements]);
+  }, [f.nodes, disks.data, f.placements]);
   let used = 0;
   let budget = 0;
   for (const n of shown.nodes) {
@@ -183,25 +183,30 @@ function FleetPanel({ current }: { current?: string }) {
           onOpenNode={source === 'fleet' ? (id) => go('nodes', id) : undefined}
           lead={lead}
           hues={hues}
-          {...(disk ? { models, unmeasured: 'has not said its disk: a node from before', keyReserve: "the disk's other files", keyOverhead: 'its prepared inputs' } : {})}
+          {...(disk ? { models, unmeasured: disks.pending ? 'reading its disk…' : disks.error ?? 'has not said its disk: a node from before', keyReserve: "the disk's other files", keyOverhead: 'its prepared inputs' } : {})}
         />
       )}
     </Panel>
   );
 }
 
+/** How often the disk view reads the disks again: a node tells its disk every minute or so. */
+const DISK_READ_MS = 60_000;
+
 /**
  * Each node's disk as voice holds it (`listNodeDownloads`), in the order of
- * `ids`; undefined while one is read or when it cannot be.
+ * `ids` (undefined while one is read or when it cannot be), read only while
+ * the disk is drawn (`on`), and again every minute: a prepare step's folder
+ * and the disk's free space change with no event that says so.
  */
-function useNodeDisks(ids: string[]) {
-  const refetchInterval = useRefetchInterval();
-  const reads = useQueries({
+function useNodeDisks(ids: string[], on: boolean) {
+  return useQueries({
     queries: ids.map((node) => {
       const init = { params: { path: { node } } };
       return {
         queryKey: ['/admin/v1/nodes/{node}/downloads', init] as const,
-        refetchInterval,
+        enabled: on,
+        refetchInterval: on ? DISK_READ_MS : false,
         queryFn: async () => {
           const r = await api.GET('/admin/v1/nodes/{node}/downloads', init);
           if (r.error !== undefined || r.data === undefined) throw new Error(describe(r.error, r.response.status));
@@ -209,8 +214,12 @@ function useNodeDisks(ids: string[]) {
         },
       };
     }),
+    combine: (reads) => ({
+      data: reads.map((q) => q.data),
+      pending: reads.some((q) => q.isPending),
+      error: reads.find((q) => q.error)?.error?.message ?? null,
+    }),
   });
-  return reads.map((q) => q.data);
 }
 
 /** Quiet while fresh; amber once older than the interval a node is expected to keep. */

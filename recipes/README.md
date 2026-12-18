@@ -111,21 +111,29 @@ variant leaves out the repository's own `chat_template.jinja`: the step
 writes the recipe's template into the model folder, and a pinned file there
 would be read-only.
 
-Its second variant, `exl3-2.9bpw-upstream`, is the same weights for
-upstream TensorFold 1.4.4's own DeepSeek-V4.1 pair (`runtimes/tensorfold-dsv41`),
-which voice moves to from the 0.7.5 fork once it qualifies on the pair. It
-brings the same Engram shards and no kit (upstream builds its kernels in
-and compiles the Triton ones its planner needs), and its prepare step is
-upstream's own (`dsv41-assets`): Engram's token map, the RoPE tables, the
-Triton kernels for its settings and rank, and each rank's half of the
-Engram tables, about 101 GB. It is served at the same shape, a pool of
-2,097,152 positions shared by 16 slots, 16 requests at once (upstream
-serves at most 16), and text alone: upstream's CUDA pair has no image
-encoder. It pins nothing its step makes yet, so a node it is placed on
-makes its inputs once to say them, and serves nothing until they are
-pinned; it is placed only on a runtime that implements its step, and none
-that voice ships does until upstream's archive is published as one, so a
-placement of the recipe chooses `exl3-2.9bpw` as before.
+Its second variant, `exl3-2.9bpw-ablit`, is zerozik's
+`DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw-Ablit`: Mia's AI Lab's EXL3 v3 2.9
+bpw pack of 1214 with the attention output projection (`wo_b`) of layers 10
+to 35 replaced by an abliterated one, stored as 104 tensors. Its card says
+it refuses far less and removes the model's usual guardrails, and that
+everything else is Mia's pack unchanged; of its 41 shards, the 15 without
+those layers are byte for byte Mia's, as are its config, tokenizer and
+chat template. It is served by `tensorfold-mia-1.4.5` (upstream TensorFold
+with the patch series of Mia's AI Lab's two-Spark recipe, the engine that
+recipe serves Mia's pack with) at that recipe's shape, a pool of 1,572,864
+positions shared by 4 slots, and text alone. It brings the same Engram
+shards and no kit, and keeps the repository's `chat_template.jinja`: its
+prepare step (`dsv41-assets`, upstream's) writes nothing into the model
+folder, unlike 0.7.5's. That step makes Engram's token map, the RoPE
+tables, the Triton kernels for its settings and rank, and each rank's half
+of the Engram tables, about 101 GB a node, all pinned as a node on the
+pair made them. Its `memory_bytes` is the first variant's (230.6 GB): on
+the pair each rank boots with 4.4 to 4.7 GiB to spare at the worst serving
+point, and a node runs it alone. A placement that names no variant still
+gets `exl3-2.9bpw` on 0.7.5 (the same need, listed first), so the
+abliterated pack is served only where a placement names it. Upstream's own
+1.4.4 does not fit a 2.9 bpw pack on a Spark at its defaults, and voice
+ships no runtime of it.
 
 TensorFold takes no images, so 1214's seats take none: a request that
 carries one is refused (`400 invalid_request`, its `param` the image's
@@ -245,7 +253,7 @@ variant, once a variant may draw its components from a second source.
 | `deepseek-r1-0528-qwen3-8b` | mit | `safetensors-bf16` (16.4 GB) | vLLM, on CUDA |
 | `deepseek-v4-flash-0731` | mit | `gguf-q2_k_s` (98.6 GB), `safetensors-fp8` (166.9 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `deepseek-v4.1-flash-1017` | mit | `exl3-2.5bpw` (388.5 GB) | TensorFold, on CUDA across two nodes |
-| `deepseek-v4.1-flash-1214` | mit | `exl3-2.9bpw` (415.2 GB), `exl3-2.9bpw-upstream` (414.5 GB) | TensorFold, on CUDA across two nodes |
+| `deepseek-v4.1-flash-1214` | mit | `exl3-2.9bpw` (415.2 GB), `exl3-2.9bpw-ablit` (416.0 GB) | TensorFold, on CUDA across two nodes |
 | `glm-4.7-flash` | mit | `gguf-q8_0` (31.8 GB), `safetensors-bf16` (62.5 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-120b` | apache-2.0 | `gguf-mxfp4` (63.4 GB), `safetensors-mxfp4` (65.3 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |
 | `gpt-oss-20b` | apache-2.0 | `gguf-mxfp4` (12.1 GB), `safetensors-mxfp4` (13.8 GB) | llama.cpp, on Metal or CUDA; vLLM, on CUDA |

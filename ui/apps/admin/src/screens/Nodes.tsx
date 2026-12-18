@@ -143,6 +143,12 @@ function FleetPanel({ current }: { current?: string }) {
     () => (disk ? huesFor(diskKeys(disks.data, f.placements), huesFor(shown.now.map((b) => b.key))) : undefined),
     [disk, disks.data, f.placements, shown.now],
   );
+  // a node whose disk could not be read says why, not that it is from before
+  const unread = useMemo(() => {
+    const out: Record<string, string> = {};
+    f.nodes.forEach((n, i) => { const e = disks.errors[i]; if (e) out[n.id] = `its disk could not be read: ${e}`; });
+    return out;
+  }, [f.nodes, disks.errors]);
   const models = useMemo(() => {
     const out: Record<string, MemoryModel | null> = {};
     f.nodes.forEach((n, i) => { out[n.id] = diskModel(disks.data[i], f.placements); });
@@ -183,7 +189,7 @@ function FleetPanel({ current }: { current?: string }) {
           onOpenNode={source === 'fleet' ? (id) => go('nodes', id) : undefined}
           lead={lead}
           hues={hues}
-          {...(disk ? { models, unmeasured: disks.pending ? 'reading its disk…' : disks.error ?? 'has not said its disk: a node from before', keyReserve: "the disk's other files", keyOverhead: 'its prepared inputs' } : {})}
+          {...(disk ? { models, unmeasured: disks.pending ? 'reading its disk…' : 'has not said its disk: a node from before', unmeasuredBy: unread, keyReserve: "the disk's other files", keyOverhead: 'its prepared inputs' } : {})}
         />
       )}
     </Panel>
@@ -214,12 +220,17 @@ function useNodeDisks(ids: string[], on: boolean) {
         },
       };
     }),
-    combine: (reads) => ({
-      data: reads.map((q) => q.data),
-      pending: reads.some((q) => q.isPending),
-      error: reads.find((q) => q.error)?.error?.message ?? null,
-    }),
+    combine: disksOf,
   });
+}
+
+/** The disks read, each node's in its place, with whether any is still read and each one's error. */
+function disksOf(reads: { data?: Schemas['NodeDownloads']; isPending: boolean; error: Error | null }[]) {
+  return {
+    data: reads.map((q) => q.data),
+    pending: reads.some((q) => q.isPending),
+    errors: reads.map((q) => q.error?.message ?? null),
+  };
 }
 
 /** Quiet while fresh; amber once older than the interval a node is expected to keep. */

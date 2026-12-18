@@ -42,8 +42,9 @@ export type FleetMemoryProps = {
    * `unmeasured`. No plan is drawn with them.
    */
   models?: Record<string, MemoryModel | null>;
-  /** Why a node in `models` has no card. */
+  /** Why a node in `models` has no card; a node's own reason in `unmeasuredBy` first. */
   unmeasured?: string;
+  unmeasuredBy?: Record<string, string>;
   /** The hues, shared with another view of the same nodes; else from the blocks. */
   hues?: Map<string, number>;
   /** What the key calls what is held back, and a block's overhead. */
@@ -92,7 +93,7 @@ export function FleetMemory(p: FleetMemoryProps) {
             {p.onOpenNode ? <button type="button" className={s.linkish} onClick={() => p.onOpenNode!(n.id)}><Mono>{n.id}</Mono></button> : <Mono>{n.id}</Mono>}
             {status}
           </div>
-          <span className="faint">{p.models ? (p.unmeasured ?? 'nothing to draw') : 'has not measured its machine: nothing is placed on it'}</span>
+          <span className="faint">{p.models ? (p.unmeasuredBy?.[n.id] ?? p.unmeasured ?? 'nothing to draw') : 'has not measured its machine: nothing is placed on it'}</span>
         </div>
       );
     }

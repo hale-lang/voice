@@ -58,3 +58,20 @@ export function diskModel(d: NodeDownloads | undefined, placements: Placement[])
 export function diskKeys(ds: (NodeDownloads | undefined)[], placements: Placement[]): string[] {
   return ds.flatMap((d) => diskModel(d, placements)?.blocks.map((b) => b.key) ?? []);
 }
+
+/** A disk block as a tip says it: its label, and on each node that has it, its files and its prepared inputs. */
+export type DiskSaid = { label: string; on: { node: string; bytes: number; files: number; prepared: number }[] };
+
+/** What the disk view says of a hovered block, from the cards drawn (`diskModel`, by node id); null for a key no card has. */
+export function diskSaid(key: string, models: Record<string, MemoryModel | null>): DiskSaid | null {
+  let label: string | null = null;
+  const on: DiskSaid['on'] = [];
+  for (const [node, m] of Object.entries(models)) {
+    const b = m?.blocks.find((x) => x.key === key);
+    if (!b) continue;
+    label ??= b.label;
+    const files = b.coreBytes ?? b.bytes;
+    on.push({ node, bytes: b.bytes, files, prepared: b.bytes - files });
+  }
+  return label == null ? null : { label, on };
+}

@@ -1,9 +1,10 @@
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import { useQueries } from '@tanstack/react-query';
-import { MemoryCard, MemoryKey, MemoryNeed, MemoryTip, Mono, Status, bytes, huesFor, planCells, unitSaid, CELLS, type MemoryModel, type MemoryPoint } from '@hale/components';
+import { MemoryCard, MemoryKey, MemoryNeed, MemoryTip, Mono, Status, bytes, huesFor, memoryTotals, planCells, unitSaid, CELLS, FREE_CELL, RESERVE_CELL, type MemoryModel, type MemoryPoint } from '@hale/components';
 import { api, describe, useGet, useNodes, type Schemas } from './api/client';
 import { useRefetchInterval } from './api/live';
 import { cardGroups, fleetNodes, nameBeside, linkSaid, memoryOf, pairsOf, placedBlocks, type FleetBlock, type FleetNode, type FleetPair, type FleetUnmet } from './fleet-memory';
+import { OTHER_KEY, diskSaid, type DiskSaid } from './disk-memory';
 import { toneOf } from './tone';
 import s from './FleetMemory.module.css';
 
@@ -64,7 +65,7 @@ export type FleetMemoryProps = {
  */
 export function FleetMemory(p: FleetMemoryProps) {
   const [ownView, setOwnView] = useState<'now' | 'plan'>('plan');
-  const [hover, setHover] = useState<{ key: string; at: MemoryPoint } | null>(null);
+  const [hover, setHover] = useState<{ key: string; at: MemoryPoint; node?: string } | null>(null);
   const view = p.plan ? (p.view ?? ownView) : 'now';
   const setView = (v: 'now' | 'plan') => (p.onView ? p.onView(v) : setOwnView(v));
   const kept = useMemo(() => (p.plan ? new Set(p.plan.filter((b) => b.mark === 'kept').map((b) => b.key)) : undefined), [p.plan]);
@@ -76,9 +77,10 @@ export function FleetMemory(p: FleetMemoryProps) {
   // across the views and on every page that draws it
   const ownHues = useMemo(() => huesFor([...p.now, ...(p.plan ?? [])].map((b) => b.key)), [p.now, p.plan]);
   const hues = p.hues ?? ownHues;
-  const lit = hover?.key ?? p.lit ?? null;
+  const cellHovered = hover?.key === RESERVE_CELL || hover?.key === FREE_CELL;
+  const lit = (cellHovered ? null : hover?.key) ?? p.lit ?? null;
   const info = (key: string) => blocks.find((b) => b.key === key) ?? p.now.find((b) => b.key === key) ?? p.plan?.find((b) => b.key === key);
-  const onHover = (key: string | null, at?: MemoryPoint) => setHover(key && at ? { key, at } : null);
+  const onHover = (key: string | null, at?: MemoryPoint, node?: string) => setHover(key && at ? { key, at, node } : null);
 
   const card = (n: FleetNode) => {
     const nowModel = p.models ? (p.models[n.id] ?? null) : memoryOf(n, p.now, kept);
@@ -112,7 +114,7 @@ export function FleetMemory(p: FleetMemoryProps) {
           compact={p.compact}
           highlight={lit}
           selected={p.selected}
-          onHover={onHover}
+          onHover={(key, at) => onHover(key, at, n.id)}
           onSelect={p.onSelect}
           onOpen={p.onOpenNode ? () => p.onOpenNode!(n.id) : undefined}
           hues={hues}
@@ -120,6 +122,27 @@ export function FleetMemory(p: FleetMemoryProps) {
         />
       </div>
     );
+  };
+
+  // what the hovered cell is: held back or free on its node, a block on
+  // the disk (`diskSaid`), or a placement's block in memory
+  const tip = () => {
+    if (!hover) return null;
+    if (cellHovered) {
+      // the model its card drew: the disk's, the plan's, or now's; none once the node is gone
+      const node = shownNodes.find((n) => n.id === hover.node);
+      const nodeModel = !node ? null : p.models ? (p.models[node.id] ?? null) : memoryOf(node, view === 'plan' && p.plan ? p.plan : p.now, kept);
+      if (!nodeModel) return null;
+      const t = memoryTotals(nodeModel);
+      const reserve = hover.key === RESERVE_CELL;
+      const what = reserve ? (p.keyReserve ?? 'held back by the machine') : 'free';
+      return <MemoryTip at={hover.at}><div className={s.said}><div>{bytes(reserve ? t.reserve : Math.max(0, t.free))} <span className="muted">{what}</span></div><div className="muted">on {hover.node}</div></div></MemoryTip>;
+    }
+    const block = info(hover.key);
+    const disk = p.models ? diskSaid(hover.key, p.models) : null;
+    if (disk) return <MemoryTip at={hover.at}><DiskBlockSaid disk={disk} block={block} other={hover.key === OTHER_KEY} hue={hues.get(hover.key) ?? 205} /></MemoryTip>;
+    if (!block) return null;
+    return <MemoryTip at={hover.at}><BlockSaid block={block} hue={hues.get(hover.key) ?? 205} pair={pairs.find((x) => x.key === hover.key)} /></MemoryTip>;
   };
 
   return (
@@ -144,11 +167,7 @@ export function FleetMemory(p: FleetMemoryProps) {
         {shownNodes.length === 0 && <span className="faint">No node to draw.</span>}
       </div>
       {view === 'plan' && p.unmet && p.unmet.length > 0 && <Tray unmet={p.unmet} nodes={p.nodes} />}
-      {hover && info(hover.key) && (
-        <MemoryTip at={hover.at}>
-          <BlockSaid block={info(hover.key)!} hue={hues.get(hover.key) ?? 205} pair={pairs.find((x) => x.key === hover.key)} />
-        </MemoryTip>
-      )}
+      {hover && tip()}
     </div>
   );
 }
@@ -207,6 +226,29 @@ function BlockSaid({ block: b, hue, pair }: { block: FleetBlock; hue: number; pa
       )}
       {b.mark && <div className={b.mark === 'added' ? 'c-active' : b.mark === 'removed' ? 'c-wait' : 'muted'}>{MARK[b.mark]}</div>}
       {b.why && <div className={s.why}>{b.why}</div>}
+    </div>
+  );
+}
+
+/** A block on the disk view: what it is, what it takes on each node, and, for a placement's, what it serves. */
+function DiskBlockSaid({ disk, block: b, other, hue }: { disk: DiskSaid; block?: FleetBlock; other: boolean; hue: number }) {
+  return (
+    <div className={s.said}>
+      <div><span className={s.swatch} style={{ '--h': hue } as CSSProperties} aria-hidden="true" /><Mono>{b?.model ?? disk.label}</Mono></div>
+      {b && (b.variant || b.runtime) && <div className="muted">{b.variant}{b.runtime ? ` under ${b.runtime}` : ''}</div>}
+      {disk.on.map((x) => (
+        <div key={x.node}>
+          {bytes(x.bytes)} <span className="muted">on {x.node}{x.files > 0 && x.prepared > 0 ? ` · ${bytes(x.files)} files, ${bytes(x.prepared)} prepared` : x.prepared > 0 ? ' · prepared inputs' : ''}</span>
+        </div>
+      ))}
+      {b ? (
+        <>
+          <div className="muted">placement <Mono>{b.key}</Mono> on {b.nodes.join(', ')}</div>
+          {(b.serves.length > 0 || b.aliases.length > 0) && <div>{b.serves.length > 0 && <>serves {b.serves.join(', ')}</>}{b.aliases.length > 0 && <span className="muted"> · alias {b.aliases.join(', ')}</span>}</div>}
+        </>
+      ) : (
+        <div className="faint">{other ? 'what voice holds that no recipe lists: a runtime, a withdrawn recipe\'s weights' : 'not placed: kept on disk until removed'}</div>
+      )}
     </div>
   );
 }

@@ -14,7 +14,7 @@ export { Status } from './Status';
 export type { Tone } from './Status';
 export { Loading, Unavailable, Missing, Empty, Stale, Contained } from './States';
 export { Form, Field, TextInput, TextArea, NumberInput, Select, Checkbox, ListInput, Button, Confirm, Secret } from './Form';
-export { MemoryCard, MemoryKey, MemoryNeed, MemoryTip } from './MemoryCard';
+export { MemoryCard, MemoryKey, MemoryNeed, MemoryTip, RESERVE_CELL, FREE_CELL } from './MemoryCard';
 export type { MemoryCardProps, MemoryPoint } from './MemoryCard';
 export { layoutMemory, planCells, orderForPlan, memoryTotals, memoryUnit, unitSaid, apportion, hueOf, huesFor, HUE_SLOTS, CELLS } from './memory-layout';
 export type { MemoryBlock, MemoryCell, MemoryMark, MemoryModel, MemoryTotals } from './memory-layout';

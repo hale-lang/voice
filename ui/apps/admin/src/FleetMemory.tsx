@@ -1,6 +1,6 @@
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import { useQueries } from '@tanstack/react-query';
-import { MemoryCard, MemoryKey, MemoryNeed, MemoryTip, Mono, Status, bytes, huesFor, planCells, unitSaid, CELLS, type MemoryPoint } from '@hale/components';
+import { MemoryCard, MemoryKey, MemoryNeed, MemoryTip, Mono, Status, bytes, huesFor, planCells, unitSaid, CELLS, type MemoryModel, type MemoryPoint } from '@hale/components';
 import { api, describe, useGet, useNodes, type Schemas } from './api/client';
 import { useRefetchInterval } from './api/live';
 import { cardGroups, fleetNodes, nameBeside, linkSaid, memoryOf, pairsOf, placedBlocks, type FleetBlock, type FleetNode, type FleetPair, type FleetUnmet } from './fleet-memory';
@@ -36,6 +36,19 @@ export type FleetMemoryProps = {
   current?: string;
   /** What the key leads with (a source toggle, say). */
   lead?: ReactNode;
+  /**
+   * Each node's card drawn from this model instead of its memory (its disk,
+   * say: disk-memory.ts), by node id; a node with none, or null, says
+   * `unmeasured`. No plan is drawn with them.
+   */
+  models?: Record<string, MemoryModel | null>;
+  /** Why a node in `models` has no card. */
+  unmeasured?: string;
+  /** The hues, shared with another view of the same nodes; else from the blocks. */
+  hues?: Map<string, number>;
+  /** What the key calls what is held back, and a block's overhead. */
+  keyReserve?: string;
+  keyOverhead?: string;
 };
 
 /**
@@ -60,15 +73,18 @@ export function FleetMemory(p: FleetMemoryProps) {
   const groups = p.only ? [p.only.filter((id) => shownNodes.some((n) => n.id === id))] : cardGroups(shownNodes, [...pairsOf(p.now), ...pairsOf(p.plan ?? [])]);
   // hues over the whole fleet, now and planned, so a model keeps its hue
   // across the views and on every page that draws it
-  const hues = useMemo(() => huesFor([...p.now, ...(p.plan ?? [])].map((b) => b.key)), [p.now, p.plan]);
+  const ownHues = useMemo(() => huesFor([...p.now, ...(p.plan ?? [])].map((b) => b.key)), [p.now, p.plan]);
+  const hues = p.hues ?? ownHues;
   const lit = hover?.key ?? p.lit ?? null;
   const info = (key: string) => blocks.find((b) => b.key === key) ?? p.now.find((b) => b.key === key) ?? p.plan?.find((b) => b.key === key);
   const onHover = (key: string | null, at?: MemoryPoint) => setHover(key && at ? { key, at } : null);
 
   const card = (n: FleetNode) => {
-    const nowModel = memoryOf(n, p.now, kept);
+    const nowModel = p.models ? (p.models[n.id] ?? null) : memoryOf(n, p.now, kept);
     const status = <Status tone={toneOf(n.status)} label={n.status} />;
-    const subtitle = [n.accelerator, n.memoryBytes != null ? bytes(n.memoryBytes) : null].filter(Boolean).join(' · ');
+    const subtitle = p.models
+      ? [p.models[n.id] ? `${bytes(p.models[n.id]!.totalBytes)} disk` : null].filter(Boolean).join(' · ')
+      : [n.accelerator, n.memoryBytes != null ? bytes(n.memoryBytes) : null].filter(Boolean).join(' · ');
     if (!nowModel) {
       return (
         <div key={n.id} className={s.unmeasured} aria-label={`${n.id} memory`}>
@@ -76,11 +92,11 @@ export function FleetMemory(p: FleetMemoryProps) {
             {p.onOpenNode ? <button type="button" className={s.linkish} onClick={() => p.onOpenNode!(n.id)}><Mono>{n.id}</Mono></button> : <Mono>{n.id}</Mono>}
             {status}
           </div>
-          <span className="faint">has not measured its machine: nothing is placed on it</span>
+          <span className="faint">{p.models ? (p.unmeasured ?? 'nothing to draw') : 'has not measured its machine: nothing is placed on it'}</span>
         </div>
       );
     }
-    const planModel = view === 'plan' && p.plan ? memoryOf(n, p.plan, kept) : null;
+    const planModel = view === 'plan' && p.plan && !p.models ? memoryOf(n, p.plan, kept) : null;
     const said = nameBeside(n);
     return (
       <div key={n.id} className={`${s.slot} ${p.current === n.id ? s.current : ''}`}>
@@ -110,7 +126,7 @@ export function FleetMemory(p: FleetMemoryProps) {
       <div className={s.bar}>
         {p.lead}
         {p.plan && <Toggle label="which fleet is drawn" value={view} options={[['now', 'now'], ['plan', 'plan']]} onChange={setView} />}
-        <MemoryKey plan={view === 'plan' && !!p.plan} overhead="its server's own" />
+        <MemoryKey plan={view === 'plan' && !!p.plan && !p.models} overhead={p.keyOverhead ?? "its server's own"} reserve={p.keyReserve} />
       </div>
       <div className={s.cards}>
         {groups.map((g) => {

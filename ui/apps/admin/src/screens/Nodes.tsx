@@ -1,7 +1,9 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
-import { Panel, Table, Status, Loading, Unavailable, Missing, Contained, Kv, Mono, Form, Field, TextInput, NumberInput, Select, ListInput, Checkbox, Button, Confirm, Secret, SchemaForm, ago, bytes, type JsonObject, type JsonSchema } from '@hale/components';
-import { useGet, useNodes, type Node, type NodeSummary, type SeatSummary, type SeatView, type Schemas } from '../api/client';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
+import { Panel, Table, Status, Loading, Unavailable, Missing, Contained, Kv, Mono, Form, Field, TextInput, NumberInput, Select, ListInput, Checkbox, Button, Confirm, Secret, SchemaForm, ago, bytes, huesFor, type JsonObject, type JsonSchema, type MemoryModel } from '@hale/components';
+import { api, describe, useGet, useNodes, type Node, type NodeSummary, type SeatSummary, type SeatView, type Schemas } from '../api/client';
+import { useRefetchInterval } from '../api/live';
+import { diskKeys, diskModel } from '../disk-memory';
 import { loadTime, sinceExact, withLasted } from '../seat-since';
 import { capacityOf } from '../api/fleet-reads';
 import { useHubState } from '../api/hub';
@@ -109,41 +111,106 @@ export function Nodes({ route, setInspector }: ScreenProps) {
 const DEMO = { nodes: fleetNodes(DEMO_NODES), now: placedBlocks(DEMO_PLACEMENTS) };
 
 /**
- * The fleet's memory for models at a glance: a card a node, each placement
- * in its hue (FleetMemory.tsx), live as the hub reports the nodes and the
- * events tell placements changed. A card opens its node. A labeled demo
- * fleet draws it with no fleet behind it.
+ * The fleet at a glance: a card a node, each model in its hue
+ * (FleetMemory.tsx), live as the hub reports the nodes and the events tell
+ * placements changed. Its memory for models, or its disk (`disk-memory.ts`:
+ * what of each node's disk is voice's, model by model, the folders a
+ * prepare step made as each model's overhead, the rest of the disk's files
+ * held back), a model keeping its hue in both. A card opens its node. A
+ * labeled demo fleet draws the memory with no fleet behind it.
  */
 function FleetPanel({ current }: { current?: string }) {
   const f = useFleetMemory();
   const [source, setSource] = useState<'fleet' | 'demo'>(() => {
     try { return sessionStorage.getItem('voice.memory.source') === 'demo' ? 'demo' : 'fleet'; } catch { return 'fleet'; }
   });
+  const [what, setWhat] = useState<'memory' | 'disk'>(() => {
+    try { return sessionStorage.getItem('voice.fleet.drawn') === 'disk' ? 'disk' : 'memory'; } catch { return 'memory'; }
+  });
   const choose = (v: 'fleet' | 'demo') => {
     setSource(v);
     try { sessionStorage.setItem('voice.memory.source', v); } catch { /* storage can be disabled */ }
   };
+  const drawn = (v: 'memory' | 'disk') => {
+    setWhat(v);
+    try { sessionStorage.setItem('voice.fleet.drawn', v); } catch { /* storage can be disabled */ }
+  };
+  const disks = useNodeDisks(f.nodes.map((n) => n.id));
   const shown = source === 'demo' ? { ...DEMO, links: demoLink } : f;
+  const disk = source === 'fleet' && what === 'disk';
+  // one hue map for both views, so a placed model keeps its hue
+  const hues = useMemo(
+    () => huesFor([...shown.now.map((b) => b.key), ...(source === 'fleet' ? diskKeys(disks, f.placements) : [])]),
+    [shown.now, disks, f.placements, source],
+  );
+  const models = useMemo(() => {
+    const out: Record<string, MemoryModel | null> = {};
+    f.nodes.forEach((n, i) => { out[n.id] = diskModel(disks[i], f.placements); });
+    return out;
+  }, [f.nodes, disks, f.placements]);
   let used = 0;
   let budget = 0;
   for (const n of shown.nodes) {
-    const m = memoryOf(n, shown.now);
+    const m = disk ? models[n.id] : memoryOf(n, shown.now);
     if (!m) continue;
-    budget += m.budgetBytes;
+    budget += disk ? m.totalBytes : m.budgetBytes;
     used += m.blocks.reduce((t, b) => t + b.bytes, 0);
   }
-  const lead = <Toggle label="memory drawn from" value={source} options={[['fleet', 'fleet'], ['demo', 'demo fleet']]} onChange={choose} />;
+  const lead = (
+    <>
+      <Toggle label="memory drawn from" value={source} options={[['fleet', 'fleet'], ['demo', 'demo fleet']]} onChange={choose} />
+      {source === 'fleet' && <Toggle label="what is drawn" value={what} options={[['memory', 'memory'], ['disk', 'disk']]} onChange={drawn} />}
+    </>
+  );
+  const said = source === 'demo'
+    ? 'demo · synthetic, no host'
+    : disk
+      ? `${bytes(used)} voice's of ${bytes(budget)} disk · ${shown.nodes.length} nodes`
+      : `${bytes(used)} of ${bytes(budget)} held · ${shown.nodes.length} nodes`;
   return (
-    <Panel title="Memory" readout={source === 'demo' ? 'demo · synthetic, no host' : `${bytes(used)} of ${bytes(budget)} held · ${shown.nodes.length} nodes`}>
+    <Panel title={disk ? 'Disk' : 'Memory'} readout={said}>
       {source === 'fleet' && f.error ? (
         <>{lead}<p className="faint">memory unavailable: {f.error}</p></>
       ) : source === 'fleet' && f.pending ? (
         <span className="faint pulse">reading memory…</span>
       ) : (
-        <FleetMemory nodes={shown.nodes} now={shown.now} links={shown.links} compact current={source === 'fleet' ? current : undefined} onOpenNode={source === 'fleet' ? (id) => go('nodes', id) : undefined} lead={lead} />
+        <FleetMemory
+          nodes={shown.nodes}
+          now={shown.now}
+          links={shown.links}
+          compact
+          current={source === 'fleet' ? current : undefined}
+          onOpenNode={source === 'fleet' ? (id) => go('nodes', id) : undefined}
+          lead={lead}
+          hues={hues}
+          {...(disk ? { models, unmeasured: 'has not said its disk: a node from before', keyReserve: "the disk's other files", keyOverhead: 'its prepared inputs' } : {})}
+        />
       )}
     </Panel>
   );
+}
+
+/**
+ * Each node's disk as voice holds it (`listNodeDownloads`), in the order of
+ * `ids`; undefined while one is read or when it cannot be.
+ */
+function useNodeDisks(ids: string[]) {
+  const refetchInterval = useRefetchInterval();
+  const reads = useQueries({
+    queries: ids.map((node) => {
+      const init = { params: { path: { node } } };
+      return {
+        queryKey: ['/admin/v1/nodes/{node}/downloads', init] as const,
+        refetchInterval,
+        queryFn: async () => {
+          const r = await api.GET('/admin/v1/nodes/{node}/downloads', init);
+          if (r.error !== undefined || r.data === undefined) throw new Error(describe(r.error, r.response.status));
+          return r.data;
+        },
+      };
+    }),
+  });
+  return reads.map((q) => q.data);
 }
 
 /** Quiet while fresh; amber once older than the interval a node is expected to keep. */

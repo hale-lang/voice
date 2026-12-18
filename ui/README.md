@@ -161,7 +161,13 @@ the overview, its Tools under Conversations.
   opens the place form at kind dynamic.
 - **Accounts:** quota windows, limits.
 - **Nodes:** capabilities, cap, seats and their state, enrollment and token
-  rotation, the sources (inboxes) it declares.
+  rotation, the sources (inboxes) it declares. Above them, the fleet as
+  cards, one a node, its **memory** or its **disk** (a toggle): the disk
+  card is the node's whole disk, each model on it in the hue its placement
+  has in memory (its files, each counted once, and the inputs its prepare
+  step made as its overhead), the disk's other files held back, the rest
+  free (`disk-memory.ts`, from `listNodeDownloads`). A node from before
+  says no disk.
 - **Datasets:** every project's datasets: format, digest, size, status,
   the nodes that hold each and the nodes whose inbox has it.
 - **Fine-tuning:** every project's jobs, the newest first: base, status,

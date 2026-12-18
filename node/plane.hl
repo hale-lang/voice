@@ -96,6 +96,10 @@ topic PlaneReport { payload: PlaneState; }
 /// How long telling the api the node is stopping may hold the stop.
 const DRAINING_TOLD_MS: Int = 2000;
 
+/// Heartbeats between two looks at the disk (`report_inventory`, told only
+/// when it changed): every minute at the coordinator's heartbeat of 5 s.
+const INVENTORY_BEATS: Int = 12;
+
 locus Plane {
     params {
         data: String = "node-data";
@@ -130,6 +134,13 @@ locus Plane {
         // whether the coordinator refused them, as one from before does
         candidates: String = "";
         candidates_refused: Bool = false;
+        // the coordinator refused the disk and the prepared folders
+        // (`Inventory.disk`, `Inventory.prepared`), as one from before: told
+        // without them until the node registers again
+        disk_refused: Bool = false;
+        // heartbeats since the inventory was last looked at: the disk's free
+        // space and the prepared folders change without a file being kept
+        beats_since_inventory: Int = 0;
         // runs' reports to send (train.hl), the latest of each run: its id,
         // a tab, its body escaped, a line each
         run_reports: String = "";
@@ -314,9 +325,28 @@ locus Plane {
     @unbounded
     fn report_inventory() {
         let store = inventory_body(self.data + "/blobs", INVENTORY_MAX);
-        let body = if self.candidates_refused { store } else { with_inbox(store, self.candidates) };
+        let disk = if self.disk_refused {
+            store
+        } else {
+            with_disk(
+                store,
+                disk_json(run_out("df\n-Pk\n" + self.data)),
+                prepared_json(self.data + "/prepared"),
+            )
+        };
+        let body = if self.candidates_refused { disk } else { with_inbox(disk, self.candidates) };
         if body == self.inventory { return; }
         let mut resp = self.call("PUT", "/node/v1/inventory", body);
+        // a coordinator from before knows no disk: told the rest
+        if resp.status == 400 && disk != store {
+            self.disk_refused = true;
+            log_warn(
+                "the coordinator does not take the disk's size or the prepared folders, as one from before: it is told the store and the inboxes",
+                "",
+            );
+            self.inventory_due = true;
+            return;
+        }
         if resp.status == 400 && body != store {
             self.candidates_refused = true;
             log_warn(
@@ -385,6 +415,7 @@ locus Plane {
         // asked again whether it takes the inboxes' files
         self.inventory = "";
         self.candidates_refused = false;
+        self.disk_refused = false;
         self.inventory_due = true;
         self.next_beat = std::time::monotonic_ns() + self.interval_ms * 1000000;
         PlaneReport <- PlaneState { state: "registered", detail: "" };
@@ -431,6 +462,13 @@ locus Plane {
         self.next_beat = std::time::monotonic_ns() + self.interval_ms * 1000000;
         if self.inventory_retry {
             self.inventory_retry = false;
+            self.inventory_due = true;
+        }
+        // the disk is looked at again every so often (told only when it
+        // changed): its free space, and the folders a prepare step kept
+        self.beats_since_inventory = self.beats_since_inventory + 1;
+        if self.beats_since_inventory >= INVENTORY_BEATS {
+            self.beats_since_inventory = 0;
             self.inventory_due = true;
         }
         if self.ports_retry {

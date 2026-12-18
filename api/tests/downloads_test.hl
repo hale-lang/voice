@@ -57,6 +57,33 @@ fn main() {
     std::test::assert(ok.files == 2 && ok.bytes == 4000, "with how many and their size");
     let empty = api::read_inventory("{\"blobs\": []}") or api::InventoryText { files: -1 };
     std::test::assert(empty.files == 0 && len(empty.blobs) == 0, "an empty store is a report");
+    // the disk and the prepared folders, when the node says them
+    let disked = api::read_inventory(
+        "{\"blobs\": [], \"disk\": {\"total_bytes\": 4000, \"free_bytes\": 1000}, \"prepared\": [{\"key\": \""
+            + std::str::repeat("0", 32)
+            + "\", \"bytes\": 300, \"model\": \"m\", \"variant\": \"v\", \"placement\": \"p\", \"rank\": 1}, {\"key\": \""
+            + std::str::repeat("1", 32) + "\", \"bytes\": 200}]}",
+    ) or api::InventoryText { };
+    std::test::assert(disked.disk_total == 4000 && disked.disk_free == 1000, "the disk, kept");
+    std::test::assert_eq_str(
+        disked.prepared,
+        "[{\"key\": \"" + std::str::repeat("0", 32)
+            + "\", \"bytes\": 300, \"model\": \"m\", \"variant\": \"v\", \"placement\": \"p\", \"rank\": 1}, {\"key\": \""
+            + std::str::repeat("1", 32) + "\", \"bytes\": 200}]",
+        "the prepared folders, kept as said, by key",
+    );
+    for bad in [
+        "{\"blobs\": [], \"disk\": {\"total_bytes\": 10, \"free_bytes\": 11}}",
+        "{\"blobs\": [], \"disk\": {\"total_bytes\": 0, \"free_bytes\": 0}}",
+        "{\"blobs\": [], \"disk\": {\"total_bytes\": 10}}",
+        "{\"blobs\": [], \"prepared\": [{\"key\": \"xyz\", \"bytes\": 1}]}",
+        "{\"blobs\": [], \"prepared\": [{\"key\": \"" + std::str::repeat("1", 32)
+            + "\", \"bytes\": 1}, {\"key\": \"" + std::str::repeat("0", 32) + "\", \"bytes\": 1}]}",
+        "{\"blobs\": [], \"prepared\": [{\"key\": \"" + std::str::repeat("0", 32)
+            + "\", \"bytes\": 1, \"path\": \"/x\"}]}",
+    ] {
+        std::test::assert(len(refused(bad)) > 0, "refused: " + bad);
+    }
     let two = "{\"sha256\": \"" + h("2") + "\", \"bytes\": 1}";
     let one = "{\"sha256\": \"" + h("1") + "\", \"bytes\": 1}";
     std::test::assert(
@@ -167,6 +194,27 @@ fn main() {
         d.other_files == 2 && d.other_bytes == 1000,
         "the files no variant lists, apart",
     );
+    std::test::assert_eq_int(whole.bytes_counted, 10010, "it alone accounts for what it holds");
+    std::test::assert(
+        !d.has_disk_total_bytes && d.prepared.count() == 0,
+        "a node from before says no disk",
+    );
+    let mut with_disk = inv;
+    with_disk.disk_total = 90000;
+    with_disk.disk_free = 50000;
+    with_disk.prepared = "[{\"key\": \"" + std::str::repeat("0", 32)
+        + "\", \"bytes\": 300, \"model\": \"chat\", \"placement\": \"chat-on-node-a\", \"rank\": 0}]";
+    let dd = api::node_downloads("node-a", with_disk, recipes(), rows);
+    let pf = dd.prepared.at(0) or api::NodePrepared { };
+    std::test::assert(
+        dd.has_disk_total_bytes && dd.disk_total_bytes == 90000 && dd.disk_free_bytes == 50000
+            && dd.prepared.count() == 1 && pf.bytes == 300 && pf.has_model && pf.model == "chat"
+            && pf.has_placement
+            && pf.placement == "chat-on-node-a"
+            && pf.has_rank
+            && !pf.has_variant,
+        "the disk and its prepared folders, as the node said them",
+    );
 
     // the fp8's shard fetched too: both held whole, the tokenizer each's
     let mut fetching = inv;
@@ -203,6 +251,14 @@ fn main() {
     let both = api::node_downloads("node-a", fetching, pair, rows);
     let bf = both.data.at(0) or api::NodeDownload { };
     let fp = both.data.at(1) or api::NodeDownload { };
+    // the shared tokenizer counted once, for the variant placed there (bf16
+    // is listed first and unplaced here; the placement is chat's
+    // safetensors-bf16, so neither is placed: listed order wins)
+    std::test::assert(
+        bf.bytes_counted + fp.bytes_counted == 10 + 5000 + 2500 && bf.bytes_counted == 5010
+            && fp.bytes_counted == 2500,
+        "a shared file counted once, for the first that holds it",
+    );
     std::test::assert(
         both.data.count() == 2 && bf.variant == "bf16" && !bf.complete && bf.files_held == 2
             && bf.bytes_held == 5010 && fp.variant == "fp8" && !fp.complete

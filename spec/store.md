@@ -2547,3 +2547,19 @@ create table rank_root (
 insert into rank_root (root) values ($fresh)
 on conflict (id) do nothing;
 ```
+
+### Migration 65: node_disk
+
+What the node's disk holds as a whole, beside its store's files (the
+Nodes screen's Disk view, `NodeDownloads.disk`): the size of its data
+directory's disk and what is free of it, and each folder of inputs a
+prepare step made and kept under `prepared/`, with its size and the seat
+it was made for, as the node last reported them (protocol.yaml
+`Inventory.disk`, `Inventory.prepared`). A node from before reports
+neither: its disk is `0` and its prepared folders `''`.
+
+```sql
+alter table node_inventory add column disk_total bigint not null default 0;  -- the size of the node's data directory's disk, in bytes; 0 when the node has not said (protocol.yaml Inventory.disk)
+alter table node_inventory add column disk_free bigint not null default 0;  -- what is free of it, as the node last reported
+alter table node_inventory add column prepared text not null default '';  -- the folders of inputs its prepare steps made and kept, as JSON (protocol.yaml Inventory.prepared); '' for none
+```

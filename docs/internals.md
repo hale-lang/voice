@@ -2783,7 +2783,9 @@ into its container and gone when its server is), an upstream TensorFold
 rank's placement key (`run/<seat>.rank.key`, the same), a TensorFold seat's
 file sets laid out (`sets/<seat>/`) and the inputs its rank readied
 (`prepared/<key>/`, about 93 GB, or about 102 GB for upstream's, kept for
-the next seat that would make the same), and what its servers keep between starts: a vLLM seat's compiled
+the next seat that would make the same, with `prepared/<key>.for` beside
+it: the model, variant, placement and rank of the seat that last read it),
+and what its servers keep between starts: a vLLM seat's compiled
 graphs and FlashInfer's kernel autotune, `cache/<runtime>/`, one directory
 per runtime, tens of megabytes, so a vLLM seat started again skips most of
 its warm-up: on a DGX Spark serving gpt-oss-120b, the engine's
@@ -2793,6 +2795,23 @@ the runtime says how (`load_format`): `vllm-26.09` reads them with
 fastsafetensors, 6.82 s for that model's 65 GB where vLLM's default took
 376 s ([`runtimes/README.md`](../runtimes/README.md) has the measurements).
 All of it goes with the node's data when it is uninstalled.
+
+What of the disk is voice's, the node says with its store's files
+(`Inventory`): the data directory's disk as a whole (`disk`: its size and
+what is free of it, from `df`) and each prepared folder it kept
+(`prepared`: its key, its size from `du`, and the seat its `.for` names),
+its free space to the whole GiB, looked at again every twelve heartbeats
+and told when it changed (node/plane.hl `INVENTORY_BEATS`), and at once
+when a prepare step keeps or reads a folder (fetch.hl `disk_changed`). A coordinator from before refuses both,
+and the node then reports without them until it registers again. The api
+keeps them with the store's files (`node_inventory.disk_total`,
+`disk_free`, `prepared`, migration 65) and says them with what the node
+holds (`listNodeDownloads`: `disk_total_bytes`, `disk_free_bytes`,
+`prepared`), each variant's files counted once there (`bytes_counted`: a
+file several variants list counts for the first that holds it, those a
+placement uses on the node first, api/downloads.hl `count_once`), so the
+variants' counts and the prepared folders add up to what is voice's. The
+Nodes screen draws it as it draws memory (`disk-memory.ts`).
 
 ### Migrations
 

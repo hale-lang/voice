@@ -3,13 +3,18 @@
 // (fetch.hl), each by its sha256 and size. A file being fetched (its
 // `.part`, its `.ranges` sidecar) is not one of them until it verified.
 // The plane reports it once the node registers and again whenever the
-// fetcher keeps a file (`BlobKept`), never with a heartbeat; the
+// fetcher keeps a file or a prepare step keeps a folder (`BlobKept`), and
+// looks again every twelve heartbeats, telling it only when it changed; the
 // coordinator reads it against the recipes to tell which models the node
 // has on disk (api/downloads.hl). A file a placement no longer uses stays
 // in the store, so placing it again is a reload, not a download. Beside
 // them, the files the node's inboxes hold, hashed and waiting for the
 // coordinator to name them (`Inventory.inbox`, inbox.hl), told again
-// whenever they change (`InboxSeen`).
+// whenever they change (`InboxSeen`). And what its disk holds as a whole:
+// the data directory's disk, its size and what is free of it, and each
+// folder of inputs a prepare step made and kept (`prepared/<key>`, with the
+// seat it was made for), so the coordinator can say what of the disk is
+// voice's, model by model (`Inventory.disk`, `Inventory.prepared`).
 
 /// The fetcher kept a file in the store: its sha256.
 type KeptBlob { sha: String = ""; }
@@ -92,4 +97,115 @@ fn with_inbox(body: String, candidates: String) -> String {
     }
     out.append_str("]}");
     return std::str::from_bytes(out.snapshot() or b"");
+}
+
+/// The most prepared folders the node reports.
+const PREPARED_MAX: Int = 64;
+
+/// `df -Pk DIR`: the second line's second column, the disk's size in
+/// kilobytes, in bytes; 0 when it cannot be read.
+@bounded_by(df)
+fn df_total(df: String) -> Int {
+    let nl = std::str::index_of(df, "\n");
+    if nl < 0 { return 0; }
+    let line = std::str::trim(df[(nl + 1)..len(df)]);
+    let mut col = 0;
+    let mut i = 0;
+    let n = len(line);
+    let v = std::str::bytes_view(line);
+    while i < n {
+        while i < n && std::str::byte_at(v, i) == 32 { i = i + 1; }
+        let start = i;
+        while i < n && std::str::byte_at(v, i) != 32 && std::str::byte_at(v, i) != 10 { i = i + 1; }
+        if col == 1 { return (std::str::parse_int(line[start..i]) or 0) * 1024; }
+        col = col + 1;
+    }
+    return 0;
+}
+
+/// `Inventory.disk` for the data directory's disk (`df -Pk`'s output):
+/// its size and what is free of it, to the whole GiB; "" when it cannot be
+/// read.
+fn disk_json(df: String) -> String {
+    let total = df_total(df);
+    if total <= 0 { return ""; }
+    // free to the whole GiB, so a disk whose free space moves by a few
+    // kilobytes is not told again; never past its size
+    let gib = 1024 * 1024 * 1024;
+    let mut free = df_available(df) / gib * gib;
+    if free < 0 { free = 0; }
+    if free > total { free = total; }
+    return "{\"total_bytes\": " + to_string(total) + ", \"free_bytes\": " + to_string(free) + "}";
+}
+
+/// `du -sk DIR`'s first column, in bytes; 0 when it cannot be read.
+fn du_bytes(du: String) -> Int {
+    let t = std::str::trim(du);
+    let tab = std::str::index_of(t, "\t");
+    let first = if tab >= 0 { t[0..tab] } else { t };
+    return (std::str::parse_int(std::str::trim(first)) or 0) * 1024;
+}
+
+/// The seat a prepared folder was made for, as its sidecar
+/// (`prepared/<key>.for`, written when it was kept) says it: the members of
+/// `Inventory.prepared[]` beyond its key and size; "" when it has none (a
+/// folder kept before nodes wrote one).
+fn prepared_for(sidecar: String) -> String {
+    let t = std::str::trim(sidecar);
+    if !std::json::valid_object(t) { return ""; }
+    let mut out = "";
+    for name in ["model", "variant", "placement"] {
+        let f = std::json::string_field(t, name);
+        if f.kind == "string" && len(f.text) > 0 && len(f.text) <= 128 {
+            out = out + ", \"" + name + "\": " + q(f.text);
+        }
+    }
+    if std::json::string_field(t, "rank").kind == "number" {
+        out = out + ", \"rank\": " + to_string(std::json::find_int_field(t, "rank"));
+    }
+    return out;
+}
+
+/// `Inventory.prepared`: each folder of inputs a prepare step made and kept
+/// under `dir` (`prepared/<key>`; one being made, `<key>.part`, is not
+/// one), its size and the seat it was made for, sorted by key, at
+/// most `PREPARED_MAX`; "" when there are none.
+@unbounded
+fn prepared_json(dir: String) -> String {
+    let keys = InventoryLines { };
+    let n = std::io::fs::list_dir_count(dir) or 0;
+    let mut i = 0;
+    while i < n {
+        let name = std::io::fs::list_dir_at(dir, i) or "";
+        i = i + 1;
+        // a kept folder is named for its key alone; its sidecars
+        // (`.measured`, `.for`) and one being made (`.part`) are not
+        if !hex(name, 32) { continue; }
+        keys.push(name);
+    }
+    keys.sort();
+    let out = std::bytes::BytesBuilder { initial_cap: 1024 };
+    let mut k = 0;
+    while k < keys.len() && k < PREPARED_MAX {
+        let key = keys.get(k) or "";
+        if k > 0 { out.append_str(", "); }
+        out.append_str(
+            "{\"key\": \"" + key + "\", \"bytes\": "
+                + to_string(du_bytes(run_out("du\n-sk\n" + dir + "/" + key)))
+                + prepared_for(std::io::fs::read_file(dir + "/" + key + ".for") or "") + "}",
+        );
+        k = k + 1;
+    }
+    return std::str::from_bytes(out.snapshot() or b"");
+}
+
+/// `body` (`inventory_body`'s) with the disk's size and what is free of it
+/// (`disk`, `disk_json`'s) and the prepared folders (`prepared`,
+/// `prepared_json`'s); as it was when there is neither.
+fn with_disk(body: String, disk: String, prepared: String) -> String {
+    if len(disk) == 0 && len(prepared) == 0 { return body; }
+    let mut out = body[0..(len(body) - 1)];
+    if len(disk) > 0 { out = out + ", \"disk\": " + disk; }
+    if len(prepared) > 0 { out = out + ", \"prepared\": [" + prepared + "]"; }
+    return out + "}";
 }

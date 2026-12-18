@@ -4322,6 +4322,10 @@ Schema: [Inventory](#schema-inventory)
 |---|---|---|---|---|
 | `blobs` | array of [InventoryBlob](#schema-inventoryblob) | yes | Sorted by `sha256`, each file once. | items ≤ 4096 |
 | `inbox` | array of [InventoryBlob](#schema-inventoryblob) |  | The files the node's inbox sources hold (`Capabilities.sources`), each hashed once it stayed the same (inode, device, size, mtime, ctime) from one look at it to the next, and left where it is: sorted by `sha256`, each digest once, each at least a byte. A node considers at most 512 inbox files, all its sources together, so every one it hashed fits here. Holding still does not make a file whole (a plain scp that paused holds still too), so a file listed here is a candidate, never a dataset: the node takes one into its store only once the coordinator names its digest (`Assignment.adopt`), and it is one of `blobs` from then on. A file that changes is listed by its new digest once it holds still again. Absent from a node from before, and when its inboxes hold nothing; a coordinator from before refuses it, and the node then reports `blobs` alone. | items ≤ 512 |
+| `disk` | object |  | The node's data directory's disk as a whole (`df`): its size, and what is free of it. Looked at again every minute or so and told when it changed, so the coordinator can say what of the disk is voice's, model by model. Absent from a node from before; a coordinator from before refuses it (and `prepared`), and the node then reports without them until it registers again. |  |
+| `disk.total_bytes` | integer | yes |  | ≥ 1 |
+| `disk.free_bytes` | integer | yes | No more than `total_bytes`; to the whole GiB, so a few kilobytes' change is not told again. | ≥ 0 |
+| `prepared` | array of [InventoryPrepared](#schema-inventoryprepared) |  | Each folder of inputs a prepare step made and kept under the data directory (`prepared/<key>`), its size and the seat it was made for, by key, each once, at most 64. Kept until removed by hand, like the store's files, so a seat placed again with the same reuses it. A folder kept before nodes said whose it was has only its key and size. | items ≤ 64 |
 
 Responses:
 
@@ -6694,6 +6698,26 @@ Type: object
 | `data` | array of [NodeDownload](#schema-nodedownload) | yes | Each variant with a file on the node: those it holds whole first, then those it holds in part, each in the order `listRecipes` lists their recipes. At most 64. Variants of related models share small files byte for byte (a tokenizer, a config, a chat template), so a variant is held in part only when it holds a file of its own, one no other variant lists, e.g. a weight shard fetched; one holding only files it shares is not listed. Its `files_held` and `bytes_held` count every file of it held, shared or not. | items ≤ 64 |
 | `other_files` | integer | yes | The files it holds that no variant listed accounts for, e.g. a runtime's archive, a withdrawn recipe's weights, or a tokenizer variants share when none of them is listed. | ≥ 0 |
 | `other_bytes` | integer | yes | Their size together. | ≥ 0 |
+| `disk_total_bytes` | integer |  | The size of the disk the node keeps its data on, as it last reported it; left out for a node from before. With `disk_free_bytes`, what of the disk is voice's (its files, `bytes`, and its prepared folders) and what else uses it. | ≥ 1 |
+| `disk_free_bytes` | integer |  | What is free of that disk, as it last reported it. | ≥ 0 |
+| `prepared` | array of [NodePrepared](#schema-nodeprepared) | yes | Each folder of inputs a prepare step made and kept on the node (TensorFold's rank caches, Engram tables and kernels), apart from the store's files, with the seat it was made for when the node said it. Empty for a node from before. | items ≤ 64 |
+
+<a id="schema-nodeprepared"></a>
+
+### NodePrepared
+
+A folder of inputs a prepare step made and kept on a node.
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `key` | string | yes | The folder's key: the inputs it holds, for one rank of one variant. |  |
+| `bytes` | integer | yes |  | ≥ 0 |
+| `model` | string |  | The catalog model of the seat it was made for, or last read by; left out for a folder kept before nodes said. |  |
+| `variant` | string |  |  |  |
+| `placement` | string |  | That seat's placement, which may since have been removed. |  |
+| `rank` | integer |  |  | ≥ 0 |
 
 <a id="schema-recipefits"></a>
 
@@ -6864,6 +6888,7 @@ Type: object
 | `files_held` | integer | yes |  | ≥ 0 |
 | `files_total` | integer | yes |  | ≥ 1 |
 | `bytes_held` | integer | yes | What it holds of them. | ≥ 0 |
+| `bytes_counted` | integer | yes | Of `bytes_held`, what this variant alone accounts for on the node's disk: a file several variants list counts once, for the first that holds it, those a placement uses on the node first, so the variants' counts add up to what the node holds of them. | ≥ 0 |
 | `placed` | string \| null |  | The placement that uses it on this node now, when one does. |  |
 
 <a id="schema-nodedownloaded"></a>
@@ -9375,6 +9400,21 @@ Type: object
 | `sha256` | string | yes |  | pattern `^[0-9a-f]{64}$` |
 | `bytes` | integer | yes |  | ≥ 0 |
 
+<a id="schema-inventoryprepared"></a>
+
+### InventoryPrepared
+
+Type: object
+
+| Field | Type | Required | Description | Notes |
+|---|---|---|---|---|
+| `key` | string | yes | The folder's name, the key of the inputs it holds (lib/work `prepared_key`). | pattern `^[0-9a-f]{32}$` |
+| `bytes` | integer | yes |  | ≥ 0 |
+| `model` | string |  | The catalog model of the seat it was made for, or last read by. | length ≥ 1; length ≤ 128 |
+| `variant` | string |  | That seat's variant. | length ≥ 1; length ≤ 128 |
+| `placement` | string |  | That seat's placement. | length ≥ 1; length ≤ 128 |
+| `rank` | integer |  | The rank it was made for, in a model split across nodes. | ≥ 0 |
+
 <a id="schema-inventory"></a>
 
 ### Inventory
@@ -9392,6 +9432,10 @@ Type: object
 |---|---|---|---|---|
 | `blobs` | array of [InventoryBlob](#schema-inventoryblob) | yes | Sorted by `sha256`, each file once. | items ≤ 4096 |
 | `inbox` | array of [InventoryBlob](#schema-inventoryblob) |  | The files the node's inbox sources hold (`Capabilities.sources`), each hashed once it stayed the same (inode, device, size, mtime, ctime) from one look at it to the next, and left where it is: sorted by `sha256`, each digest once, each at least a byte. A node considers at most 512 inbox files, all its sources together, so every one it hashed fits here. Holding still does not make a file whole (a plain scp that paused holds still too), so a file listed here is a candidate, never a dataset: the node takes one into its store only once the coordinator names its digest (`Assignment.adopt`), and it is one of `blobs` from then on. A file that changes is listed by its new digest once it holds still again. Absent from a node from before, and when its inboxes hold nothing; a coordinator from before refuses it, and the node then reports `blobs` alone. | items ≤ 512 |
+| `disk` | object |  | The node's data directory's disk as a whole (`df`): its size, and what is free of it. Looked at again every minute or so and told when it changed, so the coordinator can say what of the disk is voice's, model by model. Absent from a node from before; a coordinator from before refuses it (and `prepared`), and the node then reports without them until it registers again. |  |
+| `disk.total_bytes` | integer | yes |  | ≥ 1 |
+| `disk.free_bytes` | integer | yes | No more than `total_bytes`; to the whole GiB, so a few kilobytes' change is not told again. | ≥ 0 |
+| `prepared` | array of [InventoryPrepared](#schema-inventoryprepared) |  | Each folder of inputs a prepare step made and kept under the data directory (`prepared/<key>`), its size and the seat it was made for, by key, each once, at most 64. Kept until removed by hand, like the store's files, so a seat placed again with the same reuses it. A folder kept before nodes said whose it was has only its key and size. | items ≤ 64 |
 
 <a id="schema-quotareport"></a>
 

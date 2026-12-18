@@ -156,3 +156,12 @@ test('a plan that keeps several fractional shares and removes others is still a 
     assert.equal(planCells(m, p).length, CELLS, `plan ${t}`);
   }
 });
+
+test('hues fixed for some keys stay theirs; the rest take the slots left', () => {
+  const base = huesFor(['p-a', 'p-b', 'p-c']);
+  const more = huesFor(['aaa', 'p-a', 'zzz', '000'], base);
+  for (const k of ['p-a', 'p-b', 'p-c']) assert.equal(more.get(k), base.get(k), `${k} keeps its hue`);
+  const added = ['aaa', 'zzz', '000'].map((k) => more.get(k));
+  for (const h of added) assert.ok(![...base.values()].includes(h), 'an added key takes a slot the fixed ones left');
+  assert.equal(new Set(added).size, 3, 'and no two added keys share one');
+});

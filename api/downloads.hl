@@ -25,8 +25,27 @@ type NodeDownload {
     files_held: Int = 0;
     files_total: Int = 0;
     bytes_held: Int = 0;
+    // of `bytes_held`, what it alone accounts for on the node's disk: each
+    // file counted once, for the first variant that holds it, those placed
+    // there first (`count_once`)
+    bytes_counted: Int = 0;
     has_placed: Bool = false;
     placed: String = "";
+}
+
+/// `NodePrepared`: a folder of inputs a prepare step made and kept on the
+/// node, and the seat it was made for when the node said it.
+type NodePrepared {
+    key: String = "";
+    bytes: Int = 0;
+    has_model: Bool = false;
+    model: String = "";
+    has_variant: Bool = false;
+    variant: String = "";
+    has_placement: Bool = false;
+    placement: String = "";
+    has_rank: Bool = false;
+    rank: Int = 0;
 }
 
 /// `NodeDownloads`: what a node holds, by variant: those held whole first,
@@ -41,6 +60,13 @@ type NodeDownloads {
     data: bounded[NodeDownload; 64];
     other_files: Int = 0;
     other_bytes: Int = 0;
+    // its data directory's disk, as it last reported it; left out for a
+    // node from before
+    has_disk_total_bytes: Bool = false;
+    disk_total_bytes: Int = 0;
+    has_disk_free_bytes: Bool = false;
+    disk_free_bytes: Int = 0;
+    prepared: bounded[NodePrepared; 64];
 }
 
 /// `NodeDownloaded`: what a node's store holds, in short, as its summary
@@ -66,7 +92,21 @@ locus HeldBlobs { capacity { pool rows of HeldBlob indexed_by sha; } }
 /// the order of their sha256, how many and their size together; and the
 /// files the node's inboxes hold, hashed and not taken yet, in the same
 /// form (`Inventory.inbox`).
-type InventoryText { blobs: String = ""; files: Int = 0; bytes: Int = 0; inbox: String = ""; }
+type InventoryText {
+    blobs: String = "";
+    files: Int = 0;
+    bytes: Int = 0;
+    inbox: String = "";
+    // `Inventory.disk`: the data directory's disk; 0 when it was not said
+    disk_total: Int = 0;
+    disk_free: Int = 0;
+    // `Inventory.prepared`, checked, as a JSON list; "" for none
+    prepared: String = "";
+}
+
+/// The most prepared folders a node reports (protocol.yaml
+/// `Inventory.prepared`).
+const PREPARED_MAX: Int = 64;
 
 /// The most inbox files a node reports (protocol.yaml `Inventory.inbox`).
 const INBOX_MAX: Int = 512;
@@ -78,7 +118,7 @@ const INBOX_MAX: Int = 512;
 @unbounded
 fn read_inventory(body: String) -> InventoryText fallible(ApiError) {
     object_body(body) or raise;
-    let extra = only_keys(body, ",blobs,inbox,");
+    let extra = only_keys(body, ",blobs,inbox,disk,prepared,");
     if len(extra) > 0 { fail invalid("the inventory has no field " + extra, extra); }
     if kind_of(body, "blobs") != "array" { fail invalid("`blobs` is a required list", "blobs"); }
     let lines = std::bytes::BytesBuilder { initial_cap: 4096 };
@@ -112,10 +152,14 @@ fn read_inventory(body: String) -> InventoryText fallible(ApiError) {
         it = std::json::array_next(it);
     }
     let text = lines.snapshot() or b"";
+    let disk = read_disk(body) or raise;
     return InventoryText {
         blobs: std::str::from_bytes(text),
         files: files,
         bytes: bytes,
+        disk_total: disk.disk_total,
+        disk_free: disk.disk_free,
+        prepared: read_prepared(body) or raise,
         inbox: read_inbox(body) or raise
     };
 }
@@ -157,6 +201,87 @@ fn read_inbox(body: String) -> String fallible(ApiError) {
         it = std::json::array_next(it);
     }
     return std::str::from_bytes(lines.snapshot() or b"");
+}
+
+/// `Inventory.disk`: its size, at least a byte, and what is free of it, no
+/// more than its size; both 0 when it is left out.
+fn read_disk(body: String) -> InventoryText fallible(ApiError) {
+    let kind = kind_of(body, "disk");
+    if kind == "missing" || kind == "null" { return InventoryText { }; }
+    let d = std::str::trim(std::json::find_field_raw(body, "disk"));
+    if kind != "object" || len(only_keys(d, ",total_bytes,free_bytes,")) > 0 {
+        fail invalid("`disk` is {\"total_bytes\", \"free_bytes\"}", "disk");
+    }
+    let total = size_of(d, "total_bytes");
+    let free = size_of(d, "free_bytes");
+    if total < 1 || free < 0 || free > total {
+        fail invalid(
+            "`disk.total_bytes` is a size of 1 or more, and `disk.free_bytes` a size no more than it",
+            "disk"
+        );
+    }
+    return InventoryText { disk_total: total, disk_free: free };
+}
+
+/// `Inventory.prepared`, checked and written again as the store keeps it:
+/// each folder `{key, bytes}` (32 lowercase hex digits; a size), by key,
+/// each once, at most `PREPARED_MAX`, with the seat it was made for when
+/// the node said it (`model`, `variant`, `placement`, each 1 to 128 bytes;
+/// `rank`, 0 or more); "" for none.
+@unbounded
+fn read_prepared(body: String) -> String fallible(ApiError) {
+    let kind = kind_of(body, "prepared");
+    if kind == "missing" || kind == "null" { return ""; }
+    if kind != "array" { fail invalid("`prepared` is a list", "prepared"); }
+    let out = st::JsonList { };
+    let mut n = 0;
+    let mut last = "";
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "prepared"));
+    while !it.done {
+        let p = std::str::trim(it.element);
+        let at = "prepared[" + to_string(n) + "]";
+        n = n + 1;
+        if n > PREPARED_MAX {
+            fail invalid("at most " + to_string(PREPARED_MAX) + " prepared folders", "prepared");
+        }
+        if !std::json::valid_object(p)
+            || len(only_keys(p, ",key,bytes,model,variant,placement,rank,")) > 0
+        {
+            fail invalid(at + " is {\"key\", \"bytes\"}, and the seat it was made for", "prepared");
+        }
+        let key = text_of(p, "key");
+        if !hex(key, 32) { fail invalid(at + ".key is 32 lowercase hex digits", "prepared"); }
+        if len(last) > 0 && !(last < key) {
+            fail invalid(
+                at + " is out of order or listed twice: the folders go by key, each once",
+                "prepared"
+            );
+        }
+        last = key;
+        let size = size_of(p, "bytes");
+        if size < 0 {
+            fail invalid(at + ".bytes is a whole number of bytes, 0 or more", "prepared");
+        }
+        let mut row = "{\"key\": " + jq(key) + ", \"bytes\": " + to_string(size);
+        for name in ["model", "variant", "placement"] {
+            let k = kind_of(p, name);
+            if k == "missing" || k == "null" { continue; }
+            let v = text_of(p, name);
+            if k != "string" || len(v) < 1 || len(v) > 128 {
+                fail invalid(at + "." + name + " is 1 to 128 bytes of text", "prepared");
+            }
+            row = row + ", \"" + name + "\": " + jq(v);
+        }
+        let rk = kind_of(p, "rank");
+        if rk != "missing" && rk != "null" {
+            let rank = size_of(p, "rank");
+            if rank < 0 { fail invalid(at + ".rank is a whole number, 0 or more", "prepared"); }
+            row = row + ", \"rank\": " + to_string(rank);
+        }
+        out.add(row + "}");
+        it = std::json::array_next(it);
+    }
+    return if n == 0 { "" } else { "[" + out.text() + "]" };
 }
 
 /// A whole number, 0 or more, member `name` of `obj`; -1 when it is
@@ -379,6 +504,86 @@ fn list_held(
     return next;
 }
 
+/// A prepared folder as the store keeps it (`read_prepared`'s).
+fn node_prepared(p: String) -> NodePrepared {
+    let mut out = NodePrepared {
+        key: std::json::find_string_field(p, "key"),
+        bytes: std::json::find_int_field(p, "bytes"),
+    };
+    if std::json::string_field(p, "model").kind == "string" {
+        out.has_model = true;
+        out.model = std::json::find_string_field(p, "model");
+    }
+    if std::json::string_field(p, "variant").kind == "string" {
+        out.has_variant = true;
+        out.variant = std::json::find_string_field(p, "variant");
+    }
+    if std::json::string_field(p, "placement").kind == "string" {
+        out.has_placement = true;
+        out.placement = std::json::find_string_field(p, "placement");
+    }
+    if std::json::string_field(p, "rank").kind == "number" {
+        out.has_rank = true;
+        out.rank = std::json::find_int_field(p, "rank");
+    }
+    return out;
+}
+
+/// Each listed variant's `bytes_counted`: what it alone accounts for of
+/// the node's disk. A file several variants list counts once, for the
+/// first that holds it, those a placement uses on the node first, then in
+/// the order they are listed; so the counts add up to what the node holds
+/// of them, with no file twice.
+@unbounded
+fn count_once(out: NodeDownloads, recipes: String, h: HeldBlobs) -> NodeDownloads {
+    let mut next_out = out;
+    let counted = HeldBlobs { };
+    for placed_first in [true, false] {
+        let mut i = 0;
+        while i < next_out.data.count() {
+            let d = next_out.data.at(i) or NodeDownload { };
+            if d.has_placed == placed_first {
+                let v = variant_of(recipes, d.recipe, d.variant);
+                let mut n = 0;
+                let mut f = std::json::array_first(pinned_files(v));
+                while !f.done {
+                    let sha = std::json::find_string_field(f.element, "sha256");
+                    let got = h.get(sha) or HeldBlob { };
+                    let seen = counted.get(sha) or HeldBlob { };
+                    if len(got.sha) > 0 && len(seen.sha) == 0 {
+                        counted.set(got);
+                        n = n + got.bytes;
+                    }
+                    f = std::json::array_next(f);
+                }
+                let mut next = d;
+                next.bytes_counted = n;
+                next_out.data.set(i, next) or discard;
+            }
+            i = i + 1;
+        }
+    }
+    return next_out;
+}
+
+/// Variant `variant` of recipe `recipe` in `recipes`, as JSON; "" when it
+/// is not there.
+@unbounded
+fn variant_of(recipes: String, recipe: String, variant: String) -> String {
+    let mut r = std::json::array_first(recipes);
+    while !r.done {
+        if std::json::find_string_field(r.element, "id") == recipe {
+            let mut v = std::json::array_first(std::json::find_field_raw(r.element, "variants"));
+            while !v.done {
+                if std::json::find_string_field(v.element, "id") == variant { return v.element; }
+                v = std::json::array_next(v);
+            }
+        }
+        r = std::json::array_next(r);
+    }
+    return "";
+}
+
 /// What node `node` holds, from its last report `inv`, read against
 /// `recipes` (a JSON list of recipes, in the order `listRecipes` lists
 /// them) and the placements `rows`.
@@ -414,6 +619,18 @@ fn node_downloads(
     let listed = HeldBlobs { };
     out = list_held(out, recipes, h, shared, listed, rows, true);
     out = list_held(out, recipes, h, shared, listed, rows, false);
+    out = count_once(out, recipes, h);
+    if inv.disk_total > 0 {
+        out.has_disk_total_bytes = true;
+        out.disk_total_bytes = inv.disk_total;
+        out.has_disk_free_bytes = true;
+        out.disk_free_bytes = inv.disk_free;
+    }
+    let mut pf = std::json::array_first(inv.prepared);
+    while !pf.done {
+        out.prepared.push(node_prepared(pf.element)) or discard;
+        pf = std::json::array_next(pf);
+    }
     // what no variant listed accounts for
     let lv = std::str::bytes_view(inv.blobs);
     let mut start = 0;

@@ -155,9 +155,9 @@ export const MemoryCard = memo(function MemoryCard(p: MemoryCardProps) {
  * own machine (each card says how much that is), and how each kind of cell
  * is drawn, in words beside each.
  */
-export function MemoryKey({ plan, overhead }: { plan?: boolean; overhead?: string }) {
+export function MemoryKey({ plan, overhead, reserve }: { plan?: boolean; overhead?: string; reserve?: string }) {
   const items: [string, string][] = [
-    [`${s.reserve}`, 'held back by the machine'],
+    [`${s.reserve}`, reserve ?? 'held back by the machine'],
     [`${s.block}`, 'a model, its own hue'],
     ...(overhead ? [[`${s.overhead}`, overhead] as [string, string]] : []),
     [`${s.free}`, 'free'],

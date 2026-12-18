@@ -129,7 +129,9 @@ export function FleetMemory(p: FleetMemoryProps) {
   const tip = () => {
     if (!hover) return null;
     if (cellHovered) {
-      const nodeModel = hover.node ? (p.models ? p.models[hover.node] : memoryOf(shownNodes.find((n) => n.id === hover.node)!, p.now, kept)) : null;
+      // the model its card drew: the disk's, the plan's, or now's; none once the node is gone
+      const node = shownNodes.find((n) => n.id === hover.node);
+      const nodeModel = !node ? null : p.models ? (p.models[node.id] ?? null) : memoryOf(node, view === 'plan' && p.plan ? p.plan : p.now, kept);
       if (!nodeModel) return null;
       const t = memoryTotals(nodeModel);
       const reserve = hover.key === RESERVE_CELL;

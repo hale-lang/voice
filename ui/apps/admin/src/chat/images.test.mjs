@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentOf, NotSent, refBytes, refusedFile, scaled, urlBytes } from './images.ts';
+import { contentOf, imageReaders, NotSent, refBytes, refusedFile, scaled, takesImages, urlBytes } from './images.ts';
 import { bodyOf } from './request.ts';
 import { newConversation } from './store.ts';
 
@@ -52,4 +52,18 @@ test("the request carries a user's images as input_image parts, an answer's word
 test("a chat's images are counted from their refs, before any is sent", () => {
   assert.equal(refBytes([{ id: 'a', name: 'a', media: 'image/png', bytes: 100 }, { id: 'b', name: 'b', media: 'image/png' }]), 100);
   assert.equal(refBytes([]), 0);
+});
+
+test('a chat names the models that take images, aliases first, when its own does not', () => {
+  const catalog = [{ id: 'coder-model' }, { id: 'eyes', images: true }];
+  const project = { resolved_aliases: [{ name: 'vision', model: 'eyes' }, { name: 'coder', model: 'coder-model' }] };
+  const m = (id, images) => ({ id, voice: images ? { capabilities: { images: true } } : {} });
+  const choices = [m('coder'), m('coder-model'), m('eyes'), m('vision'), m('hosted-eyes', true)];
+  assert.equal(takesImages(m('coder'), project, catalog), false);
+  assert.equal(takesImages(m('vision'), project, catalog), true, "an alias by the catalog's word for what it names");
+  assert.equal(takesImages(m('hosted-eyes', true), project, catalog), true, 'its own list says so');
+  assert.deepEqual(imageReaders(choices, project, catalog), ['vision', 'hosted-eyes'], 'a model its alias names is named once, by the alias');
+  assert.deepEqual(imageReaders([m('coder')], project, catalog), []);
+  const shadowed = [...catalog, { id: 'vision', images: true }];
+  assert.deepEqual(imageReaders(choices, project, shadowed), ['eyes', 'hosted-eyes', 'vision'], 'a catalog model of an alias\'s name is itself, and hides nothing');
 });

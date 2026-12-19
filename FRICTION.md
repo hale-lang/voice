@@ -28,27 +28,24 @@ is what `hale verify` needs; the warning is a check that does not see the
 replaced row's text reclaimed. So a key's `last_used_at` is written as it
 is used, at most once a minute per key (`KeyBearer`, `Store.touch_key`).
 
-## A NATS client held for the api's life grows with every served request
+## A Bytes field of a long-lived locus keeps what it held when the sizes vary
 
-**Status (2026-11-20, hale v0.36.1):** not re-measured: the measurement needs a NATS broker, and this re-read ran none. Judged from hale's CHANGELOG through v0.36.1 and the issues of hale and pond, nothing names a `NatsFramer` or a long-lived client's growth, and it was never filed. The nearest fixes are a served program's per-call growth on a connection (v0.26.0, #1626), a codec- or hub-bound publish's encoded payload (v0.32.3, #1845), a replaced `bounded` field's elements (v0.32.12, #1905) and a helper's local records freed at its return (v0.36.1, #2095); none is known to cover the framer. The per-use connection stays until the framer is measured flat.
+**Status (2026-12-19, hale v0.46.0 and v0.51.0):** STILL REAL, worked around in voice's copy of pond's `realtime/nats`. A field replaced with a payload of another size retires the old block onto its arena's general free list, which is searched eight blocks deep for one of nearly the size asked; a miss takes fresh memory. A String field has size classes (hale#1490) and stays flat. A locus whose `Bytes` field is replaced 10,000 times with payloads of fourteen sizes, each a few bytes off its last, keeps some 5 MB; a `String` field of the same texts keeps nothing. `hale verify` says nothing.
 
-**hale 0.24.0, pond `realtime/nats` at `697852f`.** The api first held one
-`NatsClient` for its life and served every request over it: subscribe to
-the request's reply subject, `request` the node's `serve`, `read_msg` a
-dozen events and the result, unsubscribe. Its `NatsFramer` region grew by
-about 700 bytes a request (`LOTUS_ARENA_RESIDENCY=1`, two dumps 2000
-requests apart: the framer's `used=` from 312 to 1.4 MB; every other
-arena flat), and `hale verify` said nothing. A program that publishes and
-reads on a long-lived client in a loop, with subjects and payloads of
-varying length, in bursts, or around a `request` nobody answers, stays
-flat, so the shape that grows is narrower than "a long-lived client"; the
-node's long-lived client, which receives one `serve` a request, stayed
-flat over 3000.
+First met on hale 0.24.0 as "a NATS client held for the api's life grows
+with every served request", about 700 bytes each, in its `NatsFramer`, and
+the shape was not found then: payloads of one size do not grow, and
+JetStream's replies, whose counts and times change length, do. The brain,
+which holds one client and reads some twenty such replies a second, grew
+about 45 MB an hour and met its container's 256 MiB every five and a half
+hours.
 
-**Working shape:** the api opens a connection for each use and closes it
-after (`NatsLink` in `api/link.hl`), so the client and its framer are
-reclaimed with the call. A connection to NATS on the private network
-costs about a millisecond, against a request that waits for its seat.
+**Working shape:** a payload a long-lived locus holds between messages goes
+into a `BytesBuilder` of its own, cleared and appended for each, and is
+copied out for its reader (`NatsFramer.current()`,
+`NatsClient.message()`). The api still opens a connection for each request
+it serves (`NatsLink` in `api/link.hl`): a connection to NATS on the private
+network costs about a millisecond, and the client goes with the call.
 
 ## pond's pq: tab-separated rows, and a line on stdout
 

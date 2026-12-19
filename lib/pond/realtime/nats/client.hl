@@ -120,7 +120,10 @@ locus NatsClient {
         port: Int = 4222;
         next_sid: Int = 1;
         last_error: String = "";
-        last: NatsMsg = NatsMsg { };
+        // voice: the last message read, its payload beside it (types.hl
+        // `NatsMsgHead`): `message()` is both
+        last: NatsMsgHead = NatsMsgHead { };
+        last_data: std::bytes::BytesBuilder = std::bytes::BytesBuilder { };
         // from the server's INFO
         server_id: String = "";
         max_payload: Int = 1048576;
@@ -421,14 +424,30 @@ locus NatsClient {
         self.last.sid = sid;
         self.last.reply = reply;
         self.last.headers = headers;
-        self.last.data = data;
+        self.last_data.clear();
+        self.last_data.append(data);
     }
+
+    /// voice: the last message read (`read_msg`) whole, its payload copied
+    /// out of the client's buffer.
+    fn message() -> NatsMsg {
+        return NatsMsg {
+            subject: self.last.subject,
+            sid: self.last.sid,
+            reply: self.last.reply,
+            headers: self.last.headers,
+            data: std::bytes::slice(self.last_data.view(), 0, self.last_data.len()),
+        };
+    }
+
+    /// voice: the last message's payload.
+    fn data() -> Bytes { return std::bytes::slice(self.last_data.view(), 0, self.last_data.len()); }
 
     // @unbounded: one entry per message that arrives while a `request`
     // waits; read_msg empties the stash once it has handed them all out.
     @unbounded
     fn set_aside() {
-        let f = self.framer.frame;
+        let f = self.framer.current();
         self.stash.push(f.subject, f.data);
         self.stash_meta.push(
             f.reply,
@@ -468,7 +487,7 @@ locus NatsClient {
             }
             let op = self.framer.frame.op;
             if op == "MSG" || op == "HMSG" {
-                let f = self.framer.frame;
+                let f = self.framer.current();
                 self.keep_last(
                     f.subject,
                     f.sid,
@@ -508,7 +527,7 @@ locus NatsClient {
                 if !self.connected { fail self.fail_with("closed", self.last_error); }
                 continue;
             }
-            let f = self.framer.frame;
+            let f = self.framer.current();
             if (f.op == "MSG" || f.op == "HMSG") && f.sid == sid {
                 let status = if f.op == "HMSG" { header_status(f.headers) } else { "" };
                 if std::str::starts_with(status, "503") {

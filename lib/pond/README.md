@@ -26,7 +26,12 @@ Copied verbatim from where each says, sources only (not tests or examples). Pond
   `api/queue.hl`, and the organization's events: `api/main.hl`), the node
   (`node/session.hl`) and the brain (its route table's version,
   `brain/main.hl`; the work stream, `brain/work.hl`) import it. Voice's
-  copy carries no change of its own. `NatsInbound`'s orphan-topic warning
+  copy carries one change of its own, marked `voice:`: the payload of the
+  framer's current frame and of the client's `last` message is in a
+  `BytesBuilder`, not in a `Bytes` field, which keeps most of what it held
+  when the sizes vary (FRICTION.md). So `frame` and `last` hold no `data`:
+  `NatsFramer.current()`, `NatsClient.message()` and `NatsClient.data()`
+  give it (`brain/tests/nats_memory_test.hl`). `NatsInbound`'s orphan-topic warning
   (hale-lang/hale#2207) is answered by that claim: build, check and
   verify are quiet.
 - `pq/` and `db/`: taken from hale v0.24.0's `dna/core/pond/`, which is

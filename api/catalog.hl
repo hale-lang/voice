@@ -10,25 +10,12 @@ import "../lib/work" as work;
 locus Catalog {
     params {
         store: st::Store;
-        // serializes the store's use across requests (store/lock.hl): the admin plane takes turns, a row at a time
-        gate: st::Lock = st::Lock { };
-        // the recipes a local model may name (recipes.hl), behind the same gate
-        recipes: Recipes = Recipes { store: self.store, gate: self.gate };
+        // the recipes a local model may name (recipes.hl)
+        recipes: Recipes = Recipes { store: self.store };
     }
 
     /// `listCatalogModels`: every model not removed.
     fn list() -> CatalogList fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.list_in_gate() or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    /// `list`, inside the gate.
-    fn list_in_gate() -> CatalogList fallible(CtlError) {
         let rows = self.store.models() or fail store_down(err);
         let mut out = CatalogList { };
         for r in rows.rows {
@@ -42,17 +29,6 @@ locus Catalog {
 
     /// `createCatalogModel`.
     fn create(m: CatalogModelCreate) -> CatalogModel fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.create_in_gate(m) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    /// `create`, inside the gate.
-    fn create_in_gate(m: CatalogModelCreate) -> CatalogModel fallible(CtlError) {
         // written only while its recipe, if it names one, is as it was read
         let t = Tries {
             store: self.store,
@@ -75,7 +51,7 @@ locus Catalog {
             if m.has_kind && m.kind == ModelKind::hosted {
                 fail bad("a hosted model has no recipe", "recipe");
             }
-            let known = self.recipes.known_in_gate(m.recipe) or raise;
+            let known = self.recipes.known(m.recipe) or raise;
             if !known {
                 fail bad(
                     "no recipe " + m.recipe
@@ -94,7 +70,7 @@ locus Catalog {
             "generative"
         };
         if m.has_recipe && (context == 0 || !m.has_contract) {
-            let r = self.recipes.get_in_gate(m.recipe) or raise;
+            let r = self.recipes.get_named(m.recipe) or raise;
             if context == 0 { context = r.context_length; }
             if !m.has_contract { contract = model_contract_name(r.contract); }
         }
@@ -156,34 +132,12 @@ locus Catalog {
 
     /// `getCatalogModel`.
     fn get(r: ModelRef) -> CatalogModel fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.get_in_gate(r) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    /// `get`, inside the gate.
-    fn get_in_gate(r: ModelRef) -> CatalogModel fallible(CtlError) {
         let row = self.live(r.model) or raise;
         return self.view(row) or raise;
     }
 
     /// `updateCatalogModel`: the fields the request sets.
     fn update(u: CatalogModelUpdate) -> CatalogModel fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.update_in_gate(u) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    /// `update`, inside the gate.
-    fn update_in_gate(u: CatalogModelUpdate) -> CatalogModel fallible(CtlError) {
         if u.has_id { fail bad("a model's `id` cannot change", "id"); }
         if u.has_recipe { fail bad("a model's `recipe` cannot change", "recipe"); }
         let t = Tries { store: self.store, target: "models/" + u.model };
@@ -231,17 +185,6 @@ locus Catalog {
     /// `removeCatalogModel`: callers naming it get `model_not_found`; the
     /// id stays taken.
     fn remove(r: ModelRef) -> CatalogModel fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.remove_in_gate(r) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    /// `remove`, inside the gate.
-    fn remove_in_gate(r: ModelRef) -> CatalogModel fallible(CtlError) {
         // removed over the placements as they were read too, so none made
         // meanwhile is left naming what is gone
         let t = Tries {

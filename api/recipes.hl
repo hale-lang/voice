@@ -213,8 +213,6 @@ type RecipeDraft {
 locus Recipes {
     params {
         store: st::Store;
-        // serializes the store's use across requests (store/lock.hl): the admin plane takes turns, a row at a time
-        gate: st::Lock = st::Lock { };
         // the shipped recipes' bodies, checked, one a line (`shipped_recipes`)
         shipped: String = "";
     }
@@ -222,16 +220,6 @@ locus Recipes {
     /// `listRecipes`: voice's own, then the operator's not removed, a page
     /// at a time, each recipe's variants without their files.
     fn list(a: RecipeAsk) -> RecipeList fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.list_in_gate(a) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn list_in_gate(a: RecipeAsk) -> RecipeList fallible(CtlError) {
         let mut limit = RECIPE_PAGE_MAX;
         if a.limit != -1 {
             if a.limit < 1 || a.limit > RECIPE_PAGE_MAX {
@@ -288,30 +276,7 @@ locus Recipes {
 
     /// `createRecipe`.
     fn create(c: RecipeCreate) -> Recipe fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.create_in_gate(c) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    /// Recipe `c` as `create` writes it, checked and not written: its row,
-    /// its change and its view (a fine-tuning job's success writes a
-    /// trained recipe's with the job, jobs.hl).
-    fn draft(c: RecipeCreate) -> RecipeDraft fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.draft_in_gate(c) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn create_in_gate(c: RecipeCreate) -> Recipe fallible(CtlError) {
-        let d = self.draft_in_gate(c) or raise;
+        let d = self.draft(c) or raise;
         let row = d.row;
         let change = d.change;
         let v = d.view;
@@ -334,10 +299,13 @@ locus Recipes {
         return v;
     }
 
-    fn draft_in_gate(c: RecipeCreate) -> RecipeDraft fallible(CtlError) {
+    /// Recipe `c` as `create` writes it, checked and not written: its row,
+    /// its change and its view (a fine-tuning job's success writes a
+    /// trained recipe's with the job, jobs.hl).
+    fn draft(c: RecipeCreate) -> RecipeDraft fallible(CtlError) {
         // a trained recipe: its base's, with its adapter (trained.hl)
         let body = if c.has_origin {
-            trained_body(c, self.base_in_gate(c.base.recipe) or raise)
+            trained_body(c, self.base(c.base.recipe) or raise)
         } else {
             published_body(c)
         };
@@ -355,7 +323,7 @@ locus Recipes {
 
     /// The body of recipe `id` a trained recipe may be trained over: the
     /// operator's not withdrawn, or voice's own; "" for none.
-    fn base_in_gate(id: String) -> String fallible(CtlError) {
+    fn base(id: String) -> String fallible(CtlError) {
         if len(id) == 0 { return ""; }
         let row = self.store.recipe(id) or fail store_down(err);
         if row.present { return if row.removed { "" } else { row.body }; }
@@ -364,16 +332,10 @@ locus Recipes {
 
     /// `getRecipe`.
     fn get(r: RecipeRef) -> Recipe fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.get_in_gate(r.recipe) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.get_named(r.recipe) or raise;
     }
 
-    fn get_in_gate(id: String) -> Recipe fallible(CtlError) {
+    fn get_named(id: String) -> Recipe fallible(CtlError) {
         let row = self.store.recipe(id) or fail store_down(err);
         if row.present {
             if row.removed { fail missing("no recipe " + id + "; it was withdrawn"); }
@@ -386,16 +348,10 @@ locus Recipes {
 
     /// `removeRecipe`: an operator's recipe no model in the catalog names.
     fn remove(r: RecipeRef) -> Recipe fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.remove_in_gate(r.recipe) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.remove_named(r.recipe) or raise;
     }
 
-    fn remove_in_gate(id: String) -> Recipe fallible(CtlError) {
+    fn remove_named(id: String) -> Recipe fallible(CtlError) {
         // a catalog model made from it moves it on, so none made meanwhile
         // is left naming what is gone; nor is a placement, whose models
         // stay in the catalog as long as it does
@@ -411,7 +367,7 @@ locus Recipes {
 
     /// One try of `remove`, from its reads to its write.
     fn remove_once(id: String, t: Tries) -> Recipe fallible(CtlError) {
-        let v = self.get_in_gate(id) or raise;
+        let v = self.get_named(id) or raise;
         if v.origin == RecipeOrigin::shipped {
             fail clash("voice ships recipe " + id + "; it cannot be removed");
         }
@@ -443,8 +399,8 @@ locus Recipes {
     }
 
     /// True when a catalog model may name `id`: shipped, or allowed and not
-    /// removed. Called inside the gate (catalog.hl).
-    fn known_in_gate(id: String) -> Bool fallible(CtlError) {
+    /// removed. (catalog.hl)
+    fn known(id: String) -> Bool fallible(CtlError) {
         let row = self.store.recipe(id) or fail store_down(err);
         if row.present { return !row.removed; }
         return len(self.shipped_body(id)) > 0;
@@ -454,7 +410,7 @@ locus Recipes {
     /// their bodies, in the order `listRecipes` lists them: what a node's
     /// store is read against (downloads.hl).
     @unbounded
-    fn bodies_in_gate() -> String fallible(CtlError) {
+    fn bodies() -> String fallible(CtlError) {
         let rows = self.store.recipes() or fail store_down(err);
         let out = st::JsonList { };
         let v = std::str::bytes_view(self.shipped);

@@ -1,0 +1,189 @@
+// A row whose resource another writer wrote between its read and its write
+// (tries.hl): its write is refused, it reads again, and both changes are
+// kept. Over the memory store a try at a time; over Postgres, when
+// VOICE_TEST_DATABASE_URL names a database migrated to the head, the whole
+// row, the other writer a second connection whose transaction commits while
+// the row's write waits for it.
+import ".." as api;
+import "../../store" as st;
+
+type Go { url: String; project: String; }
+type Held { ok: Bool; }
+type Done { ok: Bool; }
+
+/// Another api instance: project `project`'s alias `fast` set, as a store
+/// call of its own writes it, its transaction held open a second.
+locus Other {
+    bus {
+        subscribe "tries.go" as on_go of type Go;
+        publish "tries.held" of type Held;
+        publish "tries.done" of type Done;
+    }
+
+    fn on_go(g: Go) {
+        let pg = st::PgStore { url: g.url };
+        std::test::assert(pg.ready(), "the other connection answers");
+        pg.conn.exec("BEGIN");
+        pg.conn.exec(
+            "INSERT INTO resource_version (target, version) VALUES ('projects/" + g.project
+                + "', 1) ON CONFLICT (target) DO UPDATE SET version = resource_version.version + 1",
+        );
+        pg.conn.exec(
+            "UPDATE project SET aliases = '[{\"name\": \"fast\", \"model\": \"tries-m\"}]' WHERE id = '"
+                + g.project + "'",
+        );
+        "tries.held" <- Held { ok: true };
+        std::time::sleep(1000ms);
+        pg.conn.exec("COMMIT");
+        "tries.done" <- Done { ok: true };
+    }
+}
+
+main locus App {
+    params {
+        other: Other = Other { };
+        held: Bool = false;
+        done: Bool = false;
+    }
+    bus {
+        subscribe "tries.held" as on_held of type Held;
+        subscribe "tries.done" as on_done of type Done;
+        publish "tries.go" of type Go;
+    }
+    placement {
+        other: cooperative(pool = other) where async_io;
+    }
+
+    run() {
+        in_memory();
+        if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+        let url = std::env::var("VOICE_TEST_DATABASE_URL");
+        let pg = st::PgStore { url: url };
+        std::test::assert(pg.ready(), "the test database answers");
+        let id = "tries";
+        pg.conn.exec("TRUNCATE api_key, project, catalog_model, resource_version CASCADE");
+        seeded(pg, id);
+        "tries.go" <- Go { url: url, project: id };
+        let mut i = 0;
+        while !self.held && i < 1000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.held, "the other connection holds its transaction");
+        // reads the project as it was, then waits for the other's write
+        let projects = api::Projects { store: pg };
+        let was = pg.version("projects/" + id) or - 1;
+        let got = projects.set_alias_in_gate(id, "smart", "tries-m") or {
+            std::test::assert(false, "the row is answered: " + api::ctl_message(err));
+            api::Project { status: api::Lifecycle::archived }
+        };
+        i = 0;
+        while !self.done && i < 1000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.done, "the other connection committed");
+        std::test::assert_eq_str(aliases(got), "fast smart ", "answered with both aliases");
+        std::test::assert_eq_str(
+            aliases(projects.get(api::ProjectRef { project: id }) or got),
+            "fast smart ",
+            "postgres: the other writer's alias is kept beside the row's",
+        );
+        std::test::assert_eq_int(
+            pg.version("projects/" + id) or - 1,
+            was + 2,
+            "each write made moved the project once, the one refused not at all",
+        );
+    }
+
+    fn on_held(h: Held) {
+        self.held = h.ok;
+    }
+
+    fn on_done(d: Done) {
+        self.done = d.ok;
+    }
+}
+
+fn main() {
+    App { };
+}
+
+fn in_memory() {
+    let store = st::MemoryStore { };
+    seeded(store, "work");
+    let projects = api::Projects { store: store };
+    let t = api::Tries { store: store, target: "projects/work" };
+    t.begin() or {
+        std::test::assert(false, "the memory store answers");
+    };
+    // another writer between this try's reading the version and its write
+    projects.set_alias_in_gate("work", "fast", "tries-m") or discard;
+    let mut answered = true;
+    projects.set_alias_once("work", "smart", "tries-m", t) or {
+        answered = false;
+    };
+    std::test::assert(
+        !answered && t.changed,
+        "a try over a project written since is refused, and is to be made again",
+    );
+    std::test::assert_eq_str(
+        aliases(projects.get(api::ProjectRef { project: "work" }) or nothing()),
+        "fast ",
+        "and wrote nothing",
+    );
+    t.begin() or discard;
+    std::test::assert(!t.changed, "another try begins");
+    let both = projects.set_alias_once("work", "smart", "tries-m", t) or nothing();
+    std::test::assert_eq_str(aliases(both), "fast smart ", "both aliases are kept");
+
+    // a row's own refusal is its answer, not a try lost
+    t.begin() or discard;
+    let mut class = "";
+    projects.set_alias_once("work", "slow", "no-such-model", t) or {
+        class = api::ctl_class(err);
+    };
+    std::test::assert(class == "invalid" && !t.changed, "a refusal is not tried again: " + class);
+
+    // the tries end, as a store that could not answer
+    let mut begun = 0;
+    let mut last = st::StoreError { };
+    let spent = api::Tries { store: store, target: "projects/work" };
+    while len(last.message) == 0 && begun < 100 {
+        begun = begun + 1;
+        spent.begin() or {
+            begun = begun - 1;
+            last = err;
+        };
+    }
+    std::test::assert_eq_int(begun, api::TRIES, "so many tries and no more");
+    let down = api::store_down(last);
+    std::test::assert(
+        api::ctl_status(down) == 503 && api::ctl_problem(down).has_incident,
+        "then the store's usual answer, its incident logged: " + api::ctl_message(down),
+    );
+}
+
+/// Model `tries-m` in the catalog, and project `id`.
+fn seeded(store: st::Store, id: String) {
+    let at = std::time::current();
+    store.insert_model(
+        st::ModelRow { id: "tries-m", created_at: at },
+        api::change("create", "models/tries-m", "", "{}"),
+    ) or discard;
+    store.insert_project(
+        st::ProjectRow { id: id, name: "Tries", created_at: at },
+        api::change("create", "projects/" + id, "", "{}"),
+        st::Expect { },
+    ) or discard;
+}
+
+fn aliases(p: api::Project) -> String {
+    let mut out = "";
+    for a in p.aliases {
+        out = out + a.name + " ";
+    }
+    return out;
+}
+
+fn nothing() -> api::Project { return api::Project { status: api::Lifecycle::archived }; }

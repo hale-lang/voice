@@ -30,7 +30,7 @@ is used, at most once a minute per key (`KeyBearer`, `Store.touch_key`).
 
 ## A Bytes field of a long-lived locus keeps what it held when the sizes vary
 
-**Status (2026-12-19, hale v0.46.0 and v0.51.0):** STILL REAL, worked around in voice's copy of pond's `realtime/nats`. A field replaced with a payload of another size retires the old block onto its arena's general free list, which is searched eight blocks deep for one of nearly the size asked; a miss takes fresh memory. A String field has size classes (hale#1490) and stays flat. A locus whose `Bytes` field is replaced 10,000 times with payloads of fourteen sizes, each a few bytes off its last, keeps some 5 MB; a `String` field of the same texts keeps nothing. `hale verify` says nothing.
+**Status (2026-12-19, hale v0.52.0):** fixed in hale v0.52.0 (#2517), which voice pins; the workaround in voice's copy of pond's `realtime/nats` stays until the deployed services have held their memory on it, and this entry goes with it. A `Bytes` or `String` in a struct nested in the one replaced still grows (hale #2516). On v0.46.0 to v0.51.0, a field replaced with a payload of another size retires the old block onto its arena's general free list, which is searched eight blocks deep for one of nearly the size asked; a miss takes fresh memory. A String field has size classes (hale#1490) and stays flat. A locus whose `Bytes` field is replaced 10,000 times with payloads of fourteen sizes, each a few bytes off its last, keeps some 5 MB; a `String` field of the same texts keeps nothing. `hale verify` says nothing.
 
 First met on hale 0.24.0 as "a NATS client held for the api's life grows
 with every served request", about 700 bytes each, in its `NatsFramer`, and

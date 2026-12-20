@@ -232,6 +232,11 @@ const STANDBY_STOPPED: String = "on standby: its server is stopped";
 /// The label a node's containers carry, its id the value.
 const OWNER_LABEL: String = "net.hale-lang.voice.node";
 
+/// How long a server's load keeps the node's other servers from starting
+/// (`loading_before`): past it one that hangs, or loads very slowly, no
+/// longer holds them back.
+const TURN_NS: Int = 600000000000;
+
 /// Where the node looks for ports for its servers.
 const PORT_FROM: Int = 47100;
 
@@ -241,6 +246,12 @@ locus Runner {
         data: String = "node-data";
         // seats to start, one a line: the seat, a tab, its config escaped
         queue: String = "";
+        // those of them waiting for another's server to load, and for
+        // which, each said once: a line each, the seat, a tab, the other
+        waits: String = "";
+        // and those whose server was stopped for the one asked for, which
+        // do not wait, a line each: the seat, a tab
+        replacing: String = "";
         runs: Runs = Runs { };
         cleaned: Bool = false;
         // the assignment's managed seats, one a line, once the session has
@@ -291,29 +302,72 @@ locus Runner {
     }
 
     /// One turn: what a node that stopped left running is stopped, the
-    /// next seat started, or else a seat whose server ended once its wait
-    /// is over, every server looked at, then a sleep, where asks arrive.
+    /// next seat started in its turn, or else a seat whose server ended
+    /// once its wait is over, every server looked at, then a sleep, where
+    /// asks arrive.
     @unbounded
     fn step() {
         if !self.cleaned {
             self.clean();
             self.cleaned = true;
         }
-        if len(self.queue) > 0 {
-            let nl = std::str::index_of(self.queue, "\n");
-            let line = self.queue[0..nl];
-            self.queue = self.queue[(nl + 1)..len(self.queue)];
-            let tab = std::str::index_of(line, "\t");
-            self.start(
-                line[0..tab],
-                std::json::unescape_string(line[(tab + 1)..len(line)]),
-                Restart { },
-            );
-        } else {
-            self.restart_due();
-        }
+        if !self.start_next() { self.restart_due(); }
         self.look();
         std::time::sleep(500ms);
+    }
+
+    /// The first seat asked for that may start now, started: one whose
+    /// server was stopped for it, or that waits for none (`loading_before`).
+    /// One that waits says for which, once. A seat the assignment has moved
+    /// on from since it was asked for (`wants`) is let go, saying nothing:
+    /// what it is assigned now says how it is. False when none started.
+    @unbounded
+    fn start_next() -> Bool {
+        if len(self.queue) == 0 { return false; }
+        let queue = std::str::clone(self.queue);
+        let v = std::str::bytes_view(queue);
+        let mut at_ = 0;
+        while at_ < v.n {
+            let nl = line_end(v, at_);
+            let line = std::str::slice(v, at_, nl);
+            at_ = nl + 1;
+            let tab = std::str::index_of(line, "\t");
+            if tab <= 0 { continue; }
+            let seat = line[0..tab];
+            let config = std::json::unescape_string(line[(tab + 1)..len(line)]);
+            if !self.holds(seat) || !self.wants(seat, config) {
+                self.unqueue(seat);
+                continue;
+            }
+            let before = if self.replaces(seat) {
+                ""
+            } else {
+                loading_before(self.runs, config, std::time::monotonic_ns())
+            };
+            if len(before) == 0 {
+                self.unqueue(seat);
+                self.start(seat, config, Restart { });
+                return true;
+            }
+            let wait = seat + "\t" + before + "\n";
+            if !std::str::contains("\n" + self.waits, "\n" + wait) {
+                self.waits = queue_without(self.waits, seat) + wait;
+                self.tell(seat, "starting", "waiting for " + before + " to load first", "");
+            }
+        }
+        return false;
+    }
+
+    /// `seat` is asked for no more.
+    fn unqueue(seat: String) {
+        self.queue = queue_without(self.queue, seat);
+        self.waits = queue_without(self.waits, seat);
+        self.replacing = queue_without(self.replacing, seat);
+    }
+
+    /// True when `seat`'s server was stopped for the one asked for.
+    fn replaces(seat: String) -> Bool {
+        return std::str::contains("\n" + self.replacing, "\n" + seat + "\t");
     }
 
     /// A seat whose weights and runtime the fetcher verified, to run. A
@@ -322,6 +376,8 @@ locus Runner {
     /// runtime, its variant, what its server is started with): the old
     /// server served while the new one was fetched, and is stopped, all of
     /// it, before the new one starts, so the two never hold memory at once.
+    /// The new one waits for no other's to load (`start_next`): its seat
+    /// served until now, and serves nothing till it is up.
     ///
     /// A seat on standby (lib/work `seat_standby`) is not started: its
     /// server, if it runs one, is stopped, all of it, and it says
@@ -339,7 +395,8 @@ locus Runner {
         if !self.holds(j.seat) || !self.wants(j.seat, j.config) { return; }
         // a start still waiting takes the config asked for last, and a
         // restart waiting gives way to it
-        self.queue = queue_without(self.queue, j.seat);
+        let mut urgent = self.replaces(j.seat);
+        self.unqueue(j.seat);
         self.drop_restart(j.seat);
         if work::seat_standby(j.config) {
             self.stand_by(j.seat, j.config);
@@ -382,7 +439,8 @@ locus Runner {
                 next.items.push(r) or discard;
             }
         }
-        if replaced { self.runs = next; }
+        if replaced { self.runs = next; urgent = true; }
+        if urgent { self.replacing = self.replacing + j.seat + "\t\n"; }
         self.queue = self.queue + j.seat + "\t" + std::json::escape_string(j.config) + "\n";
     }
 
@@ -503,7 +561,7 @@ locus Runner {
 
     /// The first seat whose server ended and whose wait is over, started
     /// again with the config it was started with, if the assignment still
-    /// holds it.
+    /// holds it, in its turn (`loading_before`).
     @unbounded
     fn restart_due() {
         if self.draining { return; }
@@ -512,7 +570,7 @@ locus Runner {
         while i < self.restarts.items.count() {
             let w = self.restarts.items.at(i) or Restart { };
             i = i + 1;
-            if w.due <= now {
+            if w.due <= now && len(loading_before(self.runs, w.config, now)) == 0 {
                 self.drop_restart(w.seat);
                 self.start(w.seat, w.config, w);
                 return;
@@ -912,6 +970,7 @@ locus Runner {
             self.tell(seat, "down", "its placement's key could not be written to " + ranked, "");
             return;
         }
+        keep_log(self.data, seat);
         let pid = launch(self.data, r.log, argv, server, key);
         if pid <= 0 {
             std::io::fs::unlink(keyed) or discard;
@@ -1266,6 +1325,22 @@ fn after_end(r: Run, wrote: String, now: Int) -> Restart {
         reason: ended_line(wrote),
         looping: looping,
     };
+}
+
+/// The seat whose server, of those running (`runs`), one of `config` waits
+/// for before it starts at `now` (monotonic ns), "" for none: one still
+/// loading. A server loading takes its memory as it goes, and reads its
+/// weights through memory besides, so another that measures what is free
+/// as it starts (vLLM does) beside it may find too little and end. A part
+/// across two nodes neither waits nor is waited for: its other part waits
+/// for it, on a node this one cannot see.
+@bounded_by(runs)
+fn loading_before(runs: Runs, config: String, now: Int) -> String {
+    if len(std::str::trim(std::json::find_field_raw(config, "cluster"))) > 0 { return ""; }
+    for r in runs.items {
+        if r.phase == "starting" && !r.spans && now - r.began < TURN_NS { return r.seat; }
+    }
+    return "";
 }
 
 /// The wait before start again number `attempt`: 5 s, 15 s, 60 s, then the
@@ -2358,6 +2433,13 @@ fn stop_left(id: String, data: String) {
             std::io::fs::unlink(dir + "/" + name) or discard;
         }
     }
+}
+
+/// What `seat`'s server before wrote, kept beside its log as another
+/// starts: how one that failed ended is there to read while the next runs.
+fn keep_log(data: String, seat: String) {
+    let log = data + "/run/" + seat;
+    std::io::fs::rename(log + ".log", log + ".previous.log") or discard;
 }
 
 /// A server's command (`argv`, one argument a line) started apart from the

@@ -918,7 +918,14 @@ links into the store, and starts the runtime in voice's sandbox: a
 container under docker, the weights read-only, its port on loopback, the
 GPUs given to it on CUDA; or, on macOS, an archive unpacked into
 `runtimes/<sha256>` and run under `sandbox-exec`, writing only its own
-directory and reaching only loopback. Loopback is not the node's alone
+directory and reaching only loopback. A node's servers start in turn: while
+one loads, another waits, its seat `starting` and saying which it waits
+for, since one that measures the free memory as it starts (vLLM does) may
+find too little beside another that is loading, and end. One that has
+loaded for ten minutes holds the others back no longer, one whose
+seat's server was stopped for it starts at once, and a part across
+two nodes neither waits nor is waited for (run.hl `loading_before`).
+Loopback is not the node's alone
 (any program on the machine reaches it, a browser's page among them), so
 each server is started with a key of its own, drawn fresh at each start
 and held in the node's memory, in its environment as the variable its
@@ -2778,8 +2785,10 @@ sha256, with a `.part` and its `.ranges` for a file still being fetched), the
 default inbox (`inbox/`) and what the inboxes hold and took (`inbox.json`:
 the files waiting, by digest, the originals taken and still there, and the
 newest 16 adoptions), the
-archives it unpacked (`runtimes/<sha256>`), each running server's log and,
-for an archive's process, its pid file (`run/<seat>.log`, `run/<seat>.pid`),
+archives it unpacked (`runtimes/<sha256>`), each running server's log, the
+log of the seat's server before it, which says how one that failed ended, and,
+for an archive's process, its pid file (`run/<seat>.log`,
+`run/<seat>.previous.log`, `run/<seat>.pid`),
 an sd-server seat's key file (`run/<seat>.key`, 0600, mounted read-only
 into its container and gone when its server is), an upstream TensorFold
 rank's placement key (`run/<seat>.rank.key`, the same), a TensorFold seat's

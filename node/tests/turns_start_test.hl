@@ -1,0 +1,264 @@
+// A node's servers start in turn (run.hl `loading_before`): one that loads
+// takes memory as it goes, and another that measures what is free as it
+// starts may find too little and end, as a vLLM seat did beside a
+// llama-server loading 65 GB. A seat waiting says for which, once, and
+// starts when that one is up or gone, or has loaded for ten minutes; a part
+// across two nodes neither waits nor is waited for. Nor does a seat
+// whose server was stopped for another, and one the assignment has moved on
+// from while it waited starts nothing and says nothing. And what a seat's
+// server before wrote is kept when it starts again (`keep_log`).
+//
+// The runner is given a server that never answers, loading, and seats to
+// start whose start is refused at their tokenizer, which is how a start
+// shows here without a server to run.
+import ".." as node;
+
+const S: Int = 1000000000;
+
+const CONFIG: String = "{\"model\": \"m\", \"runtime\": {\"server\": \"llama-server\", \"artifact\": {\"kind\": \"archive\", \"sha256\": \"x\"}}, \"variant\": {\"id\": \"v\", \"files\": [], \"tokenizer_class\": \"PreTrainedTokenizerFast\"}}";
+
+const PART: String = "{\"cluster\": {\"rank\": 1, \"peer\": \"node-b\"}, \"model\": \"m\", \"runtime\": {\"server\": \"tensorfold\", \"artifact\": {\"kind\": \"container\"}}, \"variant\": {\"id\": \"v\", \"files\": [], \"tokenizer_class\": \"PreTrainedTokenizerFast\"}}";
+
+const REFUSED: String = "\tdown\tits tokenizer_config.json";
+
+fn beside(r: node::Run) -> node::Runs {
+    let mut rs = node::Runs { };
+    rs.items.push(node::Run { seat: "served", phase: "up", began: 999 * S }) or discard;
+    rs.items.push(r) or discard;
+    return rs;
+}
+
+fn policy() {
+    let now = 1000 * S;
+    let loads = node::Run { seat: "a", phase: "starting", began: now - 60 * S };
+    std::test::assert_eq_str(
+        node::loading_before(beside(loads), CONFIG, now),
+        "a",
+        "a seat waits for one loading, not for one that serves",
+    );
+    let mut up = loads;
+    up.phase = "up";
+    std::test::assert_eq_str(
+        node::loading_before(beside(up), CONFIG, now),
+        "",
+        "once it is up, none",
+    );
+    let mut long = loads;
+    long.began = now - 600 * S;
+    std::test::assert_eq_str(
+        node::loading_before(beside(long), CONFIG, now),
+        "",
+        "one that has loaded for ten minutes holds none back",
+    );
+    std::test::assert_eq_str(
+        node::loading_before(beside(loads), PART, now),
+        "",
+        "a part across two nodes does not wait",
+    );
+    let mut part = loads;
+    part.spans = true;
+    std::test::assert_eq_str(
+        node::loading_before(beside(part), CONFIG, now),
+        "",
+        "nor is it waited for",
+    );
+}
+
+fn logs(data: String) {
+    let at_ = data + "/run/s1";
+    node::keep_log(data, "s1");
+    std::test::assert(
+        !std::io::fs::file_exists(at_ + ".previous.log"),
+        "a first start has none to keep",
+    );
+    std::io::fs::write_file(at_ + ".log", "out of memory\n") or discard;
+    node::keep_log(data, "s1");
+    std::test::assert_eq_str(
+        std::io::fs::read_file(at_ + ".previous.log") or "",
+        "out of memory\n",
+        "what the server before wrote is kept",
+    );
+    std::test::assert(!std::io::fs::file_exists(at_ + ".log"), "and the next one's log is its own");
+    std::io::fs::write_file(at_ + ".log", "again\n") or discard;
+    node::keep_log(data, "s1");
+    std::test::assert_eq_str(
+        std::io::fs::read_file(at_ + ".previous.log") or "",
+        "again\n",
+        "the newest, one a seat",
+    );
+}
+
+locus Told {
+    params { file: String = ""; }
+    bus { subscribe node::FetchUpdated as on_told; }
+    fn on_told(f: node::FetchState) {
+        std::io::fs::write_file_append(self.file, f.seat + "\t" + f.status + "\t" + f.reason + "\n")
+        or discard;
+    }
+}
+
+/// What the runner has told once it holds `line`, or after 15 s.
+fn told_once(file: String, line: String) -> String {
+    let mut n = 0;
+    while n < 300 {
+        let t = std::io::fs::read_file(file) or "";
+        if std::str::contains(t, line) { return t; }
+        std::time::sleep(50ms);
+        n = n + 1;
+    }
+    return std::io::fs::read_file(file) or "";
+}
+
+/// The session: a seat's config fetched, to run, and the assignment.
+locus Session {
+    params { }
+    bus {
+        publish node::RunWanted;
+        publish node::ManagedAssigned;
+    }
+    fn want(seat: String) {
+        node::RunWanted <- node::RunJob { seat: seat, config: CONFIG };
+    }
+    fn assign(ids: String, wanted: String) {
+        node::ManagedAssigned <- node::ManagedSeats { ids: ids, wanted: wanted, generation: 2 };
+    }
+}
+
+main locus App {
+    params {
+        runner: node::Runner = node::Runner { };
+        data: String = "";
+        loading: Int = 0;
+        loading2: Int = 0;
+        // the server `swap` runs, assigned another
+        swap: Int = 0;
+        session: Session = Session { };
+    }
+    placement { runner: pinned; }
+    run() {
+        let file = self.data + "/told";
+        let wait = "next\tstarting\twaiting for big to load first\n";
+        let told = told_once(file, "part" + REFUSED);
+        std::test::assert(
+            std::str::contains(told, wait),
+            "a seat asked for while another loads says it waits for it: " + told,
+        );
+        std::test::assert(
+            std::str::contains(told, "part" + REFUSED),
+            "a part across two nodes starts past the one that waits: " + told,
+        );
+        std::time::sleep(1500ms);
+        let held = std::io::fs::read_file(file) or "";
+        std::test::assert(
+            !std::str::contains(held, "next" + REFUSED)
+                && !std::str::contains(held, "ended" + REFUSED),
+            "neither it nor a seat due to start again starts while the other loads: " + held,
+        );
+        let at_ = std::str::index_of(held, wait);
+        std::test::assert(
+            !std::str::contains(held[(at_ + len(wait))..len(held)], wait),
+            "and it says so once: " + held,
+        );
+
+        // a seat that serves is assigned another server, and one that
+        // waits is assigned something else
+        self.session.want("moved");
+        self.session.want("swap");
+        let told = told_once(file, "swap" + REFUSED);
+        let gone = std::str::index_of(told, "swap\tstarting\tits server is replaced");
+        std::test::assert(
+            gone >= 0
+                && gone < std::str::index_of(told, "swap" + REFUSED)
+                && !node::alive(self.swap)
+                && !std::str::contains(told, "swap\tstarting\twaiting"),
+            "a seat whose server was stopped for another starts it at once: " + told,
+        );
+        std::test::assert(
+            std::str::contains(told, "moved\tstarting\twaiting for big to load first"),
+            "one that served nothing waits: " + told,
+        );
+        self.session.assign("big\nbig2\nnext\npart\nended\nswap\nmoved\n", "moved\tanother\n");
+
+        // another loads still: those that wait, wait for it
+        std::process::run("kill\n" + to_string(self.loading)) or discard;
+        let second = "next\tstarting\twaiting for big2 to load first";
+        let told = told_once(file, second);
+        std::test::assert(
+            std::str::contains(told, second),
+            "a seat waits for each that loads: " + told,
+        );
+        std::process::run("kill\n" + to_string(self.loading2)) or discard;
+        let after = told_once(file, "next" + REFUSED);
+        std::test::assert(
+            std::str::contains(after, "next" + REFUSED),
+            "it starts once the other is gone: " + after,
+        );
+        let after = told_once(file, "ended" + REFUSED);
+        std::test::assert(
+            std::str::contains(after, "ended" + REFUSED),
+            "and so does the one due again: " + after,
+        );
+        let at_ = std::str::index_of(after, "moved\tstarting\twaiting");
+        std::test::assert(
+            !std::str::contains(after[(at_ + 6)..len(after)], "\nmoved\t"),
+            "a seat moved on from while it waited starts nothing and says nothing more: " + after,
+        );
+    }
+}
+
+fn main() {
+    policy();
+    let data = "/tmp/voice-turns-test-" + to_string(std::time::monotonic_ns());
+    std::io::fs::mkdir(data) or discard;
+    std::io::fs::mkdir(data + "/run") or discard;
+    logs(data);
+    let pid = node::launch(data, data + "/run/big.log", "sleep\n60", "llama-server", "k");
+    std::test::assert(pid > 0, "a process stands for the server that loads");
+    let mut runs = node::Runs { };
+    runs.items.push(node::Run {
+        seat: "big",
+        pid: pid,
+        log: data + "/run/big.log",
+        health: "http://127.0.0.1:1/health",
+        began: std::time::monotonic_ns(),
+    })
+    or discard;
+    let pid2 = node::launch(data, data + "/run/big2.log", "sleep\n60", "llama-server", "k");
+    runs.items.push(node::Run {
+        seat: "big2",
+        pid: pid2,
+        log: data + "/run/big2.log",
+        health: "http://127.0.0.1:1/health",
+        began: std::time::monotonic_ns(),
+    })
+    or discard;
+    let swap = node::launch(data, data + "/run/swap.log", "sleep\n60", "llama-server", "k");
+    runs.items.push(node::Run {
+        seat: "swap",
+        phase: "up",
+        pid: swap,
+        log: data + "/run/swap.log",
+        identity: "what it served before",
+        config: CONFIG,
+        context: 1,
+        asked: 1,
+    })
+    or discard;
+    let mut restarts = node::Restarts { };
+    restarts.items.push(node::Restart { seat: "ended", config: CONFIG, attempt: 1 }) or discard;
+    let told = Told { file: data + "/told" };
+    App {
+        data: data,
+        loading: pid,
+        loading2: pid2,
+        swap: swap,
+        runner: node::Runner {
+            id: "turns-test-" + to_string(std::process::pid()),
+            data: data,
+            runs: runs,
+            restarts: restarts,
+            queue: "next\t" + std::json::escape_string(CONFIG) + "\npart\t"
+                + std::json::escape_string(PART) + "\n",
+        },
+    };
+}

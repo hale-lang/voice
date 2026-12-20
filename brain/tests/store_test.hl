@@ -328,8 +328,31 @@ fn main() {
         "goes",
     );
 
-    // liveness and the board
+    // liveness waits for no seat being written: a seat's row holds its
+    // node's by its foreign key, and a placement across two nodes writes its
+    // leader's first, whatever the order of their names, so waiting on one
+    // with another held would deadlock the two
+    let writer = connect(url);
+    std::test::assert(writer.open().ok, "a second connection");
+    // down, so that its heartbeat has it written up
+    run(c2, "UPDATE node SET status = 'down' WHERE id = 'laptop'");
+    run(writer, "BEGIN");
+    run(
+        writer,
+        "INSERT INTO seat (node, id, engine, account, serves, data_classes, concurrency, enabled, config) SELECT node, 'being-written', engine, account, serves, data_classes, concurrency, enabled, config FROM seat WHERE node = 'laptop' LIMIT 1",
+    );
+    std::test::assert_eq_str(
+        one(writer, "SELECT count(*) FROM seat WHERE id = 'being-written'"),
+        "1",
+        "a seat is being written on the node",
+    );
+    run(c2, "SET lock_timeout = '2s'");
     run(c2, brain::LIVENESS);
+    run(c2, "RESET lock_timeout");
+    run(writer, "ROLLBACK");
+    writer.close();
+
+    // liveness and the board
     std::test::assert_eq_str(
         one(c2, "SELECT status FROM node WHERE id = 'laptop'"),
         "up",

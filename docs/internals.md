@@ -756,7 +756,9 @@ moved on, which holds its row, and the placement's advisory lock, in that
 order, no seat of the placement carrying a run, the node's runs' `disk_bytes` with this one's within the room its
 claimer judged (`st::JobDisk`), so two placements on one node that claim
 at once never spend one room, `UPDATE ... WHERE status = 'queued'
-RETURNING`, the job's base and its run written into the seat's config
+RETURNING`, the job's base and its run written into the seat's config as
+it is then, its other members left alone (store/jobs.hl `with_run`), and
+only while its trainer is the one the job was judged for
 (`claimed_config`: `model`, the variant whole, `context_length`, the
 figure as `reserved_bytes`, the trainer as it is, `ManagedConfig.run` at
 stage `validate` with its `disk_bytes`, `standby: false`) with the node's

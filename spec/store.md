@@ -2275,7 +2275,12 @@ lock and, once it commits, finds the job no longer `queued` and gets no row
 back, so it writes no run and takes the next. Every later change of a job
 (`write_job`: its validation and reservation, its end, a cancel) is written
 only while its status is the one its writer read, with its seat's config
-only while the seat still carries its run, in one transaction; its end
+only while the seat still carries its run, in one transaction. Each such
+write of a seat, the claim's too, sets the members its jobs own (`model`,
+`context_length`, `reserved_bytes`, `variant`, `run` and `standby`) in the
+`UPDATE` itself and leaves the rest as the row has it, so what the operator
+changed since the seat was read is kept; a claim is made only while the
+seat's `runtime` is the trainer the job was judged for. Its end
 (`finish_job`) writes its usage row in that transaction too, so a job never
 ends without it, and a success its trained recipe (its base's `recipe` row
 held `FOR UPDATE`, as `insert_recipe_over` holds it) and its catalog model,

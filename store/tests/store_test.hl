@@ -6382,6 +6382,130 @@ fn jobs_exercise(s: st::Store, other: st::Store, label: String) {
         job_claim_disk(other, "ftjob-5", "disk2", "disk2-1", 500, 1500),
         label + ": one that fits beside them is",
     );
+    job_seat_edited(s, label);
+}
+
+/// A training seat's config, its trainer `runtime` and its `cache_tokens`
+/// (a member no job writes), with job `job`'s run at `stage` ("" for none).
+fn edit_config(runtime: String, cache: Int, job: String, stage: String) -> String {
+    return "{\"placement\": \"edit\", \"contract\": \"training\", \"model\": \"base\", \"runtime\": {\"id\": \""
+        + runtime + "\"}, \"cache_tokens\": " + to_string(cache)
+        + (
+            if len(stage) > 0 {
+                ", \"standby\": false, \"run\": {\"id\": \"" + job + "\", \"stage\": \"" + stage
+                    + "\"}}"
+            } else {
+                ", \"standby\": true}"
+            }
+        );
+}
+
+/// Seat edit-1's config and concurrency as the operator writes them.
+fn seat_edited(s: st::Store, config: String, concurrency: Int) {
+    let mut row = s.seat("node-b", "edit-1") or st::SeatRow { };
+    row.config = config;
+    row.concurrency = concurrency;
+    s.update_seat(row, ch("update", "nodes/node-b/seats/edit-1"), st::Expect { }) or discard;
+}
+
+/// What seat edit-1 says: its `cache_tokens`, its concurrency, its run's
+/// stage ("-" for none) and whether it is on standby.
+fn seat_said(s: st::Store) -> String {
+    let row = s.seat("node-b", "edit-1") or st::SeatRow { };
+    let run = std::json::find_field_raw(row.config, "run");
+    return to_string(std::json::find_int_field(row.config, "cache_tokens")) + " "
+        + to_string(row.concurrency)
+        + " "
+        + (if len(run) > 0 { std::json::find_string_field(run, "stage") } else { "-" })
+        + " "
+        + to_string(std::json::find_bool_field(row.config, "standby"));
+}
+
+/// The operator changes a training seat between a job's read of it and each
+/// write a job makes: the claim, the reservation and the end each keep what
+/// was written, changing only the base and the run; and a claim judged for
+/// a trainer the seat no longer names takes nothing.
+fn job_seat_edited(s: st::Store, label: String) {
+    s.insert_seat(
+        st::SeatRow {
+            node: "node-b",
+            id: "edit-1",
+            engine: "managed",
+            account: "local",
+            config: edit_config("rt-1", 1, "", ""),
+        },
+        ch("create", "nodes/node-b/seats/edit-1"),
+        st::Expect { },
+    ) or discard;
+    for id in names("ftjob-e1", "ftjob-e2").items {
+        std::test::assert_eq_str(
+            s.insert_job(
+                job_row(id, "work", "2026-12-12T09:00:09Z"),
+                job_said("created"),
+            ) or "failed",
+            "",
+            label + ": job " + id,
+        );
+    }
+    let none = st::JobEvents { };
+    let mut seat = st::SeatRow {
+        node: "node-b",
+        id: "edit-1",
+        config: edit_config("rt-1", 1, "ftjob-e1", "validate"),
+        present: true,
+    };
+    seat_edited(s, edit_config("rt-1", 2, "", ""), 3);
+    std::test::assert(
+        s.claim_job(
+            job_claimed("ftjob-e1", "edit", "node-b", "edit-1"),
+            seat,
+            job_said("taken"),
+            st::JobDisk { },
+        ) or false,
+        label + ": a seat the operator changed is claimed",
+    );
+    std::test::assert_eq_str(seat_said(s), "2 3 validate false", label + ": the change kept");
+
+    seat.config = edit_config("rt-1", 2, "ftjob-e1", "train");
+    seat_edited(s, edit_config("rt-1", 4, "ftjob-e1", "validate"), 5);
+    let mut running = s.job("ftjob-e1") or st::JobRow { };
+    running.status = "running";
+    let reserved = s.reserve_job(running, seat, none, st::JobBudget { }) or st::JobReserve { };
+    std::test::assert(reserved.written, label + ": its run moves on to its training");
+    std::test::assert_eq_str(seat_said(s), "4 5 train false", label + ": the change kept then");
+
+    seat.config = edit_config("rt-1", 4, "", "");
+    seat_edited(s, edit_config("rt-1", 6, "ftjob-e1", "train"), 7);
+    let mut ended = s.job("ftjob-e1") or st::JobRow { };
+    ended.status = "cancelled";
+    std::test::assert_eq_str(
+        s.finish_job(
+            ended,
+            "running",
+            seat,
+            none,
+            st::UsageRow { },
+            st::JobBill { },
+            st::JobOutputs { },
+        ) or "failed",
+        "",
+        label + ": it ends",
+    );
+    std::test::assert_eq_str(seat_said(s), "6 7 - true", label + ": and as it ends");
+
+    seat.config = edit_config("rt-1", 6, "ftjob-e2", "validate");
+    seat_edited(s, edit_config("rt-2", 6, "", ""), 7);
+    std::test::assert(
+        !(s.claim_job(
+            job_claimed("ftjob-e2", "edit", "node-b", "edit-1"),
+            seat,
+            job_said("taken"),
+            st::JobDisk { },
+        ) or true)
+            && (s.job("ftjob-e2") or st::JobRow { }).status == "queued",
+        label + ": a job judged for another trainer is not given to it",
+    );
+    std::test::assert_eq_str(seat_said(s), "6 7 - true", label + ": nor is its seat changed");
 }
 
 /// Job `id` claimed for placement `placement`'s seat `seat_id` on node-a,

@@ -2625,16 +2625,19 @@ What a write checked of other resources it names too, and so moves them:
   and the one placement of a model on it are judged by reading them all. A
   runtime's removal and a catalog model's expect it, having read that no
   placement uses them, so neither is gone under a placement made meanwhile,
-  nor the placement made on what is gone. A schedule does not move it: which
-  of its models a dynamic placement runs is nothing any of these reads (its
-  memory is its largest model's), and a decision every few minutes would
-  have a placement being judged judged again. It expects its seats' node.
+  nor the placement made on what is gone. A schedule does not move it: none
+  of these reads which of its models a dynamic placement runs (its memory is
+  its largest model's), so moving it would only refuse them for nothing. A
+  schedule expects its seats' node, as it read them.
 - `recipes/<id>`: a model made from the recipe and the recipe's removal. A
   placement needs no more, since its models stay in the catalog as long as
   it does, and their recipes as long as they do.
 - `projects/hierarchy`: a project's archiving, so none is made its child
   meanwhile. `projects/<parent>`: a child that inherits, and a key of one,
   each held to its parent's accounts.
+- `nodes/<a>` and `nodes/<b>`: a check of their link, which both nodes'
+  assignments carry, so one runs at a time.
+- `arrangements/<id>`: saved wants, so a change says what it replaced.
 
 A placement and its seats are one transaction (`insert_placement`,
 `remove_placement`): the versions, then the seats with their states, the

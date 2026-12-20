@@ -1596,6 +1596,7 @@ fn links(s: st::Store, label: String) {
             master_addr: "198.51.100.1",
             image: "nvcr.io/nvidia/vllm@sha256:5577",
         },
+        st::Expect { },
     ) or discard;
     std::test::assert_eq_int(
         (s.node("node-b") or st::NodeRow { }).assignment_version,
@@ -6137,7 +6138,8 @@ fn placed_whole(s: st::Store, label: String) {
 }
 
 /// Each write whose check read something else names it: a removal of what it
-/// checked nothing used is refused over what was written since.
+/// checked nothing used, one of saved wants and a link's check are each
+/// refused over what was written since.
 fn expected_elsewhere(s: st::Store, label: String) {
     let at = t("2026-12-20T11:00:00Z");
     let mut said = "";
@@ -6186,6 +6188,51 @@ fn expected_elsewhere(s: st::Store, label: String) {
     std::test::assert(
         said == "changed" && !(s.runtime("ver-rt") or st::RuntimeRow { }).removed,
         label + ": a runtime stays when a placement was revised meanwhile: " + said,
+    );
+
+    let arrangement = as_now(s, st::Expect { }, "arrangements/ver");
+    let wants = st::ArrangementRow {
+        id: "ver",
+        name: "Ver",
+        body: "{}",
+        created_at: at,
+        updated_at: at,
+        revision: "one",
+    };
+    s.put_arrangement(wants, ch("create", "arrangements/ver"), arrangement) or discard;
+    said = "";
+    s.delete_arrangement("ver", ch("delete", "arrangements/ver"), arrangement) or {
+        said = err.kind;
+    };
+    std::test::assert(
+        said == "changed" && (s.arrangement("ver") or st::ArrangementRow { }).present,
+        label + ": wants saved since they were read are not removed: " + said,
+    );
+
+    s.insert_node(
+        st::NodeRow { id: "ver-b", name: "Ver B", token_digest: "ac", created_at: at },
+        ch("create", "nodes/ver-b"),
+    ) or discard;
+    let pair = as_now(s, as_now(s, st::Expect { }, "nodes/ver"), "nodes/ver-b");
+    let checks = (s.link_checks() or st::LinkCheckRows { }).rows.count();
+    said = "";
+    for id in names("lc-ver-1", "lc-ver-2").items {
+        s.insert_link_check(
+            st::LinkCheckRow {
+                id: id,
+                node_a: "ver",
+                node_b: "ver-b",
+                created_at: at,
+                master_addr: "198.51.100.1",
+                image: "example@sha256:55",
+            },
+            pair,
+        ) or { said = said + id + " " + err.kind; };
+    }
+    std::test::assert(
+        said == "lc-ver-2 changed"
+            && (s.link_checks() or st::LinkCheckRows { }).rows.count() == checks + 1,
+        label + ": of two checks of one link at once, one is made: " + said,
     );
 }
 

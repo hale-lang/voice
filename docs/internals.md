@@ -922,7 +922,8 @@ directory and reaching only loopback. A node's servers start in turn: while
 one loads, another waits, its seat `starting` and saying which it waits
 for, since one that measures the free memory as it starts (vLLM does) may
 find too little beside another that is loading, and end. One that has
-loaded for ten minutes holds the others back no longer, and a part across
+loaded for ten minutes holds the others back no longer, a server being
+replaced serves until the new one's turn, and a part across
 two nodes neither waits nor is waited for (run.hl `loading_before`).
 Loopback is not the node's alone
 (any program on the machine reaches it, a browser's page among them), so

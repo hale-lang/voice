@@ -124,11 +124,14 @@ in Postgres (`PgStore`, [`store/pg_store.hl`](../store/pg_store.hl)), in the
 tables of [`spec/store.md`](../spec/store.md), each admin write and the
 change it records in one transaction; `api migrate` brings the schema up to
 date first ([`store/migrations/`](../store/migrations/), store.md's SQL in
-order). Several api instances may share one database: a write that reads
-a resource first holds it (a Postgres advisory lock on its path, in the
-write's transaction) from the read to the commit, and a node's assignment
-version moves on in SQL, so no instance's write is lost or reuses a
-version (`scripts/race.sh` checks it with two instances). A store failure
+order). Several api instances may share one database: a write that depends
+on what it read names the version the resource had before it was read
+(`Store.version`, `st::Expect`, store.md migration 66), and is refused,
+nothing written, when another write moved it on since; the row then reads
+and decides again ([`api/tries.hl`](../api/tries.hl)), so no transaction is
+open between two calls of the store. A node's assignment version moves on
+in SQL. So no instance's write is lost or reuses a version
+(`scripts/race.sh` checks it with two instances). A store failure
 answers a fixed message with an id; what Postgres said goes to the api's
 stderr only, and nothing of the database URL is printed but its host and
 port. A DNA habitat takes voice with `hale habitat graft <dir> [--attach]`. Grafted, voice's genome needs a `database`
@@ -748,9 +751,9 @@ its node up and not draining, the assignment applied, no hold, and its
 node's report for its config as it is `standby` or `down`; never one from
 before its config, whatever its status). A job no free placement can take
 never holds back one behind it. The job is claimed in one transaction
-(`Store.claim_job`, store.md migrations 61 and 62): the node's advisory
-lock and the placement's, in that order, no seat of the placement carrying
-a run, the node's runs' `disk_bytes` with this one's within the room its
+(`Store.claim_job`, store.md migrations 61, 62 and 66): the node's version
+moved on, which holds its row, and the placement's advisory lock, in that
+order, no seat of the placement carrying a run, the node's runs' `disk_bytes` with this one's within the room its
 claimer judged (`st::JobDisk`), so two placements on one node that claim
 at once never spend one room, `UPDATE ... WHERE status = 'queued'
 RETURNING`, the job's base and its run written into the seat's config
@@ -1504,10 +1507,9 @@ before any is made, and those made are withdrawn when a later one or the
 row's insert is refused. After the insert the node is read again, as for a
 pinned placement, and the placement withdrawn if, its largest model
 counted, the node is overfilled (`still_room`). Removing it removes every
-seat it made that is still its own: each is read and removed under its
-node's hold only while its config names the placement (nodes.hl
-`remove_placed`), so a seat of the same id the operator made since for
-something else stays; a pinned placement's are removed the same way. Its body (`placement_json`) keeps its models, each with its
+seat it made that is still its own: each is removed only as it was read,
+its config naming the placement (nodes.hl `remove_placed`), so a seat of
+the same id the operator made since for something else stays; a pinned placement's are removed the same way. Its body (`placement_json`) keeps its models, each with its
 recipe, variant, runtime, chooser, seat, fit, cache and reservation; its
 tenure; its active model (`null` until the scheduler starts one); and a
 `revision`, as a pinned placement's body does: 1 as it is made, and raised

@@ -2,10 +2,6 @@
 // the admin plane, and the caller plane's bearer: the project key a
 // request presents. Every write records its change.
 
-/// What every change of a project's parent holds (store.hold), on every api
-/// instance, from its check to its write.
-const HIERARCHY: String = "projects/hierarchy";
-
 locus Projects {
     params {
         store: st::Store;
@@ -100,13 +96,25 @@ locus Projects {
         if row.data_classes.items.count() == 0 {
             row.data_classes.items.push("internal") or discard;
         }
-        if c.has_parent {
-            // the hierarchy is held from this check to the project's write
-            self.store.hold(HIERARCHY) or fail store_down(err);
-            self.check_parent(c.id, c.parent) or {
-                self.store.let_go();
+        // the hierarchy is as its parent's check read it when it is written
+        let t = Tries {
+            store: self.store,
+            target: if c.has_parent { st::HIERARCHY } else { "" },
+        };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.create_once(c, row, t) or {
+                if t.changed { continue; }
                 fail err;
             };
+        }
+    }
+
+    /// One try of `create`, from the check of its parent to its write.
+    fn create_once(c: ProjectCreate, made: st::ProjectRow, t: Tries) -> Project fallible(CtlError) {
+        let mut row = made;
+        if c.has_parent {
+            self.check_parent(c.id, c.parent) or raise;
             row.parent = c.parent;
             // with no accounts of its own, it spends its parent's
             if !c.has_accounts {
@@ -114,14 +122,12 @@ locus Projects {
                 row.accounts = st::Restriction { any: false };
             }
         }
-        let v = self.view(row) or {
-            self.store.let_go();
-            fail err;
-        };
+        let v = self.view(row) or raise;
         let added = self.store.insert_project(
             row,
             checked_change("create", "projects/" + c.id, "", project_json(v)) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         if !added { fail clash("project " + c.id + " exists; a project id is never reused"); }
         return v;
     }
@@ -169,41 +175,50 @@ locus Projects {
                 "limits"
             );
         }
-        // a change of its parent holds the hierarchy too, so no two changes
-        // on any api instance make a cycle or a second level between them
-        self.store.hold(
-            "projects/" + u.project
-                + (if u.has_parent || u.clear_parent { "\n" + HIERARCHY } else { "" }),
-        ) or fail store_down(err);
-        let out = self.update_held(u) or {
-            self.store.let_go();
-            fail err;
+        // a change of its parent is made over the hierarchy as it was read
+        // too, so no two changes on any api instance make a cycle or a
+        // second level between them
+        let t = Tries {
+            store: self.store,
+            target: "projects/" + u.project,
+            also: if u.has_parent || u.clear_parent { st::HIERARCHY } else { "" },
         };
-        self.store.let_go();
-        return out;
+        while true {
+            t.begin() or fail store_down(err);
+            return self.update_once(u, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
     /// Project `project`'s alias `name` pointed at `model`, its other
-    /// aliases as they are: the project held (`projects/<id>`, on every api
-    /// instance) from the read of its aliases to the write, so an alias
-    /// another instance sets meanwhile is not lost. Refused when the
+    /// aliases as they are: written only over the aliases it read, and tried
+    /// again when they changed since, so an alias another instance sets
+    /// meanwhile is not lost. Refused when the
     /// project has the most aliases it may (32) and `name` is not one.
     fn set_alias_in_gate(
         project: String,
         name: String,
         model: String
     ) -> Project fallible(CtlError) {
-        self.store.hold("projects/" + project) or fail store_down(err);
-        let out = self.set_alias_held(project, name, model) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "projects/" + project };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.set_alias_once(project, name, model, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
     @bounded_by(had)
-    fn set_alias_held(project: String, name: String, model: String) -> Project fallible(CtlError) {
+    fn set_alias_once(
+        project: String,
+        name: String,
+        model: String,
+        t: Tries
+    ) -> Project fallible(CtlError) {
         let row = self.known(project) or raise;
         let had = aliases_of(row.aliases);
         let mut u = ProjectUpdate { project: project, has_aliases: true };
@@ -217,11 +232,11 @@ locus Projects {
                 "project"
             );
         };
-        return self.update_held(u) or raise;
+        return self.update_once(u, t) or raise;
     }
 
-    /// `update`, holding the resource from its read to its write.
-    fn update_held(u: ProjectUpdate) -> Project fallible(CtlError) {
+    /// One try of `update`, from its reads to its write.
+    fn update_once(u: ProjectUpdate, t: Tries) -> Project fallible(CtlError) {
         let mut row = self.known(u.project) or raise;
         let before = self.view(row) or raise;
         if u.has_name {
@@ -291,7 +306,8 @@ locus Projects {
                 project_json(before),
                 project_json(after),
             ) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         return after;
     }
 
@@ -347,17 +363,18 @@ locus Projects {
 
     /// `archive`, inside the gate.
     fn archive_in_gate(r: ProjectRef) -> Project fallible(CtlError) {
-        self.store.hold("projects/" + r.project) or fail store_down(err);
-        let out = self.archive_held(r) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "projects/" + r.project };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.archive_once(r, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `archive`, holding the resource from its read to its write.
-    fn archive_held(r: ProjectRef) -> Project fallible(CtlError) {
+    /// One try of `archive`, from its reads to its write.
+    fn archive_once(r: ProjectRef, t: Tries) -> Project fallible(CtlError) {
         let mut row = self.known(r.project) or raise;
         if row.archived { return self.view(row) or raise; }
         if row.internal {
@@ -396,7 +413,8 @@ locus Projects {
                 project_json(after),
             ) or raise,
             revoked,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         return after;
     }
 
@@ -432,17 +450,18 @@ locus Projects {
 
     /// `set_budget`, inside the gate.
     fn set_budget_in_gate(b: BudgetRequest) -> Budget fallible(CtlError) {
-        self.store.hold("projects/" + b.project) or fail store_down(err);
-        let out = self.set_budget_held(b) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "projects/" + b.project };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.set_budget_once(b, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `set_budget`, holding the resource from its read to its write.
-    fn set_budget_held(b: BudgetRequest) -> Budget fallible(CtlError) {
+    /// One try of `set_budget`, from its reads to its write.
+    fn set_budget_once(b: BudgetRequest, t: Tries) -> Budget fallible(CtlError) {
         let mut row = self.known(b.project) or raise;
         let set = budget_set_of(
             b.allowance_micros,
@@ -465,7 +484,8 @@ locus Projects {
                 before,
                 budget_json(after),
             ) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         return after;
     }
 
@@ -524,17 +544,18 @@ locus Projects {
                     + "` and the Board decides it"
             );
         }
-        self.store.hold("projects/" + l.project) or fail store_down(err);
-        let out = self.set_limits_held(l) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "projects/" + l.project };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.set_limits_once(l, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `set_limits`, holding the resource from its read to its write.
-    fn set_limits_held(l: LimitsRequest) -> LimitSet fallible(CtlError) {
+    /// One try of `set_limits`, from its reads to its write.
+    fn set_limits_once(l: LimitsRequest, t: Tries) -> LimitSet fallible(CtlError) {
         let mut row = self.known(l.project) or raise;
         check_limits(l.limits, "project,model", "limits") or raise;
         let before = limits_json(row.limits.items);
@@ -547,7 +568,8 @@ locus Projects {
                 "{\"limits\": " + before + "}",
                 "{\"limits\": " + limits_json(row.limits.items) + "}",
             ) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         let mut out = LimitSet { };
         out.limits = row.limits.items;
         return out;
@@ -670,17 +692,18 @@ locus Keys {
 
     /// `create`, inside the gate.
     fn create_in_gate(c: KeyCreate) -> Key fallible(CtlError) {
-        self.store.hold("projects/" + c.project) or fail store_down(err);
-        let out = self.create_held(c) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "projects/" + c.project };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.create_once(c, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `create`, holding the resource from its read to its write.
-    fn create_held(c: KeyCreate) -> Key fallible(CtlError) {
+    /// One try of `create`, from its reads to its write.
+    fn create_once(c: KeyCreate, t: Tries) -> Key fallible(CtlError) {
         let held = self.project_of(c.project) or raise;
         // a key is held within what its project spends: its parent's for an
         // inheriting child
@@ -737,7 +760,8 @@ locus Keys {
         let added = self.store.insert_key(
             row,
             checked_change("create", key_target(row), "", key_json(v)) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         if !added { fail entropy_down("key id " + id + " was drawn twice; ask again"); }
         v.has_secret = true;
         v.secret = secret;
@@ -774,17 +798,18 @@ locus Keys {
 
     /// `update`, inside the gate.
     fn update_in_gate(u: KeyUpdate) -> Key fallible(CtlError) {
-        self.store.hold("projects/" + u.project) or fail store_down(err);
-        let out = self.update_held(u) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "projects/" + u.project };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.update_once(u, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `update`, holding the resource from its read to its write.
-    fn update_held(u: KeyUpdate) -> Key fallible(CtlError) {
+    /// One try of `update`, from its reads to its write.
+    fn update_once(u: KeyUpdate, t: Tries) -> Key fallible(CtlError) {
         let mut k = self.known(u.project, u.key) or raise;
         let held = self.project_of(u.project) or raise;
         if held.internal {
@@ -848,7 +873,8 @@ locus Keys {
         self.store.update_key(
             k,
             checked_change("update", key_target(k), key_json(before), key_json(after)) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         return after;
     }
 
@@ -865,17 +891,18 @@ locus Keys {
 
     /// `revoke`, inside the gate.
     fn revoke_in_gate(r: KeyRef) -> Key fallible(CtlError) {
-        self.store.hold("projects/" + r.project) or fail store_down(err);
-        let out = self.revoke_held(r) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "projects/" + r.project };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.revoke_once(r, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `revoke`, holding the resource from its read to its write.
-    fn revoke_held(r: KeyRef) -> Key fallible(CtlError) {
+    /// One try of `revoke`, from its reads to its write.
+    fn revoke_once(r: KeyRef, t: Tries) -> Key fallible(CtlError) {
         let mut k = self.known(r.project, r.key) or raise;
         let now = now_seconds();
         if k.revoked { return key_view(k, now); }
@@ -898,7 +925,8 @@ locus Keys {
         self.store.update_key(
             k,
             checked_change("revoke", key_target(k), key_json(before), key_json(after)) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         return after;
     }
 

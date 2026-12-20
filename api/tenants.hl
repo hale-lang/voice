@@ -127,6 +127,7 @@ fn ensure_habitat(store: st::Store) -> String fallible(st::StoreError) {
     store.insert_project(
         row,
         change_of("create", "projects/" + id, "", project_json(new_project_view(row))),
+        st::Expect { },
     ) or raise;
     adopt_legacy(store, id) or raise;
     return id;
@@ -139,20 +140,40 @@ fn ensure_habitat(store: st::Store) -> String fallible(st::StoreError) {
 fn adopt_legacy(store: st::Store, habitat: String) fallible(st::StoreError) {
     let all = store.projects() or raise;
     for p in all.rows {
-        if is_legacy_tenant(p, habitat) {
-            let before = project_json(new_project_view(p));
-            let mut child = p;
-            child.parent = habitat;
-            store.update_project(
-                child,
-                change_of(
-                    "update",
-                    "projects/" + p.id,
-                    before,
-                    project_json(new_project_view(child)),
-                ),
-            ) or raise;
-        }
+        if is_legacy_tenant(p, habitat) { made_child(store, p.id, habitat) or raise; }
+    }
+}
+
+/// Project `id` made a child of `habitat`, unless it has a parent: as it
+/// now stands. Written only over the row it read, so what the operator sets
+/// meanwhile, on any api instance, is kept.
+fn made_child(
+    store: st::Store,
+    id: String,
+    habitat: String
+) -> st::ProjectRow fallible(st::StoreError) {
+    let target = "projects/" + id;
+    let t = Tries { store: store, target: target, also: st::HIERARCHY };
+    while true {
+        t.begin() or raise;
+        let p = store.project(id) or raise;
+        if !p.present || len(p.parent) > 0 { return p; }
+        let mut child = p;
+        child.parent = habitat;
+        store.update_project(
+            child,
+            change_of(
+                "update",
+                target,
+                project_json(new_project_view(p)),
+                project_json(new_project_view(child)),
+            ),
+            t.expect,
+        ) or {
+            if t.lost(err) { continue; }
+            fail err;
+        };
+        return child;
     }
 }
 
@@ -187,12 +208,7 @@ fn as_in_force(store: st::Store, p: st::ProjectRow) -> st::ProjectRow fallible(s
     if len(out.parent) == 0 {
         let h = ensure_habitat(store) or raise;
         if len(h) == 0 { return p; }
-        let before = project_json(new_project_view(out));
-        out.parent = h;
-        store.update_project(
-            out,
-            change_of("update", "projects/" + out.id, before, project_json(new_project_view(out))),
-        ) or raise;
+        out.parent = (made_child(store, p.id, h) or raise).parent;
     }
     let parent = store.project(out.parent) or raise;
     if !parent.present || parent.archived {
@@ -277,11 +293,12 @@ fn tenant_key(store: st::Store, label: String, digest: String) -> st::KeyRow fal
         row.data_classes.items.push("internal") or discard;
         row.position = "the habitat's organism " + label + ", calling voice";
         let made = project_json(new_project_view(row));
-        // a child, made as any change of a parent is, the hierarchy held
-        if len(parent) > 0 { store.hold(HIERARCHY) or fail metering_failed(err); }
+        // it expects nothing: the habitat's project is a child of none, and
+        // the store moves the hierarchy on with a child made
         store.insert_project(
             row,
             change_of("create", "projects/" + pid, "", made),
+            st::Expect { },
         ) or fail metering_failed(err);
         p = store.project(pid) or fail metering_failed(err);
     }
@@ -292,18 +309,7 @@ fn tenant_key(store: st::Store, label: String, digest: String) -> st::KeyRow fal
     let keys = store.keys(pid) or fail metering_failed(err);
     for k in keys.rows {
         if is_tenant_key(k) && !k.revoked && k.digest != digest {
-            let mut gone = k;
-            gone.revoked = true;
-            gone.revoked_at = now;
-            store.update_key(
-                gone,
-                change_of(
-                    "revoke",
-                    key_target(gone),
-                    key_json(key_view(k, now)),
-                    key_json(key_view(gone, now)),
-                ),
-            ) or fail metering_failed(err);
+            revoke_rotated(store, k, now) or fail metering_failed(err);
         }
         if is_tenant_key(k) && !k.revoked && k.digest == digest { return k; }
     }
@@ -319,8 +325,38 @@ fn tenant_key(store: st::Store, label: String, digest: String) -> st::KeyRow fal
     store.insert_key(
         row,
         change_of("create", key_target(row), "", key_json(key_view(row, now))),
+        st::Expect { },
     ) or fail metering_failed(err);
     return row;
+}
+
+/// A tenant's key `old`, of an earlier value of its member, revoked: the
+/// row read anew, and written only as it was read, so what the operator
+/// sets on it meanwhile is kept.
+fn revoke_rotated(store: st::Store, old: st::KeyRow, now: Time) fallible(st::StoreError) {
+    let t = Tries { store: store, target: "projects/" + old.project };
+    while true {
+        t.begin() or raise;
+        let k = store.key(old.id) or raise;
+        if !k.present || k.revoked { return; }
+        let mut gone = k;
+        gone.revoked = true;
+        gone.revoked_at = now;
+        store.update_key(
+            gone,
+            change_of(
+                "revoke",
+                key_target(gone),
+                key_json(key_view(k, now)),
+                key_json(key_view(gone, now)),
+            ),
+            t.expect,
+        ) or {
+            if t.lost(err) { continue; }
+            fail err;
+        };
+        return;
+    }
 }
 
 /// A change voice made itself, for a tenant, recorded as a write on the

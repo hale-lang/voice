@@ -91,7 +91,7 @@ scan without the index arithmetic.
 
 **Status (2026-11-20, hale v0.36.1):** unconfirmed either way. The 2026-11-06 status called it fixed by hale-lang/hale#1832 (v0.32.0), but that issue is a different shape (a fallible member's write through a record parameter), and voice's reproduction still failed on 0.32.6 (below). On v0.36.1 a reduction of `rotate_token_held`'s shape (a fallible `view` bound with `let mut`, the record handed by value to a call nested in another call's `or raise` arguments, then written and returned) keeps the write, but so did the 0.30.1 reduction. Voice's reproduction (revert the copy, run `api/tests/nodes_test.hl`) was not re-run for this re-read. Not filed upstream. The fresh copy stays.
 
-**hale 0.30.1** (not 0.30.0). In `Nodes.rotate_token_held` (api/nodes.hl),
+**hale 0.30.1** (not 0.30.0). In `Nodes.rotate_token_held` (api/nodes.hl; `rotate_token_once` since),
 `let mut after = self.view(row) or raise;` was passed by value to
 `node_change_json(after)` (inside `checked_change(...) or raise`, an
 argument to `self.store.update_node(...)`), and then written:

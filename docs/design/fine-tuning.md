@@ -396,8 +396,8 @@ it.
 
 **The job is claimed atomically**, in one transaction:
 
-1. take the placement's advisory lock, as a write takes the lock on its
-   path;
+1. move the node's version on, as any write of its seats does, and take
+   the placement's advisory lock;
 2. check that the placement's seat carries no run;
 3. claim the job by a conditional transition: `UPDATE` it to
    `validating_files` and this placement `WHERE` its status is still

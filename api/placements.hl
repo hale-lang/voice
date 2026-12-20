@@ -195,14 +195,12 @@ type PlacementList { data: bounded[Placement; 256]; }
 locus Placements {
     params {
         store: st::Store;
-        // serializes the store's use across requests (store/lock.hl): the admin plane takes turns, a row at a time
-        gate: st::Lock = st::Lock { };
         // the recipes a model's weights come from (recipes.hl), and the
-        // runtimes that serve them (runtimes.hl), behind the same gate
-        recipes: Recipes = Recipes { store: self.store, gate: self.gate };
-        runtimes: Runtimes = Runtimes { store: self.store, gate: self.gate };
+        // runtimes that serve them (runtimes.hl)
+        recipes: Recipes = Recipes { store: self.store };
+        runtimes: Runtimes = Runtimes { store: self.store };
         // the seats a placement creates and removes (nodes.hl): the api's
-        // own, which tell the node its assignment, behind the same gate
+        // own, which tell the node its assignment
         seats: Seats;
         // voice's default picks (suggestions.hl): catalog/picks.json, read
         // at start, "" when none was found
@@ -211,59 +209,42 @@ locus Placements {
         // read at start; none when it was refused or not found
         roles: ArrangementRoles = ArrangementRoles { };
         // what applying an arrangement writes beside placements: a catalog
-        // model for a recipe the catalog has none of, a project's aliases;
-        // behind the same gate
-        catalog: Catalog = Catalog { store: self.store, gate: self.gate, recipes: self.recipes };
-        projects: Projects = Projects { store: self.store, gate: self.gate };
+        // model for a recipe the catalog has none of, a project's aliases
+        catalog: Catalog = Catalog { store: self.store, recipes: self.recipes };
+        projects: Projects = Projects { store: self.store };
     }
 
     /// `listNodeDownloads`: what node `r` has on disk of the models voice
     /// knows, by variant (downloads.hl).
     fn downloads(r: NodeRef) -> NodeDownloads fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.downloads_in_gate(r.node) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.downloads_named(r.node) or raise;
     }
 
-    fn downloads_in_gate(node: String) -> NodeDownloads fallible(CtlError) {
+    fn downloads_named(node: String) -> NodeDownloads fallible(CtlError) {
         let n = self.store.node(node) or fail store_down(err);
         if !n.present { fail missing("no node " + node); }
         let inv = self.store.inventory(node) or fail store_down(err);
         let rows = self.store.placements() or fail store_down(err);
-        let recipes = self.recipes.bodies_in_gate() or raise;
+        let recipes = self.recipes.bodies() or raise;
         return node_downloads(node, inv, recipes, rows);
     }
 
     /// `listRecipeFits`: a page of recipes, each variant judged on every
     /// node and pair of the fleet, now and with nothing placed (fits.hl).
-    fn fits(a: RecipeAsk) -> RecipeFits fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.fits_in_gate(a) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
     @unbounded
-    fn fits_in_gate(a: RecipeAsk) -> RecipeFits fallible(CtlError) {
-        let page = self.recipes.list_in_gate(a) or raise;
+    fn fits(a: RecipeAsk) -> RecipeFits fallible(CtlError) {
+        let page = self.recipes.list(a) or raise;
         let mut out = RecipeFits {
             has_next_cursor: page.has_next_cursor,
             next_cursor: page.next_cursor,
         };
         let mut recipes = FitRecipes { };
         for s in page.data {
-            recipes.items.push(self.recipes.get_in_gate(s.id) or raise) or discard;
+            recipes.items.push(self.recipes.get_named(s.id) or raise) or discard;
         }
-        let nodes = self.fleet_nodes_in_gate() or raise;
-        let placed = self.placed_now_in_gate() or raise;
-        let usable = self.runtimes.usable_in_gate() or raise;
+        let nodes = self.fleet_nodes() or raise;
+        let placed = self.placed_now() or raise;
+        let usable = self.runtimes.usable() or raise;
         let checks = self.store.link_checks() or fail store_down(err);
         let now = now_seconds();
         // what the placements' seats generated at, the last days (speed.hl)
@@ -358,7 +339,7 @@ locus Placements {
         pair: Bool
     ) -> NodeSuggestion fallible(CtlError) {
         if !s.has_recipe || !s.has_variant { return s; }
-        let recipe = self.recipes.get_in_gate(s.recipe) or { return s; };
+        let recipe = self.recipes.get_named(s.recipe) or { return s; };
         let v = variant_body_of(recipe.variants.text, s.variant);
         let mut out = s;
         out.downloaded = variant_whole(v, held) && (!pair || variant_whole(v, peer));
@@ -368,16 +349,10 @@ locus Placements {
     /// `suggestNodeModels`: for each category voice ships, the model it
     /// would place on node `r` (suggestions.hl).
     fn suggest(r: NodeRef) -> NodeSuggestions fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.suggest_in_gate(r.node) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.suggest_named(r.node) or raise;
     }
 
-    fn suggest_in_gate(node: String) -> NodeSuggestions fallible(CtlError) {
+    fn suggest_named(node: String) -> NodeSuggestions fallible(CtlError) {
         let n = self.store.node(node) or fail store_down(err);
         if !n.present || n.revoked { fail missing("no node " + node); }
         let mut out = NodeSuggestions { node: node };
@@ -414,7 +389,7 @@ locus Placements {
                 serving = serving + serving_lines(p);
             }
         }
-        let usable = self.runtimes.usable_in_gate() or raise;
+        let usable = self.runtimes.usable() or raise;
         let mut rest = cats;
         while len(rest) > 0 {
             let nl = std::str::index_of(rest, "\n");
@@ -594,7 +569,7 @@ locus Placements {
                 s.reason = "placed here as " + s.placed;
                 return s;
             }
-            let recipe = self.recipes.get_in_gate(id) or Recipe { };
+            let recipe = self.recipes.get_named(id) or Recipe { };
             if len(recipe.id) == 0 {
                 if len(why) == 0 {
                     why = "recipe " + id + " is not one voice ships or the operator allows";
@@ -635,7 +610,7 @@ locus Placements {
     fn held_by(r: st::PlacementRow) -> Int fallible(CtlError) {
         let reserved = std::json::find_int_field(r.body, "reserved_bytes");
         if reserved > 0 { return footprint(reserved); }
-        let recipe = self.recipes.get_in_gate(std::json::find_string_field(r.body, "recipe")) or {
+        let recipe = self.recipes.get_named(std::json::find_string_field(r.body, "recipe")) or {
             return footprint(0);
         };
         let v = variant_body_of(
@@ -647,16 +622,6 @@ locus Placements {
 
     /// `listPlacements`: those not withdrawn.
     fn list() -> PlacementList fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.list_in_gate() or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn list_in_gate() -> PlacementList fallible(CtlError) {
         let rows = self.store.placements() or fail store_down(err);
         let mut out = PlacementList { };
         for r in rows.rows {
@@ -670,16 +635,6 @@ locus Placements {
 
     /// `createPlacement`.
     fn create(c: PlacementCreate) -> Placement fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.create_in_gate(c) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn create_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
         let t = Tries { store: self.store, target: st::PLACEMENTS };
         while true {
             t.begin() or fail store_down(err);
@@ -762,7 +717,7 @@ locus Placements {
                 "model"
             );
         }
-        let recipe = self.recipes.get_in_gate(m.recipe) or raise;
+        let recipe = self.recipes.get_named(m.recipe) or raise;
         let leader = c.nodes.at(0) or "";
         let follower = if parts == 2 { c.nodes.at(1) or "" } else { "" };
         if parts == 2 && follower == leader {
@@ -831,7 +786,7 @@ locus Placements {
             if len(refused) > 0 { fail bad(refused, "nodes"); }
         }
 
-        let all = self.runtimes.usable_in_gate() or raise;
+        let all = self.runtimes.usable() or raise;
         // the model's own contract, which may differ from its recipe's
         // default: it is what its requests are served as, and what its
         // runtime is picked by
@@ -983,7 +938,7 @@ locus Placements {
         let stored = (self.store.inventory(node) or fail store_down(err)).blobs;
         let readied = self.readied_on(node) or raise;
         let judging = judging_store(judging_add(Judging { }, node, hw, held), stored, readied);
-        let all = self.runtimes.usable_in_gate() or raise;
+        let all = self.runtimes.usable() or raise;
         let mut out = Placement {
             id: c.id,
             kind: c.kind,
@@ -1008,7 +963,7 @@ locus Placements {
                     "models"
                 );
             }
-            let recipe = self.recipes.get_in_gate(m.recipe) or raise;
+            let recipe = self.recipes.get_named(m.recipe) or raise;
             // a trained recipe served only where the node serves adapters
             // and holds its adapter, as for a pinned placement
             let adapted = adapted_variant(recipe.variants.text);
@@ -1173,7 +1128,7 @@ locus Placements {
         let stored = (self.store.inventory(node) or fail store_down(err)).blobs;
         let readied = self.readied_on(node) or raise;
         let judging = judging_store(judging_add(Judging { }, node, hw, held), stored, readied);
-        let all = self.runtimes.usable_in_gate() or raise;
+        let all = self.runtimes.usable() or raise;
         // each base it lists a model voice trains, said before its trainer
         // is judged
         for x in c.models {
@@ -1284,7 +1239,7 @@ locus Placements {
                 "models"
             );
         }
-        let recipe = self.recipes.get_in_gate(m.recipe) or raise;
+        let recipe = self.recipes.get_named(m.recipe) or raise;
         trainable(x, recipe, contract_of(m.contract)) or raise;
         return recipe;
     }
@@ -1310,7 +1265,7 @@ locus Placements {
             if m.removed || len(m.recipe) == 0 || contract_of(m.contract) != "generative" {
                 continue;
             }
-            let recipe = self.recipes.get_in_gate(m.recipe) or Recipe { };
+            let recipe = self.recipes.get_named(m.recipe) or Recipe { };
             if len(recipe.id) == 0 || recipe.has_base { continue; }
             let variants = training_variants(recipe.variants.text);
             if std::json::array_first(variants).done { continue; }
@@ -1387,7 +1342,7 @@ locus Placements {
             let rank = rank_on(r.body, node);
             let theirs = placed_models(r);
             for t in theirs.items {
-                let recipe = self.recipes.get_in_gate(t.recipe) or Recipe { };
+                let recipe = self.recipes.get_named(t.recipe) or Recipe { };
                 if len(recipe.id) == 0 { continue; }
                 under_way = under_way
                     + disk_once(
@@ -1572,16 +1527,10 @@ locus Placements {
 
     /// `getPlacement`.
     fn get(r: PlacementRef) -> Placement fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.get_in_gate(r.placement) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.get_named(r.placement) or raise;
     }
 
-    fn get_in_gate(id: String) -> Placement fallible(CtlError) {
+    fn get_named(id: String) -> Placement fallible(CtlError) {
         let row = self.store.placement(id) or fail store_down(err);
         if !row.present || row.removed { fail missing("no placement " + id); }
         return placement_of(row) or raise;
@@ -1590,16 +1539,6 @@ locus Placements {
     /// `schedulePlacement`: the scheduler's decision for dynamic placement
     /// `d.placement` (schedule.hl), applied in one write, the node told.
     fn schedule(d: ScheduleDecision) -> Placement fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.schedule_in_gate(d) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn schedule_in_gate(d: ScheduleDecision) -> Placement fallible(CtlError) {
         let row = self.store.placement(d.placement) or fail store_down(err);
         // its node, which a placement keeps as long as it is: its seats are
         // turned only as they were read, so the changes say what they were
@@ -1703,16 +1642,10 @@ locus Placements {
 
     /// `removePlacement`.
     fn remove(r: PlacementRef) -> Placement fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.remove_in_gate(r.placement) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.remove_named(r.placement) or raise;
     }
 
-    fn remove_in_gate(id: String) -> Placement fallible(CtlError) {
+    fn remove_named(id: String) -> Placement fallible(CtlError) {
         let t = Tries { store: self.store, target: st::PLACEMENTS };
         while true {
             t.begin() or fail store_down(err);
@@ -1726,11 +1659,11 @@ locus Placements {
     /// One try of `remove`, from its reads to its write.
     fn remove_once(id: String, t: Tries) -> Placement fallible(CtlError) {
         // its nodes, the same as long as it is there; then what it is now
-        let placed = self.get_in_gate(id) or raise;
+        let placed = self.get_named(id) or raise;
         for n in placed.nodes {
             t.cover("nodes/" + n) or fail store_down(err);
         }
-        let v = self.get_in_gate(id) or raise;
+        let v = self.get_named(id) or raise;
         // the seats it made, each only while it is still its own (nodes.hl
         // `withdrawal`)
         let mut seats = st::SeatWrites { };
@@ -1780,24 +1713,14 @@ locus Placements {
 
     /// `planArrangement`: the plan for wants `w`, written nowhere.
     fn plan_arrangement(w: ArrangementWants) -> ArrangementPlan fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.plan_in_gate(w) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn plan_in_gate(w: ArrangementWants) -> ArrangementPlan fallible(CtlError) {
-        let planned = self.planned_in_gate(w) or raise;
+        let planned = self.planned(w) or raise;
         return planned.plan;
     }
 
     /// The plan for wants `w`, and the digest of the fleet it was made
     /// from (`fleet_basis`), one read of the fleet for both.
-    fn planned_in_gate(w: ArrangementWants) -> Planned fallible(CtlError) {
-        let f = self.arrangement_fleet_in_gate(w) or raise;
+    fn planned(w: ArrangementWants) -> Planned fallible(CtlError) {
+        let f = self.arrangement_fleet(w) or raise;
         let problem = check_wants(f, w, self.roles);
         if len(problem) > 0 { fail bad(problem, "wants"); }
         let basis = fleet_basis(f.nodes, f.placed, f.checks, f.now);
@@ -1834,18 +1757,8 @@ locus Placements {
 
     /// `listArrangements`.
     fn list_arrangements() -> ArrangementList fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.list_arrangements_in_gate() or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn list_arrangements_in_gate() -> ArrangementList fallible(CtlError) {
         let rows = self.store.arrangements() or fail store_down(err);
-        let basis = self.basis_in_gate() or raise;
+        let basis = self.basis() or raise;
         let mut out = ArrangementList { };
         for r in rows.rows {
             out.data.push(arrangement_of(r, basis)) or discard;
@@ -1855,35 +1768,19 @@ locus Placements {
 
     /// `getArrangement`.
     fn get_arrangement(r: ArrangementRef) -> Arrangement fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.get_arrangement_in_gate(r.arrangement) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.get_arrangement_named(r.arrangement) or raise;
     }
 
-    fn get_arrangement_in_gate(id: String) -> Arrangement fallible(CtlError) {
+    fn get_arrangement_named(id: String) -> Arrangement fallible(CtlError) {
         let row = self.store.arrangement(id) or fail store_down(err);
         if !row.present { fail missing("no arrangement " + id); }
-        let basis = self.basis_in_gate() or raise;
+        let basis = self.basis() or raise;
         return arrangement_of(row, basis);
     }
 
     /// `putArrangement`: wants kept as arrangement `p.arrangement`, checked
     /// as a plan checks them; a plan is not made.
     fn put_arrangement(p: ArrangementPut) -> Arrangement fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.put_arrangement_in_gate(p) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn put_arrangement_in_gate(p: ArrangementPut) -> Arrangement fallible(CtlError) {
         if !is_slug(p.arrangement) {
             fail bad(
                 "an arrangement's id is lowercase letters, digits and dashes, starting with a letter or digit, at most 63",
@@ -1891,7 +1788,7 @@ locus Placements {
             );
         }
         if len(p.name) > 200 { fail bad("`name` is at most 200 characters", "name"); }
-        let f = self.arrangement_fleet_in_gate(p.wants) or raise;
+        let f = self.arrangement_fleet(p.wants) or raise;
         let problem = check_wants(f, p.wants, self.roles);
         if len(problem) > 0 { fail bad(problem, "wants"); }
         let t = Tries { store: self.store, target: "arrangements/" + p.arrangement };
@@ -1938,16 +1835,10 @@ locus Placements {
 
     /// `removeArrangement`.
     fn remove_arrangement(r: ArrangementRef) -> Arrangement fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.remove_arrangement_in_gate(r.arrangement) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.remove_arrangement_named(r.arrangement) or raise;
     }
 
-    fn remove_arrangement_in_gate(id: String) -> Arrangement fallible(CtlError) {
+    fn remove_arrangement_named(id: String) -> Arrangement fallible(CtlError) {
         let t = Tries { store: self.store, target: "arrangements/" + id };
         while true {
             t.begin() or fail store_down(err);
@@ -1975,49 +1866,33 @@ locus Placements {
     /// fleet now, as `planArrangement` plans them; the plan's time and the
     /// fleet it was made against recorded. Asked for, never on its own.
     fn plan_saved_arrangement(r: ArrangementRef) -> ArrangementPlan fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.plan_saved_in_gate(r.arrangement) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.plan_saved_arrangement_named(r.arrangement) or raise;
     }
 
-    fn plan_saved_in_gate(id: String) -> ArrangementPlan fallible(CtlError) {
+    fn plan_saved_arrangement_named(id: String) -> ArrangementPlan fallible(CtlError) {
         let row = self.store.arrangement(id) or fail store_down(err);
         if !row.present { fail missing("no arrangement " + id); }
         let wants = ArrangementWants::api_decode(row.body) or ArrangementWants { };
         // recorded against the fleet the plan was made from, and only on
         // the revision it planned: wants saved again meanwhile, on any
         // instance, stay unplanned
-        let planned = self.planned_in_gate(wants) or raise;
+        let planned = self.planned(wants) or raise;
         self.store.plan_arrangement_at(id, row.revision, now_seconds(), planned.basis)
         or fail store_down(err);
         return planned.plan;
     }
 
     /// The fleet now as a plan depends on it (`fleet_basis`).
-    fn basis_in_gate() -> String fallible(CtlError) {
-        let f = self.arrangement_fleet_in_gate(ArrangementWants { }) or raise;
+    fn basis() -> String fallible(CtlError) {
+        let f = self.arrangement_fleet(ArrangementWants { }) or raise;
         return fleet_basis(f.nodes, f.placed, f.checks, f.now);
     }
 
     /// `applyArrangement`: plan `a` carried out, as ordinary placements, in
     /// a safe order (arranger.hl, "carrying a plan out"); refused with the
     /// fresh plan when it is no longer the plan the fleet would get.
-    fn apply_arrangement(a: ArrangementApply) -> ArrangementApplied fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.apply_in_gate(a) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
     @bounded_by(a.plan)
-    fn apply_in_gate(a: ArrangementApply) -> ArrangementApplied fallible(CtlError) {
+    fn apply_arrangement(a: ArrangementApply) -> ArrangementApplied fallible(CtlError) {
         if a.plan.add.count() > 0 && len(a.account) == 0 {
             fail bad("`account` names the account the seats it adds spend", "account");
         }
@@ -2028,7 +1903,7 @@ locus Placements {
             let p = self.store.project(a.project) or fail store_down(err);
             if !p.present { fail bad("no project " + a.project, "project"); }
         }
-        let fresh = self.plan_in_gate(a.wants) or raise;
+        let fresh = self.plan_arrangement(a.wants) or raise;
         if plan_key(fresh) != plan_key(a.plan) {
             return ArrangementApplied {
                 outcome: ApplyOutcome::drifted,
@@ -2073,7 +1948,7 @@ locus Placements {
         a: ArrangementApply
     ) -> String fallible(CtlError) {
         if s.action == ApplyAction::remove {
-            self.remove_in_gate(s.target) or raise;
+            self.remove_named(s.target) or raise;
             return "";
         }
         if s.action == ApplyAction::catalog {
@@ -2081,7 +1956,7 @@ locus Placements {
             for x in p.add {
                 if x.model == s.target { recipe = x.recipe; }
             }
-            self.catalog.create_in_gate(
+            self.catalog.create(
                 CatalogModelCreate { id: s.target, has_recipe: true, recipe: recipe },
             ) or raise;
             return "";
@@ -2104,12 +1979,12 @@ locus Placements {
             for n in add.nodes {
                 c.nodes.push(n) or discard;
             }
-            self.create_in_gate(c) or raise;
+            self.create(c) or raise;
             return "";
         }
         if s.action == ApplyAction::alias {
             let alias = plan_alias(p, s.target);
-            self.projects.set_alias_in_gate(a.project, alias.alias, alias.model) or raise;
+            self.projects.set_alias(a.project, alias.alias, alias.model) or raise;
             return "";
         }
         return "no step " + apply_action_name(s.action);
@@ -2119,7 +1994,7 @@ locus Placements {
     /// against them does not depend on when each enrolled: each with its
     /// links as the coordinator uses them (cabling.hl), its hardware, and
     /// why no model can be placed on it.
-    fn fleet_nodes_in_gate() -> ArrangeNodes fallible(CtlError) {
+    fn fleet_nodes() -> ArrangeNodes fallible(CtlError) {
         let mut out = ArrangeNodes { };
         let nodes = self.store.nodes() or fail store_down(err);
         let mut ids = "\n";
@@ -2158,7 +2033,7 @@ locus Placements {
     /// holds (its largest model's). So is a training placement, which
     /// serves none of its bases (`training`), with the bases it lists, and
     /// the memory it holds (the largest training figure it allows).
-    fn placed_now_in_gate() -> ArrangePlacedList fallible(CtlError) {
+    fn placed_now() -> ArrangePlacedList fallible(CtlError) {
         let mut out = ArrangePlacedList { };
         let catalog = self.store.models() or fail store_down(err);
         let rows = self.store.placements() or fail store_down(err);
@@ -2205,13 +2080,13 @@ locus Placements {
     /// The fleet as the store holds it now: its nodes in the order of
     /// their ids, so a plan does not depend on when each enrolled; what is
     /// placed; and the models wants `w` may be filled with.
-    fn arrangement_fleet_in_gate(w: ArrangementWants) -> ArrangeFleet fallible(CtlError) {
+    fn arrangement_fleet(w: ArrangementWants) -> ArrangeFleet fallible(CtlError) {
         let mut f = ArrangeFleet {
             now: now_seconds(),
-            usable: self.runtimes.usable_in_gate() or raise,
+            usable: self.runtimes.usable() or raise,
             checks: self.store.link_checks() or fail store_down(err),
-            nodes: self.fleet_nodes_in_gate() or raise,
-            placed: self.placed_now_in_gate() or raise,
+            nodes: self.fleet_nodes() or raise,
+            placed: self.placed_now() or raise,
         };
         let catalog = self.store.models() or fail store_down(err);
         // the models a want may be filled with: each pin's, and each wanted
@@ -2242,14 +2117,14 @@ locus Placements {
                 if len(m.model) > 0 { f.models.items.push(m) or discard; }
             }
         }
-        f.holdings = self.holdings_in_gate(f) or raise;
+        f.holdings = self.holdings(f) or raise;
         return f;
     }
 
     /// What each node of `f` holds whole of the variants of `f`'s models,
     /// from what it last reported its store holds (downloads.hl
     /// `variant_whole`): a variant held whole is not fetched again.
-    fn holdings_in_gate(f: ArrangeFleet) -> NodeHoldings fallible(CtlError) {
+    fn holdings(f: ArrangeFleet) -> NodeHoldings fallible(CtlError) {
         let mut out = NodeHoldings { };
         for n in f.nodes.items {
             let held = self.holdings_on(n.id, f.models) or raise;
@@ -2287,7 +2162,7 @@ locus Placements {
     fn arrangement_model(catalog: st::ModelRows, id: String) -> ArrangeModel fallible(CtlError) {
         for row in catalog.rows {
             if !row.removed && row.id == id && len(row.recipe) > 0 {
-                let recipe = self.recipes.get_in_gate(row.recipe) or Recipe { };
+                let recipe = self.recipes.get_named(row.recipe) or Recipe { };
                 if len(recipe.id) == 0 { return ArrangeModel { }; }
                 return ArrangeModel {
                     model: row.id,
@@ -2297,7 +2172,7 @@ locus Placements {
                 };
             }
         }
-        let recipe = self.recipes.get_in_gate(id) or Recipe { };
+        let recipe = self.recipes.get_named(id) or Recipe { };
         if len(recipe.id) == 0 { return ArrangeModel { }; }
         for row in catalog.rows {
             if !row.removed && row.recipe == id {

@@ -210,8 +210,6 @@ const SERVERS: String = ",vllm,llama-server,decision,tensorfold,sd-server,unslot
 locus Runtimes {
     params {
         store: st::Store;
-        // serializes the store's use across requests (store/lock.hl): the admin plane takes turns, a row at a time
-        gate: st::Lock = st::Lock { };
         // the shipped runtimes' bodies, checked, one a line (`shipped_runtimes`)
         shipped: String = "";
     }
@@ -219,16 +217,6 @@ locus Runtimes {
     /// `listRuntimes`: voice's own the operator has not held, then the
     /// operator's not withdrawn.
     fn list() -> RuntimeList fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.list_in_gate() or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn list_in_gate() -> RuntimeList fallible(CtlError) {
         let mut out = RuntimeList { };
         let rows = self.store.runtimes() or fail store_down(err);
         let v = std::str::bytes_view(self.shipped);
@@ -253,16 +241,6 @@ locus Runtimes {
 
     /// `createRuntime`.
     fn create(c: RuntimeCreate) -> Runtime fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.create_in_gate(c) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
-    }
-
-    fn create_in_gate(c: RuntimeCreate) -> Runtime fallible(CtlError) {
         let body = runtime_body(c);
         if std::str::starts_with(body, "!") {
             fail bad(refusal_message(body), recipe_param(body));
@@ -282,16 +260,10 @@ locus Runtimes {
 
     /// `getRuntime`.
     fn get(r: RuntimeRef) -> Runtime fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.get_in_gate(r.runtime) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.get_named(r.runtime) or raise;
     }
 
-    fn get_in_gate(id: String) -> Runtime fallible(CtlError) {
+    fn get_named(id: String) -> Runtime fallible(CtlError) {
         let row = self.store.runtime(id) or fail store_down(err);
         if row.present {
             if row.removed { fail missing("no runtime " + id + "; it was withdrawn"); }
@@ -304,16 +276,10 @@ locus Runtimes {
 
     /// `removeRuntime`: an operator's runtime no placement uses.
     fn remove(r: RuntimeRef) -> Runtime fallible(CtlError) {
-        self.gate.enter();
-        let gated = self.remove_in_gate(r.runtime) or {
-            self.gate.leave();
-            fail err;
-        };
-        self.gate.leave();
-        return gated;
+        return self.remove_named(r.runtime) or raise;
     }
 
-    fn remove_in_gate(id: String) -> Runtime fallible(CtlError) {
+    fn remove_named(id: String) -> Runtime fallible(CtlError) {
         // removed over the placements as they were read, so none made
         // meanwhile on it is left naming what is gone
         let t = Tries { store: self.store, target: st::PLACEMENTS };
@@ -328,7 +294,7 @@ locus Runtimes {
 
     /// One try of `remove`, from its reads to its write.
     fn remove_once(id: String, t: Tries) -> Runtime fallible(CtlError) {
-        let v = self.get_in_gate(id) or raise;
+        let v = self.get_named(id) or raise;
         if v.origin == Origin::shipped {
             fail clash("voice ships runtime " + id + "; it cannot be removed");
         }
@@ -352,10 +318,10 @@ locus Runtimes {
         return v;
     }
 
-    /// Every runtime a placement may choose, inside the gate (placements.hl):
+    /// Every runtime a placement may choose (placements.hl):
     /// the list, shipped first.
-    fn usable_in_gate() -> RuntimeList fallible(CtlError) {
-        return self.list_in_gate() or raise;
+    fn usable() -> RuntimeList fallible(CtlError) {
+        return self.list() or raise;
     }
 }
 

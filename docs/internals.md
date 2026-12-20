@@ -1438,8 +1438,8 @@ seat's view and summary carry it as `load_ms` with how many `loads` it is
 of, once one is measured (the Nodes screen's "loads in"), and an interest's
 estimate reads it (below).
 
-A dynamic placement (`PlacementCreate.kind: dynamic`) is made by the same
-gate as a pinned one (api/placements.hl `create_dynamic`): its one
+A dynamic placement (`PlacementCreate.kind: dynamic`) is checked as a
+pinned one is (api/placements.hl `create_dynamic`): its one
 node, its `models` (1 to 8, each a catalog model made from a recipe, each
 at most once) and its `tenure` (900 to 86400 s, 3600 when it names none).
 Each model is fitted to the node as a pinned placement's model is
@@ -1523,7 +1523,7 @@ by one on every change, which the store writes only at the revision its
 writer read (`revise_placement`, compared in the `UPDATE` itself, so two
 api instances never both apply a change decided from one read). The
 placement's `model` column is empty for a dynamic one, whose models are in
-its body. The arranger treats it as the operator's: `placed_now_in_gate`
+its body. The arranger treats it as the operator's: `placed_now`
 marks it `dynamic`, a plan always keeps it (its memory taken, its models
 beside every add on its node) and never keeps it for a want, removes it or
 reuses its seats.
@@ -1648,7 +1648,7 @@ compares a bearer with it on the sealed side (`Credential.matches`), and
 both the endpoint and the command refuse to issue one.
 
 A training placement (`PlacementCreate.kind: training`,
-[`design/fine-tuning.md`](./design/fine-tuning.md)) is made by a gate of
+[`design/fine-tuning.md`](./design/fine-tuning.md)) has checks of
 its own (`create_training`): its one node, its `models` (the bases
 it allows, 0 to 8, each at most once, each naming no runtime), its trainer
 (`runtime`, optional) and no `tenure` (`422` when it names one). Its

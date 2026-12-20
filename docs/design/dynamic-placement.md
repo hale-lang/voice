@@ -240,7 +240,7 @@ model's seat out of standby and the old
 one's back into it, deletes the interests it claimed, records the active
 model and why in the placement's body, raises the revision, writes the
 change and bumps the node's assignment; then it tells the node. The
-comparison is in the transaction, not the api's in-process gate, so it
+comparison is in the transaction, so it
 holds across api instances, and a brain that retries after a lost answer
 gets `409` for a decision already applied. On a `409` the brain decides
 again at its next tick.

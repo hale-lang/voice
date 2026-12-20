@@ -2675,6 +2675,8 @@ fn main() {
     trained_rollup(tuning, "memory");
     job_budgets(tuning, "memory");
     job_finishes(tuning, "memory");
+    fleet_reads(st::MemoryStore { }, "memory");
+    fleet_marks(st::MemoryStore { }, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -2817,6 +2819,11 @@ fn main() {
     job_finishes(pg, "postgres");
     training_before(pg);
     suppressed_before(pg);
+    pg.conn.exec(
+        "TRUNCATE seat_load, node_inventory, link_check, quota_window, seat_state, node_state, seat, node, \"limit\", account, catalog_model RESTART IDENTITY CASCADE",
+    );
+    fleet_reads(pg, "postgres");
+    fleet_marks(pg, "postgres");
 }
 
 /// A seat on `node-a` placed before migration 63, on a variant of
@@ -7217,4 +7224,462 @@ fn job_finishes(s: st::Store, label: String) {
             && !(s.model("ft:fin:full") or st::ModelRow { present: true }).present,
         label + ": and nothing of it written",
     );
+}
+
+// ---- the fleet read whole (`fleet_reads`) and its mark (`fleet_mark`)
+//
+// `fleet_reads` answers what the reads of each row answer: a fleet of
+// several nodes (one revoked, one never registered, one silent), seats with
+// states and placed loads, accounts (one archived, one with windows) and
+// models (one removed), read whole and row by row, compared row for row.
+// The mark moves with what a view shows, not with a heartbeat.
+
+fn fr_b(v: Bool) -> String { return if v { "t" } else { "f" }; }
+
+fn fr_tm(v: Time) -> String { return std::time::iso8601(v); }
+
+fn fr_fleet_said(f: st::FleetRow) -> String {
+    return f.node + "|" + f.version + "|" + f.capabilities + "|" + f.local + "|"
+        + fr_tm(f.registered_at) + "|" + to_string(f.applied_version) + "|" + fr_b(f.draining) + "|"
+        + to_string(f.protocol) + "|" + f.endpoints + "|" + f.features + "|" + fr_b(f.present);
+}
+
+fn fr_beat_said(x: st::Beat) -> String {
+    return fr_tm(x.at) + "|" + to_string(x.in_flight) + "|" + fr_b(x.present);
+}
+
+fn fr_node_said(n: st::NodeRow) -> String {
+    return n.id + "|" + n.name + "|" + n.token_digest + "|" + to_string(n.assignment_version) + "|"
+        + fr_tm(n.created_at) + "|" + fr_b(n.revoked) + "|" + fr_tm(n.revoked_at) + "|"
+        + fr_b(n.present);
+}
+
+fn fr_seat_said(s: st::SeatRow) -> String {
+    let mut serves = "";
+    for m in s.serves.items {
+        serves = serves + m.model + ",";
+    }
+    return s.ref + "|" + s.node + "|" + s.id + "|" + s.engine + "|" + s.account + "|" + serves + "|"
+        + st::jnames(s.data_classes.items) + "|" + to_string(s.concurrency) + "|" + fr_b(s.enabled)
+        + "|" + s.config + "|" + to_string(s.config_version) + "|" + fr_b(s.present);
+}
+
+fn fr_state_said(x: st::SeatStateRow) -> String {
+    return x.ref + "|" + x.node + "|" + x.seat + "|" + x.status + "|" + x.reason + "|"
+        + to_string(x.in_flight) + "|" + fr_b(x.has_progress) + "|" + to_string(x.done_bytes) + "|"
+        + to_string(x.total_bytes) + "|" + to_string(x.context) + "|" + x.pull + "|"
+        + to_string(x.prefill_rate) + "|" + fr_b(x.present) + "|" + fr_tm(x.since) + "|"
+        + to_string(x.report_version) + "|" + x.verified;
+}
+
+fn fr_account_said(a: st::AccountRow) -> String {
+    return a.id + "|" + a.name + "|" + a.provider + "|" + a.billing + "|"
+        + to_string(a.limits.items.count()) + "|" + fr_tm(a.created_at) + "|" + fr_b(a.archived)
+        + "|"
+        + fr_tm(a.archived_at) + "|" + fr_b(a.present);
+}
+
+fn fr_model_said(m: st::ModelRow) -> String {
+    return m.id + "|" + m.owned_by + "|" + m.kind + "|" + to_string(m.context_length) + "|"
+        + to_string(m.max_output_tokens) + "|" + fr_b(m.priced) + "|" + m.recipe + "|" + m.contract
+        + "|"
+        + fr_tm(m.created_at) + "|" + fr_b(m.removed) + "|" + fr_b(m.present);
+}
+
+fn fr_inventory_said(i: st::InventoryRow) -> String {
+    return i.node + "|" + i.blobs + "|" + i.inbox + "|" + to_string(i.files) + "|"
+        + to_string(i.bytes) + "|" + fr_tm(i.reported_at) + "|" + fr_b(i.present);
+}
+
+fn fr_check_said(c: st::LinkCheckRow) -> String {
+    return c.id + "|" + c.node_a + "|" + c.node_b + "|" + fr_tm(c.created_at) + "|" + c.master_addr
+        + "|" + c.image + "|" + c.result_a + "|" + c.result_b + "|" + fr_b(c.present);
+}
+
+fn fr_load_said(l: st::LoadTime) -> String {
+    return to_string(l.loads) + "|" + to_string(l.median_ms);
+}
+
+/// A seat on `node`, serving `model`, spending `account`, its config `config`.
+fn fr_seat(
+    node: String,
+    id: String,
+    account: String,
+    model: String,
+    config: String
+) -> st::SeatRow {
+    let mut s = st::SeatRow {
+        node: node,
+        id: id,
+        engine: "managed",
+        account: account,
+        config: config,
+    };
+    s.serves.items.push(st::SeatModel { model: model }) or discard;
+    s.data_classes.items.push("internal") or discard;
+    return s;
+}
+
+fn fr_placed(placement: String, variant: String) -> String {
+    return "{\"placement\": \"" + placement
+        + "\", \"model\": \"qwen3-8b\", \"variant\": {\"id\": \""
+        + variant + "\"}, \"runtime\": {\"id\": \"llama-server-b12977-cuda\"}}";
+}
+
+fn fr_load(node: String, seat: String, variant: String, id: Int, ms: Int) -> st::SeatLoadRow {
+    return st::SeatLoadRow {
+        node: node,
+        seat: seat,
+        id: id,
+        model: "qwen3-8b",
+        variant: variant,
+        runtime: "llama-server-b12977-cuda",
+        load_ms: ms,
+    };
+}
+
+/// The fleet the reads are compared over.
+fn fr_fleet(s: st::Store) {
+    let at = `2026-12-20T00:00:00Z`;
+    s.insert_account(
+        st::AccountRow { id: "acct-a", name: "A", billing: "none", created_at: at },
+        ch("create", "accounts/acct-a"),
+    ) or discard;
+    s.insert_account(
+        st::AccountRow { id: "acct-b", name: "B", billing: "metered", created_at: at },
+        ch("create", "accounts/acct-b"),
+    ) or discard;
+    let mut gone = s.account("acct-b") or st::AccountRow { };
+    gone.archived = true;
+    gone.archived_at = at;
+    s.update_account(gone, ch("archive", "accounts/acct-b"), st::Expect { }) or discard;
+    s.put_windows(
+        "acct-a",
+        "[{\"name\": \"five_hour\", \"used_percent\": 12.5, \"observed_at\": \"2026-12-20T00:00:00Z\", \"seat\": \"node-a/s1\"}, {\"name\": \"day\", \"used_percent\": 1, \"observed_at\": \"2026-12-20T00:00:00Z\"}]",
+    ) or discard;
+    s.insert_model(
+        st::ModelRow { id: "qwen3-8b", context_length: 32768, created_at: at },
+        ch("create", "models/qwen3-8b"),
+        st::Expect { },
+    ) or discard;
+    s.insert_model(
+        st::ModelRow { id: "old-model", created_at: at },
+        ch("create", "models/old-model"),
+        st::Expect { },
+    ) or discard;
+    let mut old = s.model("old-model") or st::ModelRow { };
+    old.removed = true;
+    old.removed_at = at;
+    s.update_model(old, ch("delete", "models/old-model"), st::Expect { }) or discard;
+    for id in ["node-a", "node-b", "node-c", "node-d"] {
+        s.insert_node(
+            st::NodeRow { id: id, name: id, token_digest: "ab01", created_at: at },
+            ch("create", "nodes/" + id),
+        ) or discard;
+    }
+    let mut revoked = s.node("node-d") or st::NodeRow { };
+    revoked.revoked = true;
+    revoked.revoked_at = at;
+    s.update_node(revoked, ch("revoke", "nodes/node-d"), st::Expect { }) or discard;
+    s.insert_seat(
+        fr_seat("node-a", "s1", "acct-a", "qwen3-8b", fr_placed("pl-1", "gguf-q8_0")),
+        ch("create", "nodes/node-a/seats/s1"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        fr_seat("node-a", "s2", "acct-b", "old-model", "{}"),
+        ch("create", "nodes/node-a/seats/s2"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        fr_seat("node-b", "s1", "acct-a", "qwen3-8b", fr_placed("pl-2", "gguf-q4_k_m")),
+        ch("create", "nodes/node-b/seats/s1"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        fr_seat("node-c", "s9", "acct-a", "qwen3-8b", "{}"),
+        ch("create", "nodes/node-c/seats/s9"),
+        st::Expect { },
+    ) or discard;
+    // node-a and node-b registered; node-c never did; node-b is silent
+    for id in ["node-a", "node-b"] {
+        s.put_fleet(
+            st::FleetRow {
+                node: id,
+                version: "0.1.0",
+                capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}]}",
+                local: "{\"paused\": false, \"paused_seats\": []}",
+                registered_at: at,
+                protocol: 3,
+                features: "[\"images\"]",
+            },
+        ) or discard;
+    }
+    s.put_beat("node-a", at, 2) or discard;
+    let mut report = st::SeatStateRows { };
+    report.rows.push(
+        st::SeatStateRow {
+            ref: "node-a/s1",
+            node: "node-a",
+            seat: "s1",
+            status: "up",
+            context: 32768,
+            in_flight: 1,
+        },
+    ) or discard;
+    report.rows.push(
+        st::SeatStateRow {
+            ref: "node-a/s2",
+            node: "node-a",
+            seat: "s2",
+            status: "fetching",
+            has_progress: true,
+            done_bytes: 10,
+            total_bytes: 100,
+        },
+    ) or discard;
+    s.put_seat_report("node-a", 3, report) or discard;
+    let mut other = st::SeatStateRows { };
+    other.rows.push(
+        st::SeatStateRow {
+            ref: "node-b/s1",
+            node: "node-b",
+            seat: "s1",
+            status: "down",
+            reason: "out of memory",
+        },
+    ) or discard;
+    s.put_seat_report("node-b", 2, other) or discard;
+    s.put_inventory(
+        st::InventoryRow {
+            node: "node-a",
+            blobs: "ab 10\n",
+            files: 1,
+            bytes: 10,
+            disk_total: 1000,
+            disk_free: 500,
+            reported_at: at,
+        },
+    ) or discard;
+    s.insert_link_check(
+        st::LinkCheckRow {
+            id: "lc-1",
+            node_a: "node-a",
+            node_b: "node-b",
+            created_at: at,
+            master_addr: "198.51.100.1",
+            image: "example.org/check@sha256:01",
+        },
+        st::Expect { },
+    ) or discard;
+    s.put_seat_load(fr_load("node-a", "s1", "gguf-q8_0", 1, 40000)) or discard;
+    s.put_seat_load(fr_load("node-a", "s1", "gguf-q8_0", 2, 45001)) or discard;
+    // a load of a key no seat is placed on now
+    s.put_seat_load(fr_load("node-a", "s1", "gguf-q6_k", 3, 9000)) or discard;
+}
+
+/// `r`, read whole, against each row's own read.
+fn fr_agree(s: st::Store, r: st::FleetReads, label: String) {
+    let nodes = s.nodes() or st::NodeRows { };
+    std::test::assert_eq_int(r.nodes.rows.count(), nodes.rows.count(), label + ": every node");
+    let mut i = 0;
+    for n in nodes.rows {
+        let w = r.nodes.rows.at(i) or st::NodeRow { };
+        std::test::assert_eq_str(
+            fr_node_said(w),
+            fr_node_said(n),
+            label + ": node " + n.id + " in order",
+        );
+        std::test::assert_eq_str(
+            fr_node_said(st::node_in(r, n.id)),
+            fr_node_said(s.node(n.id) or st::NodeRow { }),
+            label + ": node " + n.id,
+        );
+        std::test::assert_eq_str(
+            fr_fleet_said(st::fleet_in(r, n.id)),
+            fr_fleet_said(s.fleet(n.id) or st::FleetRow { }),
+            label + ": node " + n.id + "'s state",
+        );
+        std::test::assert_eq_str(
+            fr_beat_said(st::beat_in(r, n.id)),
+            fr_beat_said(s.beat(n.id) or st::Beat { }),
+            label + ": node " + n.id + "'s beat",
+        );
+        if r.whole {
+            std::test::assert_eq_str(
+                fr_inventory_said(st::inventory_in(r, n.id)),
+                fr_inventory_said(s.inventory_summary(n.id) or st::InventoryRow { }),
+                label + ": node " + n.id + "'s store",
+            );
+        }
+        let states = s.seat_states(n.id) or st::SeatStateRows { };
+        for x in states.rows {
+            std::test::assert_eq_str(
+                fr_state_said(st::seat_state_in(r, n.id, x.seat)),
+                fr_state_said(x),
+                label + ": seat state " + x.ref,
+            );
+        }
+        i = i + 1;
+    }
+    let seats = s.seats() or st::SeatRows { };
+    std::test::assert_eq_int(r.seats.rows.count(), seats.rows.count(), label + ": every seat");
+    i = 0;
+    for x in seats.rows {
+        std::test::assert_eq_str(
+            fr_seat_said(r.seats.rows.at(i) or st::SeatRow { }),
+            fr_seat_said(x),
+            label + ": seat " + x.ref + " in order",
+        );
+        std::test::assert_eq_str(
+            fr_seat_said(st::seat_in(r, x.node, x.id)),
+            fr_seat_said(s.seat(x.node, x.id) or st::SeatRow { }),
+            label + ": seat " + x.ref,
+        );
+        let held = std::json::find_string_field(x.config, "placement");
+        if r.whole && len(held) > 0 {
+            let variant = std::json::find_string_field(
+                std::json::find_field_raw(x.config, "variant"),
+                "id",
+            );
+            std::test::assert_eq_str(
+                fr_load_said(
+                    st::load_in(r, x.node, "qwen3-8b", variant, "llama-server-b12977-cuda"),
+                ),
+                fr_load_said(
+                    s.load_time(x.node, "qwen3-8b", variant, "llama-server-b12977-cuda")
+                    or st::LoadTime { },
+                ),
+                label + ": seat " + x.ref + "'s load time",
+            );
+        }
+        i = i + 1;
+    }
+    let accounts = s.accounts() or st::AccountRows { };
+    std::test::assert_eq_int(
+        r.accounts.rows.count(),
+        accounts.rows.count(),
+        label + ": every account",
+    );
+    for a in accounts.rows {
+        std::test::assert_eq_str(
+            fr_account_said(st::account_in(r, a.id)),
+            fr_account_said(a),
+            label + ": account " + a.id,
+        );
+        std::test::assert_eq_str(
+            st::windows_in(r, a.id),
+            s.windows(a.id) or "?",
+            label + ": account " + a.id + "'s windows",
+        );
+    }
+    std::test::assert_eq_str(
+        fr_account_said(st::account_in(r, "no-such")),
+        fr_account_said(s.account("no-such") or st::AccountRow { }),
+        label + ": an account there is none of",
+    );
+    if !r.whole { return; }
+    let models = s.models() or st::ModelRows { };
+    std::test::assert_eq_int(r.models.rows.count(), models.rows.count(), label + ": every model");
+    for m in models.rows {
+        std::test::assert_eq_str(
+            fr_model_said(st::model_in(r, m.id)),
+            fr_model_said(m),
+            label + ": model " + m.id,
+        );
+    }
+    let checks = s.link_checks() or st::LinkCheckRows { };
+    std::test::assert_eq_int(
+        r.link_checks.rows.count(),
+        checks.rows.count(),
+        label + ": every link check",
+    );
+    i = 0;
+    for c in checks.rows {
+        std::test::assert_eq_str(
+            fr_check_said(r.link_checks.rows.at(i) or st::LinkCheckRow { }),
+            fr_check_said(c),
+            label + ": link check " + c.id,
+        );
+        i = i + 1;
+    }
+}
+
+fn fleet_reads(s: st::Store, label: String) {
+    fr_fleet(s);
+    let whole = s.fleet_reads(true) or {
+        std::test::assert(false, label + ": the fleet reads: " + err.message);
+        st::FleetReads { }
+    };
+    std::test::assert(whole.whole, label + ": read whole");
+    std::test::assert_eq_int(whole.nodes.rows.count(), 4, label + ": the four nodes");
+    std::test::assert_eq_int(whole.seats.rows.count(), 4, label + ": the four seats");
+    std::test::assert_eq_int(whole.seat_states.count(), 3, label + ": the three states");
+    std::test::assert_eq_int(whole.windows.count(), 1, label + ": one account's windows");
+    std::test::assert_eq_int(
+        st::load_in(whole, "node-a", "qwen3-8b", "gguf-q8_0", "llama-server-b12977-cuda").loads,
+        2,
+        label + ": node-a's placed load, twice measured",
+    );
+    fr_agree(s, whole, label + " (whole)");
+    let part = s.fleet_reads(false) or st::FleetReads { whole: true };
+    std::test::assert(
+        !part.whole && part.models.rows.count() == 0 && part.loads.count() == 0,
+        label + ": not whole, no catalog and no loads",
+    );
+    fr_agree(s, part, label);
+}
+
+/// The digest of `s`'s mark, "?" when it could not be read.
+fn fr_digest(s: st::Store) -> String {
+    return (s.fleet_mark() or st::FleetMark { digest: "?" }).digest;
+}
+
+/// The mark moves with what a view shows, and not with a heartbeat, whose
+/// time it carries apart; the memory store keeps none.
+fn fleet_marks(s: st::Store, label: String) {
+    let first = s.fleet_mark() or st::FleetMark { digest: "?" };
+    if label == "memory" {
+        std::test::assert_eq_str(first.digest, "", label + ": no mark");
+        return;
+    }
+    std::test::assert_eq_int(len(first.digest), 32, label + ": a digest");
+    std::test::assert_eq_str(
+        fr_digest(s),
+        first.digest,
+        label + ": nothing changed, the same mark",
+    );
+    std::test::assert_eq_int(first.beats.count(), 1, label + ": node-a's beat");
+    std::test::assert_eq_int(first.checks.count(), 1, label + ": the link check's time");
+    std::test::assert_eq_str(
+        std::time::iso8601(first.checks.at(0) or `1970-01-01T00:00:00Z`),
+        "2026-12-20T00:00:00Z",
+        label + ": when the link check was made",
+    );
+    s.put_beat("node-a", `2026-12-20T00:00:05Z`, 3) or discard;
+    let beaten = s.fleet_mark() or st::FleetMark { };
+    std::test::assert_eq_str(
+        beaten.digest,
+        first.digest,
+        label + ": a heartbeat leaves the digest",
+    );
+    std::test::assert(
+        (beaten.beats.at(0) or st::NodeBeat { }).beat.in_flight == 3,
+        label + ": and is in the beats",
+    );
+    let mut report = st::SeatStateRows { };
+    report.rows.push(
+        st::SeatStateRow {
+            ref: "node-b/s1",
+            node: "node-b",
+            seat: "s1",
+            status: "down",
+            reason: "out of disk",
+        },
+    ) or discard;
+    s.put_seat_report("node-b", 2, report) or discard;
+    let moved = fr_digest(s);
+    std::test::assert(moved != first.digest, label + ": a seat's state moves it");
+    s.put_seat_load(fr_load("node-b", "s1", "gguf-q4_k_m", 1, 7000)) or discard;
+    std::test::assert(fr_digest(s) != moved, label + ": so does a load measured");
 }

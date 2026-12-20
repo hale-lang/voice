@@ -238,6 +238,7 @@ locus Projects {
     /// One try of `update`, from its reads to its write.
     fn update_once(u: ProjectUpdate, t: Tries) -> Project fallible(CtlError) {
         let mut row = self.known(u.project) or raise;
+        cover_parent(t, row) or fail store_down(err);
         let before = self.view(row) or raise;
         if u.has_name {
             check_name(u.name) or raise;
@@ -294,7 +295,8 @@ locus Projects {
             if u.inherits { row.accounts = st::Restriction { any: false }; }
         }
         // a child's keys are held to the accounts it spends: its parent's
-        // when it inherits
+        // when it inherits, as they are when this is written
+        cover_parent(t, row) or fail store_down(err);
         let spending = as_in_force(self.store, row) or fail store_down(err);
         self.keys_within(spending) or raise;
         let after = self.view(row) or raise;
@@ -363,7 +365,13 @@ locus Projects {
 
     /// `archive`, inside the gate.
     fn archive_in_gate(r: ProjectRef) -> Project fallible(CtlError) {
-        let t = Tries { store: self.store, target: "projects/" + r.project };
+        // over the hierarchy as it was read, and moving it on, so a project
+        // being made its child meanwhile finds it archived
+        let t = Tries {
+            store: self.store,
+            target: "projects/" + r.project,
+            also: st::HIERARCHY,
+        };
         while true {
             t.begin() or fail store_down(err);
             return self.archive_once(r, t) or {
@@ -706,7 +714,8 @@ locus Keys {
     fn create_once(c: KeyCreate, t: Tries) -> Key fallible(CtlError) {
         let held = self.project_of(c.project) or raise;
         // a key is held within what its project spends: its parent's for an
-        // inheriting child
+        // inheriting child, as they are when the key is written
+        cover_parent(t, held) or fail store_down(err);
         let p = as_in_force(self.store, held) or fail store_down(err);
         if p.archived {
             fail bad(
@@ -834,7 +843,8 @@ locus Keys {
             );
         }
         // a key is held within what its project spends: its parent's for an
-        // inheriting child
+        // inheriting child, as they are when the key is written
+        cover_parent(t, held) or fail store_down(err);
         let p = as_in_force(self.store, held) or fail store_down(err);
         let now = now_seconds();
         let before = key_view(k, now);
@@ -1026,6 +1036,12 @@ fn key_view(k: st::KeyRow, now: Time) -> Key {
     v.accounts = k.accounts.names.items;
     v.limits = k.limits.items;
     return v;
+}
+
+/// The parent of inheriting child `p` covered by try `t`: what `p` spends is
+/// its parent's accounts (tenants.hl `as_in_force`), read after this.
+fn cover_parent(t: Tries, p: st::ProjectRow) fallible(st::StoreError) {
+    if p.inherits && len(p.parent) > 0 { t.cover("projects/" + p.parent) or raise; }
 }
 
 /// A key's restriction must sit within its project's: a project that is

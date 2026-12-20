@@ -57,6 +57,54 @@ fn caller_of(
 /// `project`'s operator key, made now when it has none; refused for a
 /// project that is not there, is voice's own, or is archived.
 fn operator_key(store: st::Store, project: String) -> st::KeyRow fallible(ApiError) {
+    chargeable(store, project) or raise;
+    let now = now_seconds();
+    let mut k = store.key(operator_key_id(project)) or fail metering_failed(err);
+    if !k.present { k = operator_key_made(store, project, now) or raise; }
+    if !k.present || k.project != project || key_status(k, now) != KeyStatus::active {
+        fail no_such_project(project);
+    }
+    if !k.used || std::time::unix(now) - std::time::unix(k.last_used_at) >= 60 {
+        store.touch_key(k.id, now) or fail metering_failed(err);
+    }
+    return k;
+}
+
+/// `project`'s operator key made, only while the project is as it was read:
+/// none is given to one archived meanwhile, and of two first requests at
+/// once, one makes it and the other reads it.
+fn operator_key_made(
+    store: st::Store,
+    project: String,
+    now: Time
+) -> st::KeyRow fallible(ApiError) {
+    let row = st::KeyRow {
+        id: operator_key_id(project),
+        project: project,
+        name: OPERATOR_KEY_NAME,
+        created_at: now
+    };
+    let t = Tries { store: store, target: "projects/" + project };
+    while true {
+        t.begin() or fail metering_failed(err);
+        chargeable(store, project) or raise;
+        let k = store.key(row.id) or fail metering_failed(err);
+        if k.present { return k; }
+        store.insert_key(
+            row,
+            change("create", key_target(row), "", key_json(key_view(row, now))),
+            t.expect,
+        ) or {
+            if t.lost(err) { continue; }
+            fail store_failed(err);
+        };
+        return store.key(row.id) or fail metering_failed(err);
+    }
+}
+
+/// Refused when nothing is charged to project `project`: it is not there,
+/// is voice's own, or is archived.
+fn chargeable(store: st::Store, project: String) -> Bool fallible(ApiError) {
     let p = store.project(project) or fail metering_failed(err);
     if !p.present || p.internal { fail no_such_project(project); }
     if p.archived {
@@ -69,31 +117,7 @@ fn operator_key(store: st::Store, project: String) -> st::KeyRow fallible(ApiErr
             param: VOICE_PROJECT,
         };
     }
-    let id = operator_key_id(project);
-    let now = now_seconds();
-    let mut k = store.key(id) or fail metering_failed(err);
-    if !k.present {
-        let row = st::KeyRow {
-            id: id,
-            project: project,
-            name: OPERATOR_KEY_NAME,
-            created_at: now
-        };
-        // of two first requests at once, one makes it and the other reads it
-        store.insert_key(
-            row,
-            change("create", key_target(row), "", key_json(key_view(row, now))),
-            st::Expect { },
-        ) or fail store_failed(err);
-        k = store.key(id) or fail metering_failed(err);
-    }
-    if !k.present || k.project != project || key_status(k, now) != KeyStatus::active {
-        fail no_such_project(project);
-    }
-    if !k.used || std::time::unix(now) - std::time::unix(k.last_used_at) >= 60 {
-        store.touch_key(k.id, now) or fail metering_failed(err);
-    }
-    return k;
+    return true;
 }
 
 fn no_such_project(project: String) -> ApiError {

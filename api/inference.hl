@@ -178,6 +178,20 @@ type Resolution {
     alias: String = "";
     decision: Bool = false;
     served_body: String = "";
+    // the catalog's row of `model`, as it was read to resolve it; `read`
+    // false when it was not (no model asked, or no key's project)
+    row: st::ModelRow = st::ModelRow { };
+    read: Bool = false;
+}
+
+/// Who asks, read once for a request (`Inference.asker`): the key its
+/// caller presented, that key's project as stored and, once the request is
+/// held to its limits, as in force (tenants.hl `as_in_force`,
+/// `Inference.in_force`); `key.present` false for a caller that is no key.
+type Asker {
+    key: st::KeyRow = st::KeyRow { };
+    project: st::ProjectRow = st::ProjectRow { };
+    in_force: st::ProjectRow = st::ProjectRow { };
 }
 
 /// How a streamed request ended (`Inference.stream_held`): `over` once the
@@ -216,6 +230,10 @@ type Candidates {
     peek: Bool = false;
     // how it is queued (queue.hl)
     queue: QueuePlan = QueuePlan { };
+    // the key and the catalog model it was admitted for, which its records
+    // name
+    key: st::KeyRow = st::KeyRow { };
+    model: st::ModelRow = st::ModelRow { };
 }
 
 locus Inference {
@@ -373,7 +391,8 @@ locus Inference {
     fn serve(r: InferenceRequest, ctx: std::api::Context) -> Served fallible(ApiError) {
         // admitted here, by this instance, as what it is served as: set on
         // the request where it is held, in this frame, which serves it
-        let res = self.served_as(r, ctx) or raise;
+        let who = self.asker(ctx) or raise;
+        let res = self.served_as(r, who) or raise;
         r.instance = self.instance;
         r.model = res.model;
         r.alias = res.alias;
@@ -384,8 +403,9 @@ locus Inference {
         // the hosted tool as the operator set it, its function the model's
         let tools = self.hosted_tools(r) or raise;
         if r.web_fetch { r.body = hosted_body(r.body) or raise; }
-        let held = self.hold(r, ctx) or raise;
-        let candidates = self.admit(r, ctx) or raise;
+        let held_by = self.in_force(who) or raise;
+        let held = self.hold_as(r, held_by) or raise;
+        let candidates = self.admit(r, held_by, res) or raise;
         let request_id = "resp_" + (random_hex(12) or fail entropy_failed(err.message));
         if r.web_fetch {
             let mut answered = self.serve_hosted(r, ctx, candidates, request_id, tools) or raise;
@@ -612,8 +632,9 @@ locus Inference {
         request_id: String
     ) -> Served fallible(ApiError) {
         let started = std::time::monotonic_ns();
-        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
-        let m = self.store.model(r.model) or fail metering_failed(err);
+        // the key and the model as admission read them
+        let k = candidates.key;
+        let m = candidates.model;
         let mut attempts = Attempts { };
         let mut why = "";
         // whether every seat that failed it did so for its length
@@ -931,7 +952,8 @@ locus Inference {
     ) -> std::http::Response fallible(ApiError) {
         // admitted here, by this instance, as what it is served as: set on
         // the request where it is held, in this frame, which serves it
-        let res = self.served_as(r, ctx) or raise;
+        let who = self.asker(ctx) or raise;
+        let res = self.served_as(r, who) or raise;
         r.instance = self.instance;
         r.model = res.model;
         r.alias = res.alias;
@@ -941,8 +963,9 @@ locus Inference {
         }
         let tools = self.hosted_tools(r) or raise;
         if r.web_fetch { r.body = hosted_body(r.body) or raise; }
-        let held = self.hold(r, ctx) or raise;
-        let candidates = self.admit(r, ctx) or raise;
+        let held_by = self.in_force(who) or raise;
+        let held = self.hold_as(r, held_by) or raise;
+        let candidates = self.admit(r, held_by, res) or raise;
         let request_id = "resp_" + (random_hex(12) or fail entropy_failed(err.message));
         out.headers = "X-Request-Id: " + request_id
             + (if len(held.headers) > 0 { "\r\n" + held.headers } else { "" });
@@ -976,8 +999,9 @@ locus Inference {
         request_id: String
     ) -> Streamed fallible(ApiError) {
         let started = std::time::monotonic_ns();
-        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
-        let m = self.store.model(r.model) or fail metering_failed(err);
+        // the key and the model as admission read them
+        let k = candidates.key;
+        let m = candidates.model;
         let mut st = begun;
         let mut attempts = Attempts { };
         // attempts already told the caller (`voice:attempt`)
@@ -1704,16 +1728,39 @@ locus Inference {
         return out;
     }
 
+    /// The caller `ctx` names, read once for its request: its key and the
+    /// key's project; each step after reads them here.
+    fn asker(ctx: std::api::Context) -> Asker fallible(ApiError) {
+        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        if !k.present { return Asker { key: k }; }
+        return Asker {
+            key: k,
+            project: self.store.project(k.project) or fail metering_failed(err),
+        };
+    }
+
+    /// `who` with its project as in force (`as_in_force`), read as the
+    /// request is held to its limits.
+    fn in_force(who: Asker) -> Asker fallible(ApiError) {
+        if !who.key.present { return who; }
+        let mut out = who;
+        out.in_force = as_in_force(self.store, who.project) or fail metering_failed(err);
+        return out;
+    }
+
     /// Hold `r` to its limits: refused past any of them, or counted once
     /// in each of their counters. Nothing is counted for a request refused.
-    @unbounded
     fn hold(r: InferenceRequest, ctx: std::api::Context) -> Held fallible(ApiError) {
-        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        return self.hold_as(r, self.in_force(self.asker(ctx) or raise) or raise) or raise;
+    }
+
+    /// `hold`, for the caller `who` as the request read it, its project in
+    /// force.
+    @unbounded
+    fn hold_as(r: InferenceRequest, who: Asker) -> Held fallible(ApiError) {
+        let k = who.key;
         if !k.present { return Held { }; }
-        let p = as_in_force(
-            self.store,
-            self.store.project(k.project) or fail metering_failed(err),
-        ) or fail metering_failed(err);
+        let p = who.in_force;
         let now = std::time::monotonic_ns();
         let a = self.applied(r, k, p) or raise;
         let mut i = 0;
@@ -1833,21 +1880,30 @@ locus Inference {
     /// request; a caller that is no key is refused after, by `hold`. Only
     /// what changes comes back, never the request: its body may be 12 MiB,
     /// and a copy of it is that again.
-    fn served_as(r: InferenceRequest, ctx: std::api::Context) -> Resolution fallible(ApiError) {
+    fn served_as(r: InferenceRequest, who: Asker) -> Resolution fallible(ApiError) {
         let mut out = Resolution { model: r.model };
         if !r.has_model { return out; }
-        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
-        if !k.present { return out; }
-        let p = self.store.project(k.project) or fail metering_failed(err);
-        if !p.present { return out; }
-        let target = alias_target(self.store, p, r.model) or fail metering_failed(err);
+        if !who.key.present || !who.project.present { return out; }
+        let asked = self.store.model(r.model) or fail metering_failed(err);
+        let target = alias_target_for(
+            self.store,
+            who.project,
+            r.model,
+            asked,
+        ) or fail metering_failed(err);
         if len(target) > 0 {
             out.alias = r.model;
             out.model = target;
         }
         // a decision model answers only what its contract allows, asked as
         // systemone asks it (decision.hl)
-        let m = self.store.model(out.model) or fail metering_failed(err);
+        let m = if len(target) > 0 {
+            self.store.model(out.model) or fail metering_failed(err)
+        } else {
+            asked
+        };
+        out.row = m;
+        out.read = true;
         // a model answers its own surface, and no other: a transcription
         // model's (transcription.hl) or an image model's (image.hl) request
         // for text is refused, never translated, and a transcription or an
@@ -1913,7 +1969,7 @@ locus Inference {
     /// Admit `r` for the caller `ctx` names: the seats it may be offered,
     /// or the refusal.
     @bounded_by(seats)
-    fn admit(r: InferenceRequest, ctx: std::api::Context) -> Candidates fallible(ApiError) {
+    fn admit(r: InferenceRequest, who: Asker, res: Resolution) -> Candidates fallible(ApiError) {
         if !r.has_model { fail invalid("`model` is a required string", "model"); }
         if r.has_previous_response_id {
             fail ApiError {
@@ -1925,13 +1981,16 @@ locus Inference {
                 param: "previous_response_id",
             };
         }
-        let k = self.store.key(ctx.caller.name) or fail metering_failed(err);
+        let k = who.key;
         if !k.present { fail invalid_key(); }
-        let p = as_in_force(
-            self.store,
-            self.store.project(k.project) or fail metering_failed(err),
-        ) or fail metering_failed(err);
-        admissible(self.store, p, k, r) or raise;
+        let p = who.in_force;
+        // the model as `served_as` read it, `r.model`
+        let m = if res.read {
+            res.row
+        } else {
+            self.store.model(r.model) or fail metering_failed(err)
+        };
+        admissible_as(self.store, p, k, r, m) or raise;
 
         // the fleet read whole once (`Store.fleet_reads`), and each seat
         // judged from it, however many serve the model
@@ -2098,6 +2157,8 @@ locus Inference {
         // a board missing, stale or unread leaves the choice as it is
         // without one
         out.queue = with_board(out.queue, board, self.link.root());
+        out.key = k;
+        out.model = m;
         return out;
     }
 
@@ -2221,7 +2282,23 @@ fn admissible(
     k: st::KeyRow,
     r: InferenceRequest
 ) -> Bool fallible(ApiError) {
-    let m = store.model(r.model) or fail metering_failed(err);
+    return admissible_as(
+        store,
+        p,
+        k,
+        r,
+        store.model(r.model) or fail metering_failed(err),
+    ) or raise;
+}
+
+/// `admissible`, the catalog's row of `r.model` (`m`) already read.
+fn admissible_as(
+    store: st::Store,
+    p: st::ProjectRow,
+    k: st::KeyRow,
+    r: InferenceRequest,
+    m: st::ModelRow
+) -> Bool fallible(ApiError) {
     if !m.present || m.removed {
         fail ApiError {
             status: 404,

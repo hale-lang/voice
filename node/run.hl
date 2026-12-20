@@ -249,6 +249,9 @@ locus Runner {
         // those of them waiting for another's server to load, and for
         // which, each said once: a line each, the seat, a tab, the other
         waits: String = "";
+        // and those whose server was stopped for the one asked for, which
+        // do not wait, a line each: the seat, a tab
+        replacing: String = "";
         runs: Runs = Runs { };
         cleaned: Bool = false;
         // the assignment's managed seats, one a line, once the session has
@@ -313,12 +316,11 @@ locus Runner {
         std::time::sleep(500ms);
     }
 
-    /// The first seat asked for that may start now (`loading_before`),
-    /// started, the server it replaces stopped first. One that waits says
-    /// for which, once, unless the server it replaces still serves: its
-    /// seat stays up. A seat the assignment has moved on from since it was
-    /// asked for (`wants`) is let go, saying nothing: what it is assigned
-    /// now says how it is. False when none started.
+    /// The first seat asked for that may start now, started: one whose
+    /// server was stopped for it, or that waits for none (`loading_before`).
+    /// One that waits says for which, once. A seat the assignment has moved
+    /// on from since it was asked for (`wants`) is let go, saying nothing:
+    /// what it is assigned now says how it is. False when none started.
     @unbounded
     fn start_next() -> Bool {
         if len(self.queue) == 0 { return false; }
@@ -337,15 +339,18 @@ locus Runner {
                 self.unqueue(seat);
                 continue;
             }
-            let before = loading_before(self.runs, config, std::time::monotonic_ns());
+            let before = if self.replaces(seat) {
+                ""
+            } else {
+                loading_before(self.runs, config, std::time::monotonic_ns())
+            };
             if len(before) == 0 {
                 self.unqueue(seat);
-                self.replace(seat);
                 self.start(seat, config, Restart { });
                 return true;
             }
             let wait = seat + "\t" + before + "\n";
-            if !self.runs_seat(seat) && !std::str::contains("\n" + self.waits, "\n" + wait) {
+            if !std::str::contains("\n" + self.waits, "\n" + wait) {
                 self.waits = queue_without(self.waits, seat) + wait;
                 self.tell(seat, "starting", "waiting for " + before + " to load first", "");
             }
@@ -353,49 +358,26 @@ locus Runner {
         return false;
     }
 
-    /// `seat` waits to start no more.
+    /// `seat` is asked for no more.
     fn unqueue(seat: String) {
         self.queue = queue_without(self.queue, seat);
         self.waits = queue_without(self.waits, seat);
+        self.replacing = queue_without(self.replacing, seat);
     }
 
-    /// True when a server of `seat`'s runs here.
-    fn runs_seat(seat: String) -> Bool {
-        for r in self.runs.items {
-            if r.seat == seat { return true; }
-        }
-        return false;
-    }
-
-    /// The server `seat` runs, stopped for the one about to start. In
-    /// place, as `look` keeps its runs.
-    @unbounded
-    fn replace(seat: String) {
-        let mut kept = 0;
-        let mut i = 0;
-        while i < self.runs.items.count() {
-            let r = self.runs.items.at(i) or Run { };
-            i = i + 1;
-            if r.seat == seat { self.give_way(r); continue; }
-            if kept < i - 1 { self.runs.items.set(kept, r) or discard; }
-            kept = kept + 1;
-        }
-        self.runs.items.truncate(kept);
-    }
-
-    /// `r`'s server stopped for another its seat is assigned, saying so.
-    fn give_way(r: Run) {
-        self.tell(r.seat, "starting", "its server is replaced: it is assigned another", "");
-        self.stop(r);
+    /// True when `seat`'s server was stopped for the one asked for.
+    fn replaces(seat: String) -> Bool {
+        return std::str::contains("\n" + self.replacing, "\n" + seat + "\t");
     }
 
     /// A seat whose weights and runtime the fetcher verified, to run. A
     /// seat already served is left serving when it is assigned what it
     /// serves, and replaced when it is assigned another server (its
     /// runtime, its variant, what its server is started with): the old
-    /// server served while the new one was fetched, serves on while the new
-    /// one waits its turn, and is stopped, all of it, before the new one
-    /// starts, so the two never hold memory at once.
+    /// server served while the new one was fetched, and is stopped, all of
+    /// it, before the new one starts, so the two never hold memory at once.
+    /// The new one waits for no other's to load (`start_next`): its seat
+    /// served until now, and serves nothing till it is up.
     ///
     /// A seat on standby (lib/work `seat_standby`) is not started: its
     /// server, if it runs one, is stopped, all of it, and it says
@@ -413,6 +395,7 @@ locus Runner {
         if !self.holds(j.seat) || !self.wants(j.seat, j.config) { return; }
         // a start still waiting takes the config asked for last, and a
         // restart waiting gives way to it
+        let mut urgent = self.replaces(j.seat);
         self.unqueue(j.seat);
         self.drop_restart(j.seat);
         if work::seat_standby(j.config) {
@@ -449,20 +432,15 @@ locus Runner {
                     if r.phase == "up" { self.tell_up(r); }
                     return;
                 }
-                // one that serves goes on serving until the new one's turn
-                // to start comes (`start_next`): it may wait for another's
-                // server to load
-                if r.phase == "up" {
-                    next.items.push(r) or discard;
-                } else {
-                    self.give_way(r);
-                    replaced = true;
-                }
+                self.tell(j.seat, "starting", "its server is replaced: it is assigned another", "");
+                self.stop(r);
+                replaced = true;
             } else {
                 next.items.push(r) or discard;
             }
         }
-        if replaced { self.runs = next; }
+        if replaced { self.runs = next; urgent = true; }
+        if urgent { self.replacing = self.replacing + j.seat + "\t\n"; }
         self.queue = self.queue + j.seat + "\t" + std::json::escape_string(j.config) + "\n";
     }
 
@@ -613,11 +591,6 @@ locus Runner {
         let wrote = last_of(std::io::fs::read_file(r.log) or "", 1500);
         if self.draining || !self.heard || !self.holds(r.seat) || len(r.config) == 0 {
             self.tell(r.seat, "down", "its server ended: " + ended_line(wrote), "");
-            return;
-        }
-        // its replacement waits its turn: that is what starts, not this
-        if std::str::contains("\n" + self.queue, "\n" + r.seat + "\t") {
-            self.tell(r.seat, "starting", "its server ended as another was to replace it", "");
             return;
         }
         let w = after_end(r, wrote, std::time::monotonic_ns());

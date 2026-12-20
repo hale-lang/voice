@@ -3,8 +3,8 @@
 // starts may find too little and end, as a vLLM seat did beside a
 // llama-server loading 65 GB. A seat waiting says for which, once, and
 // starts when that one is up or gone, or has loaded for ten minutes; a part
-// across two nodes neither waits nor is waited for. A server being replaced
-// serves until the new one's turn, and a seat the assignment has moved on
+// across two nodes neither waits nor is waited for. Nor does a seat
+// whose server was stopped for another, and one the assignment has moved on
 // from while it waited starts nothing and says nothing. And what a seat's
 // server before wrote is kept when it starts again (`keep_log`).
 //
@@ -130,9 +130,8 @@ main locus App {
         data: String = "";
         loading: Int = 0;
         loading2: Int = 0;
-        // the servers `swap` and `lost` run, each assigned another
+        // the server `swap` runs, assigned another
         swap: Int = 0;
-        lost: Int = 0;
         session: Session = Session { };
     }
     placement { runner: pinned; }
@@ -161,44 +160,32 @@ main locus App {
             "and it says so once: " + held,
         );
 
-        // two seats that serve are assigned another server, and one that
+        // a seat that serves is assigned another server, and one that
         // waits is assigned something else
-        self.session.want("swap");
-        self.session.want("lost");
         self.session.want("moved");
-        let told = told_once(file, "moved\tstarting\twaiting for big");
+        self.session.want("swap");
+        let told = told_once(file, "swap" + REFUSED);
+        let gone = std::str::index_of(told, "swap\tstarting\tits server is replaced");
+        std::test::assert(
+            gone >= 0
+                && gone < std::str::index_of(told, "swap" + REFUSED)
+                && !node::alive(self.swap)
+                && !std::str::contains(told, "swap\tstarting\twaiting"),
+            "a seat whose server was stopped for another starts it at once: " + told,
+        );
         std::test::assert(
             std::str::contains(told, "moved\tstarting\twaiting for big to load first"),
-            "one that serves nothing says it waits: " + told,
+            "one that served nothing waits: " + told,
         );
-        std::test::assert(
-            node::alive(self.swap) && !std::str::contains(told, "swap\t"),
-            "one that serves goes on serving while its replacement waits, its seat left up: "
-                + told,
-        );
-        self.session.assign(
-            "big\nbig2\nnext\npart\nended\nswap\nlost\nmoved\n",
-            "moved\tanother\n",
-        );
-        // its server ends before its turn: the replacement is what starts
-        std::process::run("kill\n" + to_string(self.lost)) or discard;
-        let told = told_once(file, "lost\tstarting\twaiting for big to load first");
-        std::test::assert(
-            std::str::contains(
-                told,
-                "lost\tstarting\tits server ended as another was to replace it",
-            )
-                && std::str::contains(told, "lost\tstarting\twaiting for big to load first"),
-            "one whose server ends as it waits says so, and waits: " + told,
-        );
+        self.session.assign("big\nbig2\nnext\npart\nended\nswap\nmoved\n", "moved\tanother\n");
 
         // another loads still: those that wait, wait for it
         std::process::run("kill\n" + to_string(self.loading)) or discard;
         let second = "next\tstarting\twaiting for big2 to load first";
         let told = told_once(file, second);
         std::test::assert(
-            std::str::contains(told, second) && node::alive(self.swap),
-            "a seat waits for each that loads, the server it replaces serving: " + told,
+            std::str::contains(told, second),
+            "a seat waits for each that loads: " + told,
         );
         std::process::run("kill\n" + to_string(self.loading2)) or discard;
         let after = told_once(file, "next" + REFUSED);
@@ -210,19 +197,6 @@ main locus App {
         std::test::assert(
             std::str::contains(after, "ended" + REFUSED),
             "and so does the one due again: " + after,
-        );
-        let replaced = "swap\tstarting\tits server is replaced";
-        std::test::assert(
-            std::str::contains(after, replaced)
-                && std::str::index_of(after, replaced) < std::str::index_of(after, "swap" + REFUSED)
-                && !node::alive(self.swap),
-            "the server that served is stopped at its replacement's turn, and then that starts: "
-                + after,
-        );
-        std::test::assert(
-            std::str::contains(after, "lost" + REFUSED)
-                && !std::str::contains(after, "lost\tstarting\trestarting"),
-            "the replacement of the one that ended starts, and it is not started again: " + after,
         );
         let at_ = std::str::index_of(after, "moved\tstarting\twaiting");
         std::test::assert(
@@ -259,19 +233,17 @@ fn main() {
     })
     or discard;
     let swap = node::launch(data, data + "/run/swap.log", "sleep\n60", "llama-server", "k");
-    let lost = node::launch(data, data + "/run/lost.log", "sleep\n60", "llama-server", "k");
-    for r in [
-        node::Run { seat: "swap", pid: swap, log: data + "/run/swap.log" },
-        node::Run { seat: "lost", pid: lost, log: data + "/run/lost.log" },
-    ] {
-        let mut up = r;
-        up.phase = "up";
-        up.identity = "what it served before";
-        up.config = CONFIG;
-        up.context = 1;
-        up.asked = 1;
-        runs.items.push(up) or discard;
-    }
+    runs.items.push(node::Run {
+        seat: "swap",
+        phase: "up",
+        pid: swap,
+        log: data + "/run/swap.log",
+        identity: "what it served before",
+        config: CONFIG,
+        context: 1,
+        asked: 1,
+    })
+    or discard;
     let mut restarts = node::Restarts { };
     restarts.items.push(node::Restart { seat: "ended", config: CONFIG, attempt: 1 }) or discard;
     let told = Told { file: data + "/told" };
@@ -280,7 +252,6 @@ fn main() {
         loading: pid,
         loading2: pid2,
         swap: swap,
-        lost: lost,
         runner: node::Runner {
             id: "turns-test-" + to_string(std::process::pid()),
             data: data,

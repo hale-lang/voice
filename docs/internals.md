@@ -357,6 +357,16 @@ listener answers one request per connection, so an answer is short and the
 browser reconnects at the `retry` it is given (2 s). `?type=` (repeatable)
 narrows it.
 
+Node, seat and catalog views, and a request's admission, read the fleet
+whole rather than a row at a time (`Store.fleet_reads`): every node with
+its state and last beat, every seat with its state, every account with its
+windows, and, for the node and seat views, the catalog, the nodes'
+inventories, the newest link checks and the load times of the seats'
+placed loads. Postgres reads them a table a statement in one read-only
+REPEATABLE READ transaction, so they agree; the views look rows up in what
+was read (`fleet_in`, `seat_state_in` and the rest, store.hl), so a page
+of every node reads the same dozen statements for one node or sixty-four.
+
 ```sh
 hale build api
 api/api --port 8080          # --host, --state

@@ -1,0 +1,294 @@
+// The node, seat and catalog views built from the fleet as one read takes
+// it (`Store.fleet_reads`) are the views built from the fleet read a row at
+// a time: a fleet of several nodes (up, silent, never registered, revoked),
+// seats in every state, placed loads, accounts (one archived, one with
+// windows) and models (one removed). The memory store always; the Postgres
+// store too when VOICE_TEST_DATABASE_URL names a database at the current
+// schema, whose fleet tables this test empties first.
+import ".." as api;
+import "../../store" as st;
+
+fn ch(action: String, target: String) -> st::ChangeRow {
+    return st::ChangeRow {
+        at: `2026-12-20T12:00:00Z`,
+        action: action,
+        target: target,
+        after: "{\"target\": \"" + target + "\"}",
+    };
+}
+
+/// A seat on `node`, serving `model`, spending `account`.
+fn seat(node: String, id: String, account: String, model: String, config: String) -> st::SeatRow {
+    let mut s = st::SeatRow {
+        node: node,
+        id: id,
+        engine: "managed",
+        account: account,
+        config: config,
+    };
+    s.serves.items.push(st::SeatModel { model: model }) or discard;
+    s.data_classes.items.push("internal") or discard;
+    return s;
+}
+
+fn placed(placement: String, variant: String) -> String {
+    return "{\"placement\": \"" + placement
+        + "\", \"model\": \"qwen3-8b\", \"variant\": {\"id\": \""
+        + variant
+        + "\"}, \"runtime\": {\"id\": \"llama-server-b12977-cuda\", \"server\": \"llama-server\"}, \"cache_tokens\": 4096}";
+}
+
+fn report(node: String, seat: String, status: String, context: Int) -> st::SeatStateRow {
+    return st::SeatStateRow {
+        ref: node + "/" + seat,
+        node: node,
+        seat: seat,
+        status: status,
+        context: context,
+        in_flight: 1,
+        reason: if status == "down" { "out of memory" } else { "" },
+    };
+}
+
+/// The fleet the views are built over.
+fn fleet(s: st::Store) {
+    let at = std::time::current();
+    s.insert_account(
+        st::AccountRow { id: "acct-a", name: "A", billing: "none", created_at: at },
+        ch("create", "accounts/acct-a"),
+    ) or discard;
+    s.insert_account(
+        st::AccountRow { id: "acct-b", name: "B", billing: "metered", created_at: at },
+        ch("create", "accounts/acct-b"),
+    ) or discard;
+    let mut gone = s.account("acct-b") or st::AccountRow { };
+    gone.archived = true;
+    gone.archived_at = at;
+    s.update_account(gone, ch("archive", "accounts/acct-b"), st::Expect { }) or discard;
+    s.put_windows(
+        "acct-a",
+        "[{\"name\": \"five_hour\", \"used_percent\": 12.5, \"observed_at\": \"2026-12-20T00:00:00Z\"}]",
+    ) or discard;
+    s.insert_model(
+        st::ModelRow { id: "qwen3-8b", context_length: 32768, created_at: at },
+        ch("create", "models/qwen3-8b"),
+        st::Expect { },
+    ) or discard;
+    s.insert_model(
+        st::ModelRow { id: "old-model", created_at: at },
+        ch("create", "models/old-model"),
+        st::Expect { },
+    ) or discard;
+    let mut old = s.model("old-model") or st::ModelRow { };
+    old.removed = true;
+    old.removed_at = at;
+    s.update_model(old, ch("delete", "models/old-model"), st::Expect { }) or discard;
+    for id in ["node-a", "node-b", "node-c", "node-d"] {
+        s.insert_node(
+            st::NodeRow { id: id, name: id, token_digest: "ab01", created_at: at },
+            ch("create", "nodes/" + id),
+        ) or discard;
+    }
+    let mut revoked = s.node("node-d") or st::NodeRow { };
+    revoked.revoked = true;
+    revoked.revoked_at = at;
+    s.update_node(revoked, ch("revoke", "nodes/node-d"), st::Expect { }) or discard;
+    s.insert_seat(
+        seat("node-a", "s1", "acct-a", "qwen3-8b", placed("pl-1", "gguf-q8_0")),
+        ch("create", "nodes/node-a/seats/s1"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        seat("node-a", "s2", "acct-b", "old-model", "{}"),
+        ch("create", "nodes/node-a/seats/s2"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        seat("node-a", "s3", "acct-a", "qwen3-8b", "{}"),
+        ch("create", "nodes/node-a/seats/s3"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        seat("node-b", "s1", "acct-a", "qwen3-8b", placed("pl-2", "gguf-q4_k_m")),
+        ch("create", "nodes/node-b/seats/s1"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        seat("node-c", "s9", "acct-a", "qwen3-8b", "{}"),
+        ch("create", "nodes/node-c/seats/s9"),
+        st::Expect { },
+    ) or discard;
+    s.insert_seat(
+        seat("node-d", "s1", "acct-a", "qwen3-8b", "{}"),
+        ch("create", "nodes/node-d/seats/s1"),
+        st::Expect { },
+    ) or discard;
+    // node-a up, its assignment applied; node-b registered and silent;
+    // node-c never registered; node-d revoked
+    for id in ["node-a", "node-b", "node-d"] {
+        s.put_fleet(
+            st::FleetRow {
+                node: id,
+                version: "0.1.0",
+                capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\"}], \"links\": [{\"peer\": \"node-b\", \"ports\": []}]}",
+                local: "{\"paused\": false, \"paused_seats\": [\"s3\"]}",
+                registered_at: at,
+                protocol: 3,
+                features: "[\"images\", \"standby\", \"adapters\"]",
+            },
+        ) or discard;
+    }
+    s.put_beat("node-a", at, 2) or discard;
+    s.put_inventory(
+        st::InventoryRow { node: "node-a", files: 2, bytes: 30, reported_at: at },
+    ) or discard;
+    s.insert_link_check(
+        st::LinkCheckRow {
+            id: "lc-1",
+            node_a: "node-a",
+            node_b: "node-b",
+            created_at: at,
+            master_addr: "198.51.100.1",
+            image: "example.org/check@sha256:01",
+        },
+        st::Expect { },
+    ) or discard;
+    // reported last, on the assignment the link check made
+    let node_a = s.node("node-a") or st::NodeRow { };
+    let mut a = st::SeatStateRows { };
+    a.rows.push(report("node-a", "s1", "up", 32768)) or discard;
+    a.rows.push(report("node-a", "s2", "fetching", 0)) or discard;
+    a.rows.push(report("node-a", "s3", "up", 16384)) or discard;
+    s.put_seat_report("node-a", node_a.assignment_version, a) or discard;
+    let mut b = st::SeatStateRows { };
+    b.rows.push(report("node-b", "s1", "down", 0)) or discard;
+    s.put_seat_report("node-b", 1, b) or discard;
+    s.put_seat_load(
+        st::SeatLoadRow {
+            node: "node-a",
+            seat: "s1",
+            id: 1,
+            model: "qwen3-8b",
+            variant: "gguf-q8_0",
+            runtime: "llama-server-b12977-cuda",
+            load_ms: 40000,
+        },
+    ) or discard;
+}
+
+/// The fleet read a row at a time, each row by its own read, as the views
+/// read it before `fleet_reads`.
+fn by_rows(s: st::Store) -> st::FleetReads {
+    let mut out = st::FleetReads {
+        nodes: s.nodes() or st::NodeRows { },
+        seats: s.seats() or st::SeatRows { },
+        accounts: s.accounts() or st::AccountRows { },
+        whole: true,
+        models: s.models() or st::ModelRows { },
+        link_checks: s.link_checks() or st::LinkCheckRows { },
+    };
+    for n in out.nodes.rows {
+        out.states.push(s.fleet(n.id) or st::FleetRow { }) or discard;
+        out.beats.push(st::NodeBeat { node: n.id, beat: s.beat(n.id) or st::Beat { } }) or discard;
+        out.inventories.push(s.inventory_summary(n.id) or st::InventoryRow { }) or discard;
+        let states = s.seat_states(n.id) or st::SeatStateRows { };
+        for x in states.rows {
+            out.seat_states.push(x) or discard;
+        }
+    }
+    for a in out.accounts.rows {
+        out.windows.push(st::WindowRow { account: a.id, json: s.windows(a.id) or "" }) or discard;
+    }
+    for x in out.seats.rows {
+        let key = api::placed_load(x.config);
+        if key.placed {
+            out.loads.push(
+                st::LoadRow {
+                    node: x.node,
+                    model: key.model,
+                    variant: key.variant,
+                    runtime: key.runtime,
+                    time: s.load_time(x.node, key.model, key.variant, key.runtime)
+                    or st::LoadTime { },
+                },
+            ) or discard;
+        }
+    }
+    return out;
+}
+
+fn exercise(s: st::Store, label: String) {
+    fleet(s);
+    let whole = s.fleet_reads(true) or {
+        std::test::assert(false, label + ": the fleet reads: " + err.message);
+        st::FleetReads { }
+    };
+    let rows = by_rows(s);
+    std::test::assert_eq_int(whole.nodes.rows.count(), 4, label + ": four nodes");
+    let mut ups = 0;
+    for n in whole.nodes.rows {
+        let v = api::view_in(whole, n);
+        let w = api::view_in(rows, n);
+        std::test::assert_eq_str(
+            api::node_change_json(v),
+            api::node_change_json(w),
+            label + ": node " + n.id,
+        );
+        std::test::assert_eq_str(
+            api::node_summary_json(v) or "?",
+            api::node_summary_json(w) or "!",
+            label + ": node " + n.id + " listed",
+        );
+        if v.status == api::NodeStatus::up { ups = ups + 1; }
+    }
+    std::test::assert_eq_int(ups, 1, label + ": node-a is up");
+    let mut states = "";
+    for x in whole.seats.rows {
+        let n = st::node_in(whole, x.node);
+        let v = api::seat_view_in(whole, x, n);
+        std::test::assert_eq_str(
+            api::seat_json(v),
+            api::seat_json(api::seat_view_in(rows, x, n)),
+            label + ": seat " + x.ref,
+        );
+        states = states + x.ref + "=" + api::seat_status_name(v.status) + " ";
+        std::test::assert_eq_str(
+            api::seat_unready_in(whole, x),
+            api::seat_unready_in(rows, x),
+            label + ": whether seat " + x.ref + " is ready",
+        );
+    }
+    std::test::assert_eq_str(
+        states,
+        "node-a/s1=up node-a/s2=fetching node-a/s3=up node-b/s1=offline node-c/s9=offline node-d/s1=offline ",
+        label + ": the seats' states",
+    );
+    let models = s.models() or st::ModelRows { };
+    for m in models.rows {
+        std::test::assert_eq_str(
+            api::catalog_model_json(api::catalog_view_in(whole, m)),
+            api::catalog_model_json(api::catalog_view_in(rows, m)),
+            label + ": catalog model " + m.id,
+        );
+        std::test::assert_eq_str(
+            api::model_json(api::model_for(whole, m, st::Restriction { })),
+            api::model_json(api::model_for(rows, m, st::Restriction { })),
+            label + ": model " + m.id + " as a caller sees it",
+        );
+    }
+    std::test::assert(
+        (api::availability(s, "qwen3-8b") or api::Availability { }).available,
+        label + ": qwen3-8b is served by node-a/s1",
+    );
+}
+
+fn main() {
+    exercise(st::MemoryStore { }, "memory");
+    if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+    let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
+    std::test::assert(pg.ready(), "the test database answers");
+    pg.conn.exec(
+        "TRUNCATE seat_load, node_inventory, link_check, quota_window, seat_state, node_state, seat, node, \"limit\", account, catalog_model RESTART IDENTITY CASCADE",
+    );
+    exercise(pg, "postgres");
+}

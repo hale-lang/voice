@@ -17,12 +17,10 @@ locus Catalog {
     /// `listCatalogModels`: every model not removed.
     fn list() -> CatalogList fallible(CtlError) {
         let rows = self.store.models() or fail store_down(err);
+        let fr = self.store.fleet_reads(false) or fail store_down(err);
         let mut out = CatalogList { };
         for r in rows.rows {
-            if !r.removed {
-                let v = self.view(r) or raise;
-                out.data.push(v) or discard;
-            }
+            if !r.removed { out.data.push(catalog_view_in(fr, r)) or discard; }
         }
         return out;
     }
@@ -230,29 +228,29 @@ locus Catalog {
 
     /// The row with the seats that serve it.
     fn view(r: st::ModelRow) -> CatalogModel fallible(CtlError) {
-        let seats = self.store.seats() or fail store_down(err);
-        let mut v = catalog_view(r);
-        let a = availability(self.store, r.id) or fail store_down(err);
-        v.available = a.available;
-        v.has_served_context_length = a.context > 0;
-        v.served_context_length = a.context;
-        for s in seats.rows {
-            if seat_serves(s, r.id) {
-                v.seats.push(s.ref) or discard;
-                // what its seats carry, whether or not one is ready now
-                if s.enabled && !v.tools {
-                    v.tools = seat_tools(self.store, s) or fail store_down(err);
-                }
-                if s.enabled && !v.reasoning {
-                    v.reasoning = seat_reasoning(self.store, s) or fail store_down(err);
-                }
-                if s.enabled && !v.images {
-                    v.images = seat_images(self.store, s) or fail store_down(err);
-                }
-            }
-        }
-        return v;
+        let fr = self.store.fleet_reads(false) or fail store_down(err);
+        return catalog_view_in(fr, r);
     }
+}
+
+/// Catalog model `r` with the seats that serve it, from the fleet as read
+/// (`Store.fleet_reads`).
+fn catalog_view_in(fr: st::FleetReads, r: st::ModelRow) -> CatalogModel {
+    let mut v = catalog_view(r);
+    let a = availability_in(fr, r.id, st::Restriction { });
+    v.available = a.available;
+    v.has_served_context_length = a.context > 0;
+    v.served_context_length = a.context;
+    for s in fr.seats.rows {
+        if seat_serves(s, r.id) {
+            v.seats.push(s.ref) or discard;
+            // what its seats carry, whether or not one is ready now
+            if s.enabled && !v.tools { v.tools = seat_tools(fr, s); }
+            if s.enabled && !v.reasoning { v.reasoning = seat_reasoning(fr, s); }
+            if s.enabled && !v.images { v.images = seat_images(fr, s); }
+        }
+    }
+    return v;
 }
 
 /// The catalog as the key a caller presented sees it: the models its
@@ -269,11 +267,11 @@ locus Models {
             self.store.project(k.project) or fail metering_failed(err),
         ) or fail metering_failed(err);
         let rows = self.store.models() or fail metering_failed(err);
+        let fr = self.store.fleet_reads(false) or fail metering_failed(err);
         let mut out = ModelList { };
         for r in rows.rows {
             if !r.removed && visible(p, k, r.id) {
-                let v = model_for(self.store, r, spends_of(p, k)) or fail metering_failed(err);
-                out.data.push(v) or discard;
+                out.data.push(model_for(fr, r, spends_of(p, k))) or discard;
             }
         }
         // the names the project gives models (aliases.hl), each as the model
@@ -285,11 +283,7 @@ locus Models {
             if own.present && !own.removed { continue; }
             let row = self.store.model(a.model) or fail metering_failed(err);
             if row.present && !row.removed && visible(p, k, row.id) {
-                let mut v = model_for(
-                    self.store,
-                    row,
-                    spends_of(p, k),
-                ) or fail metering_failed(err);
+                let mut v = model_for(fr, row, spends_of(p, k));
                 v.id = a.name;
                 out.data.push(v) or discard;
             }
@@ -319,7 +313,8 @@ locus Models {
                 param: "model",
             };
         }
-        let mut v = model_for(self.store, row, spends_of(p, k)) or fail metering_failed(err);
+        let fr = self.store.fleet_reads(false) or fail metering_failed(err);
+        let mut v = model_for(fr, row, spends_of(p, k));
         v.id = r.model;
         return v;
     }
@@ -658,33 +653,24 @@ type Availability {
 /// is not archived, and its node is up, not draining, has applied its
 /// assignment, reports it `up` and holds it by no local control.
 fn availability(store: st::Store, model: String) -> Availability fallible(st::StoreError) {
-    return availability_for(store, model, st::Restriction { }) or raise;
+    return availability_in(store.fleet_reads(false) or raise, model, st::Restriction { });
 }
 
-/// `availability`, counting only seats that spend an account in `spends`:
-/// what a caller whose key may spend those could be served by. With it,
-/// whether one of them carries a request's `tools` through to its model.
+/// `availability`, from the fleet as read (`Store.fleet_reads`), counting
+/// only seats that spend an account in `spends`: what a caller whose key
+/// may spend those could be served by. With it, whether one of them
+/// carries a request's `tools` through to its model.
 @unbounded
-fn availability_for(
-    store: st::Store,
-    model: String,
-    spends: st::Restriction
-) -> Availability fallible(st::StoreError) {
-    let seats = store.seats() or raise;
+fn availability_in(fr: st::FleetReads, model: String, spends: st::Restriction) -> Availability {
     let mut out = Availability { };
-    for s in seats.rows {
+    for s in fr.seats.rows {
         if seat_serves(s, model) && s.enabled && allows(spends, s.account) {
-            let ready = seat_ready(store, s) or raise;
-            if ready {
+            if seat_ready_in(fr, s) {
                 out.available = true;
-                let c = seat_context(store, s) or raise;
+                let c = seat_context(fr, s);
                 if c > 0 && (out.context == 0 || c < out.context) { out.context = c; }
-                if !out.tools {
-                    out.tools = seat_tools(store, s) or raise;
-                }
-                if !out.images {
-                    out.images = seat_images(store, s) or raise;
-                }
+                if !out.tools { out.tools = seat_tools(fr, s); }
+                if !out.images { out.images = seat_images(fr, s); }
                 for dc in s.data_classes.items {
                     if !has_name(out.data_classes, dc) { out.data_classes.push(dc) or discard; }
                 }
@@ -696,27 +682,19 @@ fn availability_for(
 
 /// The context, in tokens, seat `s`'s server took, as its node last
 /// reported; 0 when it has not said.
-fn seat_context(store: st::Store, s: st::SeatRow) -> Int fallible(st::StoreError) {
-    let states = store.seat_states(s.node) or raise;
-    for st in states.rows {
-        if st.seat == s.id { return st.context; }
-    }
-    return 0;
+fn seat_context(fr: st::FleetReads, s: st::SeatRow) -> Int {
+    return st::seat_state_in(fr, s.node, s.id).context;
 }
 
 fn model_with_seats(store: st::Store, r: st::ModelRow) -> Model fallible(st::StoreError) {
-    return model_for(store, r, st::Restriction { }) or raise;
+    return model_for(store.fleet_reads(false) or raise, r, st::Restriction { });
 }
 
 /// The model as a caller that may spend `spends` sees it: available when a
 /// seat it may spend serves it, with tools when one of those carries them.
-fn model_for(
-    store: st::Store,
-    r: st::ModelRow,
-    spends: st::Restriction
-) -> Model fallible(st::StoreError) {
+fn model_for(fr: st::FleetReads, r: st::ModelRow, spends: st::Restriction) -> Model {
     let mut v = model_view(r);
-    let a = availability_for(store, r.id, spends) or raise;
+    let a = availability_in(fr, r.id, spends);
     v.available = a.available;
     v.tools = a.tools;
     v.images = a.images;
@@ -733,8 +711,8 @@ fn model_for(
 /// back as tool calls, by lib/work's rule (`carries_tools`), from its
 /// engine's kind as its node declared it: the rule the node serves by, the
 /// brain makes queues by and a claim is judged by (queue.hl).
-fn seat_tools(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError) {
-    let f = store.fleet(s.node) or raise;
+fn seat_tools(fr: st::FleetReads, s: st::SeatRow) -> Bool {
+    let f = st::fleet_in(fr, s.node);
     return work::carries_tools(engine_kind_of(f.capabilities, s.engine), s.config);
 }
 
@@ -742,9 +720,9 @@ fn seat_tools(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError)
 /// (lib/work `seat_takes_images`) and its node, as it last registered,
 /// hands them on (`images`): the rule a request carrying one is offered a
 /// seat by (inference.hl `allowed`, `images_known`).
-fn seat_images(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError) {
+fn seat_images(fr: st::FleetReads, s: st::SeatRow) -> Bool {
     if !work::seat_takes_images(s.config) { return false; }
-    let f = store.fleet(s.node) or raise;
+    let f = st::fleet_in(fr, s.node);
     return work::has_feature(f.features, "images");
 }
 
@@ -755,8 +733,8 @@ fn seat_images(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError
 /// a thinking model's reasoning itself, or under vLLM when its variant
 /// names the parser vLLM separates it with (`reasoning_parser`). Any other
 /// kind, the static engine among them, answers text alone.
-fn seat_reasoning(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError) {
-    let f = store.fleet(s.node) or raise;
+fn seat_reasoning(fr: st::FleetReads, s: st::SeatRow) -> Bool {
+    let f = st::fleet_in(fr, s.node);
     let kind = engine_kind_of(f.capabilities, s.engine);
     if kind == "openai-compatible" { return true; }
     if kind != "managed" { return false; }

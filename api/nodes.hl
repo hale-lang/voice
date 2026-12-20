@@ -413,11 +413,11 @@ locus Nodes {
             }
             limit = a.limit;
         }
-        let rows = self.store.nodes() or fail store_down(err);
+        let fr = self.store.fleet_reads(true) or fail store_down(err);
         let mut out = NodeList { };
         // past the cursor's node, in the order they were created
         let mut started = len(a.cursor) == 0;
-        for r in rows.rows {
+        for r in fr.nodes.rows {
             if !started {
                 started = r.id == a.cursor;
                 continue;
@@ -426,7 +426,7 @@ locus Nodes {
                 out.has_next_cursor = true;
                 return out;
             }
-            out.data.push(node_summary_of(self.view(r) or raise) or raise) or discard;
+            out.data.push(node_summary_of(view_in(fr, r)) or raise) or discard;
             out.next_cursor = r.id;
         }
         if !started {
@@ -464,13 +464,8 @@ locus Nodes {
 
     /// `listNodes`.
     fn list_read() -> NodeReadList fallible(CtlError) {
-        let rows = self.store.nodes() or fail store_down(err);
-        let mut out = NodeReadList { };
-        for r in rows.rows {
-            let v = self.view(r) or raise;
-            out.data.push(v) or discard;
-        }
-        return out;
+        let fr = self.store.fleet_reads(true) or fail store_down(err);
+        return node_reads_of(fr);
     }
 
     /// `createNode`: the token is in this answer and nowhere else; the
@@ -630,47 +625,55 @@ locus Nodes {
 
     /// The row with its seats.
     fn view(r: st::NodeRow) -> NodeRead fallible(CtlError) {
-        let seats = self.store.seats() or fail store_down(err);
-        let f = self.store.fleet(r.id) or fail store_down(err);
-        let b = self.store.beat(r.id) or fail store_down(err);
-        let inv = self.store.inventory_summary(r.id) or fail store_down(err);
-        let mut v = NodeRead {
-            id: r.id,
-            name: r.name,
-            status: node_state_of(
-                node_status(self.store, r, now_seconds()) or fail store_down(err),
-            ),
-            has_version: len(f.version) > 0,
-            version: f.version,
-            has_capabilities: len(f.capabilities) > 0,
-            capabilities: f.capabilities,
-            has_local: len(f.local) > 0,
-            local: local_of(f.local),
-            in_flight: b.in_flight,
-            assignment_version: r.assignment_version,
-            has_applied_version: f.applied_version >= 0,
-            applied_version: f.applied_version,
-            has_downloaded: inv.present,
-            downloaded: node_downloaded_of(inv),
-            has_connected_at: f.present,
-            connected_at: f.registered_at,
-            has_last_heartbeat_at: b.present,
-            last_heartbeat_at: b.at,
-            created_at: r.created_at,
-            has_revoked_at: r.revoked,
-            revoked_at: r.revoked_at
-        };
-        for s in seats.rows {
-            if s.node == r.id {
-                let sv = seat_view(self.store, s, r) or raise;
-                v.seats.push(sv) or discard;
-            }
-        }
-        if f.present {
-            v.links = node_links(self.store, r.id, f.capabilities) or fail store_down(err);
-        }
-        return v;
+        let fr = self.store.fleet_reads(true) or fail store_down(err);
+        return view_in(fr, r);
     }
+}
+
+/// Node `r` with its seats, from the fleet as read whole
+/// (`Store.fleet_reads`).
+fn view_in(fr: st::FleetReads, r: st::NodeRow) -> NodeRead {
+    let f = st::fleet_in(fr, r.id);
+    let b = st::beat_in(fr, r.id);
+    let inv = st::inventory_in(fr, r.id);
+    let mut v = NodeRead {
+        id: r.id,
+        name: r.name,
+        status: node_state_of(node_status_in(fr, r, now_seconds())),
+        has_version: len(f.version) > 0,
+        version: f.version,
+        has_capabilities: len(f.capabilities) > 0,
+        capabilities: f.capabilities,
+        has_local: len(f.local) > 0,
+        local: local_of(f.local),
+        in_flight: b.in_flight,
+        assignment_version: r.assignment_version,
+        has_applied_version: f.applied_version >= 0,
+        applied_version: f.applied_version,
+        has_downloaded: inv.present,
+        downloaded: node_downloaded_of(inv),
+        has_connected_at: f.present,
+        connected_at: f.registered_at,
+        has_last_heartbeat_at: b.present,
+        last_heartbeat_at: b.at,
+        created_at: r.created_at,
+        has_revoked_at: r.revoked,
+        revoked_at: r.revoked_at
+    };
+    for s in fr.seats.rows {
+        if s.node == r.id { v.seats.push(seat_view_in(fr, s, r)) or discard; }
+    }
+    if f.present { v.links = node_links_in(fr, r.id, f.capabilities); }
+    return v;
+}
+
+/// Every node with its seats (`listNodes`), from the fleet as read whole.
+fn node_reads_of(fr: st::FleetReads) -> NodeReadList {
+    let mut out = NodeReadList { };
+    for r in fr.nodes.rows {
+        out.data.push(view_in(fr, r)) or discard;
+    }
+    return out;
 }
 
 /// A seat checked and not yet written, made (`Seats.draft`) or removed
@@ -721,13 +724,10 @@ locus Seats {
     /// `listSeats`.
     fn list_read(r: NodeRef) -> SeatReadList fallible(CtlError) {
         let n = self.node_of(r.node) or raise;
-        let seats = self.store.seats() or fail store_down(err);
+        let fr = self.store.fleet_reads(true) or fail store_down(err);
         let mut out = SeatReadList { };
-        for s in seats.rows {
-            if s.node == r.node {
-                let v = seat_view(self.store, s, n) or raise;
-                out.data.push(v) or discard;
-            }
+        for s in fr.seats.rows {
+            if s.node == r.node { out.data.push(seat_view_in(fr, s, n)) or discard; }
         }
         return out;
     }
@@ -1302,6 +1302,12 @@ fn node_of_read(r: NodeRead) -> Node fallible(CtlError) {
 /// not up, `pending` until the node reports on the assignment that
 /// carries it, then what the node reported.
 fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead fallible(CtlError) {
+    let fr = store.fleet_reads(true) or fail store_down(err);
+    return seat_view_in(fr, s, n);
+}
+
+/// `seat_view`, from the fleet as read whole (`Store.fleet_reads`).
+fn seat_view_in(fr: st::FleetReads, s: st::SeatRow, n: st::NodeRow) -> SeatRead {
     let mut v = SeatRead {
         ref: s.node + "/" + s.id,
         status: SeatStatus::offline,
@@ -1315,34 +1321,32 @@ fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead falli
     };
     v.serves = s.serves.items;
     v.data_classes = s.data_classes.items;
-    let f = store.fleet(n.id) or fail store_down(err);
-    let status = node_status(store, n, now_seconds()) or fail store_down(err);
+    let f = st::fleet_in(fr, n.id);
+    let status = node_status_in(fr, n, now_seconds());
     if status == "up" {
         v.status = SeatStatus::pending;
         if f.applied_version >= n.assignment_version {
-            let states = store.seat_states(n.id) or fail store_down(err);
-            for st in states.rows {
-                // a ready status its node reported of the seat's config
-                // before stays pending until it reports the one it has
-                // (store.hl `status_for`)
-                let held = st::status_for(st, s);
-                if st.seat == s.id && len(held) > 0 {
-                    v.status = seat_status_of(held);
-                    v.has_reason = len(st.reason) > 0;
-                    v.reason = st.reason;
-                    v.in_flight = st.in_flight;
-                    v.has_progress = st.has_progress;
-                    v.progress = FetchProgress {
-                        done_bytes: st.done_bytes,
-                        total_bytes: st.total_bytes,
-                    };
-                    v.has_context = st.context > 0;
-                    v.context = st.context;
-                    v.has_since = true;
-                    v.since = st.since;
-                    v.pull = st.pull;
-                    v.prefill_rate = st.prefill_rate;
-                }
+            // a ready status its node reported of the seat's config
+            // before stays pending until it reports the one it has
+            // (store.hl `status_for`)
+            let state = st::seat_state_in(fr, n.id, s.id);
+            let held = st::status_for(state, s);
+            if state.present && len(held) > 0 {
+                v.status = seat_status_of(held);
+                v.has_reason = len(state.reason) > 0;
+                v.reason = state.reason;
+                v.in_flight = state.in_flight;
+                v.has_progress = state.has_progress;
+                v.progress = FetchProgress {
+                    done_bytes: state.done_bytes,
+                    total_bytes: state.total_bytes,
+                };
+                v.has_context = state.context > 0;
+                v.context = state.context;
+                v.has_since = true;
+                v.since = state.since;
+                v.pull = state.pull;
+                v.prefill_rate = state.prefill_rate;
             }
         }
     }
@@ -1352,19 +1356,16 @@ fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead falli
     // nor is one a report from before the assignment that carries the
     // config wrote (st::verified_for)
     if f.present {
-        let reported = store.seat_states(n.id) or fail store_down(err);
-        for r in reported.rows {
-            if r.seat == s.id {
-                v.verified = work::inputs_verified(st::verified_for(r, s), s.config);
-            }
+        let reported = st::seat_state_in(fr, n.id, s.id);
+        if reported.present {
+            v.verified = work::inputs_verified(st::verified_for(reported, s), s.config);
         }
     }
     // what its node measured of the loads of what it runs, whatever the
     // node is doing now
     let key = placed_load(s.config);
     if key.placed {
-        let lt = store.load_time(s.node, key.model, key.variant, key.runtime)
-        or fail store_down(err);
+        let lt = st::load_in(fr, s.node, key.model, key.variant, key.runtime);
         v.loads = lt.loads;
         v.load_ms = lt.median_ms;
     }
@@ -1405,14 +1406,14 @@ fn seat_view(store: st::Store, s: st::SeatRow, n: st::NodeRow) -> SeatRead falli
             ) or discard;
         }
     }
-    let a = store.account(s.account) or fail store_down(err);
+    let a = st::account_in(fr, s.account);
     if !a.present {
         v.problems.push("no account " + s.account) or discard;
     } else if a.archived {
         v.problems.push("account " + s.account + " is archived") or discard;
     }
     for m in s.serves.items {
-        let row = store.model(m.model) or fail store_down(err);
+        let row = st::model_in(fr, m.model);
         if !row.present || row.removed {
             v.problems.push("model " + m.model + " is not in the catalog") or discard;
         }

@@ -1933,7 +1933,10 @@ locus Inference {
         ) or fail metering_failed(err);
         admissible(self.store, p, k, r) or raise;
 
-        let seats = self.store.seats() or fail metering_failed(err);
+        // the fleet read whole once (`Store.fleet_reads`), and each seat
+        // judged from it, however many serve the model
+        let fr = self.store.fleet_reads(false) or fail metering_failed(err);
+        let seats = fr.seats;
         refuse_images(seats, r) or raise;
         let peeking = peeks(self.store, p.peek_set, p.peek, p.parent) or fail metering_failed(err);
         // a project's system key's requests, voice's own for it, are never
@@ -1945,8 +1948,7 @@ locus Inference {
                     out.serving = out.serving + 1;
                     // a seat found up that this request may go to: one
                     // attempt each at most
-                    let eligible = self.eligible(s, p, k, r) or raise;
-                    if eligible {
+                    if eligible(fr, s, p, k, r) {
                         out.items.push(Candidate {
                             seat: s,
                             engine_name: if sm.has_engine_name { sm.engine_name } else { "" },
@@ -1965,7 +1967,7 @@ locus Inference {
             // every provider account it may spend exhausted: their seats are
             // left out (`eligible`)
             if out.serving > 0 {
-                let spent = spent_of(self.store, seats, p, k, r) or fail metering_failed(err);
+                let spent = spent_of(fr, seats, p, k, r);
                 if spent.all {
                     fail spent_refusal(
                         r.model,
@@ -1978,7 +1980,7 @@ locus Inference {
             let why = if out.serving == 0 {
                 "no seat serves model " + r.model
             } else {
-                unmet(self.store, seats, p, k, r) or fail metering_failed(err)
+                unmet(fr, seats, p, k, r)
             };
             fail ApiError {
                 status: 503,
@@ -2000,7 +2002,7 @@ locus Inference {
                 retry_after: 1,
             };
         }
-        let facts = self.seat_facts(seats, p, k, r) or fail metering_failed(err);
+        let facts = seat_facts(fr, seats, p, k, r);
         // the brain's board: the model's shape, whatever its age; and,
         // when it is fresh, each partition's expected wait and whether the
         // home seat can take a turn soon (`with_board`, below). One that
@@ -2089,81 +2091,13 @@ locus Inference {
             out.queue.home = home_of(out.queue, row.seat, out.items);
             // its home seat's prefill rate, which sets its window
             if len(out.queue.home.seat.ref) > 0 {
-                let states = self.store.seat_states(
-                    out.queue.home.seat.node,
-                ) or fail metering_failed(err);
-                for hs in states.rows {
-                    if hs.seat == out.queue.home.seat.id {
-                        out.queue.home_rate = hs.prefill_rate;
-                    }
-                }
+                let hs = st::seat_state_in(fr, out.queue.home.seat.node, out.queue.home.seat.id);
+                if hs.present { out.queue.home_rate = hs.prefill_rate; }
             }
         }
         // a board missing, stale or unread leaves the choice as it is
         // without one
         out.queue = with_board(out.queue, board, self.link.root());
-        return out;
-    }
-
-    /// What queueing `r` needs to know of each seat serving its model
-    /// (queue.hl `SeatFact`): of `seats`, as admission read them, with its
-    /// node's registration and revocation, and its provider account's
-    /// windows (`quota_window`, as the nodes last reported them).
-    @bounded_by(seats)
-    fn seat_facts(
-        seats: st::SeatRows,
-        p: st::ProjectRow,
-        k: st::KeyRow,
-        r: InferenceRequest
-    ) -> SeatFacts fallible(st::StoreError) {
-        let nodes = self.store.nodes() or raise;
-        let mut out = SeatFacts { };
-        for s in seats.rows {
-            let mut serves = false;
-            let mut name = "";
-            for sm in s.serves.items {
-                if sm.model == r.model {
-                    serves = true;
-                    name = if sm.has_engine_name { sm.engine_name } else { "" };
-                }
-            }
-            if serves {
-                let f = self.store.fleet(s.node) or raise;
-                let mut revoked = true;
-                for n in nodes.rows {
-                    if n.id == s.node { revoked = n.revoked; }
-                }
-                let windows = self.store.windows(s.account) or raise;
-                out.items.push(SeatFact {
-                    seat: s,
-                    engine_name: name,
-                    serves: true,
-                    revoked: revoked,
-                    rank: work::rank_of(s.config),
-                    protocol: f.protocol,
-                    endpoints: f.endpoints,
-                    tools: work::carries_tools(
-                        engine_kind_of(f.capabilities, s.engine),
-                        s.config,
-                    ),
-                    allowed: allowed(s, p, k, r) && images_known(f, r),
-                    used: fullest_window(windows),
-                    exhausted: window_full(windows),
-                    until_ns: spent_until_ns(windows),
-                    holds: concurrency::conversations_held(
-                        engine_kind_of(f.capabilities, s.engine),
-                        std::json::find_string_field(
-                            std::json::find_field_raw(s.config, "runtime"),
-                            "server",
-                        ),
-                        work::seat_contract(s.config),
-                        std::json::find_int_field(s.config, "cache_tokens"),
-                        std::json::find_int_field(s.config, "context_length"),
-                        s.concurrency,
-                    ),
-                }) or discard;
-            }
-        }
         return out;
     }
 
@@ -2194,27 +2128,86 @@ locus Inference {
         fail model_not_loaded(r.model, kept, w);
     }
 
-    /// True when `s` could take the request: enabled, carrying its data
-    /// class, spending an account the key may spend (the one it names, if
-    /// it names one) that is not archived and not exhausted (a provider
-    /// window at 100%, as the brain judges it), reported `up` by its node
-    /// for the node's current assignment, on a node that is up, not
-    /// draining and not holding the seat by a local control.
-    fn eligible(
-        s: st::SeatRow,
-        p: st::ProjectRow,
-        k: st::KeyRow,
-        r: InferenceRequest
-    ) -> Bool fallible(ApiError) {
-        if !allowed(s, p, k, r) { return false; }
-        if len(r.image_at) > 0 {
-            let f = self.store.fleet(s.node) or fail metering_failed(err);
-            if !images_known(f, r) { return false; }
+}
+
+/// What queueing `r` needs to know of each seat serving its model
+/// (queue.hl `SeatFact`): of `seats`, as admission read them, with its
+/// node's registration and revocation, and its provider account's
+/// windows (`quota_window`, as the nodes last reported them), from the
+/// fleet as admission read it.
+@bounded_by(seats)
+fn seat_facts(
+    fr: st::FleetReads,
+    seats: st::SeatRows,
+    p: st::ProjectRow,
+    k: st::KeyRow,
+    r: InferenceRequest
+) -> SeatFacts {
+    let mut out = SeatFacts { };
+    for s in seats.rows {
+        let mut serves = false;
+        let mut name = "";
+        for sm in s.serves.items {
+            if sm.model == r.model {
+                serves = true;
+                name = if sm.has_engine_name { sm.engine_name } else { "" };
+            }
         }
-        let windows = self.store.windows(s.account) or fail metering_failed(err);
-        if window_full(windows) { return false; }
-        return seat_ready(self.store, s) or fail metering_failed(err);
+        if serves {
+            let f = st::fleet_in(fr, s.node);
+            let n = st::node_in(fr, s.node);
+            let revoked = !n.present || n.revoked;
+            let windows = st::windows_in(fr, s.account);
+            out.items.push(SeatFact {
+                seat: s,
+                engine_name: name,
+                serves: true,
+                revoked: revoked,
+                rank: work::rank_of(s.config),
+                protocol: f.protocol,
+                endpoints: f.endpoints,
+                tools: work::carries_tools(
+                    engine_kind_of(f.capabilities, s.engine),
+                    s.config,
+                ),
+                allowed: allowed(s, p, k, r) && images_known(f, r),
+                used: fullest_window(windows),
+                exhausted: window_full(windows),
+                until_ns: spent_until_ns(windows),
+                holds: concurrency::conversations_held(
+                    engine_kind_of(f.capabilities, s.engine),
+                    std::json::find_string_field(
+                        std::json::find_field_raw(s.config, "runtime"),
+                        "server",
+                    ),
+                    work::seat_contract(s.config),
+                    std::json::find_int_field(s.config, "cache_tokens"),
+                    std::json::find_int_field(s.config, "context_length"),
+                    s.concurrency,
+                ),
+            }) or discard;
+        }
     }
+    return out;
+}
+
+/// True when `s` could take the request: enabled, carrying its data
+/// class, spending an account the key may spend (the one it names, if
+/// it names one) that is not archived and not exhausted (a provider
+/// window at 100%, as the brain judges it), reported `up` by its node
+/// for the node's current assignment, on a node that is up, not
+/// draining and not holding the seat by a local control.
+fn eligible(
+    fr: st::FleetReads,
+    s: st::SeatRow,
+    p: st::ProjectRow,
+    k: st::KeyRow,
+    r: InferenceRequest
+) -> Bool {
+    if !allowed(s, p, k, r) { return false; }
+    if len(r.image_at) > 0 && !images_known(st::fleet_in(fr, s.node), r) { return false; }
+    if window_full(st::windows_in(fr, s.account)) { return false; }
+    return seat_ready_in(fr, s);
 }
 
 /// Whether `r` may ask for its model at all, for key `k` of project `p`:
@@ -2284,12 +2277,12 @@ fn admissible(
 /// provider window at 100% (an archived one is not: `unmet` names it).
 @bounded_by(seats)
 fn spent_of(
-    store: st::Store,
+    fr: st::FleetReads,
     seats: st::SeatRows,
     p: st::ProjectRow,
     k: st::KeyRow,
     r: InferenceRequest
-) -> Spent fallible(st::StoreError) {
+) -> Spent {
     let mut out = Spent { };
     for s in seats.rows {
         if seat_serves(s, r.model) && allowed(s, p, k, r) {
@@ -2298,9 +2291,9 @@ fn spent_of(
                 if a == s.account { seen = true; }
             }
             if !seen {
-                let a = store.account(s.account) or raise;
+                let a = st::account_in(fr, s.account);
                 if !a.present || a.archived { return Spent { }; }
-                let windows = store.windows(s.account) or raise;
+                let windows = st::windows_in(fr, s.account);
                 if !window_full(windows) { return Spent { }; }
                 out = spent_with(out, s.account, spent_until_ns(windows));
             }
@@ -2319,12 +2312,12 @@ fn spent_of(
 /// fleet's, for now (`fleet_for_now`). Names the caller's own project and
 /// accounts, never another project.
 fn unmet(
-    store: st::Store,
+    fr: st::FleetReads,
     seats: st::SeatRows,
     p: st::ProjectRow,
     k: st::KeyRow,
     r: InferenceRequest
-) -> String fallible(st::StoreError) {
+) -> String {
     if !p.accounts.any && p.accounts.names.items.count() == 0 {
         let whose = if p.inherits {
             "it inherits its parent's, which grant none"
@@ -2385,7 +2378,7 @@ fn unmet(
         let mut known = 0;
         for s in seats.rows {
             if seat_serves(s, r.model) && allowed_but_enabled(s, p, k, r) {
-                let f = store.fleet(s.node) or raise;
+                let f = st::fleet_in(fr, s.node);
                 // a node that never registered is pending, as any seat's
                 if images_known(f, r) || !f.present || f.protocol == 0 {
                     known = known + 1;
@@ -2414,7 +2407,7 @@ fn unmet(
     for s in seats.rows {
         if seat_serves(s, r.model) && allowed_but_enabled(s, p, k, r) {
             let why = if s.enabled {
-                seat_unready(store, s) or raise
+                seat_unready_in(fr, s)
             } else {
                 "seat " + s.id + " is disabled"
             };
@@ -3765,24 +3758,33 @@ fn tool_calls_json(response: String) -> String {
 /// seat of another engine stands by for nothing its config says, and is
 /// judged as any.
 fn seat_ready(store: st::Store, s: st::SeatRow) -> Bool fallible(st::StoreError) {
-    let why = seat_unready(store, s) or raise;
-    return len(why) == 0;
+    return seat_ready_in(store.fleet_reads(false) or raise, s);
+}
+
+/// `seat_ready`, from the fleet as read (`Store.fleet_reads`).
+fn seat_ready_in(fr: st::FleetReads, s: st::SeatRow) -> Bool {
+    return len(seat_unready_in(fr, s)) == 0;
 }
 
 /// Why seat `s` could not take a request now, as `seat_ready` judges it,
 /// in a phrase naming the seat; "" when it could.
 fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreError) {
+    return seat_unready_in(store.fleet_reads(false) or raise, s);
+}
+
+/// `seat_unready`, from the fleet as read (`Store.fleet_reads`).
+fn seat_unready_in(fr: st::FleetReads, s: st::SeatRow) -> String {
     if work::seat_standby(s.config) {
-        let on = store.fleet(s.node) or raise;
+        let on = st::fleet_in(fr, s.node);
         if seat_stands_by(on, s) { return "seat " + s.id + " is on standby"; }
     }
     // as its node is told it now (fleet.hl `assigned_disabled`): a seat
     // assigned disabled is never ready on a report from before, as a
     // trained recipe's on a node that registered again without `adapters`,
     // which would serve the base weights under its name
-    let disabled = assigned_disabled(store.fleet(s.node) or raise, s);
+    let disabled = assigned_disabled(st::fleet_in(fr, s.node), s);
     if len(disabled) > 0 { return disabled; }
-    let a = store.account(s.account) or raise;
+    let a = st::account_in(fr, s.account);
     if !a.present || a.archived {
         return "seat " + s.id + "'s account " + s.account + " is archived";
     }
@@ -3792,16 +3794,16 @@ fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreEr
             return "seat " + s.id + " is a follower's part, which serves nothing itself";
         }
         let peer = std::json::find_string_field(cluster, "peer");
-        if !(part_up(store, peer, s.id) or raise) {
+        if !part_up(fr, peer, s.id) {
             return "seat " + s.id + "'s follower part on node " + peer + " is not up";
         }
     }
-    let n = store.node(s.node) or raise;
+    let n = st::node_in(fr, s.node);
     let of = "the node of seat " + s.id + " (" + s.node + ")";
     if !n.present { return of + " is not registered"; }
-    let status = node_status(store, n, now_seconds()) or raise;
+    let status = node_status_in(fr, n, now_seconds());
     if status != "up" { return of + " is " + status; }
-    let f = store.fleet(n.id) or raise;
+    let f = st::fleet_in(fr, n.id);
     if f.draining { return of + " is draining"; }
     if f.applied_version < n.assignment_version {
         return of + " has not applied its assignment yet";
@@ -3809,19 +3811,15 @@ fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreEr
     if locally_paused(f.local, s.id) {
         return "seat " + s.id + " is held by a local control on its node";
     }
-    let states = store.seat_states(n.id) or raise;
-    for st in states.rows {
-        if st.seat == s.id {
-            // a ready status counts only as reported for the seat's config
-            // as it is (store.hl `status_for`)
-            let status = st::status_for(st, s);
-            if len(status) == 0 {
-                return "seat " + s.id + " has no state from its node for its config as it is yet";
-            }
-            return if status == "up" { "" } else { "seat " + s.id + " is " + status };
-        }
+    let state = st::seat_state_in(fr, n.id, s.id);
+    if !state.present { return "seat " + s.id + " has no state from its node yet"; }
+    // a ready status counts only as reported for the seat's config as it
+    // is (store.hl `status_for`)
+    let held = st::status_for(state, s);
+    if len(held) == 0 {
+        return "seat " + s.id + " has no state from its node for its config as it is yet";
     }
-    return "seat " + s.id + " has no state from its node yet";
+    return if held == "up" { "" } else { "seat " + s.id + " is " + held };
 }
 
 /// Why training seat `s` (lib/work `seat_trains`, a training placement's
@@ -3845,21 +3843,22 @@ fn seat_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreEr
 /// given a run.
 fn training_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::StoreError) {
     if !work::seat_trains(s.config) { return "seat " + s.id + " is no training seat"; }
+    let fr = store.fleet_reads(false) or raise;
     // as its node is told it now: a seat assigned disabled is never ready
     // on a report from before, as one of a node that registered again
     // without `training`
-    let disabled = assigned_disabled(store.fleet(s.node) or raise, s);
+    let disabled = assigned_disabled(st::fleet_in(fr, s.node), s);
     if len(disabled) > 0 { return disabled; }
-    let a = store.account(s.account) or raise;
+    let a = st::account_in(fr, s.account);
     if !a.present || a.archived {
         return "seat " + s.id + "'s account " + s.account + " is archived";
     }
-    let n = store.node(s.node) or raise;
+    let n = st::node_in(fr, s.node);
     let of = "the node of seat " + s.id + " (" + s.node + ")";
     if !n.present { return of + " is not registered"; }
-    let status = node_status(store, n, now_seconds()) or raise;
+    let status = node_status_in(fr, n, now_seconds());
     if status != "up" { return of + " is " + status; }
-    let f = store.fleet(n.id) or raise;
+    let f = st::fleet_in(fr, n.id);
     if f.draining { return of + " is draining"; }
     if f.applied_version < n.assignment_version {
         return of + " has not applied its assignment yet";
@@ -3867,39 +3866,32 @@ fn training_unready(store: st::Store, s: st::SeatRow) -> String fallible(st::Sto
     if locally_paused(f.local, s.id) {
         return "seat " + s.id + " is held by a local control on its node";
     }
-    let states = store.seat_states(n.id) or raise;
-    for r in states.rows {
-        if r.seat == s.id {
-            if r.report_version < 0 || r.report_version < s.config_version {
-                return "seat " + s.id + " has no state from its node for its config as it is yet";
-            }
-            if r.status == "standby" || r.status == "down" { return ""; }
-            return "seat " + s.id + " is " + r.status;
-        }
+    let r = st::seat_state_in(fr, n.id, s.id);
+    if !r.present { return "seat " + s.id + " has no state from its node yet"; }
+    if r.report_version < 0 || r.report_version < s.config_version {
+        return "seat " + s.id + " has no state from its node for its config as it is yet";
     }
-    return "seat " + s.id + " has no state from its node yet";
+    if r.status == "standby" || r.status == "down" { return ""; }
+    return "seat " + s.id + " is " + r.status;
 }
 
 /// True when seat `id` on node `node`, a follower's part, is up: reported
 /// `up` for its node's current assignment and its config as it is
 /// (store.hl `status_for`), its node up and not draining, and assigned
 /// enabled as its node last registered (fleet.hl `assigned_disabled`).
-fn part_up(store: st::Store, node: String, id: String) -> Bool fallible(st::StoreError) {
-    let n = store.node(node) or raise;
+fn part_up(fr: st::FleetReads, node: String, id: String) -> Bool {
+    let n = st::node_in(fr, node);
     if !n.present || n.revoked { return false; }
-    let status = node_status(store, n, now_seconds()) or raise;
+    let status = node_status_in(fr, n, now_seconds());
     if status != "up" { return false; }
-    let f = store.fleet(node) or raise;
+    let f = st::fleet_in(fr, node);
     if f.draining || f.applied_version < n.assignment_version { return false; }
-    let part = store.seat(node, id) or raise;
+    let part = st::seat_in(fr, node, id);
     if !part.present { return false; }
     // as its node is told it now (fleet.hl `assigned_disabled`): a part
     // assigned disabled is never up on a report from before, as a trained
     // recipe's on a node that registered again without `adapters`
     if len(assigned_disabled(f, part)) > 0 { return false; }
-    let states = store.seat_states(node) or raise;
-    for st in states.rows {
-        if st.seat == id { return st::status_for(st, part) == "up"; }
-    }
-    return false;
+    let state = st::seat_state_in(fr, node, id);
+    return state.present && st::status_for(state, part) == "up";
 }

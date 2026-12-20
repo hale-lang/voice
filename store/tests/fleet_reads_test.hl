@@ -404,8 +404,59 @@ fn exercise(s: st::Store, label: String) {
     agree(s, part, label);
 }
 
+/// The digest of `s`'s mark, "?" when it could not be read.
+fn digest(s: st::Store) -> String {
+    return (s.fleet_mark() or st::FleetMark { digest: "?" }).digest;
+}
+
+/// The mark moves with what a view shows, and not with a heartbeat, whose
+/// time it carries apart; the memory store keeps none.
+fn marks(s: st::Store, label: String) {
+    let first = s.fleet_mark() or st::FleetMark { digest: "?" };
+    if label == "memory" {
+        std::test::assert_eq_str(first.digest, "", label + ": no mark");
+        return;
+    }
+    std::test::assert_eq_int(len(first.digest), 32, label + ": a digest");
+    std::test::assert_eq_str(digest(s), first.digest, label + ": nothing changed, the same mark");
+    std::test::assert_eq_int(first.beats.count(), 1, label + ": node-a's beat");
+    std::test::assert_eq_int(first.checks.count(), 1, label + ": the link check's time");
+    std::test::assert_eq_str(
+        std::time::iso8601(first.checks.at(0) or `1970-01-01T00:00:00Z`),
+        "2026-12-20T00:00:00Z",
+        label + ": when the link check was made",
+    );
+    s.put_beat("node-a", `2026-12-20T00:00:05Z`, 3) or discard;
+    let beaten = s.fleet_mark() or st::FleetMark { };
+    std::test::assert_eq_str(
+        beaten.digest,
+        first.digest,
+        label + ": a heartbeat leaves the digest",
+    );
+    std::test::assert(
+        (beaten.beats.at(0) or st::NodeBeat { }).beat.in_flight == 3,
+        label + ": and is in the beats",
+    );
+    let mut report = st::SeatStateRows { };
+    report.rows.push(
+        st::SeatStateRow {
+            ref: "node-b/s1",
+            node: "node-b",
+            seat: "s1",
+            status: "down",
+            reason: "out of disk",
+        },
+    ) or discard;
+    s.put_seat_report("node-b", 2, report) or discard;
+    let moved = digest(s);
+    std::test::assert(moved != first.digest, label + ": a seat's state moves it");
+    s.put_seat_load(load("node-b", "s1", "gguf-q4_k_m", 1, 7000)) or discard;
+    std::test::assert(digest(s) != moved, label + ": so does a load measured");
+}
+
 fn main() {
     exercise(st::MemoryStore { }, "memory");
+    marks(st::MemoryStore { }, "memory");
     if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
     let pg = st::PgStore { url: std::env::var("VOICE_TEST_DATABASE_URL") };
     std::test::assert(pg.ready(), "the test database answers");
@@ -413,4 +464,5 @@ fn main() {
         "TRUNCATE seat_load, node_inventory, link_check, quota_window, seat_state, node_state, seat, node, \"limit\", account, catalog_model RESTART IDENTITY CASCADE",
     );
     exercise(pg, "postgres");
+    marks(pg, "postgres");
 }

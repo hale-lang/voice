@@ -3122,6 +3122,39 @@ locus PgStore {
         return out;
     }
 
+    fn fleet_mark() -> FleetMark fallible(StoreError) {
+        self.lock.enter();
+        let taken = self.fleet_mark_locked() or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return taken;
+    }
+
+    fn fleet_mark_locked() -> FleetMark fallible(StoreError) {
+        let j = self.row(FLEET_MARK, db::Args { }) or raise;
+        let mut out = FleetMark { digest: pg_text(j, "digest") };
+        let mut it = std::json::array_first(std::json::find_field_raw(j, "beats"));
+        while !it.done {
+            out.beats.push(NodeBeat {
+                node: pg_text(it.element, "node"),
+                beat: Beat {
+                    at: pg_time(pg_text(it.element, "at")),
+                    in_flight: std::json::find_int_field(it.element, "in_flight"),
+                    present: true,
+                },
+            }) or discard;
+            it = std::json::array_next(it);
+        }
+        let mut c = std::json::array_first(std::json::find_field_raw(j, "checks"));
+        while !c.done {
+            out.checks.push(pg_time(pg_text(c.element, "at"))) or discard;
+            c = std::json::array_next(c);
+        }
+        return out;
+    }
+
     /// Open a read-only transaction at REPEATABLE READ, over a fresh
     /// connection once when the first one is gone.
     fn begin_reads() fallible(StoreError) {
@@ -4901,6 +4934,13 @@ const NODE_STATES_ALL: String = "SELECT row_to_json(t) FROM (SELECT node, versio
 /// `variant.id` and `runtime.id`) that was ever measured: the median of
 /// its latest $1 loads on the seat's node.
 const PLACED_LOADS: String = "SELECT row_to_json(t) FROM (SELECT k.node, k.model, k.variant, k.runtime, count(*) AS loads, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY r.load_ms))::numeric)::bigint AS median_ms FROM (SELECT DISTINCT node, config->>'model' AS model, config->'variant'->>'id' AS variant, config->'runtime'->>'id' AS runtime FROM seat WHERE jsonb_typeof(config->'placement') = 'string') k CROSS JOIN LATERAL (SELECT l.load_ms FROM seat_load l WHERE l.node = k.node AND l.model = k.model AND l.variant = k.variant AND l.runtime = k.runtime ORDER BY l.recorded_at DESC, l.id DESC LIMIT $1::int) r GROUP BY k.node, k.model, k.variant, k.runtime) t";
+
+/// `fleet_mark`'s statement: a digest of the rows `fleet_reads` reads
+/// whole, as the views read them, but each node's heartbeat and load and
+/// each seat state's time of report, which move with every beat and report
+/// and no view shows; the beats; and when each of the newest link checks
+/// was made. A load measured is told by the loads' count and newest time.
+const FLEET_MARK: String = "SELECT row_to_json(t) FROM (SELECT md5(concat_ws(E'\\n', coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM (SELECT id, name, encode(token_digest, 'hex'), status = 'revoked', assignment_version, created_at, revoked_at FROM node) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node) FROM (SELECT node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints, features FROM node_state) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.id) FROM seat x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.seat) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, report_version, verified FROM seat_state) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM account x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM catalog_model x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node) FROM (SELECT node, files, bytes, reported_at FROM node_inventory) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM link_check x), ''), (SELECT count(*) || ' ' || coalesce(max(recorded_at)::text, '') FROM seat_load))) AS digest, (SELECT coalesce(json_agg(json_build_object('node', node, 'at', last_heartbeat_at, 'in_flight', in_flight) ORDER BY node), '[]') FROM node_state WHERE last_heartbeat_at IS NOT NULL) AS beats, (SELECT coalesce(json_agg(json_build_object('at', created_at) ORDER BY created_at DESC, id DESC), '[]') FROM (SELECT created_at, id FROM link_check ORDER BY created_at DESC, id DESC LIMIT 64) c) AS checks) t";
 
 const BEGIN_READS: String = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 

@@ -65,6 +65,10 @@ locus EventTick {
         // that resumes is told what is in flight then)
         flight_mark: Int = 0;
         node_marks: NodeMarks = NodeMarks { };
+        // what the nodes' views showed at the last look that built them
+        // (`fleet_key`), "" for none: a look whose key is the same builds
+        // none, as none would show anything new
+        fleet_key: String = "";
         // publish each event to its hub topic (hub.hl) instead of telling
         // `out` (`AdminFeed`), the requests in flight told whole, as a set
         feed: Bool = false;
@@ -158,6 +162,11 @@ locus EventTick {
                 }
             }
         }
+        // the nodes' views, built only when what they show may have changed
+        // since the last look: a quiet look and one idle fleet's read one
+        // statement for them, however many nodes and seats there are
+        let key = fleet_key(self.store.fleet_mark() or fail store_down(err), now_seconds());
+        if len(key) > 0 && key == self.fleet_key { return; }
         let l = self.nodes.list_read() or raise;
         let mut fresh = NodeMarks { };
         for n in l.data {
@@ -174,6 +183,7 @@ locus EventTick {
             }
         }
         self.node_marks = fresh;
+        self.fleet_key = key;
     }
 
     /// The requests in flight, told whole to the hub when the set is not
@@ -249,6 +259,26 @@ const FLIGHTS_TOLD: Int = 99;
 /// header and the record's other fields included.
 const FRAME_DATA_MAX: Int = 60000;
 
+/// What the nodes' views show, as far as a look can tell without building
+/// them: the store's mark of their rows (`FleetMark`) and, judged at `now`
+/// as the views judge it, whether each node's last beat is fresh (fleet.hl
+/// `beat_fresh`) and each of the newest link checks has lapsed (links.hl
+/// `check_lapsed`), the parts of a view that move with the clock alone. ""
+/// when the store keeps no mark: the views must be built to know.
+fn fleet_key(m: st::FleetMark, now: Time) -> String {
+    if len(m.digest) == 0 { return ""; }
+    let out = std::bytes::BytesBuilder { };
+    out.append_str(m.digest);
+    for b in m.beats {
+        out.append_str(" " + b.node + (if beat_fresh(b.beat, now) { "+" } else { "-" }));
+    }
+    out.append_str(" ");
+    for c in m.checks {
+        out.append_str(if check_lapsed(c, now) { "x" } else { "o" });
+    }
+    return std::str::clone(out.text_view());
+}
+
 /// The nodes' marks, as many as the store holds nodes.
 type NodeMarks { items: bounded[Int; 64]; }
 
@@ -271,6 +301,8 @@ locus AdminEvents {
         change_mark: Int = 0;
         flight_mark: Int = 0;
         node_marks: NodeMarks = NodeMarks { };
+        // what the nodes' views showed at the last look (`EventTick`)
+        fleet_key: String = "";
     }
 
     /// One look, quiet or telling `out`; the marks move on.
@@ -285,11 +317,13 @@ locus AdminEvents {
             change_mark: self.change_mark,
             flight_mark: self.flight_mark,
             node_marks: self.node_marks,
+            fleet_key: self.fleet_key,
         };
         self.usage_mark = t.usage_mark;
         self.change_mark = t.change_mark;
         self.flight_mark = t.flight_mark;
         self.node_marks = t.node_marks;
+        self.fleet_key = t.fleet_key;
         if len(t.failure) > 0 {
             log_error("the admin event stream could not be read", std::log::kv("error", t.failure));
         }
@@ -412,6 +446,8 @@ locus AdminFeed {
         flight_mark: Int = 0;
         flight_set: String = "";
         node_marks: NodeMarks = NodeMarks { };
+        // what the nodes' views showed at the last look (`EventTick`)
+        fleet_key: String = "";
         // the last failure was said; said again only after a look succeeds
         failing: Bool = false;
     }
@@ -438,12 +474,14 @@ locus AdminFeed {
             flight_mark: self.flight_mark,
             flight_set: self.flight_set,
             node_marks: self.node_marks,
+            fleet_key: self.fleet_key,
         };
         self.usage_mark = t.usage_mark;
         self.change_mark = t.change_mark;
         self.flight_mark = t.flight_mark;
         self.flight_set = t.flight_set;
         self.node_marks = t.node_marks;
+        self.fleet_key = t.fleet_key;
         if len(t.failure) > 0 {
             if !self.failing {
                 log_error(

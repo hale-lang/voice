@@ -53,6 +53,22 @@ locus Catalog {
 
     /// `create`, inside the gate.
     fn create_in_gate(m: CatalogModelCreate) -> CatalogModel fallible(CtlError) {
+        // written only while its recipe, if it names one, is as it was read
+        let t = Tries {
+            store: self.store,
+            target: if m.has_recipe { "recipes/" + m.recipe } else { "" },
+        };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.create_once(m, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
+    }
+
+    /// One try of `create`, from its reads to its write.
+    fn create_once(m: CatalogModelCreate, t: Tries) -> CatalogModel fallible(CtlError) {
         if len(m.id) == 0 || len(m.id) > 128 { fail bad("`id` is 1 to 128 characters", "id"); }
         check_model_fields(m.context_length, m.max_output_tokens) or raise;
         if m.has_recipe {
@@ -99,7 +115,8 @@ locus Catalog {
         let added = self.store.insert_model(
             row,
             checked_change("create", "models/" + m.id, "", catalog_model_json(v)) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         if !added { fail clash("model " + m.id + " exists; a model id is never reused"); }
         return v;
     }
@@ -225,7 +242,13 @@ locus Catalog {
 
     /// `remove`, inside the gate.
     fn remove_in_gate(r: ModelRef) -> CatalogModel fallible(CtlError) {
-        let t = Tries { store: self.store, target: "models/" + r.model };
+        // removed over the placements as they were read too, so none made
+        // meanwhile is left naming what is gone
+        let t = Tries {
+            store: self.store,
+            target: "models/" + r.model,
+            also: st::PLACEMENTS,
+        };
         while true {
             t.begin() or fail store_down(err);
             return self.remove_once(r, t) or {

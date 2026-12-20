@@ -171,3 +171,9 @@ as 4096 in a local; the memory store keeps interests in a
 closed up in place, so no frame holds them (store.hl `InterestTable`).
 `objdump -d` of a Linux build, looking for `sub sp, sp, #N, lsl #12`,
 shows the frames: none of the api's methods passes the base's 24 KiB.
+
+## A free fn named `count` is taken for a bounded list's `count()` by a claim
+
+**Status (2026-12-20, hale v0.52.0):** OPEN, not filed. A test that imports the api and declares a free `fn count(pg, sql)` which queries Postgres fails to check: `claim api::protocol_codec_does_no_io violated: law::work_protocol reaches effects(syscall) — witness: work::seat_plan_of -> count -> pq::PgConn::query_params`. `work::seat_plan_of` calls no such fn: it asks a bounded list its `count()`, and the claim's call graph takes the program's free fn of that name for it. The same test with the fn under another name passes.
+
+**Working shape:** no free fn is named as a built-in member is (`count`, `push`, `at`); `api/tests/interleave_test.hl` calls its own `tally`.

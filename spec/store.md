@@ -2614,5 +2614,33 @@ and a seat's state, a node's `status` as the brain judges it, its
 `assignment_version` (raised in SQL), an account's windows, and a key's
 `last_used_at`, which a change of the key leaves as it is. A row's creation
 moves only what it joins (a key its project, a seat its node, a child the
-hierarchy): an id that is taken refuses it, so there is nothing to write
-over.
+hierarchy, a placement the set of them, a model its recipe): an id that is
+taken refuses it, so there is nothing to write over.
+
+What a write checked of other resources it names too, and so moves them:
+
+- `placements`, the set of live placements: which there are and what each
+  takes of its nodes. A placement's creation, removal and revision move it,
+  and a creation expects it with its nodes, since a node's memory for models
+  and the one placement of a model on it are judged by reading them all. A
+  runtime's removal and a catalog model's expect it, having read that no
+  placement uses them, so neither is gone under a placement made meanwhile,
+  nor the placement made on what is gone. A schedule does not move it: which
+  of its models a dynamic placement runs is nothing any of these reads (its
+  memory is its largest model's), and a decision every few minutes would
+  have a placement being judged judged again. It expects its seats' node.
+- `recipes/<id>`: a model made from the recipe and the recipe's removal. A
+  placement needs no more, since its models stay in the catalog as long as
+  it does, and their recipes as long as they do.
+- `projects/hierarchy`: a project's archiving, so none is made its child
+  meanwhile. `projects/<parent>`: a child that inherits, and a key of one,
+  each held to its parent's accounts.
+
+A placement and its seats are one transaction (`insert_placement`,
+`remove_placement`): the versions, then the seats with their states, the
+row, its claims (migration 56), each node's `assignment_version` raised
+once with its seats stamped, the seats' changes and the row's. The brain's
+sweep of lost runs is one transaction of three statements: the nodes'
+versions, then the lost jobs' rows held (`FOR UPDATE`, as a trainer's
+progress holds its job's), then the jobs failed, so the event it adds is
+numbered past every one committed before it.

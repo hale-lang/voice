@@ -1,0 +1,70 @@
+// A row that reads a resource, decides and writes it: the write is made
+// only over what was read (`st::Expect`), and when another writer, on any
+// api instance, wrote the resource in between, the row reads and decides
+// again. No transaction is open meanwhile, and what another writer wrote is
+// never written over.
+
+/// How often a row is tried before it answers that the store could not. Of
+/// two writers one always wins, but a row that reads much loses to a steady
+/// stream of writes by a row that reads little, on another instance: 8 were
+/// too few under `scripts/race.sh`, where one seat's change took 21.
+const TRIES: Int = 32;
+
+/// The tries of one row: `target` the resource it writes (its path, as a
+/// change names it), `also` another, "" for none. Each begins by reading
+/// their versions (`begin`), before the rows they cover; the write takes
+/// `expect` and answers a failure with `down`; and a try whose write found
+/// the resource changed (`changed`) is made again:
+///
+///     let t = Tries { store: self.store, target: "accounts/" + id };
+///     while true {
+///         t.begin() or fail store_down(err);
+///         return self.update_once(u, t) or {
+///             if t.changed { continue; }
+///             fail err;
+///         };
+///     }
+locus Tries {
+    params {
+        store: st::Store;
+        target: String = "";
+        also: String = "";
+        left: Int = TRIES;
+        expect: st::Expect = st::Expect { };
+        changed: Bool = false;
+    }
+
+    /// Another try; fails when the store does, or after the last one.
+    fn begin() fallible(st::StoreError) {
+        if self.left == 0 {
+            fail st::StoreError {
+                kind: "changed",
+                message: self.target + " changed under each of " + to_string(TRIES) + " tries",
+            };
+        }
+        self.left = self.left - 1;
+        self.changed = false;
+        let first = self.read(st::Expect { }, self.target) or raise;
+        self.expect = self.read(first, self.also) or raise;
+    }
+
+    /// `e`, and `target` at the version it has now.
+    fn read(e: st::Expect, target: String) -> st::Expect fallible(st::StoreError) {
+        if len(target) == 0 { return e; }
+        return st::expecting(e, target, self.store.version(target) or raise);
+    }
+
+    /// True when the write's failure `e` is that the resource changed since
+    /// it was read: nothing was written, and the row may be tried again.
+    fn lost(e: st::StoreError) -> Bool {
+        self.changed = e.kind == "changed";
+        return self.changed;
+    }
+
+    /// The write's failure as the row's. One that is tried again is never
+    /// answered, so it is logged as no store failure.
+    fn down(e: st::StoreError) -> CtlError {
+        if self.lost(e) { return clash(e.message); }
+        return store_down(e);
+    }
+}

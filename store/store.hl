@@ -14,8 +14,52 @@
 // to `change`").
 
 /// A store that could not answer: `unavailable` (the database is down),
-/// `full` (a list is at its bound).
+/// `full` (a list is at its bound), `changed` (a resource the write
+/// expected as it was read was written since; nothing was written).
 type StoreError { kind: String = "unavailable"; message: String = ""; }
+
+/// The hierarchy of projects (each one's `parent`) as a resource: a write
+/// that gives a project a parent, or another, moves it on.
+const HIERARCHY: String = "projects/hierarchy";
+
+/// The version of a resource its writer expects nothing of: the write moves
+/// it on, whatever it is.
+const ANY_VERSION: Int = -1;
+
+/// The resource `target` at the version its writer read (`Store.version`).
+type Expected { target: String = ""; version: Int = ANY_VERSION; }
+
+/// What a write expects of the resources its writer read: the write is made
+/// only when each is still at its version, and moves each on by one. In the
+/// order of their names, so two writers never wait on each other.
+type Expect { of: bounded[Expected; 4]; }
+
+/// `e`, and `target` at `version`; `e` as it is when it names `target`
+/// already, or for a `target` of "".
+fn expecting(e: Expect, target: String, version: Int) -> Expect {
+    if len(target) == 0 { return e; }
+    let mut out = Expect { };
+    let mut placed = false;
+    for x in e.of {
+        if x.target == target { return e; }
+        if !placed && target < x.target {
+            out.of.push(Expected { target: target, version: version }) or discard;
+            placed = true;
+        }
+        out.of.push(Expected { target: x.target, version: x.version }) or discard;
+    }
+    if !placed { out.of.push(Expected { target: target, version: version }) or discard; }
+    return out;
+}
+
+/// `e`, and the resource a write changes whatever its writer expects: moved
+/// on with the write, so a writer that read it before finds it changed.
+fn moving(e: Expect, target: String) -> Expect { return expecting(e, target, ANY_VERSION); }
+
+/// The refusal of a write that expected `target` at another version.
+fn changed_since(target: String) -> StoreError {
+    return StoreError { kind: "changed", message: target + " was written since it was read" };
+}
 
 /// A `catalog_model` row. `removed` models keep their id forever.
 type ModelRow {
@@ -1421,14 +1465,14 @@ fn usage_matches(r: UsageRow, q: UsageQuery) -> Bool {
 interface Store {
     /// What answers: `memory`, `postgres`. Readiness names it.
     fn kind() -> String;
-    /// Hold `target` (a resource's path, as a change names it) from a read
-    /// to the write that follows it: on any api instance, a writer of the
-    /// same resource waits, so the read is current and no update is lost.
-    /// The write ends the hold; `let_go` ends one that wrote nothing.
-    /// `target` may name several, one a line, each held, in the order of
-    /// their names so two holders never wait on each other.
-    fn hold(target: String) fallible(StoreError);
-    fn let_go();
+    /// How often the resource `target` (its path, as a change names it) was
+    /// written: 0 when it never was. Read before the rows it covers, it is
+    /// what the write that follows expects (`Expect`), so of two writers
+    /// that read one resource, on any api instance, the second to write is
+    /// refused (`changed`), nothing written, and reads again. What moves
+    /// with no change of configuration (a heartbeat, a seat's state, a
+    /// key's `last_used_at`) does not count.
+    fn version(target: String) -> Int fallible(StoreError);
     /// True when the store answers.
     fn ready() -> Bool;
 
@@ -1437,8 +1481,12 @@ interface Store {
     fn models() -> ModelRows fallible(StoreError);
     /// Add a row; false, and nothing written, when its id is taken.
     fn insert_model(row: ModelRow, change: ChangeRow) -> Bool fallible(StoreError);
-    /// Replace the row with `row.id`.
-    fn update_model(row: ModelRow, change: ChangeRow) fallible(StoreError);
+    /// Replace the row with `row.id`. Every write below that takes an
+    /// `expect` is refused, `changed` and nothing written, when a resource
+    /// it names was written since it was read, and moves the resource it
+    /// writes on (a seat's is its node's, a key's its project's), named in
+    /// it or not.
+    fn update_model(row: ModelRow, change: ChangeRow, expect: Expect) fallible(StoreError);
 
     /// The recipe row for `id`; `present` is false when there is none.
     fn recipe(id: String) -> RecipeRow fallible(StoreError);
@@ -1529,23 +1577,30 @@ interface Store {
 
     fn project(id: String) -> ProjectRow fallible(StoreError);
     fn projects() -> ProjectRows fallible(StoreError);
-    fn insert_project(row: ProjectRow, change: ChangeRow) -> Bool fallible(StoreError);
-    fn update_project(row: ProjectRow, change: ChangeRow) fallible(StoreError);
+    fn insert_project(
+        row: ProjectRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError);
+    fn update_project(row: ProjectRow, change: ChangeRow, expect: Expect) fallible(StoreError);
     /// Replace the row, archived, and write the keys it revokes, each with
     /// its own change, all in one write: the keys' changes first, then the
     /// project's.
     fn archive_project(
         row: ProjectRow,
         change: ChangeRow,
-        revoked: Revocations
+        revoked: Revocations,
+        expect: Expect
     ) fallible(StoreError);
 
     fn key(id: String) -> KeyRow fallible(StoreError);
     /// The key whose secret has this digest; `present` false for none.
     fn key_by_digest(digest: String) -> KeyRow fallible(StoreError);
     fn keys(project: String) -> KeyRows fallible(StoreError);
-    fn insert_key(row: KeyRow, change: ChangeRow) -> Bool fallible(StoreError);
-    fn update_key(row: KeyRow, change: ChangeRow) fallible(StoreError);
+    fn insert_key(row: KeyRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError);
+    /// Replace the row with `row.id`, but for when it was last used, which
+    /// `touch_key` alone writes.
+    fn update_key(row: KeyRow, change: ChangeRow, expect: Expect) fallible(StoreError);
     /// A key was used to make a request, at `at`: its `last_used_at`, no
     /// change of configuration.
     fn touch_key(id: String, at: Time) fallible(StoreError);
@@ -1553,7 +1608,7 @@ interface Store {
     fn account(id: String) -> AccountRow fallible(StoreError);
     fn accounts() -> AccountRows fallible(StoreError);
     fn insert_account(row: AccountRow, change: ChangeRow) -> Bool fallible(StoreError);
-    fn update_account(row: AccountRow, change: ChangeRow) fallible(StoreError);
+    fn update_account(row: AccountRow, change: ChangeRow, expect: Expect) fallible(StoreError);
 
     fn node(id: String) -> NodeRow fallible(StoreError);
     fn nodes() -> NodeRows fallible(StoreError);
@@ -1561,16 +1616,16 @@ interface Store {
     fn insert_node(row: NodeRow, change: ChangeRow) -> Bool fallible(StoreError);
     /// Replace the row, its `assignment_version` moved on by one from the
     /// stored one, whatever the row says.
-    fn update_node(row: NodeRow, change: ChangeRow) fallible(StoreError);
+    fn update_node(row: NodeRow, change: ChangeRow, expect: Expect) fallible(StoreError);
 
     /// The seat `<node>/<id>`; `present` false for none.
     fn seat(node: String, id: String) -> SeatRow fallible(StoreError);
     fn seats() -> SeatRows fallible(StoreError);
     /// Add, replace or remove a seat; its node's `assignment_version` moves
     /// on by one with it. Insert is false when the node has the id.
-    fn insert_seat(row: SeatRow, change: ChangeRow) -> Bool fallible(StoreError);
-    fn update_seat(row: SeatRow, change: ChangeRow) fallible(StoreError);
-    fn delete_seat(row: SeatRow, change: ChangeRow) fallible(StoreError);
+    fn insert_seat(row: SeatRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError);
+    fn update_seat(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError);
+    fn delete_seat(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError);
 
     /// The change log, as `q` asks; the store numbers each change it
     /// appends.
@@ -2010,6 +2065,12 @@ type WindowRow { account: String = ""; json: String = ""; present: Bool = false;
 @form(hashmap)
 locus WindowTable { capacity { pool rows of WindowRow indexed_by account; } }
 
+/// A `resource_version` row.
+type VersionRow { target: String = ""; version: Int = 0; }
+
+@form(hashmap)
+locus VersionTable { capacity { pool rows of VersionRow indexed_by target; } }
+
 @form(hashmap)
 locus ModelTable { capacity { pool rows of ModelRow indexed_by id; } }
 
@@ -2102,6 +2163,8 @@ locus HourlyTable { capacity { pool rows of HourlyRow indexed_by id; } }
 /// process (FRICTION.md). The change log only grows, as a log does.
 locus MemoryStore {
     params {
+        // how often each resource was written
+        version_rows: VersionTable = VersionTable { };
         model_rows: ModelTable = ModelTable { };
         model_order: IdOrder = IdOrder { };
         recipe_rows: RecipeTable = RecipeTable { };
@@ -2189,10 +2252,28 @@ locus MemoryStore {
 
     fn kind() -> String { return "memory"; }
 
-    /// One api holds every write on its own: nothing to wait for.
-    fn hold(target: String) fallible(StoreError) { }
+    fn version(target: String) -> Int fallible(StoreError) {
+        return (self.version_rows.get(target) or VersionRow { }).version;
+    }
 
-    fn let_go() { }
+    /// Refused when a resource `e` names is not at the version expected, as
+    /// Postgres refuses the transaction: before anything is written.
+    fn check(e: Expect) fallible(StoreError) {
+        for x in e.of {
+            let now = self.version(x.target) or raise;
+            if x.version != ANY_VERSION && x.version != now { fail changed_since(x.target); }
+        }
+    }
+
+    /// Each resource `e` names moved on, with the write it was checked for.
+    @unbounded
+    fn move_on(e: Expect) {
+        for x in e.of {
+            let now = self.version(x.target) or 0;
+            self.version_rows.set(VersionRow { target: x.target, version: now + 1 });
+        }
+    }
+
     fn ready() -> Bool { return true; }
 
     // ---- the catalog
@@ -2229,10 +2310,13 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn update_model(row: ModelRow, change: ChangeRow) fallible(StoreError) {
+    fn update_model(row: ModelRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "models/" + row.id);
+        self.check(e) or raise;
         let mut r = row;
         r.present = true;
         self.model_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2460,6 +2544,7 @@ locus MemoryStore {
         }
         r.body = w.placement.body;
         self.placement_rows.set(r);
+        self.move_on(moving(Expect { }, "nodes/" + w.node));
         self.append(w.change);
         let turned_on = std::json::find_bool_field(target.config, "standby")
             && self.turn(w.node, w.seat, false, w.seat_change);
@@ -2524,7 +2609,13 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn insert_project(row: ProjectRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_project(
+        row: ProjectRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        let e = moving(expect, if len(row.parent) > 0 { HIERARCHY } else { "" });
+        self.check(e) or raise;
         let cur = self.project_rows.get(row.id) or ProjectRow { };
         if cur.present { return false; }
         if self.project_order.len() >= 64 {
@@ -2538,15 +2629,19 @@ locus MemoryStore {
         let k = system_key_row(r.id, r.created_at);
         self.key_rows.set(k);
         self.key_order.push(k.id);
+        self.move_on(e);
         self.append(change);
         return true;
     }
 
     @unbounded
-    fn update_project(row: ProjectRow, change: ChangeRow) fallible(StoreError) {
+    fn update_project(row: ProjectRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "projects/" + row.id);
+        self.check(e) or raise;
         let mut r = row;
         r.present = true;
         self.project_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2554,11 +2649,15 @@ locus MemoryStore {
     fn archive_project(
         row: ProjectRow,
         change: ChangeRow,
-        revoked: Revocations
+        revoked: Revocations,
+        expect: Expect
     ) fallible(StoreError) {
+        let e = moving(expect, "projects/" + row.id);
+        self.check(e) or raise;
         for k in revoked.keys {
-            let mut gone = k;
-            gone.present = true;
+            let mut gone = self.key_rows.get(k.id) or KeyRow { };
+            gone.revoked = true;
+            gone.revoked_at = k.revoked_at;
             self.key_rows.set(gone);
         }
         for c in revoked.changes {
@@ -2567,6 +2666,7 @@ locus MemoryStore {
         let mut r = row;
         r.present = true;
         self.project_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2599,7 +2699,9 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn insert_key(row: KeyRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_key(row: KeyRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError) {
+        let e = moving(expect, "projects/" + row.project);
+        self.check(e) or raise;
         let cur = self.key_rows.get(row.id) or KeyRow { };
         if cur.present { return false; }
         let held = self.keys(row.project) or KeyRows { };
@@ -2611,15 +2713,22 @@ locus MemoryStore {
         self.key_rows.set(r);
         self.key_order.push(r.id);
         self.digests.set(DigestRow { digest: r.digest, key: r.id, present: true });
+        self.move_on(e);
         self.append(change);
         return true;
     }
 
     @unbounded
-    fn update_key(row: KeyRow, change: ChangeRow) fallible(StoreError) {
+    fn update_key(row: KeyRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "projects/" + row.project);
+        self.check(e) or raise;
         let mut r = row;
+        let stored = self.key_rows.get(row.id) or KeyRow { };
+        r.used = stored.used;
+        r.last_used_at = stored.last_used_at;
         r.present = true;
         self.key_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2666,10 +2775,13 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn update_account(row: AccountRow, change: ChangeRow) fallible(StoreError) {
+    fn update_account(row: AccountRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "accounts/" + row.id);
+        self.check(e) or raise;
         let mut r = row;
         r.present = true;
         self.account_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2708,12 +2820,15 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn update_node(row: NodeRow, change: ChangeRow) fallible(StoreError) {
+    fn update_node(row: NodeRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "nodes/" + row.id);
+        self.check(e) or raise;
         let mut r = row;
         let stored = self.node_rows.get(row.id) or NodeRow { };
         r.assignment_version = stored.assignment_version + 1;
         r.present = true;
         self.node_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2735,7 +2850,9 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn insert_seat(row: SeatRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_seat(row: SeatRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError) {
+        let e = moving(expect, "nodes/" + row.node);
+        self.check(e) or raise;
         let ref = row.node + "/" + row.id;
         let cur = self.seat_rows.get(ref) or SeatRow { };
         if cur.present { return false; }
@@ -2752,12 +2869,15 @@ locus MemoryStore {
         r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
         self.seat_rows.set(r);
         self.seat_state_rows.set(SeatStateRow { ref: ref, node: row.node, seat: row.id });
+        self.move_on(e);
         self.append(change);
         return true;
     }
 
     @unbounded
-    fn update_seat(row: SeatRow, change: ChangeRow) fallible(StoreError) {
+    fn update_seat(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "nodes/" + row.node);
+        self.check(e) or raise;
         let mut r = row;
         r.ref = row.node + "/" + row.id;
         r.present = true;
@@ -2765,11 +2885,14 @@ locus MemoryStore {
         // changed in the node's new assignment
         r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
         self.seat_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
     @unbounded
-    fn delete_seat(row: SeatRow, change: ChangeRow) fallible(StoreError) {
+    fn delete_seat(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "nodes/" + row.node);
+        self.check(e) or raise;
         let mut r = row;
         r.ref = row.node + "/" + row.id;
         r.present = false;
@@ -2782,6 +2905,7 @@ locus MemoryStore {
         // after it is made again under the same id, is still told; its
         // entry may go now only to make room (`unheld_first`)
         self.bump(row.node);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -4363,6 +4487,7 @@ locus MemoryStore {
         let mut next = held;
         next.config = seat.config;
         self.seat_rows.set(next);
+        self.move_on(moving(Expect { }, "nodes/" + seat.node));
         self.bump(seat.node);
         self.stamp(seat.node, seat.id);
         let mut r = cur;
@@ -4412,6 +4537,7 @@ locus MemoryStore {
                 let mut next = held;
                 next.config = seat.config;
                 self.seat_rows.set(next);
+                self.move_on(moving(Expect { }, "nodes/" + seat.node));
                 self.bump(seat.node);
             }
         }

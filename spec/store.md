@@ -2262,8 +2262,9 @@ queue's order, first in first out, and a list's, the newest first: two
 jobs made in one second keep the order they were made in.
 
 A job is `queued` until a training placement takes it. Taking it is one
-transaction (`claim_job`): the placement's lock (the advisory lock `hold`
-takes for `placements/<id>`), then no seat of the placement carrying a run
+transaction (`claim_job`): the placement's lock
+(`pg_advisory_xact_lock(7204, hashtext('placements/<id>'))`), then no seat
+of the placement carrying a run
 (`ManagedConfig.run`, one run at a time), then the job claimed by a
 conditional transition, `UPDATE ... SET status = 'validating_files', ...
 WHERE id = $1 AND status = 'queued' RETURNING id`, then the run written into
@@ -2429,8 +2430,9 @@ was: its base, now its last run's, and the run it carries. A placement in
 the new shape names its seat already, and is left as it is, so the
 migration changes nothing run again.
 
-A claim (`claim_job`) takes the node's advisory lock (`nodes/<node>`)
-before the placement's, and holds the node's disk to its runs: each run's
+A claim (`claim_job`) takes the node's row in `resource_version` (migration
+66) before the placement's lock, and holds the node's disk to its runs:
+each run's
 config says what it holds of the node's disk (`disk_bytes`), and the claim
 takes the job only when every run's on the node with this one's fits the
 room its claimer judged; two claims on one node's placements take turns.
@@ -2563,3 +2565,49 @@ alter table node_inventory add column disk_total bigint not null default 0;  -- 
 alter table node_inventory add column disk_free bigint not null default 0;  -- what is free of it, as the node last reported
 alter table node_inventory add column prepared text not null default '';  -- the folders of inputs its prepare steps made and kept, as JSON (protocol.yaml Inventory.prepared); '' for none
 ```
+
+### Migration 66: resource_version
+
+An admin write reads a resource, decides and writes it whole, and several
+api instances share the store. Each resource such a write covers has a
+version, raised by one by every write of it: an account, a catalog model,
+a node with its seats, a project with its keys, and the hierarchy of
+projects (which is whose child). A writer reads the version before the
+rows (`Store.version`) and hands it to the write (`Expect`), and no
+transaction is open between the two.
+
+```sql
+create table resource_version (
+  target  text primary key,  -- the resource's path, as `change.target` names it: accounts/<id>, models/<id>, nodes/<id> (its seats with it), projects/<id> (its keys with it), and projects/hierarchy, which project is whose child
+  version bigint not null    -- how often it was written; no row is 0
+);
+```
+
+The write is one transaction, and the version is its first statement, for
+each resource it names in the order of their names:
+
+```sql
+insert into resource_version as v (target, version) values ($target, 1)
+on conflict (target) do update set version = v.version + 1
+returning v.version;
+```
+
+That takes the row's lock to the commit, so of two writers of one resource
+the second waits for the first. When the version returned is not the one
+expected plus one, the resource was written since it was read: the
+transaction is rolled back, nothing written, and the store answers
+`changed`. The api then reads again and decides again, up to 32 times
+(api/tries.hl), before it answers as for a store that is down.
+
+Every writer of such a row moves its version on, expecting it or not,
+since a writer that expected it would else write over what it wrote: the
+claim of a fine-tuning job, a job's writes to its seat, a schedule that
+turns a node's seats, and the brain's sweep of lost runs each move
+`nodes/<node>`, and they too before they touch another row, so no two wait
+on each other. What no admin write writes back moves nothing: a heartbeat
+and a seat's state, a node's `status` as the brain judges it, its
+`assignment_version` (raised in SQL), an account's windows, and a key's
+`last_used_at`, which a change of the key leaves as it is. A row's creation
+moves only what it joins (a key its project, a seat its node, a child the
+hierarchy): an id that is taken refuses it, so there is nothing to write
+over.

@@ -1,0 +1,110 @@
+// Two api instances writing one account at once, over two Postgres
+// connections, each on a thread of its own: each reads the account and its
+// version, adds one to the number its name holds, and writes it only over
+// the version it read (`st::Expect`), reading again when another wrote
+// since. No addition is lost: the number at the end is every writer's. Runs
+// when VOICE_TEST_DATABASE_URL names a database migrated to the head; ids
+// carry the run, so a database used before serves again.
+import "../../store" as st;
+
+const WRITES: Int = 60;
+
+type Go { url: String; account: String; }
+type Done { written: Int; refused: Int; }
+
+/// One instance: `WRITES` additions to the account's number.
+locus Writer {
+    bus {
+        subscribe "versions.go" as on_go of type Go;
+        publish "versions.done" of type Done;
+    }
+
+    fn on_go(g: Go) {
+        let pg = st::PgStore { url: g.url };
+        let target = "accounts/" + g.account;
+        let mut written = 0;
+        let mut refused = 0;
+        // bounded, so a store that refuses every write fails the test
+        while written < WRITES && refused < 100 * WRITES {
+            let read = st::expecting(st::Expect { }, target, pg.version(target) or - 2);
+            let mut row = pg.account(g.account) or st::AccountRow { };
+            row.name = to_string((std::str::parse_int(row.name) or - 1) + 1);
+            let mut lost = false;
+            pg.update_account(row, change("update", target), read) or {
+                std::test::assert_eq_str(err.kind, "changed", "refused only as changed");
+                lost = true;
+            };
+            if lost { refused = refused + 1; } else { written = written + 1; }
+        }
+        "versions.done" <- Done { written: written, refused: refused };
+    }
+}
+
+main locus App {
+    params {
+        one: Writer = Writer { };
+        two: Writer = Writer { };
+        done: Int = 0;
+        written: Int = 0;
+    }
+    bus {
+        subscribe "versions.done" as on_done of type Done;
+        publish "versions.go" of type Go;
+    }
+    placement {
+        one: cooperative(pool = one) where async_io;
+        two: cooperative(pool = two) where async_io;
+    }
+
+    run() {
+        if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+        let url = std::env::var("VOICE_TEST_DATABASE_URL");
+        let pg = st::PgStore { url: url };
+        std::test::assert(pg.ready(), "the test database answers");
+        let id = "race-" + to_string(std::time::nanos(std::time::current()) % 1000000000);
+        let target = "accounts/" + id;
+        std::test::assert(
+            pg.insert_account(
+                st::AccountRow {
+                    id: id,
+                    name: "0",
+                    billing: "none",
+                    created_at: std::time::current(),
+                },
+                change("create", target),
+            ) or false,
+            "the account they race on",
+        );
+        "versions.go" <- Go { url: url, account: id };
+        let mut i = 0;
+        while self.done < 2 && i < 6000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert_eq_int(self.written, 2 * WRITES, "both wrote all they had to");
+        std::test::assert_eq_str(
+            (pg.account(id) or st::AccountRow { }).name,
+            to_string(2 * WRITES),
+            "no addition is lost",
+        );
+        std::test::assert_eq_int(
+            pg.version(target) or - 1,
+            2 * WRITES,
+            "and the version counts the writes made, none refused",
+        );
+        pg.conn.exec("DELETE FROM account WHERE id = '" + id + "'");
+    }
+
+    fn on_done(d: Done) {
+        self.written = self.written + d.written;
+        self.done = self.done + 1;
+    }
+}
+
+fn main() {
+    App { };
+}
+
+fn change(action: String, target: String) -> st::ChangeRow {
+    return st::ChangeRow { at: std::time::current(), action: action, target: target };
+}

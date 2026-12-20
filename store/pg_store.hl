@@ -22,8 +22,6 @@ locus PgStore {
         // the connection's address is read from `url` once, at the first open
         configured: Bool = false;
         dialling: Bool = false;
-        // a transaction `hold` opened, which the next write continues
-        held: Bool = false;
         // one conversation on the connection at a time (lock.hl): the
         // listener's coroutines share the store
         lock: Lock = Lock { };
@@ -85,15 +83,13 @@ locus PgStore {
         self.dialling = true;
         self.conn.close();
         self.opened = false;
-        self.held = false;
         let ok = self.open();
         self.dialling = false;
         return ok;
     }
 
     /// Rows of one JSON object each, over a fresh connection once when
-    /// the first one is gone; inside a `hold`, no retry (it would run
-    /// outside the transaction), and a failure ends the hold.
+    /// the first one is gone. Inside a transaction, `locked_rows`.
     fn rows(sql: String, a: db::Args) -> String fallible(StoreError) {
         if !self.open() {
             fail StoreError {
@@ -102,11 +98,6 @@ locus PgStore {
             };
         }
         let mut r = self.conn.query_params(sql, a);
-        if !r.ok && self.held {
-            self.held = false;
-            self.conn.rollback();
-            fail StoreError { message: r.err.kind + ": " + r.err.detail };
-        }
         if !r.ok && r.err.kind == "io" && self.redial() { r = self.conn.query_params(sql, a); }
         if !r.ok { fail StoreError { message: r.err.kind + ": " + r.err.detail }; }
         return r.csv;
@@ -119,34 +110,7 @@ locus PgStore {
         return std::str::trim(if nl < 0 { all } else { all[0..nl] });
     }
 
-    /// Open a transaction holding `target` (an advisory lock on its
-    /// hash): every reader-then-writer of that resource holds it, so on
-    /// any api instance the read sees the last committed write and the
-    /// write lands on it. The next write continues this transaction;
-    /// `let_go` ends it when no write did.
-    fn hold(target: String) fallible(StoreError) {
-        self.let_go();
-        self.begin() or raise;
-        self.held = true;
-        // several, one a line, each locked in the order of their names
-        let a = db::Args { };
-        a.add(target);
-        self.step(
-            "SELECT pg_advisory_xact_lock(7204, hashtext(t)) FROM (SELECT DISTINCT t FROM unnest(string_to_array($1, E'\\n')) AS t WHERE t <> '' ORDER BY t) s",
-            a,
-        ) or raise;
-    }
-
-    fn let_go() {
-        if self.held {
-            self.held = false;
-            self.conn.rollback();
-        }
-    }
-
     fn begin() fallible(StoreError) {
-        // a write after `hold` goes on in its transaction
-        if self.held { return; }
         if !self.open() {
             fail StoreError {
                 message: "Postgres unreachable at " + self.conn.host + ":"
@@ -156,6 +120,28 @@ locus PgStore {
         let mut st = self.conn.begin();
         if !st.ok && st.err.kind == "io" && self.redial() { st = self.conn.begin(); }
         if !st.ok { fail StoreError { message: "begin: " + st.err.detail }; }
+    }
+
+    /// Open a transaction that moves on the version of each resource `e`
+    /// names, before anything else in it: the row of each is then held to
+    /// the commit, so two writers of one resource take turns, on any api
+    /// instance, and the second finds the version the first left. One not
+    /// at the version expected ends the transaction (`changed`).
+    fn begin_on(e: Expect) fallible(StoreError) {
+        self.begin() or raise;
+        for x in e.of {
+            self.move_on(x) or raise;
+        }
+    }
+
+    fn move_on(x: Expected) fallible(StoreError) {
+        let a = db::Args { };
+        a.add(x.target);
+        let now = std::json::find_int_field(self.locked_row(MOVE_ON, a) or raise, "version");
+        if x.version != ANY_VERSION && now != x.version + 1 {
+            self.rollback();
+            fail changed_since(x.target);
+        }
     }
 
     /// A limit's row, inserted in the open transaction: a method, so the
@@ -180,7 +166,6 @@ locus PgStore {
     fn step(sql: String, a: db::Args) -> Int fallible(StoreError) {
         let r = self.conn.exec_params(sql, a);
         if !r.ok {
-            self.held = false;
             self.conn.rollback();
             if r.err.kind == "io" { self.redial(); }
             fail StoreError { message: r.err.kind + ": " + r.err.detail };
@@ -196,13 +181,11 @@ locus PgStore {
         self.step("SELECT pg_advisory_xact_lock(7203)", db::Args { }) or raise;
         let r = self.conn.query_params(count_sql, a);
         if !r.ok {
-            self.held = false;
             self.conn.rollback();
             fail StoreError { message: r.err.kind + ": " + r.err.detail };
         }
         let n = std::str::parse_int(std::str::trim(r.csv)) or bound;
         if n >= bound {
-            self.held = false;
             self.conn.rollback();
             fail StoreError { kind: "full", message: message };
         }
@@ -211,7 +194,6 @@ locus PgStore {
     /// Record the change and commit.
     fn commit_with(change: ChangeRow) fallible(StoreError) {
         self.record(change) or raise;
-        self.held = false;
         let st = self.conn.commit();
         if !st.ok {
             self.conn.rollback();
@@ -234,9 +216,19 @@ locus PgStore {
         ) or raise;
     }
 
-    fn rollback() {
-        self.held = false;
-        self.conn.rollback();
+    fn rollback() { self.conn.rollback(); }
+
+    fn version(target: String) -> Int fallible(StoreError) {
+        self.lock.enter();
+        let j = self.row(
+            "SELECT row_to_json(t) FROM (SELECT version FROM resource_version WHERE target = $1) t",
+            one_arg(target),
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        return if len(j) == 0 { 0 } else { std::json::find_int_field(j, "version") };
     }
 
     // ---- the catalog
@@ -320,17 +312,17 @@ locus PgStore {
         return true;
     }
 
-    fn update_model(row: ModelRow, change: ChangeRow) fallible(StoreError) {
+    fn update_model(row: ModelRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.update_model_locked(row, change) or {
+        self.update_model_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn update_model_locked(row: ModelRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn update_model_locked(row: ModelRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        self.begin_on(moving(expect, "models/" + row.id)) or raise;
         let a = model_args(row);
         self.step(
             "UPDATE catalog_model SET owned_by = $2, kind = $3, context_length = $4::int, max_output_tokens = $5::int, price = $6::jsonb, created_at = $7::timestamptz, removed_at = $8::timestamptz, recipe = $9, contract = $10 WHERE id = $1",
@@ -451,16 +443,22 @@ locus PgStore {
         return "";
     }
 
-    /// One row's JSON inside the open transaction, "" for none; a failure
-    /// rolls it back.
-    fn locked_row(sql: String, a: db::Args) -> String fallible(StoreError) {
+    /// `rows` inside the open transaction: never over a fresh connection,
+    /// which would be outside it, and a failure rolls it back.
+    fn locked_rows(sql: String, a: db::Args) -> String fallible(StoreError) {
         let r = self.conn.query_params(sql, a);
         if !r.ok {
             self.rollback();
             fail StoreError { message: r.err.kind + ": " + r.err.detail };
         }
-        let nl = std::str::index_of(r.csv, "\n");
-        return std::str::trim(if nl < 0 { r.csv } else { r.csv[0..nl] });
+        return r.csv;
+    }
+
+    /// One row's JSON inside the open transaction, "" for none.
+    fn locked_row(sql: String, a: db::Args) -> String fallible(StoreError) {
+        let all = self.locked_rows(sql, a) or raise;
+        let nl = std::str::index_of(all, "\n");
+        return std::str::trim(if nl < 0 { all } else { all[0..nl] });
     }
 
     /// `row` inserted in the open transaction, under the bound every read
@@ -721,7 +719,7 @@ locus PgStore {
                 let h = db::Args { };
                 h.add(k[0..tab]);
                 h.add(k[(tab + 1)..len(k)]);
-                let holder = self.row(
+                let holder = self.locked_row(
                     "SELECT row_to_json(t) FROM (SELECT placement FROM placement_claim WHERE node = $1 AND model = $2) t",
                     h,
                 ) or raise;
@@ -817,7 +815,8 @@ locus PgStore {
     /// operator's change to another member of a seat's config is kept.
     fn schedule_placement_locked(w: ScheduleWrite) -> Scheduled fallible(StoreError) {
         revised_at(w.placement.body, w.revision) or raise;
-        self.begin() or raise;
+        // it turns the node's seats, so the node's version moves on with it
+        self.begin_on(moving(Expect { }, "nodes/" + w.node)) or raise;
         let a = db::Args { };
         a.add(w.placement.id);
         a.add(w.placement.body);
@@ -837,7 +836,7 @@ locus PgStore {
         s.add(w.seat);
         s.add(w.placement.id);
         s.add(w.model);
-        let target = self.row(SEAT_SCHEDULED, s) or raise;
+        let target = self.locked_row(SEAT_SCHEDULED, s) or raise;
         if len(target) == 0 {
             self.rollback();
             return Scheduled { outcome: "seat" };
@@ -969,9 +968,13 @@ locus PgStore {
         return out;
     }
 
-    fn insert_project(row: ProjectRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_project(
+        row: ProjectRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.insert_project_locked(row, change) or {
+        let taken = self.insert_project_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -979,8 +982,12 @@ locus PgStore {
         return taken;
     }
 
-    fn insert_project_locked(row: ProjectRow, change: ChangeRow) -> Bool fallible(StoreError) {
-        self.begin() or raise;
+    fn insert_project_locked(
+        row: ProjectRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        self.begin_on(moving(expect, if len(row.parent) > 0 { HIERARCHY } else { "" })) or raise;
         self.room(
             "SELECT count(*) FROM project",
             db::Args { },
@@ -1013,17 +1020,21 @@ locus PgStore {
         return true;
     }
 
-    fn update_project(row: ProjectRow, change: ChangeRow) fallible(StoreError) {
+    fn update_project(row: ProjectRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.update_project_locked(row, change) or {
+        self.update_project_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn update_project_locked(row: ProjectRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn update_project_locked(
+        row: ProjectRow,
+        change: ChangeRow,
+        expect: Expect
+    ) fallible(StoreError) {
+        self.begin_on(moving(expect, "projects/" + row.id)) or raise;
         self.step(
             "UPDATE project SET name = $2, status = $3, owners = " + names_param(4)
                 + ", data_classes = " + names_param(5) + ", models = " + restriction_param(6)
@@ -1038,10 +1049,11 @@ locus PgStore {
     fn archive_project(
         row: ProjectRow,
         change: ChangeRow,
-        revoked: Revocations
+        revoked: Revocations,
+        expect: Expect
     ) fallible(StoreError) {
         self.lock.enter();
-        self.archive_project_locked(row, change, revoked) or {
+        self.archive_project_locked(row, change, revoked, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -1051,9 +1063,10 @@ locus PgStore {
     fn archive_project_locked(
         row: ProjectRow,
         change: ChangeRow,
-        revoked: Revocations
+        revoked: Revocations,
+        expect: Expect
     ) fallible(StoreError) {
-        self.begin() or raise;
+        self.begin_on(moving(expect, "projects/" + row.id)) or raise;
         self.step(
             "UPDATE project SET name = $2, status = $3, owners = " + names_param(4)
                 + ", data_classes = " + names_param(5) + ", models = " + restriction_param(6)
@@ -1181,9 +1194,9 @@ locus PgStore {
         return out;
     }
 
-    fn insert_key(row: KeyRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_key(row: KeyRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.insert_key_locked(row, change) or {
+        let taken = self.insert_key_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -1191,19 +1204,25 @@ locus PgStore {
         return taken;
     }
 
-    fn insert_key_locked(row: KeyRow, change: ChangeRow) -> Bool fallible(StoreError) {
-        self.begin() or raise;
+    fn insert_key_locked(
+        row: KeyRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        self.begin_on(moving(expect, "projects/" + row.project)) or raise;
         self.room(
             "SELECT count(*) FROM api_key WHERE project = $1",
             single_value(row.project),
             64,
             "a project holds at most 64 keys",
         ) or raise;
+        let a = key_args(row);
+        add_time(a, row.used, row.last_used_at);
         let n = self.step(
             "INSERT INTO api_key (id, project, name, prefix, secret_digest, models, accounts, status, created_at, expires_at, last_used_at, revoked_at, peek) VALUES ($1, $2, $3, $4, decode($5, 'hex'), "
                 + restriction_param(6) + ", " + restriction_param(7)
-                + ", $8, $9::timestamptz, $10::timestamptz, $11::timestamptz, $12::timestamptz, $13::boolean) ON CONFLICT (id) DO NOTHING",
-            key_args(row),
+                + ", $8, $9::timestamptz, $10::timestamptz, $13::timestamptz, $11::timestamptz, $12::boolean) ON CONFLICT (id) DO NOTHING",
+            a,
         ) or raise;
         if n == 0 {
             self.rollback();
@@ -1214,21 +1233,21 @@ locus PgStore {
         return true;
     }
 
-    fn update_key(row: KeyRow, change: ChangeRow) fallible(StoreError) {
+    fn update_key(row: KeyRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.update_key_locked(row, change) or {
+        self.update_key_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn update_key_locked(row: KeyRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn update_key_locked(row: KeyRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        self.begin_on(moving(expect, "projects/" + row.project)) or raise;
         self.step(
             "UPDATE api_key SET project = $2, name = $3, prefix = $4, secret_digest = decode($5, 'hex'), models = "
                 + restriction_param(6) + ", accounts = " + restriction_param(7)
-                + ", status = $8, created_at = $9::timestamptz, expires_at = $10::timestamptz, last_used_at = $11::timestamptz, revoked_at = $12::timestamptz, peek = $13::boolean WHERE id = $1",
+                + ", status = $8, created_at = $9::timestamptz, expires_at = $10::timestamptz, revoked_at = $11::timestamptz, peek = $12::boolean WHERE id = $1",
             key_args(row),
         ) or raise;
         self.key_limits(row) or raise;
@@ -1341,17 +1360,21 @@ locus PgStore {
         return true;
     }
 
-    fn update_account(row: AccountRow, change: ChangeRow) fallible(StoreError) {
+    fn update_account(row: AccountRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.update_account_locked(row, change) or {
+        self.update_account_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn update_account_locked(row: AccountRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn update_account_locked(
+        row: AccountRow,
+        change: ChangeRow,
+        expect: Expect
+    ) fallible(StoreError) {
+        self.begin_on(moving(expect, "accounts/" + row.id)) or raise;
         self.step(
             "UPDATE account SET name = $2, provider = $3, billing = $4, status = $5, created_at = $6::timestamptz, archived_at = $7::timestamptz WHERE id = $1",
             account_args(row),
@@ -1451,17 +1474,17 @@ locus PgStore {
         return true;
     }
 
-    fn update_node(row: NodeRow, change: ChangeRow) fallible(StoreError) {
+    fn update_node(row: NodeRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.update_node_locked(row, change) or {
+        self.update_node_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn update_node_locked(row: NodeRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn update_node_locked(row: NodeRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        self.begin_on(moving(expect, "nodes/" + row.id)) or raise;
         // the version moves on in SQL: a seat written meanwhile moved it too;
         // the brain's up and down stay as they are
         self.step(
@@ -1520,9 +1543,9 @@ locus PgStore {
         return out;
     }
 
-    fn insert_seat(row: SeatRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_seat(row: SeatRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.insert_seat_locked(row, change) or {
+        let taken = self.insert_seat_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -1530,8 +1553,12 @@ locus PgStore {
         return taken;
     }
 
-    fn insert_seat_locked(row: SeatRow, change: ChangeRow) -> Bool fallible(StoreError) {
-        self.begin() or raise;
+    fn insert_seat_locked(
+        row: SeatRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        self.begin_on(moving(expect, "nodes/" + row.node)) or raise;
         self.room(
             "SELECT count(*) FROM seat",
             db::Args { },
@@ -1559,17 +1586,17 @@ locus PgStore {
         return true;
     }
 
-    fn update_seat(row: SeatRow, change: ChangeRow) fallible(StoreError) {
+    fn update_seat(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.update_seat_locked(row, change) or {
+        self.update_seat_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn update_seat_locked(row: SeatRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn update_seat_locked(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        self.begin_on(moving(expect, "nodes/" + row.node)) or raise;
         self.step(
             "UPDATE seat SET engine = $3, account = $4, serves = $5::jsonb, data_classes = "
                 + names_param(6)
@@ -1594,17 +1621,17 @@ locus PgStore {
         ) or raise;
     }
 
-    fn delete_seat(row: SeatRow, change: ChangeRow) fallible(StoreError) {
+    fn delete_seat(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.delete_seat_locked(row, change) or {
+        self.delete_seat_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn delete_seat_locked(row: SeatRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn delete_seat_locked(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        self.begin_on(moving(expect, "nodes/" + row.node)) or raise;
         let a = db::Args { };
         a.add(row.node);
         a.add(row.id);
@@ -2581,7 +2608,7 @@ locus PgStore {
 
     fn put_arrangement_locked(row: ArrangementRow, change: ChangeRow) -> Bool fallible(StoreError) {
         self.begin() or raise;
-        let had = self.row(
+        let had = self.locked_row(
             "SELECT row_to_json(t) FROM (SELECT id FROM arrangement WHERE id = $1) t",
             one_arg(row.id),
         ) or raise;
@@ -3699,7 +3726,6 @@ locus PgStore {
     /// and finds nothing left to move on when the other already did.
     fn reconcile_adopt_locked(node: String) -> String fallible(StoreError) {
         self.begin() or raise;
-        self.held = true;
         let a = db::Args { };
         a.add(node);
         self.step(
@@ -3709,11 +3735,10 @@ locus PgStore {
         let b = db::Args { };
         b.add(node);
         b.add(to_string(ADOPT_MAX));
-        let all = self.rows(
+        let all = self.locked_rows(
             "WITH want AS (SELECT ns.node, coalesce((SELECT string_agg(x.s, E'\\n' ORDER BY x.s) || E'\\n' FROM (SELECT DISTINCT d.sha256 AS s FROM node_inventory i CROSS JOIN LATERAL unnest(string_to_array(i.inbox, E'\\n')) AS c(l) JOIN dataset d ON d.sha256 = left(c.l, 64) AND d.bytes::text = substr(c.l, 66) WHERE i.node = ns.node AND c.l <> '' AND strpos(i.blobs, c.l || E'\\n') = 0 ORDER BY 1 LIMIT $2::int) x), '') AS list FROM node_state ns JOIN node n ON n.id = ns.node AND n.status <> 'revoked' WHERE ($1 = '' OR ns.node = $1)), sent AS (UPDATE node_state SET adopt_sent = want.list FROM want WHERE node_state.node = want.node AND node_state.adopt_sent <> want.list RETURNING node_state.node), moved AS (UPDATE node SET assignment_version = assignment_version + 1 WHERE id IN (SELECT node FROM sent) RETURNING id) SELECT row_to_json(t) FROM (SELECT id FROM moved ORDER BY id) t",
             b,
         ) or raise;
-        self.held = false;
         let st = self.conn.commit();
         if !st.ok {
             self.conn.rollback();
@@ -3898,18 +3923,19 @@ locus PgStore {
         return taken;
     }
 
-    /// One transaction: the node's lock (`nodes/<node>`) and the
-    /// placement's (`placements/<id>`, as `hold` takes it), always in that
-    /// order, then no seat of the placement carrying a run, then, when the
-    /// disk is checked, the runs on the node holding no more of its disk
-    /// with this one's than its room leaves, then the job claimed by a
-    /// conditional transition that answers the row only to the one whose
-    /// `WHERE status = 'queued'` held, then the seat's base and run, its
+    /// One transaction: the node's version moved on, its row held to the
+    /// commit (`begin_on`), and the placement's advisory lock
+    /// (`placements/<id>`), always in that order, then no seat of the
+    /// placement carrying a run, then, when the disk is checked, the runs
+    /// on the node holding no more of its disk with this one's than its
+    /// room leaves, then the job claimed by a conditional transition that
+    /// answers the row only to the one whose `WHERE status = 'queued'`
+    /// held, then the seat's base and run, its
     /// node's assignment moved on and the seat stamped with it, then the
     /// event. Two instances each holding a different placement's lock both
     /// reach the `UPDATE`: the second waits on the first's row lock and,
     /// once it commits, finds the job no longer queued and gets no row
-    /// back. Two claims on one node's placements take turns at its lock, so
+    /// back. Two claims on one node's placements take turns at its row, so
     /// the second counts the first's run on its disk.
     fn claim_job_locked(
         row: JobRow,
@@ -3917,10 +3943,7 @@ locus PgStore {
         event: JobEventRow,
         disk: JobDisk
     ) -> Bool fallible(StoreError) {
-        self.begin() or raise;
-        let node_lock = db::Args { };
-        node_lock.add("nodes/" + row.node);
-        self.step("SELECT pg_advisory_xact_lock(7204, hashtext($1))", node_lock) or raise;
+        self.begin_on(moving(Expect { }, "nodes/" + row.node)) or raise;
         let lock = db::Args { };
         lock.add("placements/" + row.placement);
         self.step("SELECT pg_advisory_xact_lock(7204, hashtext($1))", lock) or raise;
@@ -4002,7 +4025,7 @@ locus PgStore {
         usage: UsageRow
     ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        self.begin() or {
+        self.begin_on(seat_moves(seat)) or {
             self.lock.leave();
             fail err;
         };
@@ -4038,7 +4061,7 @@ locus PgStore {
         events: JobEvents,
         budget: JobBudget
     ) -> JobReserve fallible(StoreError) {
-        self.begin() or raise;
+        self.begin_on(seat_moves(seat)) or raise;
         if budget.budgeted {
             let k = db::Args { };
             k.add("budget/" + row.project);
@@ -4114,7 +4137,7 @@ locus PgStore {
         bill: JobBill,
         outputs: JobOutputs
     ) -> String fallible(StoreError) {
-        self.begin() or raise;
+        self.begin_on(seat_moves(seat)) or raise;
         // the job's row updated, so held: its trained tokens as they are
         // now, after any progress that committed first, are what it bills
         let tokens = self.write_job_in(row, expect, seat, events, UsageRow { }) or raise;
@@ -4439,7 +4462,6 @@ locus PgStore {
 
     /// Commit the open transaction, which records no change.
     fn commit_plain() fallible(StoreError) {
-        self.held = false;
         let st = self.conn.commit();
         if !st.ok {
             self.conn.rollback();
@@ -4994,6 +5016,12 @@ fn arrangement_row(j: String) -> ArrangementRow {
     };
 }
 
+/// What a job's write moves on before it: the node of the seat it writes,
+/// when it writes one.
+fn seat_moves(seat: SeatRow) -> Expect {
+    return moving(Expect { }, if seat.present { "nodes/" + seat.node } else { "" });
+}
+
 /// One argument, `v`.
 fn one_arg(v: String) -> db::Args {
     let a = db::Args { };
@@ -5139,6 +5167,10 @@ const SWEEP_INTERESTS: String = "WITH gone AS (DELETE FROM interest WHERE lease_
 /// (the last its scheduler read, `seq`), however many
 /// (`Store.schedule_placement`); the rows affected are how many it claimed.
 const CLAIM_INTERESTS: String = "DELETE FROM interest WHERE seq <= $1::bigint AND lease_until > $2::timestamptz AND model = $3 AND placements @> jsonb_build_array($4::text)";
+
+/// Resource `$1` moved on (`PgStore.begin_on`), from 0 when it was never
+/// written: the version it is at now, its row held to the commit.
+const MOVE_ON: String = "INSERT INTO resource_version AS v (target, version) VALUES ($1, 1) ON CONFLICT (target) DO UPDATE SET version = v.version + 1 RETURNING json_build_object('version', v.version)";
 
 /// Inside a schedule's transaction: seat `$2` on node `$1`, locked to the
 /// commit, when it is placement `$3`'s seat for model `$4`, and whether it
@@ -5386,6 +5418,8 @@ fn peek_row(j: String) -> PeekRow {
     };
 }
 
+/// A key's columns, but for its `last_used_at`: `touch_key` alone writes
+/// that once the key is there, so no copy of it goes back over a newer one.
 fn key_args(r: KeyRow) -> db::Args {
     let a = db::Args { };
     a.add(r.id);
@@ -5398,7 +5432,6 @@ fn key_args(r: KeyRow) -> db::Args {
     a.add(if r.revoked { "revoked" } else { "active" });
     a.add(std::time::iso8601(r.created_at));
     add_time(a, r.expires, r.expires_at);
-    add_time(a, r.used, r.last_used_at);
     add_time(a, r.revoked, r.revoked_at);
     a.add(if r.peek { "true" } else { "false" });
     return a;

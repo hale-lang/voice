@@ -589,17 +589,18 @@ locus Nodes {
 
     /// `updateNode`: the fields the request sets; a new assignment.
     fn update_read(u: NodeUpdate) -> NodeRead fallible(CtlError) {
-        self.store.hold("nodes/" + u.node) or fail store_down(err);
-        let out = self.update_held(u) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "nodes/" + u.node };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.update_once(u, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `update`, holding the resource from its read to its write.
-    fn update_held(u: NodeUpdate) -> NodeRead fallible(CtlError) {
+    /// One try of `update`, from its reads to its write.
+    fn update_once(u: NodeUpdate, t: Tries) -> NodeRead fallible(CtlError) {
         if u.has_max_in_flight || u.clear_max_in_flight { fail cap_removed(); }
         let mut row = self.known(u.node) or raise;
         let before = self.view(row) or raise;
@@ -617,7 +618,8 @@ locus Nodes {
                 node_change_json(before),
                 node_change_json(after),
             ) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         tell_assignment(self.store, self.link, row.id) or fail store_down(err);
         return after;
     }
@@ -625,17 +627,18 @@ locus Nodes {
     /// `revokeNode`: its token no longer admits it and its seats stop
     /// serving. The id stays taken; revoking a revoked node changes nothing.
     fn revoke_read(r: NodeRef) -> NodeRead fallible(CtlError) {
-        self.store.hold("nodes/" + r.node) or fail store_down(err);
-        let out = self.revoke_held(r) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "nodes/" + r.node };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.revoke_once(r, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `revoke`, holding the resource from its read to its write.
-    fn revoke_held(r: NodeRef) -> NodeRead fallible(CtlError) {
+    /// One try of `revoke`, from its reads to its write.
+    fn revoke_once(r: NodeRef, t: Tries) -> NodeRead fallible(CtlError) {
         let mut row = self.known(r.node) or raise;
         if row.revoked { return self.view(row) or raise; }
         let before = self.view(row) or raise;
@@ -651,23 +654,25 @@ locus Nodes {
                 node_change_json(before),
                 node_change_json(after),
             ) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         return after;
     }
 
     /// `rotateNodeToken`: the old token stops admitting the node at once.
     fn rotate_token_read(r: NodeRef) -> NodeRead fallible(CtlError) {
-        self.store.hold("nodes/" + r.node) or fail store_down(err);
-        let out = self.rotate_token_held(r) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "nodes/" + r.node };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.rotate_token_once(r, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `rotate_token`, holding the resource from its read to its write.
-    fn rotate_token_held(r: NodeRef) -> NodeRead fallible(CtlError) {
+    /// One try of `rotate_token`, from its reads to its write.
+    fn rotate_token_once(r: NodeRef, t: Tries) -> NodeRead fallible(CtlError) {
         let mut row = self.known(r.node) or raise;
         if row.revoked {
             fail clash("node " + r.node + " is revoked; a revoked node gets no token");
@@ -686,7 +691,8 @@ locus Nodes {
                 node_change_json(before),
                 node_change_json(after),
             ) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         // a copy written, not `after`: v0.30.1 drops the write to a record
         // already handed by value to a call in this method (FRICTION.md)
         let mut out = after;
@@ -860,17 +866,18 @@ locus Seats {
     /// and the config are taken as written and the seat carries the problem
     /// until the node connects and takes it or refuses it.
     fn create_read(c: SeatCreate) -> SeatRead fallible(CtlError) {
-        self.store.hold("nodes/" + c.node) or fail store_down(err);
-        let out = self.create_held(c) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "nodes/" + c.node };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.create_once(c, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `create`, holding the resource from its read to its write.
-    fn create_held(c: SeatCreate) -> SeatRead fallible(CtlError) {
+    /// One try of `create`, from its reads to its write.
+    fn create_once(c: SeatCreate, t: Tries) -> SeatRead fallible(CtlError) {
         let n = self.node_of(c.node) or raise;
         if n.revoked { fail clash("node " + c.node + " is revoked"); }
         if !is_slug(c.id) {
@@ -910,7 +917,8 @@ locus Seats {
         let added = self.store.insert_seat(
             row,
             checked_change("create", seat_target(row), "", seat_json(v)) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         if !added { fail clash("node " + c.node + " has a seat " + c.id); }
         tell_assignment(self.store, self.link, c.node) or fail store_down(err);
         return seat_view(self.store, row, n) or raise;
@@ -925,17 +933,18 @@ locus Seats {
 
     /// `updateSeat`: the fields the request sets; a new assignment.
     fn update_read(u: SeatUpdate) -> SeatRead fallible(CtlError) {
-        self.store.hold("nodes/" + u.node) or fail store_down(err);
-        let out = self.update_held(u) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "nodes/" + u.node };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.update_once(u, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `update`, holding the resource from its read to its write.
-    fn update_held(u: SeatUpdate) -> SeatRead fallible(CtlError) {
+    /// One try of `update`, from its reads to its write.
+    fn update_once(u: SeatUpdate, t: Tries) -> SeatRead fallible(CtlError) {
         let n = self.node_of(u.node) or raise;
         let mut row = self.known(u.node, u.seat) or raise;
         let before = seat_view(self.store, row, n) or raise;
@@ -963,7 +972,8 @@ locus Seats {
                 seat_json(before),
                 seat_json(after),
             ) or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         tell_assignment(self.store, self.link, row.node) or fail store_down(err);
         // as the store now holds it, in the assignment that carries the
         // change: pending until its node reports it so
@@ -973,49 +983,52 @@ locus Seats {
     }
 
     /// Seat `r` removed only while it is still placement `placement`'s (its
-    /// config names it, protocol.yaml `ManagedConfig.placement`), read and
-    /// removed under the node's hold: a seat of that id the operator made
-    /// after removing the placement's own is someone else's, and stays.
+    /// config names it, protocol.yaml `ManagedConfig.placement`), and only as
+    /// it was read: a seat of that id the operator made after removing the
+    /// placement's own is someone else's, and stays.
     /// False, nothing done, when there is no such seat or it is another's.
     fn remove_placed(r: SeatRef, placement: String) -> Bool fallible(CtlError) {
-        self.store.hold("nodes/" + r.node) or fail store_down(err);
-        let out = self.remove_placed_held(r, placement) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "nodes/" + r.node };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.remove_placed_once(r, placement, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    fn remove_placed_held(r: SeatRef, placement: String) -> Bool fallible(CtlError) {
+    fn remove_placed_once(r: SeatRef, placement: String, t: Tries) -> Bool fallible(CtlError) {
         let s = self.store.seat(r.node, r.seat) or fail store_down(err);
         if !s.present || std::json::find_string_field(s.config, "placement") != placement {
             return false;
         }
-        self.remove_held(r) or raise;
+        self.remove_once(r, t) or raise;
         return true;
     }
 
     /// `removeSeat`: it takes no new requests.
     fn remove_read(r: SeatRef) -> SeatRead fallible(CtlError) {
-        self.store.hold("nodes/" + r.node) or fail store_down(err);
-        let out = self.remove_held(r) or {
-            self.store.let_go();
-            fail err;
-        };
-        self.store.let_go();
-        return out;
+        let t = Tries { store: self.store, target: "nodes/" + r.node };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.remove_once(r, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
     }
 
-    /// `remove`, holding the resource from its read to its write.
-    fn remove_held(r: SeatRef) -> SeatRead fallible(CtlError) {
+    /// One try of `remove`, from its reads to its write.
+    fn remove_once(r: SeatRef, t: Tries) -> SeatRead fallible(CtlError) {
         let n = self.node_of(r.node) or raise;
         let row = self.known(r.node, r.seat) or raise;
         let before = seat_view(self.store, row, n) or raise;
         self.store.delete_seat(
             row,
             checked_change("delete", seat_target(row), seat_json(before), "") or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         tell_assignment(self.store, self.link, row.node) or fail store_down(err);
         return before;
     }

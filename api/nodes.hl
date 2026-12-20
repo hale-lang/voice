@@ -751,6 +751,10 @@ locus Nodes {
     }
 }
 
+/// A seat checked and not yet written, made (`Seats.draft`) or removed
+/// (`Seats.withdrawal`), and the change that records it.
+type SeatDraft { row: st::SeatRow = st::SeatRow { }; change: st::ChangeRow = st::ChangeRow { }; }
+
 locus Seats {
     params {
         store: st::Store;
@@ -879,6 +883,19 @@ locus Seats {
     /// One try of `create`, from its reads to its write.
     fn create_once(c: SeatCreate, t: Tries) -> SeatRead fallible(CtlError) {
         let n = self.node_of(c.node) or raise;
+        let d = self.draft(c, 0) or raise;
+        let added = self.store.insert_seat(d.row, d.change, t.expect) or fail t.down(err);
+        if !added { fail clash("node " + c.node + " has a seat " + c.id); }
+        tell_assignment(self.store, self.link, c.node) or fail store_down(err);
+        return seat_view(self.store, d.row, n) or raise;
+    }
+
+    /// Seat `c` as `create` writes it, checked and not written: a
+    /// placement's are written with it (placements.hl), `made` of them on
+    /// its node already in the same write. The node's version is read before
+    /// this, and expected by the write.
+    fn draft(c: SeatCreate, made: Int) -> SeatDraft fallible(CtlError) {
+        let n = self.node_of(c.node) or raise;
         if n.revoked { fail clash("node " + c.node + " is revoked"); }
         if !is_slug(c.id) {
             fail bad(
@@ -907,21 +924,20 @@ locus Seats {
         check_adapters(self.store, row) or raise;
         if c.has_concurrency { placed_concurrency(row) or raise; }
         let held = self.store.seats() or fail store_down(err);
-        let mut on_node = 0;
+        let mut on_node = made;
+        let mut taken = false;
         for s in held.rows {
-            if s.node == c.node { on_node = on_node + 1; }
+            if s.node == c.node {
+                on_node = on_node + 1;
+                if s.id == c.id { taken = true; }
+            }
         }
         if on_node >= 16 { fail bad("a node holds at most 16 seats", ""); }
         row.ref = c.node + "/" + c.id;
         let v = seat_view(self.store, row, n) or raise;
-        let added = self.store.insert_seat(
-            row,
-            checked_change("create", seat_target(row), "", seat_json(v)) or raise,
-            t.expect,
-        ) or fail t.down(err);
-        if !added { fail clash("node " + c.node + " has a seat " + c.id); }
-        tell_assignment(self.store, self.link, c.node) or fail store_down(err);
-        return seat_view(self.store, row, n) or raise;
+        let change = checked_change("create", seat_target(row), "", seat_json(v)) or raise;
+        if taken { fail clash("node " + c.node + " has a seat " + c.id); }
+        return SeatDraft { row: row, change: change };
     }
 
     /// `getSeat`.
@@ -982,29 +998,21 @@ locus Seats {
         return seat_view(self.store, changed, carried) or raise;
     }
 
-    /// Seat `r` removed only while it is still placement `placement`'s (its
-    /// config names it, protocol.yaml `ManagedConfig.placement`), and only as
-    /// it was read: a seat of that id the operator made after removing the
-    /// placement's own is someone else's, and stays.
-    /// False, nothing done, when there is no such seat or it is another's.
-    fn remove_placed(r: SeatRef, placement: String) -> Bool fallible(CtlError) {
-        let t = Tries { store: self.store, target: "nodes/" + r.node };
-        while true {
-            t.begin() or fail store_down(err);
-            return self.remove_placed_once(r, placement, t) or {
-                if t.changed { continue; }
-                fail err;
-            };
-        }
-    }
-
-    fn remove_placed_once(r: SeatRef, placement: String, t: Tries) -> Bool fallible(CtlError) {
+    /// Seat `r` as its removal writes it, when it is still placement
+    /// `placement`'s (its config names it, protocol.yaml
+    /// `ManagedConfig.placement`); its row not `present` when there is no
+    /// such seat, or it is another's: one of that id the operator made after
+    /// removing the placement's own is someone else's, and stays.
+    fn withdrawal(r: SeatRef, placement: String) -> SeatDraft fallible(CtlError) {
         let s = self.store.seat(r.node, r.seat) or fail store_down(err);
         if !s.present || std::json::find_string_field(s.config, "placement") != placement {
-            return false;
+            return SeatDraft { };
         }
-        self.remove_once(r, t) or raise;
-        return true;
+        let before = seat_view(self.store, s, self.node_of(s.node) or raise) or raise;
+        return SeatDraft {
+            row: s,
+            change: checked_change("delete", seat_target(s), seat_json(before), "") or raise,
+        };
     }
 
     /// `removeSeat`: it takes no new requests.

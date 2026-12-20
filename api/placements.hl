@@ -679,10 +679,61 @@ locus Placements {
         return gated;
     }
 
-    @bounded_by(all)
     fn create_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
-        if c.kind == PlacementKind::training { return self.create_training_in_gate(c) or raise; }
-        if c.kind != PlacementKind::pinned { return self.create_dynamic_in_gate(c) or raise; }
+        let t = Tries { store: self.store, target: st::PLACEMENTS };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.create_once(c, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
+    }
+
+    /// One try of `create`, from its reads to its write, which keeps the
+    /// placement and its seats only while the placements, whose memory it
+    /// was fitted beside, and its nodes with their seats are as they were
+    /// read.
+    fn create_once(c: PlacementCreate, t: Tries) -> Placement fallible(CtlError) {
+        for n in c.nodes {
+            t.cover("nodes/" + n) or fail store_down(err);
+        }
+        if c.kind == PlacementKind::training { return self.create_training(c, t) or raise; }
+        if c.kind != PlacementKind::pinned { return self.create_dynamic(c, t) or raise; }
+        return self.create_pinned(c, t) or raise;
+    }
+
+    /// Placement `p` (its row's `model`) kept with its seats in one write,
+    /// their nodes then told.
+    fn keep(
+        p: Placement,
+        model: String,
+        seats: st::SeatWrites,
+        t: Tries
+    ) -> Bool fallible(CtlError) {
+        let body = placement_json(p);
+        let added = self.store.insert_placement(
+            st::PlacementRow { id: p.id, model: model, body: body, created_at: p.created_at },
+            checked_change("create", "placements/" + p.id, "", body) or raise,
+            seats,
+            t.expect,
+        ) or fail t.down(err);
+        if !added { fail clash("placement " + p.id + " exists; a placement id is never reused"); }
+        self.tell(seats) or raise;
+        return true;
+    }
+
+    /// Each node of `seats`, just written, told its assignment.
+    fn tell(seats: st::SeatWrites) -> Bool fallible(CtlError) {
+        let nodes = st::seat_nodes(seats);
+        for n in nodes.items {
+            tell_assignment(self.store, self.seats.link, n) or fail store_down(err);
+        }
+        return true;
+    }
+
+    @bounded_by(all)
+    fn create_pinned(c: PlacementCreate, t: Tries) -> Placement fallible(CtlError) {
         if !is_slug(c.id) {
             fail bad(
                 "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 63",
@@ -825,9 +876,9 @@ locus Placements {
         out.nodes.push(leader) or discard;
         if parts == 2 { out.nodes.push(follower) or discard; }
 
-        // the seats first: their own checks (the account, the node's room)
-        // refuse before anything is kept; across two nodes, the leader's
-        // and then the follower's, each told its part
+        // the seats' own checks (the account, the node's room) refuse before
+        // the placement's; across two nodes, the leader's and then the
+        // follower's, each told its part
         let master = if parts == 2 {
             first_address(link_ports(lead.capabilities, follower))
         } else {
@@ -851,7 +902,10 @@ locus Placements {
         };
         out.has_seat = true;
         out.seat = leader + "/" + c.id;
-        self.make_seat(seat, recipe, all) or raise;
+        let mut seats = with_seat(
+            st::SeatWrites { },
+            self.draft_seat(seat, recipe, all, 0) or raise,
+        );
         if parts == 2 {
             out.has_follower_seat = true;
             out.follower_seat = follower + "/" + c.id;
@@ -859,43 +913,9 @@ locus Placements {
             part.node = follower;
             part.engine = follow.managed;
             part.cluster = cluster_json(1, leader, master, follow_link);
-            self.make_seat(part, recipe, all) or {
-                self.seats.remove_placed(SeatRef { node: leader, seat: c.id }, c.id) or discard;
-                fail err;
-            };
+            seats = with_seat(seats, self.draft_seat(part, recipe, all, 0) or raise);
         }
-        let body = placement_json(out);
-        let added = self.store.insert_placement(
-            st::PlacementRow { id: c.id, model: c.model, body: body, created_at: out.created_at },
-            checked_change("create", "placements/" + c.id, "", body) or raise,
-        ) or {
-            self.unmake_seats(out);
-            fail store_down(err);
-        };
-        if !added {
-            self.unmake_seats(out);
-            fail clash("placement " + c.id + " exists; a placement id is never reused");
-        }
-        // another api may have placed on a node since its placements were
-        // read: what they hold now, this one counted, is read again, and
-        // this one withdrawn if together they overfill one, or if another
-        // placement across nodes takes part on one of its nodes too (a node
-        // runs one at a time). Of two placed at once, the one that reads
-        // last sees both, and withdraws; both may, never neither.
-        let now = self.store.placements() or fail store_down(err);
-        let rival = if parts == 2 { spanning_rival(now, c.id, leader, follower) } else { "" };
-        if len(rival) > 0 {
-            self.remove_in_gate(c.id) or discard;
-            fail clash(rival);
-        }
-        for n in out.nodes {
-            self.still_room(
-                c.id,
-                now,
-                n,
-                models_memory(if n == leader { hw } else { hw_f }, runtime_on(all, out.runtime)),
-            ) or raise;
-        }
+        self.keep(out, c.model, seats, t) or raise;
         return out;
     }
 
@@ -912,7 +932,7 @@ locus Placements {
     /// has not registered `standby` is refused (nodes.hl `check_standby`),
     /// the first before any is made.
     @bounded_by(c.models)
-    fn create_dynamic_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
+    fn create_dynamic(c: PlacementCreate, t: Tries) -> Placement fallible(CtlError) {
         if !is_slug(c.id) || len(c.id) > DYNAMIC_ID_MAX {
             fail bad(
                 "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 61 for a dynamic placement, whose seats are `<id>-<n>`",
@@ -1036,8 +1056,8 @@ locus Placements {
         let full = self.disk_together(node, hw, out, made, existing, stored, readied, all) or raise;
         if len(full) > 0 { fail bad(full, "models"); }
 
-        // the seats, each on standby, in the order of its models; those
-        // made withdrawn when one is refused
+        // the seats, each on standby, in the order of its models
+        let mut seats = st::SeatWrites { };
         let mut i = 0;
         for pm in out.models {
             let seat = SeatMade {
@@ -1055,35 +1075,31 @@ locus Placements {
                 standby: true,
                 field: "models",
             };
-            self.make_seat(seat, made.recipes.at(i) or Recipe { }, all) or {
-                self.unmake_models(out, i);
-                fail err;
-            };
+            let d = self.draft_seat(seat, made.recipes.at(i) or Recipe { }, all, i) or raise;
+            seats = with_seat(seats, d);
             i = i + 1;
         }
-        let body = placement_json(out);
-        let added = self.store.insert_placement(
-            st::PlacementRow { id: c.id, model: "", body: body, created_at: out.created_at },
-            checked_change("create", "placements/" + c.id, "", body) or raise,
-        ) or {
-            self.unmake_models(out, out.models.count());
-            fail store_down(err);
-        };
-        if !added {
-            self.unmake_models(out, out.models.count());
-            fail clash("placement " + c.id + " exists; a placement id is never reused");
+        for r in existing.rows {
+            if r.id == c.id {
+                fail clash("placement " + c.id + " exists; a placement id is never reused");
+            }
         }
-        // another api may have placed on the node since its placements were
-        // read, as for a pinned placement: this one withdrawn if, its
-        // largest model counted, they overfill it, judged by the least
-        // room any of its models' runtimes has there
-        let now = self.store.placements() or fail store_down(err);
+        // each model fits beside the node's other placements where its own
+        // runtime runs; its largest is held to the least room any of its
+        // models' runtimes has there
         let mut memory = -1;
         for pm in out.models {
             let room = models_memory(hw, runtime_on(all, pm.runtime));
             if memory < 0 || room < memory { memory = room; }
         }
-        self.still_room(c.id, now, node, memory) or raise;
+        if held + out.held_bytes > memory {
+            fail clash(
+                "node " + node + " filled while this was placed: its placements would hold "
+                    + gb(held + out.held_bytes) + " of " + gb(memory)
+                    + " for models; place it again",
+            );
+        }
+        self.keep(out, "", seats, t) or raise;
         return out;
     }
 
@@ -1109,7 +1125,7 @@ locus Placements {
     /// since it serves none, so it is placed beside one that serves a base
     /// there, and they beside it.
     @bounded_by(c.models)
-    fn create_training_in_gate(c: PlacementCreate) -> Placement fallible(CtlError) {
+    fn create_training(c: PlacementCreate, t: Tries) -> Placement fallible(CtlError) {
         if !is_slug(c.id) || len(c.id) > DYNAMIC_ID_MAX {
             fail bad(
                 "`id` is lowercase letters, digits and dashes, starting with a letter or digit, at most 61 for a training placement, whose seat is `<id>-1`",
@@ -1227,7 +1243,7 @@ locus Placements {
         out.held_bytes = footprint(out.reserved_bytes);
 
         // its one seat, idle, its trainer pinned
-        self.seats.create_read(
+        let d = self.seats.draft(
             SeatCreate {
                 node: node,
                 id: c.id + "-1",
@@ -1237,24 +1253,9 @@ locus Placements {
                     idle_training_config(c.id, out.reserved_bytes, runtime_body_of(all, trainer)),
                 ) or fail bad("the placement's seat config is too large to keep", "models"),
             },
+            0,
         ) or raise;
-        let body = placement_json(out);
-        let added = self.store.insert_placement(
-            st::PlacementRow { id: c.id, model: "", body: body, created_at: out.created_at },
-            checked_change("create", "placements/" + c.id, "", body) or raise,
-        ) or {
-            self.unmake_training_seat(out);
-            fail store_down(err);
-        };
-        if !added {
-            self.unmake_training_seat(out);
-            fail clash("placement " + c.id + " exists; a placement id is never reused");
-        }
-        // another api may have placed on the node since its placements were
-        // read, as for a pinned placement: this one withdrawn if they
-        // overfill it, judged by the room its trainer has there
-        let now = self.store.placements() or fail store_down(err);
-        self.still_room(c.id, now, node, models_memory(hw, runtime_on(all, trainer))) or raise;
+        self.keep(out, "", with_seat(st::SeatWrites { }, d), t) or raise;
         // a training placement made: a queued job it may take is handed to
         // it once its node reports its seat, and what the queue waits for
         // changes now (training.hl)
@@ -1333,30 +1334,6 @@ locus Placements {
                 + node + ", and none does: " + why + (if judged > 3 { "; …" } else { "" })
         };
         return out;
-    }
-
-    /// Placement `id`, kept, withdrawn when the placements on node `n` read
-    /// in `now` (it among them) hold more than `memory` of the node's memory
-    /// for models together: another api placed there meanwhile.
-    @bounded_by(now)
-    fn still_room(
-        id: String,
-        now: st::PlacementRows,
-        n: String,
-        memory: Int
-    ) -> Bool fallible(CtlError) {
-        let mut total = 0;
-        for r in now.rows {
-            if !r.removed && places_on(r.body, n) { total = total + (self.held_by(r) or raise); }
-        }
-        if total > memory {
-            self.remove_in_gate(id) or discard;
-            fail clash(
-                "node " + n + " filled while this was placed: its placements would hold "
-                    + gb(total) + " of " + gb(memory) + " for models; place it again",
-            );
-        }
-        return true;
     }
 
     /// Why the models of dynamic placement `p` (their recipes in `made`, in
@@ -1558,11 +1535,17 @@ locus Placements {
         return holds_adapter(v, blobs);
     }
 
-    /// Seat `s`, made: on its node's managed engine, serving its model from
-    /// `recipe` alone, its config (`managed_config`) its variant and
-    /// runtime (of `all`) pinned. A training placement's seat is made idle,
-    /// serving none (`create_training_in_gate`).
-    fn make_seat(s: SeatMade, recipe: Recipe, all: RuntimeList) -> Bool fallible(CtlError) {
+    /// Seat `s` as its placement's write makes it (`Seats.draft`, `made` of
+    /// the placement's on its node before it): on its node's managed engine,
+    /// serving its model from `recipe` alone, its config (`managed_config`)
+    /// its variant and runtime (of `all`) pinned. A training placement's
+    /// seat is made idle, serving none (`create_training`).
+    fn draft_seat(
+        s: SeatMade,
+        recipe: Recipe,
+        all: RuntimeList,
+        made: Int
+    ) -> SeatDraft fallible(CtlError) {
         let mut seat = SeatCreate {
             node: s.node,
             id: s.id,
@@ -1584,45 +1567,7 @@ locus Placements {
             ) or fail bad("the placement's seat config is too large to keep", s.field),
         };
         seat.serves.push(st::SeatModel { model: s.model }) or discard;
-        self.seats.create_read(seat) or raise;
-        return true;
-    }
-
-    /// The seats placement `p` made, removed, each while it is still its own.
-    fn unmake_seats(p: Placement) {
-        self.seats.remove_placed(SeatRef { node: p.leader, seat: p.id }, p.id) or discard;
-        if p.has_follower_seat {
-            let follower = p.nodes.at(1) or "";
-            self.seats.remove_placed(SeatRef { node: follower, seat: p.id }, p.id) or discard;
-        }
-    }
-
-    /// Training placement `p`'s one seat (`p.seat`, `<leader>/<id>-<n>`: the
-    /// first, or the one a placement from before kept, store.md migration
-    /// 62), removed while it is still its own.
-    fn unmake_training_seat(p: Placement) {
-        let mine = p.leader + "/" + p.id + "-";
-        if !std::str::starts_with(p.seat, mine) { return; }
-        self.seats.remove_placed(
-            SeatRef { node: p.leader, seat: p.seat[(len(p.leader) + 1)..len(p.seat)] },
-            p.id,
-        ) or discard;
-    }
-
-    /// The seats of dynamic placement `p`'s first `made` models, removed:
-    /// those it made before one was refused, or all of them.
-    @bounded_by(p.models)
-    fn unmake_models(p: Placement, made: Int) {
-        let mut i = 0;
-        for pm in p.models {
-            if i < made {
-                self.seats.remove_placed(
-                    SeatRef { node: p.leader, seat: p.id + "-" + to_string(i + 1) },
-                    p.id,
-                ) or discard;
-            }
-            i = i + 1;
-        }
+        return self.seats.draft(seat, made) or raise;
     }
 
     /// `getPlacement`.
@@ -1655,6 +1600,24 @@ locus Placements {
     }
 
     fn schedule_in_gate(d: ScheduleDecision) -> Placement fallible(CtlError) {
+        let row = self.store.placement(d.placement) or fail store_down(err);
+        // its node, which a placement keeps as long as it is: its seats are
+        // turned only as they were read, so the changes say what they were
+        let t = Tries {
+            store: self.store,
+            target: "nodes/" + std::json::find_string_field(row.body, "leader"),
+        };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.schedule_once(d, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
+    }
+
+    /// One try of `schedule`, from its reads to its write.
+    fn schedule_once(d: ScheduleDecision, t: Tries) -> Placement fallible(CtlError) {
         let row = self.store.placement(d.placement) or fail store_down(err);
         if !row.present || row.removed { fail missing("no placement " + d.placement); }
         // a pinned placement runs its one model always, and a training
@@ -1720,8 +1683,9 @@ locus Placements {
             off_model: active,
             off_change: off.change,
             change: c,
+            expect: t.expect,
         };
-        let done = self.store.schedule_placement(w) or fail store_down(err);
+        let done = self.store.schedule_placement(w) or fail t.down(err);
         if done.outcome == "stale" { fail stale_schedule(p.id, d.revision); }
         if done.outcome == "unclaimed" {
             fail clash(
@@ -1749,37 +1713,39 @@ locus Placements {
     }
 
     fn remove_in_gate(id: String) -> Placement fallible(CtlError) {
+        let t = Tries { store: self.store, target: st::PLACEMENTS };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.remove_once(id, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
+    }
+
+    /// One try of `remove`, from its reads to its write.
+    fn remove_once(id: String, t: Tries) -> Placement fallible(CtlError) {
+        // its nodes, the same as long as it is there; then what it is now
+        let placed = self.get_in_gate(id) or raise;
+        for n in placed.nodes {
+            t.cover("nodes/" + n) or fail store_down(err);
+        }
         let v = self.get_in_gate(id) or raise;
-        // only the seats it made, and only while each is still its own (its
-        // config names it: nodes.hl `remove_placed`): a placement from before
-        // placements made seats records none, and a seat of that id made
-        // since its own was removed is someone else's
-        if v.seat == v.leader + "/" + v.id {
-            self.seats.remove_placed(SeatRef { node: v.leader, seat: v.id }, v.id) or discard;
-        }
-        let follower = v.nodes.at(1) or "";
-        if v.has_follower_seat && v.follower_seat == follower + "/" + v.id {
-            self.seats.remove_placed(SeatRef { node: follower, seat: v.id }, v.id) or discard;
-        }
-        // a training placement's one seat, whatever bases it lists
-        if v.kind == PlacementKind::training {
-            self.unmake_training_seat(v);
-        } else {
-            // a dynamic placement's, one a model, each the one it made
-            let mut n = 0;
-            for pm in v.models {
-                n = n + 1;
-                let seat = v.id + "-" + to_string(n);
-                if pm.seat == v.leader + "/" + seat {
-                    self.seats.remove_placed(SeatRef { node: v.leader, seat: seat }, v.id)
-                    or discard;
-                }
-            }
+        // the seats it made, each only while it is still its own (nodes.hl
+        // `withdrawal`)
+        let mut seats = st::SeatWrites { };
+        let own = seats_made(v);
+        for r in own.items {
+            let d = self.seats.withdrawal(r, id) or raise;
+            if d.row.present { seats = with_seat(seats, d); }
         }
         self.store.remove_placement(
             st::PlacementRow { id: id, removed: true, removed_at: now_seconds() },
             checked_change("delete", "placements/" + id, placement_json(v), "") or raise,
-        ) or fail store_down(err);
+            seats,
+            t.expect,
+        ) or fail t.down(err);
+        self.tell(seats) or raise;
         // a training placement's run goes with its seat: its job fails,
         // saying so, once the placement is gone, so no run is handed to it
         // again (training.hl)
@@ -1928,6 +1894,18 @@ locus Placements {
         let f = self.arrangement_fleet_in_gate(p.wants) or raise;
         let problem = check_wants(f, p.wants, self.roles);
         if len(problem) > 0 { fail bad(problem, "wants"); }
+        let t = Tries { store: self.store, target: "arrangements/" + p.arrangement };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.put_arrangement_once(p, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
+    }
+
+    /// One try of `put_arrangement`, from its reads to its write.
+    fn put_arrangement_once(p: ArrangementPut, t: Tries) -> Arrangement fallible(CtlError) {
         let before = self.store.arrangement(p.arrangement) or fail store_down(err);
         let now = now_seconds();
         let row = st::ArrangementRow {
@@ -1953,9 +1931,9 @@ locus Placements {
                 },
                 after,
             ) or raise,
-        ) or fail store_down(err);
-        let kept = self.store.arrangement(p.arrangement) or fail store_down(err);
-        return arrangement_of(kept, "");
+            t.expect,
+        ) or fail t.down(err);
+        return arrangement_of(row, "");
     }
 
     /// `removeArrangement`.
@@ -1970,13 +1948,26 @@ locus Placements {
     }
 
     fn remove_arrangement_in_gate(id: String) -> Arrangement fallible(CtlError) {
+        let t = Tries { store: self.store, target: "arrangements/" + id };
+        while true {
+            t.begin() or fail store_down(err);
+            return self.remove_arrangement_once(id, t) or {
+                if t.changed { continue; }
+                fail err;
+            };
+        }
+    }
+
+    /// One try of `remove_arrangement`, from its reads to its write.
+    fn remove_arrangement_once(id: String, t: Tries) -> Arrangement fallible(CtlError) {
         let row = self.store.arrangement(id) or fail store_down(err);
         if !row.present { fail missing("no arrangement " + id); }
         let v = arrangement_of(row, "");
         self.store.delete_arrangement(
             id,
             checked_change("delete", "arrangements/" + id, Arrangement::api_encode(v), "") or raise,
-        ) or fail store_down(err);
+            t.expect,
+        ) or fail t.down(err);
         return v;
     }
 
@@ -2921,7 +2912,52 @@ fn distinct_models(c: PlacementCreate) -> Bool fallible(CtlError) {
     return true;
 }
 
-/// A placement's seat, as it is made (`Placements.make_seat`): its
+/// `w`, and seat `d`, made or removed in the same write.
+fn with_seat(w: st::SeatWrites, d: SeatDraft) -> st::SeatWrites {
+    let mut out = w;
+    out.rows.push(d.row) or discard;
+    out.changes.push(d.change) or discard;
+    return out;
+}
+
+/// The seats a placement made.
+type SeatsMade { items: bounded[SeatRef; 8]; }
+
+/// The seats placement `p`'s body says it made, none for one from before
+/// placements made seats, which records none.
+@bounded_by(p.models)
+fn seats_made(p: Placement) -> SeatsMade {
+    let mut out = SeatsMade { };
+    // a training placement's one, whatever bases it lists: its first, or
+    // the one a placement from before kept (store.md migration 62)
+    if p.kind == PlacementKind::training {
+        if std::str::starts_with(p.seat, p.leader + "/" + p.id + "-") {
+            out.items.push(
+                SeatRef { node: p.leader, seat: p.seat[(len(p.leader) + 1)..len(p.seat)] },
+            ) or discard;
+        }
+        return out;
+    }
+    if p.seat == p.leader + "/" + p.id {
+        out.items.push(SeatRef { node: p.leader, seat: p.id }) or discard;
+    }
+    let follower = p.nodes.at(1) or "";
+    if p.has_follower_seat && p.follower_seat == follower + "/" + p.id {
+        out.items.push(SeatRef { node: follower, seat: p.id }) or discard;
+    }
+    // a dynamic placement's, one a model
+    let mut n = 0;
+    for m in p.models {
+        n = n + 1;
+        let seat = p.id + "-" + to_string(n);
+        if m.seat == p.leader + "/" + seat {
+            out.items.push(SeatRef { node: p.leader, seat: seat }) or discard;
+        }
+    }
+    return out;
+}
+
+/// A placement's seat, as it is made (`Placements.draft_seat`): its
 /// placement, node and id, the managed engine it runs on, the account it
 /// spends, the model it serves as `contract`'s, its variant and runtime
 /// (ids), its cache and what it reserves; across two nodes its part
@@ -3465,29 +3501,6 @@ fn places_on(body: String, node: String) -> Bool {
         it = std::json::array_next(it);
     }
     return false;
-}
-
-/// Why placement `id` across `leader` and `follower` withdraws, reading
-/// `rows` after it was kept: another placement across nodes takes part on
-/// one of its nodes, kept meanwhile by another api ("" when none does).
-@bounded_by(rows)
-fn spanning_rival(rows: st::PlacementRows, id: String, leader: String, follower: String) -> String {
-    for r in rows.rows {
-        if !r.removed && r.id != id && spans(r.body) {
-            let on = if places_on(r.body, leader) {
-                leader
-            } else if places_on(r.body, follower) {
-                follower
-            } else {
-                ""
-            };
-            if len(on) > 0 {
-                return "placement " + r.id + " was placed across " + on
-                    + " while this was, and a node takes part in one at a time; place it again";
-            }
-        }
-    }
-    return "";
 }
 
 /// True when a placement (`body` its row's body) spans two nodes.

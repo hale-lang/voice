@@ -1,0 +1,515 @@
+// Two admin rows at once, on two api instances over one Postgres, the
+// second whole between the first's reads and its write: what the first
+// checked no longer holds, so its write is refused, it reads again and
+// answers as if it had come second (tries.hl). The first is stopped there by
+// a trigger on `resource_version`, which every such write moves before
+// anything else: on the first's session alone it waits for a lock this test
+// holds while the second runs. Runs when VOICE_TEST_DATABASE_URL names a
+// database migrated to the head, kept for testing.
+import ".." as api;
+import "../../store" as st;
+import "../../lib/pond/db" as db;
+
+type Go { url: String; row: String; }
+type Done { said: String; }
+
+/// The api instance whose row is stopped before its write.
+locus First {
+    bus {
+        subscribe "interleave.go" as on_go of type Go;
+        publish "interleave.done" of type Done;
+    }
+
+    fn on_go(g: Go) {
+        let pg = st::PgStore { url: g.url };
+        std::test::assert(pg.ready(), "the first instance's store answers");
+        pg.conn.exec("SET voice.held = 'on'");
+        "interleave.done" <- Done { said: asked(pg, g.row) };
+    }
+}
+
+main locus App {
+    params {
+        first: First = First { };
+        done: Bool = false;
+        said: String = "";
+    }
+    bus {
+        subscribe "interleave.done" as on_done of type Done;
+        publish "interleave.go" of type Go;
+    }
+    placement {
+        first: cooperative(pool = first) where async_io;
+    }
+
+    run() {
+        if !std::env::var_exists("VOICE_TEST_DATABASE_URL") { return; }
+        let url = std::env::var("VOICE_TEST_DATABASE_URL");
+        let pg = st::PgStore { url: url };
+        let hold = st::PgStore { url: url };
+        std::test::assert(pg.ready() && hold.ready(), "the test database answers");
+        seeded(pg);
+
+        // ---- two placements on one node
+        self.raced(
+            url,
+            pg,
+            hold,
+            "place tight-a fixture-a tight -",
+            "place tight-b fixture-b tight -",
+            "needs 7.7 GB of 2.3 GB free for models (7.7 GB held by its other placements)",
+            "a node's memory is never placed twice",
+        );
+        nothing_of(pg, "tight-a", "tight");
+        self.raced(
+            url,
+            pg,
+            hold,
+            "place same-a fixture-a wide -",
+            "place same-b fixture-a wide -",
+            "model fixture-a is placed on node wide by same-b",
+            "a node serves a model once",
+        );
+        nothing_of(pg, "same-a", "wide");
+
+        // ---- what a placement names, removed meanwhile, and the reverse
+        self.raced(
+            url,
+            pg,
+            hold,
+            "place on-rt fixture-b wide own-rt",
+            "unruntime own-rt",
+            "no runtime own-rt",
+            "a placement is not made on a runtime removed meanwhile",
+        );
+        nothing_of(pg, "on-rt", "wide");
+        self.raced(
+            url,
+            pg,
+            hold,
+            "unruntime own-rt-2",
+            "place on-rt-2 fixture-b wide own-rt-2",
+            "placement on-rt-2 uses runtime own-rt-2",
+            "a runtime is not removed under a placement made meanwhile",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "place on-gone gone wide -",
+            "unmodel gone",
+            "no model gone in the catalog",
+            "a placement is not made of a model removed meanwhile",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "unmodel kept",
+            "place on-kept kept wide -",
+            "placement on-kept places model kept",
+            "a model is not removed under a placement made meanwhile",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "model late own-recipe",
+            "unrecipe own-recipe",
+            "no recipe own-recipe",
+            "a model is not made from a recipe removed meanwhile",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "unrecipe own-recipe-2",
+            "model named own-recipe-2",
+            "model named names recipe own-recipe-2",
+            "a recipe is not removed under a model made from it meanwhile",
+        );
+        // the model a placement names and the recipe it names, both gone
+        self.raced(
+            url,
+            pg,
+            hold,
+            "place on-both both wide -",
+            "unmodel both+unrecipe own-recipe-3",
+            "no model both in the catalog",
+            "nor is a placement made of a recipe removed with its model",
+        );
+
+        // ---- a placement removed twice, and its seat changed meanwhile
+        self.raced(
+            url,
+            pg,
+            hold,
+            "unplace same-b",
+            "unplace same-b",
+            "no placement same-b",
+            "a placement is removed once",
+        );
+        std::test::assert_eq_int(
+            tally(
+                pg,
+                "SELECT count(*) FROM change WHERE target = 'placements/same-b' AND action = 'delete'",
+            ),
+            1,
+            "its removal recorded once",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "unplace on-kept",
+            "disable wide on-kept",
+            "ok",
+            "a placement is removed though its seat was changed meanwhile",
+        );
+        std::test::assert_eq_int(
+            tally(
+                pg,
+                "SELECT count(*) FROM change WHERE target = 'nodes/wide/seats/on-kept' AND action = 'delete' AND before->>'enabled' = 'false'",
+            ),
+            1,
+            "the change says its seat as it was when it went",
+        );
+
+        // ---- projects
+        self.raced(
+            url,
+            pg,
+            hold,
+            "child kid team",
+            "archive team",
+            "project team is archived",
+            "no child is made under a parent archived meanwhile",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "move lone team-2",
+            "archive team-2",
+            "project team-2 is archived",
+            "nor moved to one",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "key heir wide-acct",
+            "narrow parent local",
+            "`accounts` names wide-acct, which the project does not allow",
+            "a key is held to its project's parent's accounts as they are when it is written",
+        );
+        self.raced(
+            url,
+            pg,
+            hold,
+            "operator spent",
+            "archive spent",
+            "project spent is archived",
+            "no operator key is made for a project archived meanwhile",
+        );
+        std::test::assert_eq_int(
+            tally(pg, "SELECT count(*) FROM api_key WHERE project = 'spent' AND status = 'active'"),
+            0,
+            "and it has no key left in force",
+        );
+
+        pg.conn.exec("DROP TRIGGER interleave_held ON resource_version");
+        pg.conn.exec("DROP FUNCTION interleave_held()");
+    }
+
+    /// Row `one` stopped before its write while row `other` runs whole: the
+    /// first answers with `wanted`.
+    fn raced(
+        url: String,
+        pg: st::PgStore,
+        hold: st::PgStore,
+        one: String,
+        other: String,
+        wanted: String,
+        label: String
+    ) {
+        hold.conn.exec("SELECT pg_advisory_lock(990)");
+        self.done = false;
+        self.said = "";
+        "interleave.go" <- Go { url: url, row: one };
+        let mut i = 0;
+        while !self.done
+            && tally(
+                pg,
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 990 AND NOT granted",
+            ) == 0
+            && i < 1000
+        {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(
+            !self.done && i < 1000,
+            label + ": `" + one + "` reaches its write, not answered: " + self.said,
+        );
+        let mut rest = other;
+        while len(rest) > 0 {
+            let plus = std::str::index_of(rest, "+");
+            let row = if plus < 0 { rest } else { rest[0..plus] };
+            rest = if plus < 0 { "" } else { rest[(plus + 1)..len(rest)] };
+            std::test::assert_eq_str(asked(pg, row), "ok", label + ": `" + row + "` meanwhile");
+        }
+        hold.conn.exec("SELECT pg_advisory_unlock(990)");
+        i = 0;
+        while !self.done && i < 1000 {
+            std::time::sleep(10ms);
+            i = i + 1;
+        }
+        std::test::assert(self.done, label + ": it is answered");
+        std::test::assert(std::str::contains(self.said, wanted), label + ": " + self.said);
+    }
+
+    fn on_done(d: Done) {
+        self.said = d.said;
+        self.done = true;
+    }
+}
+
+fn main() {
+    App { };
+}
+
+fn fixtures(sub: String) -> String {
+    let here = "spec/validate/" + sub;
+    return if std::io::fs::file_exists(here) { here } else { "../" + here };
+}
+
+/// Nothing of placement `id`, refused on node `node`, is kept.
+fn nothing_of(pg: st::PgStore, id: String, node: String) {
+    std::test::assert_eq_int(
+        tally(
+            pg,
+            "SELECT (SELECT count(*) FROM placement WHERE id = '" + id
+                + "') + (SELECT count(*) FROM placement_claim WHERE placement = '" + id
+                + "') + (SELECT count(*) FROM seat WHERE id = '" + id
+                + "') + (SELECT count(*) FROM change WHERE target IN ('placements/" + id
+                + "', 'nodes/" + node + "/seats/" + id + "'))",
+        ),
+        0,
+        id + ", refused, leaves no placement, claim, seat or change",
+    );
+}
+
+fn tally(pg: st::PgStore, sql: String) -> Int {
+    return std::str::parse_int(std::str::trim(pg.conn.query_params(sql, db::Args { }).csv)) or - 1;
+}
+
+/// Word `n` of `row`, "" past its last.
+fn word(row: String, n: Int) -> String {
+    let mut rest = row;
+    let mut i = 0;
+    while true {
+        let sp = std::str::index_of(rest, " ");
+        if i == n { return if sp < 0 { rest } else { rest[0..sp] }; }
+        if sp < 0 { return ""; }
+        rest = rest[(sp + 1)..len(rest)];
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Admin row `row` (its name, then what it names) asked of an api over
+/// `store`: "ok", or what it was refused with.
+fn asked(store: st::Store, row: String) -> String {
+    let recipes = api::Recipes {
+        store: store,
+        shipped: api::shipped_recipes(fixtures("recipes/ok")),
+    };
+    let catalog = api::Catalog { store: store, recipes: recipes };
+    let runtimes = api::Runtimes {
+        store: store,
+        shipped: api::shipped_runtimes(fixtures("runtimes/ok")),
+    };
+    let seats = api::Seats { store: store, link: api::NatsLink { } };
+    let placements = api::Placements {
+        store: store,
+        recipes: recipes,
+        runtimes: runtimes,
+        seats: seats,
+        catalog: catalog,
+    };
+    let projects = api::Projects { store: store };
+    let keys = api::Keys { store: store };
+    let what = word(row, 0);
+    let a = word(row, 1);
+    let b = word(row, 2);
+    let mut why = "ok";
+    if what == "place" {
+        let rt = word(row, 4);
+        let mut c = api::PlacementCreate {
+            id: a,
+            model: b,
+            account: "local",
+            has_runtime: rt != "-",
+            runtime: if rt != "-" { rt } else { "" },
+        };
+        c.nodes.push(word(row, 3)) or discard;
+        placements.create(c) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "unplace" {
+        placements.remove(api::PlacementRef { placement: a }) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "unruntime" {
+        runtimes.remove(api::RuntimeRef { runtime: a }) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "unrecipe" {
+        recipes.remove(api::RecipeRef { recipe: a }) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "unmodel" {
+        catalog.remove(api::ModelRef { model: a }) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "model" {
+        catalog.create(api::CatalogModelCreate { id: a, has_recipe: true, recipe: b }) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "disable" {
+        seats.update(
+            api::SeatUpdate { node: a, seat: b, has_enabled: true, enabled: false },
+        ) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "child" {
+        projects.create(
+            api::ProjectCreate { id: a, name: a, has_parent: true, parent: b },
+        ) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "move" {
+        projects.update(api::ProjectUpdate { project: a, has_parent: true, parent: b }) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "archive" {
+        projects.archive(api::ProjectRef { project: a }) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "narrow" {
+        let mut u = api::ProjectUpdate { project: a, has_accounts: true };
+        u.accounts.push(b) or discard;
+        projects.update(u) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "key" {
+        let mut c = api::KeyCreate { project: a, name: "raced", has_accounts: true };
+        c.accounts.push(b) or discard;
+        keys.create(c) or {
+            why = api::ctl_message(err);
+        };
+    } else if what == "operator" {
+        api::operator_key(store, a) or {
+            why = err.message;
+        };
+    } else {
+        why = "no row " + what;
+    }
+    return why;
+}
+
+/// A node that registered a managed engine and an accelerator, with
+/// `memory` bytes for models.
+fn node(store: st::Store, id: String, memory: Int) {
+    store.insert_node(
+        st::NodeRow { id: id, name: id, created_at: api::now_seconds() },
+        api::change("create", "nodes/" + id, "", "{}"),
+    ) or discard;
+    store.put_fleet(
+        st::FleetRow {
+            node: id,
+            capabilities: "{\"engines\": [{\"id\": \"managed\", \"kind\": \"managed\", \"config_schema\": {}}], \"hardware\": {\"os\": \"linux\", \"arch\": \"arm64\", \"memory_bytes\": 137438953472, \"model_memory_bytes\": "
+                + to_string(memory)
+                + ", \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 128000000000, \"unified\": true}], \"disk_free_bytes\": 3500000000000}}",
+            local: "{}",
+            present: true,
+        },
+    ) or discard;
+}
+
+/// The operator's own runtime `id`, which reads what the shipped one does.
+fn runtime(store: st::Store, id: String) {
+    let c = api::RuntimeCreate::api_decode(
+        "{\"id\": \"" + id
+            + "\", \"license\": {\"name\": \"mit\", \"url\": \"https://opensource.org/license/mit\"}, \"server\": \"llama-server\", \"formats\": [\"gguf\"], \"accelerator\": \"cuda\", \"platforms\": [{\"os\": \"linux\", \"arch\": \"arm64\"}], \"artifact\": {\"kind\": \"container\", \"image\": \"ghcr.io/example/llama\", \"digest\": \"sha256:"
+            + std::str::repeat("7", 64) + "\"}}",
+    ) or {
+        std::test::assert(false, "the runtime decodes: " + err.field);
+        return;
+    };
+    api::Runtimes { store: store }.create(c) or {
+        std::test::assert(false, "the runtime is kept: " + api::ctl_message(err));
+        return;
+    };
+}
+
+/// The operator's own recipe `id`, of one small GGUF variant.
+fn recipe(store: st::Store, id: String) {
+    let text = "[{\"id\": \"q4\", \"format\": \"gguf\", \"quantization\": \"q4_k_m\", \"source\": {\"hub\": \"huggingface\", \"repo\": \"o/"
+        + id
+        + "\", \"revision\": \"0123456789abcdef0123456789abcdef01234567\"}, \"files\": [{\"path\": \"m.gguf\", \"bytes\": 1000000000, \"sha256\": \""
+        + std::str::repeat("a", 64) + "\"}], \"memory_bytes\": 2000000000}]";
+    api::Recipes { store: store }.create(
+        api::RecipeCreate {
+            id: id,
+            license: api::License { name: "mit", url: "https://opensource.org/license/mit" },
+            variants: std::json::Value::parse(text) or std::json::Value::null(),
+        },
+    ) or {
+        std::test::assert(false, "the recipe is kept: " + api::ctl_message(err));
+        return;
+    };
+}
+
+/// What the rows race over, on an emptied store; and the trigger that stops
+/// the first.
+fn seeded(pg: st::PgStore) {
+    pg.conn.exec(
+        "TRUNCATE api_key, project, catalog_model, recipe, runtime, placement, node, account, change, resource_version CASCADE",
+    );
+    pg.conn.exec(
+        "CREATE OR REPLACE FUNCTION interleave_held() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('voice.held', true) = 'on' THEN PERFORM pg_advisory_xact_lock_shared(990); END IF; RETURN NEW; END $$",
+    );
+    pg.conn.exec(
+        "CREATE OR REPLACE TRIGGER interleave_held BEFORE INSERT ON resource_version FOR EACH ROW EXECUTE FUNCTION interleave_held()",
+    );
+    let accounts = api::Accounts { store: pg };
+    accounts.create(api::AccountCreate { id: "local", name: "Local" }) or discard;
+    accounts.create(api::AccountCreate { id: "wide-acct", name: "Wide" }) or discard;
+    node(pg, "tight", 10000000000);
+    node(pg, "wide", 128000000000);
+    runtime(pg, "own-rt");
+    runtime(pg, "own-rt-2");
+    recipe(pg, "own-recipe");
+    recipe(pg, "own-recipe-2");
+    recipe(pg, "own-recipe-3");
+    for row in [
+        "model fixture-a fixture-1",
+        "model fixture-b fixture-1",
+        "model gone fixture-1",
+        "model kept fixture-1",
+        "model both own-recipe-3",
+    ] {
+        std::test::assert_eq_str(asked(pg, row), "ok", row);
+    }
+    let projects = api::Projects { store: pg };
+    for id in ["team", "team-2", "lone", "spent"] {
+        projects.create(api::ProjectCreate { id: id, name: id }) or discard;
+    }
+    let mut parent = api::ProjectCreate { id: "parent", name: "parent", has_accounts: true };
+    parent.accounts.push("local") or discard;
+    parent.accounts.push("wide-acct") or discard;
+    projects.create(parent) or discard;
+    std::test::assert_eq_str(asked(pg, "child heir parent"), "ok", "a child that inherits");
+}

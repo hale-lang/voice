@@ -276,8 +276,8 @@ fn tenant_key(store: st::Store, label: String, digest: String) -> st::KeyRow fal
     let mut pid = member_project(label);
     let legacy = store.project(tenant_project(label)) or fail metering_failed(err);
     if legacy.present { pid = tenant_project(label); }
-    let mut p = store.project(pid) or fail metering_failed(err);
-    if !p.present {
+    let had = store.project(pid) or fail metering_failed(err);
+    if !had.present {
         // a child of the habitat's project, inheriting its accounts (none of
         // its own); outside a habitat a project of its own, with no account
         // until the operator gives it some
@@ -300,8 +300,30 @@ fn tenant_key(store: st::Store, label: String, digest: String) -> st::KeyRow fal
             change_of("create", "projects/" + pid, "", made),
             st::Expect { },
         ) or fail metering_failed(err);
-        p = store.project(pid) or fail metering_failed(err);
     }
+    // its key made only while its project, and the keys it has, are as they
+    // were read: none is given to one the operator archives meanwhile, and
+    // of two first calls at once, one makes it and the other finds it
+    let t = Tries { store: store, target: "projects/" + pid };
+    while true {
+        t.begin() or fail metering_failed(err);
+        return tenant_key_once(store, pid, digest, t) or {
+            if t.changed { continue; }
+            fail err;
+        };
+    }
+}
+
+/// One try of `tenant_key`, from its reads of project `pid` to its key's
+/// write.
+@unbounded
+fn tenant_key_once(
+    store: st::Store,
+    pid: String,
+    digest: String,
+    t: Tries
+) -> st::KeyRow fallible(ApiError) {
+    let p = store.project(pid) or fail metering_failed(err);
     // voice's own project is no tenant's, whatever the tenant's label
     // makes its name (a habitat named voice, a member labelled system)
     if !p.present || p.archived || p.internal { fail invalid_key(); }
@@ -325,8 +347,11 @@ fn tenant_key(store: st::Store, label: String, digest: String) -> st::KeyRow fal
     store.insert_key(
         row,
         change_of("create", key_target(row), "", key_json(key_view(row, now))),
-        st::Expect { },
-    ) or fail metering_failed(err);
+        t.expect,
+    ) or {
+        if t.lost(err) { fail conflict(err.message); }
+        fail metering_failed(err);
+    };
     return row;
 }
 

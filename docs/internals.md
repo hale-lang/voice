@@ -756,7 +756,9 @@ moved on, which holds its row, and the placement's advisory lock, in that
 order, no seat of the placement carrying a run, the node's runs' `disk_bytes` with this one's within the room its
 claimer judged (`st::JobDisk`), so two placements on one node that claim
 at once never spend one room, `UPDATE ... WHERE status = 'queued'
-RETURNING`, the job's base and its run written into the seat's config
+RETURNING`, the job's base and its run written into the seat's config as
+it is then, its other members left alone (store/jobs.hl `with_run`), and
+only while its trainer is the one the job was judged for
 (`claimed_config`: `model`, the variant whole, `context_length`, the
 figure as `reserved_bytes`, the trainer as it is, `ManagedConfig.run` at
 stage `validate` with its `disk_bytes`, `standby: false`) with the node's
@@ -1437,7 +1439,7 @@ of, once one is measured (the Nodes screen's "loads in"), and an interest's
 estimate reads it (below).
 
 A dynamic placement (`PlacementCreate.kind: dynamic`) is made by the same
-gate as a pinned one (api/placements.hl `create_dynamic_in_gate`): its one
+gate as a pinned one (api/placements.hl `create_dynamic`): its one
 node, its `models` (1 to 8, each a catalog model made from a recipe, each
 at most once) and its `tenure` (900 to 86400 s, 3600 when it names none).
 Each model is fitted to the node as a pinned placement's model is
@@ -1501,14 +1503,18 @@ each set of readied inputs once by its key however many models need it,
 against the disk it declared free less what its other placements will
 still fetch and make there, the downloads under way; two models that each fit alone may not
 fit together. Each model gets a seat, `<id>-<n>` in its order, config
-`standby: true`, through the one `make_seat`, so the first refused on a
-node that has not registered `standby` (`check_standby`, `409`) is refused
-before any is made, and those made are withdrawn when a later one or the
-row's insert is refused. After the insert the node is read again, as for a
-pinned placement, and the placement withdrawn if, its largest model
-counted, the node is overfilled (`still_room`). Removing it removes every
-seat it made that is still its own: each is removed only as it was read,
-its config naming the placement (nodes.hl `remove_placed`), so a seat of
+`standby: true`, checked as any seat is (`draft_seat`, nodes.hl
+`Seats.draft`), so one on a node that has not registered `standby`
+(`check_standby`, `409`) refuses the placement. A placement of any kind and
+its seats are then one write (`Store.insert_placement`): the row, its
+claims, the seats, each node's assignment moved on once, and the changes,
+made only while the set of placements (the resource `placements`) and its
+nodes are at the versions read before all of this, so no other placement or
+seat, on any api instance, came between the judgment and the write; one that
+did has it judged again ([`api/tries.hl`](../api/tries.hl)), and one refused
+leaves nothing. The nodes are told after it. Removing it is one write too
+(`Store.remove_placement`), with every seat it made that is still its own,
+its config naming the placement (nodes.hl `withdrawal`), so a seat of
 the same id the operator made since for something else stays; a pinned placement's are removed the same way. Its body (`placement_json`) keeps its models, each with its
 recipe, variant, runtime, chooser, seat, fit, cache and reservation; its
 tenure; its active model (`null` until the scheduler starts one); and a
@@ -1643,7 +1649,7 @@ both the endpoint and the command refuse to issue one.
 
 A training placement (`PlacementCreate.kind: training`,
 [`design/fine-tuning.md`](./design/fine-tuning.md)) is made by a gate of
-its own (`create_training_in_gate`): its one node, its `models` (the bases
+its own (`create_training`): its one node, its `models` (the bases
 it allows, 0 to 8, each at most once, each naming no runtime), its trainer
 (`runtime`, optional) and no `tenure` (`422` when it names one). Its
 trainer is pinned first (`trainer_on`): the runtime named, which must be

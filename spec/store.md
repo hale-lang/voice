@@ -2275,7 +2275,12 @@ lock and, once it commits, finds the job no longer `queued` and gets no row
 back, so it writes no run and takes the next. Every later change of a job
 (`write_job`: its validation and reservation, its end, a cancel) is written
 only while its status is the one its writer read, with its seat's config
-only while the seat still carries its run, in one transaction; its end
+only while the seat still carries its run, in one transaction. Each such
+write of a seat, the claim's too, sets the members its jobs own (`model`,
+`context_length`, `reserved_bytes`, `variant`, `run` and `standby`) in the
+`UPDATE` itself and leaves the rest as the row has it, so what the operator
+changed since the seat was read is kept; a claim is made only while the
+seat's `runtime` is the trainer the job was judged for. Its end
 (`finish_job`) writes its usage row in that transaction too, so a job never
 ends without it, and a success its trained recipe (its base's `recipe` row
 held `FOR UPDATE`, as `insert_recipe_over` holds it) and its catalog model,
@@ -2609,5 +2614,36 @@ and a seat's state, a node's `status` as the brain judges it, its
 `assignment_version` (raised in SQL), an account's windows, and a key's
 `last_used_at`, which a change of the key leaves as it is. A row's creation
 moves only what it joins (a key its project, a seat its node, a child the
-hierarchy): an id that is taken refuses it, so there is nothing to write
-over.
+hierarchy, a placement the set of them, a model its recipe): an id that is
+taken refuses it, so there is nothing to write over.
+
+What a write checked of other resources it names too, and so moves them:
+
+- `placements`, the set of live placements: which there are and what each
+  takes of its nodes. A placement's creation, removal and revision move it,
+  and a creation expects it with its nodes, since a node's memory for models
+  and the one placement of a model on it are judged by reading them all. A
+  runtime's removal and a catalog model's expect it, having read that no
+  placement uses them, so neither is gone under a placement made meanwhile,
+  nor the placement made on what is gone. A schedule does not move it: none
+  of these reads which of its models a dynamic placement runs (its memory is
+  its largest model's), so moving it would only refuse them for nothing. A
+  schedule expects its seats' node, as it read them.
+- `recipes/<id>`: a model made from the recipe and the recipe's removal. A
+  placement needs no more, since its models stay in the catalog as long as
+  it does, and their recipes as long as they do.
+- `projects/hierarchy`: a project's archiving, so none is made its child
+  meanwhile. `projects/<parent>`: a child that inherits, and a key of one,
+  each held to its parent's accounts.
+- `nodes/<a>` and `nodes/<b>`: a check of their link, which both nodes'
+  assignments carry, so one runs at a time.
+- `arrangements/<id>`: saved wants, so a change says what it replaced.
+
+A placement and its seats are one transaction (`insert_placement`,
+`remove_placement`): the versions, then the seats with their states, the
+row, its claims (migration 56), each node's `assignment_version` raised
+once with its seats stamped, the seats' changes and the row's. The brain's
+sweep of lost runs is one transaction of three statements: the nodes'
+versions, then the lost jobs' rows held (`FOR UPDATE`, as a trainer's
+progress holds its job's), then the jobs failed, so the event it adds is
+numbered past every one committed before it.

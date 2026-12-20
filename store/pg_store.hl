@@ -281,9 +281,9 @@ locus PgStore {
         return out;
     }
 
-    fn insert_model(row: ModelRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_model(row: ModelRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.insert_model_locked(row, change) or {
+        let taken = self.insert_model_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -291,8 +291,14 @@ locus PgStore {
         return taken;
     }
 
-    fn insert_model_locked(row: ModelRow, change: ChangeRow) -> Bool fallible(StoreError) {
-        self.begin() or raise;
+    fn insert_model_locked(
+        row: ModelRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        self.begin_on(
+            moving(expect, if len(row.recipe) > 0 { "recipes/" + row.recipe } else { "" }),
+        ) or raise;
         self.room(
             "SELECT count(*) FROM catalog_model",
             db::Args { },
@@ -481,9 +487,13 @@ locus PgStore {
         return n > 0;
     }
 
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError) {
+    fn remove_recipe(
+        row: RecipeRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> String fallible(StoreError) {
         self.lock.enter();
-        let named = self.remove_recipe_locked(row, change) or {
+        let named = self.remove_recipe_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -491,8 +501,12 @@ locus PgStore {
         return named;
     }
 
-    fn remove_recipe_locked(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError) {
-        self.begin() or raise;
+    fn remove_recipe_locked(
+        row: RecipeRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> String fallible(StoreError) {
+        self.begin_on(moving(expect, "recipes/" + row.id)) or raise;
         // its row held first, as a trained recipe's insert over it holds it,
         // so of the two the later sees the earlier
         let a = db::Args { };
@@ -603,17 +617,21 @@ locus PgStore {
         return true;
     }
 
-    fn remove_runtime(row: RuntimeRow, change: ChangeRow) fallible(StoreError) {
+    fn remove_runtime(row: RuntimeRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.remove_runtime_locked(row, change) or {
+        self.remove_runtime_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn remove_runtime_locked(row: RuntimeRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn remove_runtime_locked(
+        row: RuntimeRow,
+        change: ChangeRow,
+        expect: Expect
+    ) fallible(StoreError) {
+        self.begin_on(moving(expect, PLACEMENTS)) or raise;
         let a = db::Args { };
         a.add(row.id);
         a.add(std::time::iso8601(row.removed_at));
@@ -670,9 +688,14 @@ locus PgStore {
         return out;
     }
 
-    fn insert_placement(row: PlacementRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_placement(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.insert_placement_locked(row, change) or {
+        let taken = self.insert_placement_locked(row, change, seats, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -680,8 +703,19 @@ locus PgStore {
         return taken;
     }
 
-    fn insert_placement_locked(row: PlacementRow, change: ChangeRow) -> Bool fallible(StoreError) {
-        self.begin() or raise;
+    fn insert_placement_locked(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        self.begin_on(moving_placed(expect, seats)) or raise;
+        for s in seats.rows {
+            if !(self.insert_seat_in(s) or raise) {
+                self.rollback();
+                fail seat_taken(s);
+            }
+        }
         self.room(
             "SELECT count(*) FROM placement",
             db::Args { },
@@ -730,21 +764,41 @@ locus PgStore {
                 };
             }
         }
+        self.bump_each(seats) or raise;
+        for s in seats.rows {
+            self.stamp(s.node, s.id) or raise;
+        }
+        for c in seats.changes {
+            self.record(c) or raise;
+        }
         self.commit_with(change) or raise;
         return true;
     }
 
-    fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError) {
+    fn remove_placement(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) fallible(StoreError) {
         self.lock.enter();
-        self.remove_placement_locked(row, change) or {
+        self.remove_placement_locked(row, change, seats, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn remove_placement_locked(row: PlacementRow, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn remove_placement_locked(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) fallible(StoreError) {
+        self.begin_on(moving_placed(expect, seats)) or raise;
+        for s in seats.rows {
+            self.delete_seat_in(s) or raise;
+        }
         let a = db::Args { };
         a.add(row.id);
         a.add(std::time::iso8601(row.removed_at));
@@ -752,6 +806,10 @@ locus PgStore {
         let c = db::Args { };
         c.add(row.id);
         self.step("DELETE FROM placement_claim WHERE placement = $1", c) or raise;
+        self.bump_each(seats) or raise;
+        for x in seats.changes {
+            self.record(x) or raise;
+        }
         self.commit_with(change) or raise;
     }
 
@@ -779,7 +837,7 @@ locus PgStore {
         change: ChangeRow
     ) -> Bool fallible(StoreError) {
         revised_at(row.body, revision) or raise;
-        self.begin() or raise;
+        self.begin_on(moving(Expect { }, PLACEMENTS)) or raise;
         let a = db::Args { };
         a.add(row.id);
         a.add(row.body);
@@ -816,7 +874,7 @@ locus PgStore {
     fn schedule_placement_locked(w: ScheduleWrite) -> Scheduled fallible(StoreError) {
         revised_at(w.placement.body, w.revision) or raise;
         // it turns the node's seats, so the node's version moves on with it
-        self.begin_on(moving(Expect { }, "nodes/" + w.node)) or raise;
+        self.begin_on(moving(w.expect, "nodes/" + w.node)) or raise;
         let a = db::Args { };
         a.add(w.placement.id);
         a.add(w.placement.body);
@@ -1559,6 +1617,20 @@ locus PgStore {
         expect: Expect
     ) -> Bool fallible(StoreError) {
         self.begin_on(moving(expect, "nodes/" + row.node)) or raise;
+        if !(self.insert_seat_in(row) or raise) {
+            self.rollback();
+            return false;
+        }
+        self.bump(row.node) or raise;
+        self.stamp(row.node, row.id) or raise;
+        self.commit_with(change) or raise;
+        return true;
+    }
+
+    /// `row` inserted in the open transaction, under the bound every read
+    /// holds, its node's bump left to the caller; false when its node has
+    /// its id.
+    fn insert_seat_in(row: SeatRow) -> Bool fallible(StoreError) {
         self.room(
             "SELECT count(*) FROM seat",
             db::Args { },
@@ -1571,18 +1643,12 @@ locus PgStore {
                 + ", $7::int, $8::boolean, $9::jsonb) ON CONFLICT (node, id) DO NOTHING",
             seat_args(row),
         ) or raise;
-        if n == 0 {
-            self.rollback();
-            return false;
-        }
-        self.bump(row.node) or raise;
-        self.stamp(row.node, row.id) or raise;
+        if n == 0 { return false; }
         // made again under an id: no state of a seat before it stays
         let a = db::Args { };
         a.add(row.node);
         a.add(row.id);
         self.step("DELETE FROM seat_state WHERE node = $1 AND seat = $2", a) or raise;
-        self.commit_with(change) or raise;
         return true;
     }
 
@@ -1632,13 +1698,19 @@ locus PgStore {
 
     fn delete_seat_locked(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.begin_on(moving(expect, "nodes/" + row.node)) or raise;
+        self.delete_seat_in(row) or raise;
+        self.bump(row.node) or raise;
+        self.commit_with(change) or raise;
+    }
+
+    /// Seat `row` and its state deleted in the open transaction, its node's
+    /// bump left to the caller.
+    fn delete_seat_in(row: SeatRow) fallible(StoreError) {
         let a = db::Args { };
         a.add(row.node);
         a.add(row.id);
         self.step("DELETE FROM seat WHERE node = $1 AND id = $2", a) or raise;
         self.step("DELETE FROM seat_state WHERE node = $1 AND seat = $2", a) or raise;
-        self.bump(row.node) or raise;
-        self.commit_with(change) or raise;
     }
 
     /// A change to a node's seats is a new assignment for the node, in
@@ -1650,6 +1722,15 @@ locus PgStore {
             "UPDATE node SET assignment_version = assignment_version + 1 WHERE id = $1",
             a,
         ) or raise;
+    }
+
+    /// The assignment of each node of `seats` moved on, once, in the same
+    /// transaction.
+    fn bump_each(seats: SeatWrites) fallible(StoreError) {
+        let nodes = seat_nodes(seats);
+        for n in nodes.items {
+            self.bump(n) or raise;
+        }
     }
 
     // ---- the change log
@@ -2596,9 +2677,13 @@ locus PgStore {
         return out;
     }
 
-    fn put_arrangement(row: ArrangementRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn put_arrangement(
+        row: ArrangementRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
         self.lock.enter();
-        let taken = self.put_arrangement_locked(row, change) or {
+        let taken = self.put_arrangement_locked(row, change, expect) or {
             self.lock.leave();
             fail err;
         };
@@ -2606,8 +2691,12 @@ locus PgStore {
         return taken;
     }
 
-    fn put_arrangement_locked(row: ArrangementRow, change: ChangeRow) -> Bool fallible(StoreError) {
-        self.begin() or raise;
+    fn put_arrangement_locked(
+        row: ArrangementRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        self.begin_on(moving(expect, "arrangements/" + row.id)) or raise;
         let had = self.locked_row(
             "SELECT row_to_json(t) FROM (SELECT id FROM arrangement WHERE id = $1) t",
             one_arg(row.id),
@@ -2635,17 +2724,21 @@ locus PgStore {
         return len(had) == 0;
     }
 
-    fn delete_arrangement(id: String, change: ChangeRow) fallible(StoreError) {
+    fn delete_arrangement(id: String, change: ChangeRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.delete_arrangement_locked(id, change) or {
+        self.delete_arrangement_locked(id, change, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn delete_arrangement_locked(id: String, change: ChangeRow) fallible(StoreError) {
-        self.begin() or raise;
+    fn delete_arrangement_locked(
+        id: String,
+        change: ChangeRow,
+        expect: Expect
+    ) fallible(StoreError) {
+        self.begin_on(moving(expect, "arrangements/" + id)) or raise;
         self.step("DELETE FROM arrangement WHERE id = $1", one_arg(id)) or raise;
         self.commit_with(change) or raise;
     }
@@ -2724,16 +2817,18 @@ locus PgStore {
         return out;
     }
 
-    fn insert_link_check(row: LinkCheckRow) fallible(StoreError) {
+    fn insert_link_check(row: LinkCheckRow, expect: Expect) fallible(StoreError) {
         self.lock.enter();
-        self.insert_link_check_locked(row) or {
+        self.insert_link_check_locked(row, expect) or {
             self.lock.leave();
             fail err;
         };
         self.lock.leave();
     }
 
-    fn insert_link_check_locked(row: LinkCheckRow) fallible(StoreError) {
+    fn insert_link_check_locked(row: LinkCheckRow, expect: Expect) fallible(StoreError) {
+        self.begin_on(moving(moving(expect, "nodes/" + row.node_a), "nodes/" + row.node_b))
+        or raise;
         let a = db::Args { };
         a.add(row.id);
         a.add(row.node_a);
@@ -2741,11 +2836,15 @@ locus PgStore {
         a.add(std::time::iso8601(row.created_at));
         a.add(row.master_addr);
         a.add(row.image);
-        // one statement, so the check and the versions it moves are one write
-        self.write(
-            "WITH c AS (INSERT INTO link_check (id, node_a, node_b, created_at, master_addr, image) VALUES ($1, $2, $3, $4::timestamptz, $5, $6) RETURNING node_a, node_b) UPDATE node SET assignment_version = assignment_version + 1 WHERE id IN (SELECT node_a FROM c UNION SELECT node_b FROM c)",
+        self.step(
+            "INSERT INTO link_check (id, node_a, node_b, created_at, master_addr, image) VALUES ($1, $2, $3, $4::timestamptz, $5, $6)",
             a,
         ) or raise;
+        let nodes = name_added(name_added(Names { }, row.node_a), row.node_b);
+        for n in nodes.items {
+            self.bump(n) or raise;
+        }
+        self.commit_plain() or raise;
     }
 
     fn put_link_result(id: String, node: String, result: String) -> Bool fallible(StoreError) {
@@ -4003,7 +4102,8 @@ locus PgStore {
         d.add(seat.config);
         d.add(row.placement);
         let n = self.step(
-            "UPDATE seat SET config = $3::jsonb WHERE node = $1 AND id = $2 AND config->>'placement' = $4",
+            "UPDATE seat SET config = " + WITH_RUN
+                + " WHERE node = $1 AND id = $2 AND config->>'placement' = $4 AND config->'runtime' IS NOT DISTINCT FROM $3::jsonb->'runtime'",
             d,
         ) or raise;
         if n == 0 {
@@ -4238,7 +4338,8 @@ locus PgStore {
             d.add(seat.config);
             d.add(row.id);
             let moved = self.step(
-                "UPDATE seat SET config = $3::jsonb WHERE node = $1 AND id = $2 AND config->'run'->>'id' = $4",
+                "UPDATE seat SET config = " + WITH_RUN
+                    + " WHERE node = $1 AND id = $2 AND config->'run'->>'id' = $4",
                 d,
             ) or raise;
             if moved > 0 { self.bump(seat.node) or raise; }
@@ -5172,6 +5273,11 @@ const CLAIM_INTERESTS: String = "DELETE FROM interest WHERE seq <= $1::bigint AN
 /// written: the version it is at now, its row held to the commit.
 const MOVE_ON: String = "INSERT INTO resource_version AS v (target, version) VALUES ($1, 1) ON CONFLICT (target) DO UPDATE SET version = v.version + 1 RETURNING json_build_object('version', v.version)";
 
+/// A training seat's config with the members a job writes (store/jobs.hl
+/// `RUN_MEMBERS`) as `$3` has them, the rest as the row holds it: `with_run`,
+/// in the update itself.
+const WITH_RUN: String = "(config - ARRAY['model', 'context_length', 'reserved_bytes', 'variant', 'run', 'standby']) || (SELECT coalesce(jsonb_object_agg(m.key, m.value), '{}') FROM jsonb_each($3::jsonb) m WHERE m.key IN ('model', 'context_length', 'reserved_bytes', 'variant', 'run', 'standby'))";
+
 /// Inside a schedule's transaction: seat `$2` on node `$1`, locked to the
 /// commit, when it is placement `$3`'s seat for model `$4`, and whether it
 /// is on standby; no row when it is gone or someone else's.
@@ -5538,6 +5644,7 @@ fn seat_row(j: String) -> SeatRow {
     };
 }
 
+@bounded_by(r)
 fn seat_args(r: SeatRow) -> db::Args {
     let a = db::Args { };
     a.add(r.node);

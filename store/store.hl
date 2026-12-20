@@ -22,6 +22,14 @@ type StoreError { kind: String = "unavailable"; message: String = ""; }
 /// that gives a project a parent, or another, moves it on.
 const HIERARCHY: String = "projects/hierarchy";
 
+/// The set of live placements as a resource: which there are, and what each
+/// takes of its nodes. A write that makes, removes or revises one moves it
+/// on, so what was judged by reading them all (a node's memory for models,
+/// that no placement names a model or a runtime) holds when it is written.
+/// A schedule does not move it: it changes which of a placement's models
+/// runs, and no such judgment reads that.
+const PLACEMENTS: String = "placements";
+
 /// The version of a resource its writer expects nothing of: the write moves
 /// it on, whatever it is.
 const ANY_VERSION: Int = -1;
@@ -55,6 +63,36 @@ fn expecting(e: Expect, target: String, version: Int) -> Expect {
 /// `e`, and the resource a write changes whatever its writer expects: moved
 /// on with the write, so a writer that read it before finds it changed.
 fn moving(e: Expect, target: String) -> Expect { return expecting(e, target, ANY_VERSION); }
+
+/// The seats a placement's write makes or removes with it, each with its
+/// change: one a model (at most 8), or one on each of its two nodes.
+type SeatWrites { rows: bounded[SeatRow; 8]; changes: bounded[ChangeRow; 8]; }
+
+/// The nodes of `seats`, each once.
+@bounded_by(seats)
+fn seat_nodes(seats: SeatWrites) -> Names {
+    let mut out = Names { };
+    for s in seats.rows {
+        out = name_added(out, s.node);
+    }
+    return out;
+}
+
+/// `e`, and what a placement's write with `seats` changes: the set of
+/// placements, and each node it makes or removes a seat on.
+fn moving_placed(e: Expect, seats: SeatWrites) -> Expect {
+    let mut out = moving(e, PLACEMENTS);
+    let nodes = seat_nodes(seats);
+    for n in nodes.items {
+        out = moving(out, "nodes/" + n);
+    }
+    return out;
+}
+
+/// The refusal of a placement's seat `s` whose id its node has already.
+fn seat_taken(s: SeatRow) -> StoreError {
+    return StoreError { kind: "claimed", message: "node " + s.node + " has a seat " + s.id };
+}
 
 /// The refusal of a write that expected `target` at another version.
 fn changed_since(target: String) -> StoreError {
@@ -754,7 +792,8 @@ type SchedulerTokenRow {
 /// is on it, with its change `seat_change`; and `off`, the seat of the
 /// model it replaces, `off_model` ("" for none), put back on standby with
 /// `off_change` only while it is still this placement's seat for that
-/// model. `change` is the placement's.
+/// model. `change` is the placement's, and `expect` the node as its seats
+/// were read.
 type ScheduleWrite {
     placement: PlacementRow = PlacementRow { };
     revision: Int = 0;
@@ -769,6 +808,7 @@ type ScheduleWrite {
     off_model: String = "";
     off_change: ChangeRow = ChangeRow { };
     change: ChangeRow = ChangeRow { };
+    expect: Expect = Expect { };
 }
 
 /// What `schedule_placement` made of a decision: `applied`; `stale`, the
@@ -1479,8 +1519,10 @@ interface Store {
     /// The row for `id`; `present` is false when there is none.
     fn model(id: String) -> ModelRow fallible(StoreError);
     fn models() -> ModelRows fallible(StoreError);
-    /// Add a row; false, and nothing written, when its id is taken.
-    fn insert_model(row: ModelRow, change: ChangeRow) -> Bool fallible(StoreError);
+    /// Add a row; false, and nothing written, when its id is taken. One that
+    /// names a recipe moves the recipe on (`recipes/<id>`), so its removal,
+    /// which read no model naming it, finds it changed.
+    fn insert_model(row: ModelRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError);
     /// Replace the row with `row.id`. Every write below that takes an
     /// `expect` is refused, `changed` and nothing written, when a resource
     /// it names was written since it was read, and moves the resource it
@@ -1508,16 +1550,24 @@ interface Store {
     /// as `insert_recipe_over` does: the id of a live recipe trained over it
     /// (its body's `base.recipe`), and nothing written, when there is one;
     /// "" when removed.
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError);
+    fn remove_recipe(
+        row: RecipeRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> String fallible(StoreError);
 
     /// The arrangement row for `id`; `present` is false when there is none.
     fn arrangement(id: String) -> ArrangementRow fallible(StoreError);
     fn arrangements() -> ArrangementRows fallible(StoreError);
     /// Add the row, or replace the name and wants of the one with `row.id`
     /// (its plan's record cleared); true when it was added.
-    fn put_arrangement(row: ArrangementRow, change: ChangeRow) -> Bool fallible(StoreError);
+    fn put_arrangement(
+        row: ArrangementRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError);
     /// Remove the row with `id`.
-    fn delete_arrangement(id: String, change: ChangeRow) fallible(StoreError);
+    fn delete_arrangement(id: String, change: ChangeRow, expect: Expect) fallible(StoreError);
     /// Arrangement `id`, at revision `revision`, was planned at `at`,
     /// against the fleet `basis`: a record of the plan, no change of
     /// configuration. False, and nothing written, when the wants were
@@ -1534,21 +1584,36 @@ interface Store {
     fn runtimes() -> RuntimeRows fallible(StoreError);
     /// Add a row; false, and nothing written, when its id is taken.
     fn insert_runtime(row: RuntimeRow, change: ChangeRow) -> Bool fallible(StoreError);
-    /// Mark the row with `row.id` removed, at `row.removed_at`.
-    fn remove_runtime(row: RuntimeRow, change: ChangeRow) fallible(StoreError);
+    /// Mark the row with `row.id` removed, at `row.removed_at`. It moves the
+    /// set of placements on, so one being made on it finds it changed.
+    fn remove_runtime(row: RuntimeRow, change: ChangeRow, expect: Expect) fallible(StoreError);
 
     /// The placement row for `id`; `present` is false when there is none.
     fn placement(id: String) -> PlacementRow fallible(StoreError);
     fn placements() -> PlacementRows fallible(StoreError);
-    /// Add a row; false, and nothing written, when its id is taken. With it,
-    /// in the same write, it claims each model it places on each of its
-    /// nodes (`placement_claims`): a node serves a model once, so a claim
-    /// another live placement holds refuses the row (`claimed`, naming it),
-    /// whichever api instance made either.
-    fn insert_placement(row: PlacementRow, change: ChangeRow) -> Bool fallible(StoreError);
+    /// Add a row and its seats `seats`, as `insert_seat` adds each, but each
+    /// node's assignment moved on once; false, and nothing written, when the
+    /// row's id is taken. With it, in the same write, it claims each model it
+    /// places on each of its nodes (`placement_claims`): a node serves a
+    /// model once, so a claim another live placement holds refuses the row
+    /// (`claimed`, naming it), whichever api instance made either; as a seat
+    /// whose id its node has does. The seats' changes are written before the
+    /// row's.
+    fn insert_placement(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) -> Bool fallible(StoreError);
     /// Mark the row with `row.id` removed, at `row.removed_at`, giving back
-    /// its claims.
-    fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError);
+    /// its claims, and remove its seats `seats`, as `delete_seat` removes
+    /// each: one write, the seats' changes before the row's.
+    fn remove_placement(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) fallible(StoreError);
     /// Write `row.body` over the placement of `row.id`, a change to it: only
     /// while the row is live and its body still at `revision`
     /// (`body_revision`), the one its writer read, and the body written at
@@ -1572,7 +1637,8 @@ interface Store {
     /// (`with_standby`), each change written, and the node's assignment
     /// raised when a seat turned. Compared and claimed in the write
     /// itself, so of two api instances, or two placements answering one
-    /// interest, only one applies.
+    /// interest, only one applies. `w.expect` is of the seats' node, whose
+    /// seats its changes say as they were read.
     fn schedule_placement(w: ScheduleWrite) -> Scheduled fallible(StoreError);
 
     fn project(id: String) -> ProjectRow fallible(StoreError);
@@ -1853,7 +1919,7 @@ interface Store {
     fn link_checks() -> LinkCheckRows fallible(StoreError);
     /// Add a check; both its nodes' `assignment_version`s move on with it,
     /// so each is sent its rank.
-    fn insert_link_check(row: LinkCheckRow) fallible(StoreError);
+    fn insert_link_check(row: LinkCheckRow, expect: Expect) fallible(StoreError);
     /// Write node `node`'s rank's result (`result`) into check `id`, if
     /// it has a rank there and has reported none yet, in one write that
     /// touches its rank's alone, so the two ranks reporting at once both
@@ -1929,8 +1995,9 @@ interface Store {
     /// `nodes/<node>`) hold no more of its disk with this one's
     /// (`disk.disk_bytes`) than `disk.room_bytes` leaves, takes
     /// `row`'s status, placement, node, seat and start; its seat, only
-    /// while it is still the placement's, takes `seat.config` (the job's
-    /// base and its run), its node's assignment moved on; and `event` is
+    /// while it is still the placement's, with the trainer the job was
+    /// judged for, takes the job's base and its run from `seat.config`
+    /// (`with_run`), its node's assignment moved on; and `event` is
     /// added. The seat is stamped with the node's new assignment version
     /// (`config_version`), so its node's report of an assignment from before
     /// the claim is no word of the base and run it is given now. False, and
@@ -1945,8 +2012,9 @@ interface Store {
     /// Write job `row.id`'s changing fields from `row` (all but its trained
     /// tokens, which its progress writes), only while its status is
     /// `expect` ("" for any), and with it `events`; when
-    /// `seat.present`, that seat's config, only while it carries the job's
-    /// run, its node's assignment moved on; and, when `usage.id` is not "",
+    /// `seat.present`, that seat's base and run from its config
+    /// (`with_run`), only while it carries the job's run, its node's
+    /// assignment moved on; and, when `usage.id` is not "",
     /// its usage row (`insert_usage`), so a job that ends records its usage
     /// in the write that ends it, or neither is written. False, and nothing
     /// written, when the job is not at `expect`.
@@ -2295,7 +2363,9 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn insert_model(row: ModelRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_model(row: ModelRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError) {
+        let e = moving(expect, if len(row.recipe) > 0 { "recipes/" + row.recipe } else { "" });
+        self.check(e) or raise;
         let cur = self.model_rows.get(row.id) or ModelRow { };
         if cur.present { return false; }
         if self.model_order.len() >= 256 {
@@ -2305,6 +2375,7 @@ locus MemoryStore {
         r.present = true;
         self.model_rows.set(r);
         self.model_order.push(r.id);
+        self.move_on(e);
         self.append(change);
         return true;
     }
@@ -2366,7 +2437,13 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn remove_recipe(row: RecipeRow, change: ChangeRow) -> String fallible(StoreError) {
+    fn remove_recipe(
+        row: RecipeRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> String fallible(StoreError) {
+        let e = moving(expect, "recipes/" + row.id);
+        self.check(e) or raise;
         let mut r = self.recipe_rows.get(row.id) or RecipeRow { };
         if !r.present { return ""; }
         let mut i = 0;
@@ -2386,6 +2463,7 @@ locus MemoryStore {
         r.removed = true;
         r.removed_at = row.removed_at;
         self.recipe_rows.set(r);
+        self.move_on(e);
         self.append(change);
         return "";
     }
@@ -2424,12 +2502,15 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn remove_runtime(row: RuntimeRow, change: ChangeRow) fallible(StoreError) {
+    fn remove_runtime(row: RuntimeRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, PLACEMENTS);
+        self.check(e) or raise;
         let mut r = self.runtime_rows.get(row.id) or RuntimeRow { };
         if !r.present { return; }
         r.removed = true;
         r.removed_at = row.removed_at;
         self.runtime_rows.set(r);
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2452,7 +2533,21 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn insert_placement(row: PlacementRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn insert_placement(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        let e = moving_placed(expect, seats);
+        // every check before any write: all of it is written, or none
+        self.check(e) or raise;
+        for s in seats.rows {
+            if (self.seat_rows.get(s.node + "/" + s.id) or SeatRow { }).present {
+                fail seat_taken(s);
+            }
+        }
+        self.seat_room(seats.rows.count()) or raise;
         let cur = self.placement_rows.get(row.id) or PlacementRow { };
         if cur.present { return false; }
         if self.placement_order.len() >= 256 {
@@ -2472,12 +2567,27 @@ locus MemoryStore {
         r.present = true;
         self.placement_rows.set(r);
         self.placement_order.push(r.id);
+        self.bump_each(seats);
+        for s in seats.rows {
+            self.keep_seat(s);
+        }
+        for c in seats.changes {
+            self.append(c);
+        }
+        self.move_on(e);
         self.append(change);
         return true;
     }
 
     @unbounded
-    fn remove_placement(row: PlacementRow, change: ChangeRow) fallible(StoreError) {
+    fn remove_placement(
+        row: PlacementRow,
+        change: ChangeRow,
+        seats: SeatWrites,
+        expect: Expect
+    ) fallible(StoreError) {
+        let e = moving_placed(expect, seats);
+        self.check(e) or raise;
         let mut r = self.placement_rows.get(row.id) or PlacementRow { };
         if !r.present { return; }
         let claims = placement_claims(r);
@@ -2488,6 +2598,14 @@ locus MemoryStore {
         r.removed = true;
         r.removed_at = row.removed_at;
         self.placement_rows.set(r);
+        for s in seats.rows {
+            self.drop_seat(s);
+        }
+        self.bump_each(seats);
+        for c in seats.changes {
+            self.append(c);
+        }
+        self.move_on(e);
         self.append(change);
     }
 
@@ -2502,6 +2620,7 @@ locus MemoryStore {
         if !r.present || r.removed || body_revision(r.body) != revision { return false; }
         r.body = row.body;
         self.placement_rows.set(r);
+        self.move_on(moving(Expect { }, PLACEMENTS));
         self.append(change);
         return true;
     }
@@ -2509,6 +2628,8 @@ locus MemoryStore {
     @unbounded
     fn schedule_placement(w: ScheduleWrite) -> Scheduled fallible(StoreError) {
         revised_at(w.placement.body, w.revision) or raise;
+        let e = moving(w.expect, "nodes/" + w.node);
+        self.check(e) or raise;
         let mut r = self.placement_rows.get(w.placement.id) or PlacementRow { };
         if !r.present || r.removed || body_revision(r.body) != w.revision {
             return Scheduled { outcome: "stale" };
@@ -2544,7 +2665,7 @@ locus MemoryStore {
         }
         r.body = w.placement.body;
         self.placement_rows.set(r);
-        self.move_on(moving(Expect { }, "nodes/" + w.node));
+        self.move_on(e);
         self.append(w.change);
         let turned_on = std::json::find_bool_field(target.config, "standby")
             && self.turn(w.node, w.seat, false, w.seat_change);
@@ -2856,22 +2977,42 @@ locus MemoryStore {
         let ref = row.node + "/" + row.id;
         let cur = self.seat_rows.get(ref) or SeatRow { };
         if cur.present { return false; }
-        let all = self.seats() or SeatRows { };
-        if all.rows.count() >= 256 {
-            fail StoreError { kind: "full", message: "voice holds at most 256 seats" };
-        }
-        let mut r = row;
-        r.ref = ref;
-        r.present = true;
-        if !self.seen(ref) { self.seat_order.push(ref); }
+        self.seat_room(1) or raise;
         self.bump(row.node);
-        // made in the node's new assignment, with no state of its own yet
-        r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
-        self.seat_rows.set(r);
-        self.seat_state_rows.set(SeatStateRow { ref: ref, node: row.node, seat: row.id });
+        self.keep_seat(row);
         self.move_on(e);
         self.append(change);
         return true;
+    }
+
+    /// Refused when `more` seats are past the most voice holds.
+    fn seat_room(more: Int) fallible(StoreError) {
+        let all = self.seats() or SeatRows { };
+        if all.rows.count() + more > 256 {
+            fail StoreError { kind: "full", message: "voice holds at most 256 seats" };
+        }
+    }
+
+    /// Seat `row` made in its node's assignment, just bumped, with no state
+    /// of its own yet.
+    @unbounded
+    fn keep_seat(row: SeatRow) {
+        let mut r = row;
+        r.ref = row.node + "/" + row.id;
+        r.present = true;
+        if !self.seen(r.ref) { self.seat_order.push(r.ref); }
+        r.config_version = (self.node_rows.get(row.node) or NodeRow { }).assignment_version;
+        self.seat_rows.set(r);
+        self.seat_state_rows.set(SeatStateRow { ref: r.ref, node: row.node, seat: row.id });
+    }
+
+    /// The assignment of each node of `seats` moved on, once.
+    @unbounded
+    fn bump_each(seats: SeatWrites) {
+        let nodes = seat_nodes(seats);
+        for n in nodes.items {
+            self.bump(n);
+        }
     }
 
     @unbounded
@@ -2893,6 +3034,14 @@ locus MemoryStore {
     fn delete_seat(row: SeatRow, change: ChangeRow, expect: Expect) fallible(StoreError) {
         let e = moving(expect, "nodes/" + row.node);
         self.check(e) or raise;
+        self.drop_seat(row);
+        self.bump(row.node);
+        self.move_on(e);
+        self.append(change);
+    }
+
+    @unbounded
+    fn drop_seat(row: SeatRow) {
         let mut r = row;
         r.ref = row.node + "/" + row.id;
         r.present = false;
@@ -2904,9 +3053,6 @@ locus MemoryStore {
         // its load ids stay, as its loads do: a load of it reported again,
         // after it is made again under the same id, is still told; its
         // entry may go now only to make room (`unheld_first`)
-        self.bump(row.node);
-        self.move_on(e);
-        self.append(change);
     }
 
     /// True when `ref` was ever a seat here: a seat removed and added again
@@ -3504,7 +3650,13 @@ locus MemoryStore {
     }
 
     @unbounded
-    fn put_arrangement(row: ArrangementRow, change: ChangeRow) -> Bool fallible(StoreError) {
+    fn put_arrangement(
+        row: ArrangementRow,
+        change: ChangeRow,
+        expect: Expect
+    ) -> Bool fallible(StoreError) {
+        let e = moving(expect, "arrangements/" + row.id);
+        self.check(e) or raise;
         let mut next = ArrangementRows { };
         let mut found = false;
         for held in self.arrangement_rows.rows {
@@ -3533,17 +3685,21 @@ locus MemoryStore {
             next.rows.push(r) or discard;
         }
         self.arrangement_rows = next;
+        self.move_on(e);
         self.append(change);
         return !found;
     }
 
     @unbounded
-    fn delete_arrangement(id: String, change: ChangeRow) fallible(StoreError) {
+    fn delete_arrangement(id: String, change: ChangeRow, expect: Expect) fallible(StoreError) {
+        let e = moving(expect, "arrangements/" + id);
+        self.check(e) or raise;
         let mut next = ArrangementRows { };
         for held in self.arrangement_rows.rows {
             if held.id != id { next.rows.push(held) or discard; }
         }
         self.arrangement_rows = next;
+        self.move_on(e);
         self.append(change);
     }
 
@@ -3573,7 +3729,9 @@ locus MemoryStore {
         return self.link_check_rows;
     }
 
-    fn insert_link_check(row: LinkCheckRow) fallible(StoreError) {
+    fn insert_link_check(row: LinkCheckRow, expect: Expect) fallible(StoreError) {
+        let e = moving(moving(expect, "nodes/" + row.node_a), "nodes/" + row.node_b);
+        self.check(e) or raise;
         let mut next = LinkCheckRows { };
         let mut r = row;
         r.present = true;
@@ -3584,6 +3742,7 @@ locus MemoryStore {
         self.link_check_rows = next;
         self.bump(row.node_a);
         self.bump(row.node_b);
+        self.move_on(e);
     }
 
     fn put_link_result(id: String, node: String, result: String) -> Bool fallible(StoreError) {
@@ -4481,11 +4640,12 @@ locus MemoryStore {
         let held = self.seat_rows.get(seat.node + "/" + seat.id) or SeatRow { };
         if !held.present
             || std::json::find_string_field(held.config, "placement") != row.placement
+            || trainer_of(held.config) != trainer_of(seat.config)
         {
             return false;
         }
         let mut next = held;
-        next.config = seat.config;
+        next.config = with_run(held.config, seat.config);
         self.seat_rows.set(next);
         self.move_on(moving(Expect { }, "nodes/" + seat.node));
         self.bump(seat.node);
@@ -4535,7 +4695,7 @@ locus MemoryStore {
             let held = self.seat_rows.get(seat.node + "/" + seat.id) or SeatRow { };
             if held.present && run_of(held.config) == row.id {
                 let mut next = held;
-                next.config = seat.config;
+                next.config = with_run(held.config, seat.config);
                 self.seat_rows.set(next);
                 self.move_on(moving(Expect { }, "nodes/" + seat.node));
                 self.bump(seat.node);
@@ -4582,7 +4742,7 @@ locus MemoryStore {
         ) or raise;
         if outputs.present {
             self.insert_recipe_over(outputs.recipe, outputs.base, outputs.recipe_change) or raise;
-            self.insert_model(outputs.model, outputs.model_change) or raise;
+            self.insert_model(outputs.model, outputs.model_change, Expect { }) or raise;
         }
         return "";
     }

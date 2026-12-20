@@ -609,7 +609,30 @@ fn lost_runs(url: String) {
             + "', 10, '{}', 1, 'validating_files', 'tuneb', 'node-b', 'tune-1', NULL, now(), now()), ('ftjob-queued', 'work', 'k', 'base', 'ds_1', '"
             + sha + "', 10, '{}', 1, 'queued', '', '', '', NULL, now(), NULL)",
     );
+    // a trainer's progress of the lost run, kept after the sweep began: as
+    // it moves the run's node on, which it may have waited to do
+    let line = "INSERT INTO fine_tuning_event (job, n, line, created_at, level, type, message) SELECT 'ftjob-gone', coalesce(max(n), 0) + 1, count(*), now(), 'info', 'message', 'a step' FROM fine_tuning_event WHERE job = 'ftjob-gone'";
+    run(c, line);
+    run(
+        c,
+        "CREATE OR REPLACE FUNCTION sweep_progress() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            + line + "; RETURN NEW; END $$",
+    );
+    run(
+        c,
+        "CREATE OR REPLACE TRIGGER sweep_progress BEFORE INSERT ON resource_version FOR EACH ROW WHEN (NEW.target = 'nodes/node-a') EXECUTE FUNCTION sweep_progress()",
+    );
     std::test::assert_eq_int(brain::sweep_runs(c), 2, "the two lost runs' jobs fail");
+    run(c, "DROP TRIGGER sweep_progress ON resource_version");
+    run(c, "DROP FUNCTION sweep_progress()");
+    std::test::assert_eq_str(
+        one(
+            c,
+            "SELECT string_agg(n || ' ' || level, ',' ORDER BY n) FROM fine_tuning_event WHERE job = 'ftjob-gone'",
+        ),
+        "1 info,2 info,3 error",
+        "its event is numbered past the progress kept meanwhile",
+    );
     std::test::assert_eq_str(
         one(
             c,

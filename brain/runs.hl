@@ -8,25 +8,64 @@
 // so in an event, has its usage recorded once (failed, so charged
 // nothing: the trained tokens its last report gave), and a revoked node's
 // seat has the run taken out of its config, the node's assignment moved
-// on. One statement, so an api instance ending the same job at once ends
+// on. One transaction, so an api instance ending the same job at once ends
 // it or finds it ended, never both.
 
-/// The sweep: how many jobs it failed. Each lost run's node is moved on
-/// first (`resource_version`, store.md migration 66), as every write of a
-/// seat moves it, so an api's write of the seat as it was before the run
-/// was taken out of it is refused, and the two take their locks in one
-/// order.
-const RUNS_LOST: String = "WITH moved AS (INSERT INTO resource_version AS v (target, version) SELECT DISTINCT 'nodes/' || j.node, 1 FROM fine_tuning_job j WHERE j.status IN ('validating_files', 'running') AND NOT EXISTS (SELECT 1 FROM seat s JOIN node n ON n.id = s.node WHERE s.node = j.node AND s.id = j.seat AND s.config->'run'->>'id' = j.id AND n.status <> 'revoked') ORDER BY 1 ON CONFLICT (target) DO UPDATE SET version = v.version + 1 RETURNING v.target), lost AS (UPDATE fine_tuning_job j SET status = 'failed', finished_at = now(), waiting = NULL, error = jsonb_build_object('code', 'run_lost', 'message', 'its run was lost: its seat no longer carries it, or its node was revoked', 'param', NULL) FROM moved m WHERE m.target = 'nodes/' || j.node AND j.status IN ('validating_files', 'running') AND NOT EXISTS (SELECT 1 FROM seat s JOIN node n ON n.id = s.node WHERE s.node = j.node AND s.id = j.seat AND s.config->'run'->>'id' = j.id AND n.status <> 'revoked') RETURNING j.id, j.project, j.key, j.model, j.account, j.node, j.seat, j.placement, j.trained_tokens, j.metadata, j.created_at, j.started_at, j.finished_at), told AS (INSERT INTO fine_tuning_event (job, n, line, created_at, level, type, message) SELECT l.id, coalesce((SELECT max(e.n) FROM fine_tuning_event e WHERE e.job = l.id), 0) + 1, NULL, now(), 'error', 'message', 'Fine-tuning job failed: its run was lost (its seat no longer carries it, or its node was revoked)' FROM lost l RETURNING job), freed AS (UPDATE seat s SET config = (s.config - 'run') || '{\"standby\": true}'::jsonb FROM lost l WHERE s.node = l.node AND s.id = l.seat AND s.config->'run'->>'id' = l.id RETURNING s.node), bumped AS (UPDATE node SET assignment_version = assignment_version + 1 WHERE id IN (SELECT node FROM freed) RETURNING id), billed AS (INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens, audio_ms, images, trained_tokens) SELECT l.id, l.finished_at, l.project, l.key, nullif(p.body->>'account', ''), l.model, 'failed', CASE WHEN l.node <> '' THEN jsonb_build_object('model', l.model, 'quantization', NULL, 'node', l.node, 'seat', l.node || '/' || l.seat, 'account', p.body->>'account', 'engine', 'managed', 'provider', NULL) END, 0, 0, 0, coalesce(m.price->>'currency', 'USD'), jsonb_build_object('id', l.id, 'created_at', to_char(l.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 'project', l.project, 'key', l.key, 'requested_model', l.model, 'resolved_model', l.model, 'requested_account', nullif(l.account, ''), 'endpoint', 'fine_tuning.jobs', 'status', 'failed', 'served', CASE WHEN l.node <> '' THEN jsonb_build_object('model', l.model, 'quantization', NULL, 'node', l.node, 'seat', l.node || '/' || l.seat, 'account', p.body->>'account', 'engine', 'managed', 'provider', NULL) END, 'input_tokens', 0, 'cached_input_tokens', 0, 'cache_write_input_tokens', 0, 'output_tokens', 0, 'reasoning_tokens', 0, 'audio_ms', 0, 'images', 0, 'trained_tokens', coalesce(l.trained_tokens, 0), 'price_micros', 0, 'currency', coalesce(m.price->>'currency', 'USD'), 'timing', jsonb_build_object('wall_ms', (extract(epoch FROM l.finished_at - l.created_at) * 1000)::bigint, 'queue_ms', (extract(epoch FROM coalesce(l.started_at, l.finished_at) - l.created_at) * 1000)::bigint, 'load_ms', 0), 'attempts', '[]'::jsonb, 'conversation', NULL, 'instance', NULL, 'internal', false, 'metadata', coalesce(l.metadata, '{}'::jsonb)), 0, 0, 0, 0, coalesce(l.trained_tokens, 0) FROM lost l LEFT JOIN placement p ON p.id = l.placement LEFT JOIN catalog_model m ON m.id = l.model ON CONFLICT (id) DO NOTHING RETURNING id) SELECT (SELECT count(*) FROM lost) + 0 * ((SELECT count(*) FROM told) + (SELECT count(*) FROM bumped) + (SELECT count(*) FROM billed))";
+/// What makes a job `j`'s run lost: it has one, and no seat of a node not
+/// revoked carries it.
+const RUN_LOST: String = "j.status IN ('validating_files', 'running') AND NOT EXISTS (SELECT 1 FROM seat s JOIN node n ON n.id = s.node WHERE s.node = j.node AND s.id = j.seat AND s.config->'run'->>'id' = j.id AND n.status <> 'revoked')";
+
+/// The sweep's first statement: the version of each lost run's node moved
+/// on (`resource_version`, store.md migration 66), as every write of a seat
+/// moves it, so an api's write of the seat as it was before the run was
+/// taken out of it is refused. Each is then held to the commit, in the byte
+/// order of their names, the one every writer takes them in. The nodes, a
+/// JSON array of their targets.
+const LOST_NODES: String = "WITH moved AS (INSERT INTO resource_version AS v (target, version) SELECT t.target, 1 FROM (SELECT DISTINCT 'nodes/' || j.node AS target FROM fine_tuning_job j WHERE "
+    + RUN_LOST
+    + ") t ORDER BY t.target COLLATE \"C\" ON CONFLICT (target) DO UPDATE SET version = v.version + 1 RETURNING v.target) SELECT coalesce(jsonb_agg(target), '[]')::text FROM moved";
+
+/// The second: the jobs on those nodes (`$1`) whose run is lost still, their
+/// rows held, as a trainer's progress holds its job's (`add_job_progress`).
+/// Their ids, a JSON array.
+const LOST_JOBS: String = "SELECT coalesce(jsonb_agg(l.id), '[]')::text FROM (SELECT j.id FROM fine_tuning_job j WHERE 'nodes/' || j.node IN (SELECT jsonb_array_elements_text($1::jsonb)) AND "
+    + RUN_LOST + " ORDER BY j.id FOR UPDATE) l";
+
+/// The third: those jobs (`$1`) failed, and how many. A statement reads the
+/// tables as they were when it began, so with their rows held before it
+/// does, no event is added that it does not see: its own is numbered past
+/// the last.
+const RUNS_LOST: String = "WITH lost AS (UPDATE fine_tuning_job j SET status = 'failed', finished_at = now(), waiting = NULL, error = jsonb_build_object('code', 'run_lost', 'message', 'its run was lost: its seat no longer carries it, or its node was revoked', 'param', NULL) WHERE j.id IN (SELECT jsonb_array_elements_text($1::jsonb)) RETURNING j.id, j.project, j.key, j.model, j.account, j.node, j.seat, j.placement, j.trained_tokens, j.metadata, j.created_at, j.started_at, j.finished_at), told AS (INSERT INTO fine_tuning_event (job, n, line, created_at, level, type, message) SELECT l.id, coalesce((SELECT max(e.n) FROM fine_tuning_event e WHERE e.job = l.id), 0) + 1, NULL, now(), 'error', 'message', 'Fine-tuning job failed: its run was lost (its seat no longer carries it, or its node was revoked)' FROM lost l RETURNING job), freed AS (UPDATE seat s SET config = (s.config - 'run') || '{\"standby\": true}'::jsonb FROM lost l WHERE s.node = l.node AND s.id = l.seat AND s.config->'run'->>'id' = l.id RETURNING s.node), bumped AS (UPDATE node SET assignment_version = assignment_version + 1 WHERE id IN (SELECT node FROM freed) RETURNING id), billed AS (INSERT INTO usage (id, created_at, project, key, account, requested_model, status, served, input_tokens, output_tokens, price_micros, currency, record, cached_input_tokens, reasoning_tokens, audio_ms, images, trained_tokens) SELECT l.id, l.finished_at, l.project, l.key, nullif(p.body->>'account', ''), l.model, 'failed', CASE WHEN l.node <> '' THEN jsonb_build_object('model', l.model, 'quantization', NULL, 'node', l.node, 'seat', l.node || '/' || l.seat, 'account', p.body->>'account', 'engine', 'managed', 'provider', NULL) END, 0, 0, 0, coalesce(m.price->>'currency', 'USD'), jsonb_build_object('id', l.id, 'created_at', to_char(l.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 'project', l.project, 'key', l.key, 'requested_model', l.model, 'resolved_model', l.model, 'requested_account', nullif(l.account, ''), 'endpoint', 'fine_tuning.jobs', 'status', 'failed', 'served', CASE WHEN l.node <> '' THEN jsonb_build_object('model', l.model, 'quantization', NULL, 'node', l.node, 'seat', l.node || '/' || l.seat, 'account', p.body->>'account', 'engine', 'managed', 'provider', NULL) END, 'input_tokens', 0, 'cached_input_tokens', 0, 'cache_write_input_tokens', 0, 'output_tokens', 0, 'reasoning_tokens', 0, 'audio_ms', 0, 'images', 0, 'trained_tokens', coalesce(l.trained_tokens, 0), 'price_micros', 0, 'currency', coalesce(m.price->>'currency', 'USD'), 'timing', jsonb_build_object('wall_ms', (extract(epoch FROM l.finished_at - l.created_at) * 1000)::bigint, 'queue_ms', (extract(epoch FROM coalesce(l.started_at, l.finished_at) - l.created_at) * 1000)::bigint, 'load_ms', 0), 'attempts', '[]'::jsonb, 'conversation', NULL, 'instance', NULL, 'internal', false, 'metadata', coalesce(l.metadata, '{}'::jsonb)), 0, 0, 0, 0, coalesce(l.trained_tokens, 0) FROM lost l LEFT JOIN placement p ON p.id = l.placement LEFT JOIN catalog_model m ON m.id = l.model ON CONFLICT (id) DO NOTHING RETURNING id) SELECT (SELECT count(*) FROM lost) + 0 * ((SELECT count(*) FROM told) + (SELECT count(*) FROM bumped) + (SELECT count(*) FROM billed))";
 
 /// The lost runs' jobs failed (`RUNS_LOST`): how many; -1 when the
-/// connection is lost, 0 when the statement failed (said, and left for the
-/// next tick).
+/// connection is lost, 0 when a statement failed (said, all of it undone,
+/// and left for the next tick).
 fn sweep_runs(conn: pq::PgConn) -> Int {
-    let r = conn.query_params(RUNS_LOST, db::Args { });
-    if !r.ok {
-        if r.err.kind == "io" { return -1; }
-        log_warn("sweeping lost training runs failed", std::log::kv("detail", r.err.detail));
+    let begun = conn.begin();
+    if !begun.ok { return sweep_failed(conn, begun.err); }
+    let nodes = conn.query_params(LOST_NODES, db::Args { });
+    if !nodes.ok { return sweep_failed(conn, nodes.err); }
+    if std::str::trim(nodes.csv) == "[]" {
+        conn.rollback();
         return 0;
     }
+    let at = db::Args { };
+    at.add(std::str::trim(nodes.csv));
+    let jobs = conn.query_params(LOST_JOBS, at);
+    if !jobs.ok { return sweep_failed(conn, jobs.err); }
+    let held = db::Args { };
+    held.add(std::str::trim(jobs.csv));
+    let r = conn.query_params(RUNS_LOST, held);
+    if !r.ok { return sweep_failed(conn, r.err); }
+    let done = conn.commit();
+    if !done.ok { return sweep_failed(conn, done.err); }
     return std::str::parse_int(std::str::trim(r.csv)) or 0;
+}
+
+/// `sweep_runs`, stopped by `e`: nothing of it written.
+fn sweep_failed(conn: pq::PgConn, e: db::DbError) -> Int {
+    conn.rollback();
+    if e.kind == "io" { return -1; }
+    log_warn("sweeping lost training runs failed", std::log::kv("detail", e.detail));
+    return 0;
 }

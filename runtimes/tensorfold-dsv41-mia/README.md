@@ -76,7 +76,7 @@ waited for on its own socket within its deadline. It builds with Zig 0.17.0
 | `bin/tf-dsv41-engram-pack` | `zig build dsv41-engram-pack`: the release's Engram tables to each rank's packed shards |
 | `lib/libtfgrammar.so` | `zig build grammar -Doptimize=ReleaseFast` over xgrammar v0.2.8's source: structured output and forced tool calls |
 | `lib/tp_mailbox.fatbin` | `nvcc -fatbin` of the engine's `mailbox.cu` for `sm_121`: the mailbox / RoCE kernels `TF_TP_KERNEL_IMAGE` names |
-| `lib/libturbojpeg.so.0`, `lib/libwebpdecoder.so.3` | libjpeg-turbo 3.1.4.1 and libwebp 1.6.0, from their source releases (by sha256, the recipe's pins), built as the recipe's `zig/Dockerfile` builds them: the decoders the server reads a request's JPEG and WebP images with |
+| `lib/libturbojpeg.so.0`, `lib/libwebpdecoder.so.3` | libjpeg-turbo 3.1.4.1 and libwebp 1.6.0, from their source releases (by sha256, the recipe's pins), built as the recipe's `zig/Dockerfile` builds them: the decoders the server reads JPEG and WebP with for the model families that decode images themselves (for DeepSeek-V4.1 the encoder reads them) |
 | `vision/` | the recipe's vision encoder, `tools/vision` less its tests and its video decoder: `vision_encoder.py`, `jpeg_recovery.py`, `inference/{vision.py, image_processor.py, config.json}`, each checked by sha256 (`vision/SOURCE.txt`) |
 | `tools/`, `reference/` | the prepare step's generators and the tree they import, as `tensorfold-dsv41`'s (the recipe fetches the same, at the same pins) |
 | `profile.env`, `NOTICE`, `LICENSES/`, `ENGINE_COMMIT`, `PATCHES` | this directory, each component's license texts (Mia's recipe's among them), the engine's commit and the series applied to it |
@@ -98,8 +98,11 @@ counts the table's DeepSeek settings at 124, so the recipe's tree fails
 `test-dsv41-env-host`, which the recipe's own build does not run. Only the
 test's expected count changes; nothing built into the archive does.
 
-The codecs are the releases the server pins: it loads them from `lib/`
-beside its folder at the first JPEG or WebP image, checks each one's
+The codecs are the releases the server pins, shipped as the recipe's image
+ships them. DeepSeek-V4.1 does not use them: rank 0 sends an image's bytes
+as they came to the vision encoder, which reads them (below). A family that
+decodes images itself loads them from `lib/` beside its folder at the
+first JPEG or WebP image, checks each one's
 version (libjpeg-turbo's built-in version string, libwebp's
 `WebPGetDecoderVersion`) and refuses that format by name unless it is the
 pin. `build.sh` makes the same two checks on what it built.
@@ -107,7 +110,9 @@ pin. `build.sh` makes the same two checks on what it built.
 Not built: the recipe's video path (`tools/vision/video_frames.py`, which
 needs PyAV, and the PyAV and FFmpeg its image installs). The encoder starts
 its decoder only for a request with videos; without it that request is
-refused as not a readable video, and images are unaffected.
+refused as not a readable video, and images are unaffected. A video part
+that is a URL is fetched first (public addresses only, at most 128 MiB in
+20 s), then refused: the node is to refuse video before the encoder.
 
 ## Images: the vision encoder
 
@@ -181,8 +186,9 @@ Images are on, as the recipe serves them: `TF_DSV41_IMAGES=native`,
 `TF_DSV41_BIAS_VL=1` (the model's visual MoE bias, one more tensor a
 layer, loaded on both ranks, which must agree), and at most 50 images and
 40,000 image rows a request. The bias and the image buffers are held
-whether or not a request brings an image, so a seat of this archive fits
-with them.
+whether or not a request brings an image, so a seat of this archive holds
+them with or without an encoder; whether it fits with them on the pair is
+measured when it is qualified there.
 
 Beyond the recipe, `TF_TP_PLAN_TIMEOUT` is voice's (86,400 s, as
 `tensorfold-dsv41`'s: each node starts its rank when its own inputs are
@@ -223,7 +229,8 @@ the context. Then [`vision-dry-run.sh`](vision-dry-run.sh): the encoder's
 files match the archive's list, the image holds everything the encoder
 imports, a PNG, a JPEG, a WebP and a cut-off JPEG are read into the
 tower's patches as the encoder reads them, and the encoder, started from
-the archive as the node starts it (PyAV refused), answers its health
+the archive as the node starts it but for its weights (no
+`VISION_PRELOAD`: there are none offline) and with PyAV refused, answers its health
 check. Both prove the paths, not the kernels or the tower: their
 arithmetic is qualified on a GPU pair.
 

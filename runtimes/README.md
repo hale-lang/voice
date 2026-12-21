@@ -133,7 +133,7 @@ settings, its ranks proving a key derived for their placement
 [`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh) builds the
 engine [Mia's AI Lab's two-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)
 serves a pack of that size with: upstream at the commit that recipe pins,
-its 109 patches applied, in `tensorfold-dsv41`'s layout and with the
+its 109 patches applied (1.4.5's; 1.5.2's are below), in `tensorfold-dsv41`'s layout and with the
 recipe's engine settings as its `profile.env` (its memory floors among
 them; its environment, not its command-line flags). Its runtime,
 [`tensorfold-mia-1.4.5.json`](tensorfold-mia-1.4.5.json), pins that

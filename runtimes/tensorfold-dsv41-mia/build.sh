@@ -378,6 +378,7 @@ git rev-parse HEAD > "$stage/ENGINE_COMMIT"
 {
   echo "recipe https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks $MIA_COMMIT"
   grep 'zig/patches-upstream/' "$mia_sums"
+  echo "voice $(sha256sum < "$(dirname "$0")/env-test-count.patch" | cut -d' ' -f1)  env-test-count.patch (the host test's count; nothing built)"
 } > "$stage/PATCHES"
 
 # every program runs: no library it needs is missing from the image

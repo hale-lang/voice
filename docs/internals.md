@@ -1165,7 +1165,9 @@ it refuses that step on any other runtime (the coordinator places neither);
 upstream 1.4.4's archive (published, not shipped as a runtime: it does not
 fit a 2.9 bpw pack on a Spark), and
 [`runtimes/tensorfold-dsv41-mia`](../runtimes/tensorfold-dsv41-mia) the one
-voice ships (`tensorfold-mia-1.4.5`) in the same layout (upstream with Mia's AI Lab's two-Spark patch
+voice ships (`tensorfold-mia-1.4.5`; it now builds the recipe's v1.5.2,
+whose archive adds the image codecs and the recipe's vision encoder, not
+yet a runtime) in the same layout (upstream with Mia's AI Lab's two-Spark patch
 series and that recipe's settings), which the node runs the same way: what
 differs between them is the archive's engine and its `profile.env`. Its
 inputs are made as upstream's recipe makes them

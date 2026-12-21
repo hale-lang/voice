@@ -2,7 +2,9 @@
 # The tensorfold-mia runtime's engine archive (runtimes/tensorfold-dsv41-mia): DeepSeek-V4.1's native CUDA pair
 # (tensorfold-dsv41 on rank 0, tf-dsv41 on the others) from upstream TensorFold at the commit Mia's AI Lab's two-Spark
 # recipe pins, with that recipe's patch series applied, built from source for the DGX Spark (aarch64, sm_121), with
-# the CPU tools and the reference files the node's prepare step runs offline. Its layout is tensorfold-dsv41's.
+# the CPU tools and the reference files the node's prepare step runs offline, and what images take: the image codecs
+# the engine loads and the recipe's vision encoder, the process that turns an image into the model's rows. Its layout is
+# tensorfold-dsv41's.
 #
 #   build.sh SRC OUT
 #
@@ -12,14 +14,19 @@
 #   xgrammar/    mlc-ai/xgrammar at v0.2.8, with its submodules
 #   reference/   ashhart/TensorFold at 0.6.0's commit, unpatched (the Triton kernels' and RoPE's Python source)
 #   recipe/      the reference tools' files at their paths in jayleaton/deepseek-v41-tensorfold-spark
+#   codecs/      libjpeg-turbo's and libwebp's source releases, as the recipe's zig/Dockerfile pins them
+#   licenses/    the license texts the vision encoder's sources carry, from where they come (each checked below)
 # OUT gets tensorfold-<version>-linux-arm64.tar.gz and its .sha256.
 #
 # Run inside the CUDA image the runtime pins (its nvcc, its glibc), with zig on PATH. Nothing here needs a GPU or,
 # once SRC is fetched, the network. Every file taken from either recipe is checked against its sha256 below.
+#
+# Not taken from the recipe: video (tools/vision/video_frames.py, and the PyAV its zig/Dockerfile installs for it).
 set -euo pipefail
 src=${1:?SRC}; out=${2:?OUT}
-: "${TENSORFOLD_VERSION:?the runtime version, e.g. mia-1.4.5}"
-engine=$src/TensorFold; mia=$src/mia; xg=$src/xgrammar; ref=$src/reference; recipe=$src/recipe
+: "${TENSORFOLD_VERSION:?the runtime version, e.g. mia-1.5.2}"
+: "${JPEG_TURBO_VERSION:?the libjpeg-turbo release, e.g. 3.1.4.1}" "${WEBP_VERSION:?the libwebp release, e.g. 1.6.0}"
+engine=$src/TensorFold; mia=$src/mia; xg=$src/xgrammar; ref=$src/reference; recipe=$src/recipe; codecs=$src/codecs
 nvcc=/usr/local/cuda/bin/nvcc
 
 # What the archive takes from the reference tools' recipe and the engine beyond the engine's own build, by sha256,
@@ -44,12 +51,14 @@ e6d83093bd29fb41d406487ce4abe48a0c0a9bee23998fd4758b195d4c9ce625  patches/0001-s
 f03c5095e529d88ac778caba79d8f6d396ed4ad76c744469fc7940643059088d  patches/0002-deepseek-v41-family.patch
 76f147c74337aab4e419753842b7116d7040d958ade733972dace4dc4b69e553  patches/0003-dsv41-literal-added-tokens.patch
 EOF
-# Mia's patch series and its notices, from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks at
-# e3571c7a4017cc47455e8a69ea9649f9c5df6448 (tag v1.4.5): every patch its zig/Dockerfile applies, in its order
+# Mia's patch series, its vision encoder and its notices, from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks at
+# f8a363081c04248f061b7432c17afa0036156c00 (tag v1.5.2): every patch its zig/Dockerfile applies, in its order, and the
+# encoder's files as its start.sh runs them (tools/vision: the encoder, its truncated-JPEG fallback, and DeepSeek's
+# reference vision modules beside it)
 mia_sums=$(mktemp)
 cat > "$mia_sums" <<'EOF'
 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  LICENSE
-edee71ad7931c6f1840c1cdc9c84d378a3a13b9cb569a45f2708b3dc824e360b  NOTICE
+97c443097c5f07ad511b67bf41471d0048caf47b09c1a4bb6492d96d4a2e6f58  NOTICE
 000f367685051661adbb7347fb6ea32e1eb3406c7b875faa403dbecc688ff481  zig/patches-upstream/0001-float-linear-engram-wkv.patch
 2e8393c896f75d9c8a9ef2cc508f9ded4aef0d2e61f231d32bc9928f3600f58f  zig/patches-upstream/0002-exl3-v2-markov-and-ape.patch
 806850665c575a84e29aa9fb8e6208fd6e0aa54610fa8b12faa6a906704bed32  zig/patches-upstream/0003-gpu-gumbel-and-nucleus-sampling.patch
@@ -159,12 +168,67 @@ c19e46ee61c03195b91c361a8f9e6f01f8a63b414a9681a52b5ef3d1e9f797c7  zig/patches-up
 c85bf74880e86fee3121a11044994c9753806c5b2fb55ed20d675c4636241b66  zig/patches-upstream/0108-server-0108-hide-dsml-opener-at-token-limit.patch
 bf596bc499d4c2c87a02ca3341f87ad9898f47f092c3d80a54658f09fc1e4590  zig/patches-upstream/0109-dsv41-0109-topk-max-ept-45.patch
 40391b91b7e2d66f0e19fab81a93de03340627de26c16946167bfcdb18806658  zig/patches-upstream/0110-dsv41-0110-exl3-l2-evict-hints.patch
+7eb21e42c4e2d88d3b42a14d9819b3f22ff0a1f98da80ff42bcfb05063d1cbce  zig/patches-upstream/0111-fabric-roce-0111-thread-domain-extended-verbs-inline.patch
+b7931245574f97c79064844a719f4752359964b90bed67af6ef8825fa872b668  zig/patches-upstream/0112-dsv41-0112-omit-unused-ix_wq_b-from-decode-site-.x-L.patch
+8b5e7b1d1bbde1d7be98c147a1c6a92f4298905edb0fe34ee9f009f6f342d4fc  zig/patches-upstream/0113-dsv41-0113-bound-Engram-io_uring-flushSq-deadline-wi.patch
+5f042f7e42cfdbb895414b7bcd926cd53184ce1cc6f554ea653dcee282872bfb  zig/patches-upstream/0114-server-0114-tool-choice-none-keep-prompt-tools.patch
+223e62332c280e68267ef2dba4f68741347d3fcd58baf22efb4aa1b9ccabca1c  zig/patches-upstream/0115-dsv41-0115-preimage-swap-snapshot.patch
+561f8ba5003df3a0ebd770f5008900fb650767b09a6b9e7832fb0fbcd998009a  zig/patches-upstream/0116-server-0116-dsml-nested-markup.patch
+286162a5e663134aba102704a16599c74200f50d4182492187dfc803eba55d64  zig/patches-upstream/0117-core-0117-deliver-decode-before-finals.patch
+26a970faa2d7829e2ce12e708a983c40be99e7a832ce2cb30ef96490c669f71d  zig/patches-upstream/0118-dsv41-0118-vision-image-read-deadline.patch
+2b4cea324b90d2948d2bac28ef00627c8baf976c135dab78e5c96bf62b2d784a  tools/vision/vision_encoder.py
+a08b2e2925ddf54393cdfb6e674a607009b63701c024f018e627762bb346446b  tools/vision/jpeg_recovery.py
+5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c  tools/vision/inference/vision.py
+0884642de9afb4c4d18f8094cc6867b553a76c49b57818a1dd3107e0c54fd85e  tools/vision/inference/image_processor.py
+2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809  tools/vision/inference/config.json
 EOF
 (cd "$mia" && sha256sum --quiet --strict -c "$mia_sums")
 # the series is the whole of the folder: a patch the recipe adds is a new pin here, never one left out
 listed=$(grep -o 'zig/patches-upstream/.*' "$mia_sums" | LC_ALL=C sort)
 held=$(cd "$mia" && find zig/patches-upstream -maxdepth 1 -name '*.patch' | LC_ALL=C sort)
 [ "$listed" = "$held" ] || { echo "the recipe's zig/patches-upstream differs from the series pinned here" >&2; diff <(echo "$listed") <(echo "$held") >&2; exit 1; }
+# and the encoder is the whole of its folder, less its tests and video's decoder: a file the recipe adds is a new pin
+vlisted=$(grep -o 'tools/vision/.*' "$mia_sums" | LC_ALL=C sort)
+vheld=$(cd "$mia" && find tools/vision -type f ! -name 'test_*.py' ! -path tools/vision/video_frames.py | LC_ALL=C sort)
+[ "$vlisted" = "$vheld" ] || { echo "the recipe's tools/vision differs from the encoder pinned here" >&2; diff <(echo "$vlisted") <(echo "$vheld") >&2; exit 1; }
+# The license texts the encoder's sources carry, from where they come: DeepSeek's (MIT), from
+# huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214 at 1589ebaad349c28fa53ee02584ff0b48c1728522, whose
+# inference/vision.py and config.json the recipe's are byte for byte and whose image_processor.py the recipe's changes;
+# and blaesus/dsgx10's (MIT) at bc46ad23a3293aa681623b51c74ee0d02e57bcd8, where the encoder began, the same text byte
+# for byte as the LICENSE of the two projects the recipe names for the encoder and the JPEG fallback
+# (MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks, Picom-code/pico-dgx-ds4).
+(cd "$src/licenses" && sha256sum --quiet --strict -c -) <<'EOF'
+f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040  deepseek-LICENSE
+fb9c7ecee826335f6014f5f2040b5abe132a86aa6e43f1545bb1e5db19cea16b  dsgx10-LICENSE
+EOF
+
+# The image codecs the server decodes a request's JPEG and WebP images with (zig/src/core/picture): it loads
+# libturbojpeg.so.0 and libwebpdecoder.so.3 from lib/ beside its folder at the first such image, and refuses that
+# format by name unless each is the release it pins (libjpeg-turbo 3.1.4.1, libwebp 1.6.0). Built as the recipe's
+# zig/Dockerfile builds them, shared libraries alone, from the source releases the workflow fetched and checked.
+cbuild=$(mktemp -d)
+tar -xzf "$codecs/libjpeg-turbo-$JPEG_TURBO_VERSION.tar.gz" -C "$cbuild"
+cmake -S "$cbuild/libjpeg-turbo-$JPEG_TURBO_VERSION" -B "$cbuild/jpeg-build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$cbuild/jpeg-turbo" -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_STATIC=OFF
+cmake --build "$cbuild/jpeg-build" -j"$(nproc)" --target install
+tar -xzf "$codecs/libwebp-$WEBP_VERSION.tar.gz" -C "$cbuild"
+cmake -S "$cbuild/libwebp-$WEBP_VERSION" -B "$cbuild/webp-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+  -DCMAKE_INSTALL_PREFIX="$cbuild/webp" -DCMAKE_INSTALL_LIBDIR=lib -DWEBP_BUILD_ANIM_UTILS=OFF \
+  -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF \
+  -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF -DWEBP_BUILD_EXTRAS=OFF
+cmake --build "$cbuild/webp-build" -j"$(nproc)" --target install
+jpeg_lib=$cbuild/jpeg-turbo/lib/libturbojpeg.so.0; webp_lib=$cbuild/webp/lib/libwebpdecoder.so.3
+# each is the release the server pins, by the test it makes: libjpeg-turbo's version string, built into the library,
+# and libwebp's WebPGetDecoderVersion
+grep -aq "libjpeg-turbo version $JPEG_TURBO_VERSION " "$jpeg_lib" || { echo "$jpeg_lib is not libjpeg-turbo $JPEG_TURBO_VERSION" >&2; exit 1; }
+python3 - "$webp_lib" "$WEBP_VERSION" <<'EOF'
+import ctypes, sys
+lib, want = ctypes.CDLL(sys.argv[1]), sys.argv[2]
+v = lib.WebPGetDecoderVersion()
+got = f"{v >> 16}.{(v >> 8) & 0xff}.{v & 0xff}"
+if got != want:
+    raise SystemExit(f"{sys.argv[1]} is libwebp {got}, not {want}")
+EOF
 
 cd "$engine"
 [ "$(zig version)" = "$(cat .zig-version)" ] || { echo "zig $(zig version), the engine pins $(cat .zig-version)" >&2; exit 1; }
@@ -175,6 +239,11 @@ for p in $listed; do
   git apply --check "$mia/$p"
   git apply "$mia/$p"
 done
+# Then voice's one change to the tree, to a test the recipe's build does not run: 0112 adds a setting to the engine's
+# table and leaves the host test counting that table at the count before it (env-test-count.patch). Nothing built
+# into the archive changes.
+git apply --check "$(dirname "$0")/env-test-count.patch"
+git apply "$(dirname "$0")/env-test-count.patch"
 # the engine's own signature table of the reference kernels (tf-dsv41-assets aot-needs reads it), which the series
 # leaves as upstream has it: the reference tree's kernels are still the ones it names
 (sha256sum --quiet --strict -c -) <<'EOF'
@@ -246,13 +315,15 @@ test -f "$ref/src/tensorfold/families/deepseek_v41/cuda/rope.py"
 
 name="tensorfold-$TENSORFOLD_VERSION"
 stage=$(mktemp -d)/$name
-mkdir -p "$stage/bin" "$stage/lib" "$stage/tools" "$stage/reference" "$stage/LICENSES"
+mkdir -p "$stage/bin" "$stage/lib" "$stage/tools" "$stage/reference" "$stage/vision/inference" "$stage/LICENSES"
 install -m 0755 zig-out/bin/tensorfold-dsv41 zig-out/bin/tf-dsv41 zig-out/bin/tf-dsv41-assets \
   zig-out/bin/tf-dsv41-token-map zig-out/bin/tf-dsv41-engram-pack "$stage/bin/"
 # structured output's library, beside bin/ where the engine looks for it
 install -m 0644 zig-out/native/lib/libtfgrammar.so "$stage/lib/"
 # the mailbox / RoCE kernels TF_TP_KERNEL_IMAGE names, built as zig/build/tp.zig builds them for one SM
 "$nvcc" -fatbin -O3 -std=c++17 -gencode=arch=compute_121,code=sm_121 -o "$stage/lib/tp_mailbox.fatbin" zig/src/fabric/tp/mailbox.cu
+# the image codecs, by the names the server loads them by (each a file, no links)
+install -m 0644 "$jpeg_lib" "$webp_lib" "$stage/lib/"
 # the prepare step's generators: the Triton AOT fill, its options and the engine's signature table, the RoPE tables
 t=$recipe/engine/zig/tools/zig
 install -m 0644 "$t/triton_fill.py" "$t/dsv41_m1_capture.py" "$t/dsv41_rope_tables.py" "$t/dsv41_triton_options.json" "$stage/tools/"
@@ -268,6 +339,15 @@ install -m 0644 "$ref/LICENSE" "$ref/NOTICE" "$ref/THIRD_PARTY_NOTICES.md" "$sta
   (cd "$recipe" && sha256sum patches/*.patch)
 } > "$stage/reference/REFERENCE-SOURCE.txt"
 find "$stage/reference" -name '__pycache__' -prune -exec rm -rf {} +
+# the vision encoder, run from the archive by the runtime image's Python (vision/vision_encoder.py): the encoder, the
+# JPEG fallback beside it, and the reference modules in inference/, where the encoder and image_processor.py look
+v=$mia/tools/vision
+install -m 0644 "$v/vision_encoder.py" "$v/jpeg_recovery.py" "$stage/vision/"
+install -m 0644 "$v/inference/vision.py" "$v/inference/image_processor.py" "$v/inference/config.json" "$stage/vision/inference/"
+{
+  echo "recipe https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks $MIA_COMMIT"
+  grep 'tools/vision/' "$mia_sums"
+} > "$stage/vision/SOURCE.txt"
 # the engine settings voice serves with
 install -m 0644 "$(dirname "$0")/profile.env" "$stage/"
 # licenses: voice's NOTICE for the whole archive, then each component's own
@@ -284,15 +364,25 @@ install -m 0644 "$recipe/LICENSE" "$stage/LICENSES/recipe-Apache-2.0.txt"
 install -m 0644 "$recipe/NOTICE" "$stage/LICENSES/recipe-NOTICE.txt"
 install -m 0644 "$recipe/engine/zig/NOTICE" "$stage/LICENSES/recipe-engine-NOTICE.txt"
 install -m 0644 "$recipe/engine/zig/LICENSES/MIT.txt" "$stage/LICENSES/recipe-engine-MIT.txt"
+# the codecs' licenses, as their binary distributions call for: libjpeg-turbo's (the IJG License in README.ijg, the
+# Modified BSD License in LICENSE.md), libwebp's (BSD 3-Clause, with its patent grant)
+install -m 0644 "$cbuild/libjpeg-turbo-$JPEG_TURBO_VERSION/LICENSE.md" "$stage/LICENSES/libjpeg-turbo-LICENSE.md"
+install -m 0644 "$cbuild/libjpeg-turbo-$JPEG_TURBO_VERSION/README.ijg" "$stage/LICENSES/libjpeg-turbo-README.ijg"
+install -m 0644 "$cbuild/libwebp-$WEBP_VERSION/COPYING" "$stage/LICENSES/libwebp-BSD-3-Clause.txt"
+install -m 0644 "$cbuild/libwebp-$WEBP_VERSION/PATENTS" "$stage/LICENSES/libwebp-PATENTS.txt"
+# the vision encoder's: DeepSeek's reference modules, and the encoder's origin
+install -m 0644 "$src/licenses/deepseek-LICENSE" "$stage/LICENSES/deepseek-MIT.txt"
+install -m 0644 "$src/licenses/dsgx10-LICENSE" "$stage/LICENSES/dsgx10-MIT.txt"
 # the engine's commit, and the series applied to it
 git rev-parse HEAD > "$stage/ENGINE_COMMIT"
 {
   echo "recipe https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks $MIA_COMMIT"
   grep 'zig/patches-upstream/' "$mia_sums"
+  echo "voice $(sha256sum < "$(dirname "$0")/env-test-count.patch" | cut -d' ' -f1)  env-test-count.patch (the host test's count; nothing built)"
 } > "$stage/PATCHES"
 
 # every program runs: no library it needs is missing from the image
-for p in "$stage"/bin/* "$stage"/lib/libtfgrammar.so; do
+for p in "$stage"/bin/* "$stage"/lib/*.so*; do
   if ldd "$p" | grep -q 'not found'; then echo "$p: a library is missing" >&2; ldd "$p" >&2; exit 1; fi
 done
 "$stage/bin/tf-dsv41-assets" --help

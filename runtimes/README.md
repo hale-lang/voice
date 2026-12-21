@@ -133,7 +133,7 @@ settings, its ranks proving a key derived for their placement
 [`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh) builds the
 engine [Mia's AI Lab's two-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)
 serves a pack of that size with: upstream at the commit that recipe pins,
-its 109 patches applied, in `tensorfold-dsv41`'s layout and with the
+its 109 patches applied (1.4.5's; 1.5.2's are below), in `tensorfold-dsv41`'s layout and with the
 recipe's engine settings as its `profile.env` (its memory floors among
 them; its environment, not its command-line flags). Its runtime,
 [`tensorfold-mia-1.4.5.json`](tensorfold-mia-1.4.5.json), pins that
@@ -143,7 +143,11 @@ On the pair, 1214's 2.9 bpw pack boots with 4.4 to 4.7 GiB to spare at the
 worst serving point (each rank's 99.3 GiB of weights, a 2.62 GiB pool, 3.0
 to 3.5 GiB of boot growth), answers 17 × 23 and a tool call, and decodes
 about 61 tokens a second for one request. `tensorfold-0.7.5` stays for
-1017 and for 1214's first variant.
+1017 and for 1214's first variant. That directory now builds the recipe's
+v1.5.2 (`mia-1.5.2`: 117 patches, its v1.5.2 memory defaults, and images,
+with the codecs the engine loads and the recipe's vision encoder in the
+archive); 1.4.5's archive, published, is not rebuilt, and 1.5.2's runtime
+file comes once its archive is published.
 
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability

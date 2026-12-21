@@ -570,6 +570,7 @@ type SeatStateRow {
 }
 
 /// How many of the latest loads a load time is the median of.
+// pg_store.hl's `PLACED_LOAD_ROWS` reads the same count: change both
 const RECENT_LOADS: Int = 5;
 
 /// A `seat_load` row: one load of a managed seat's server, as its node
@@ -899,6 +900,153 @@ type SeatRows { rows: bounded[SeatRow; 256]; }
 
 /// One node's seat states.
 type SeatStateRows { rows: bounded[SeatStateRow; 16]; }
+
+/// A node's last sign of life (`Store.beat`), with the node it is of.
+type NodeBeat { node: String = ""; beat: Beat = Beat { }; }
+
+/// How long a model's variant takes to load under a runtime on a node
+/// (`Store.load_time`), with what it is of.
+type LoadRow {
+    node: String = "";
+    model: String = "";
+    variant: String = "";
+    runtime: String = "";
+    time: LoadTime = LoadTime { };
+}
+
+/// The fleet as a view of it reads it, read at once (`Store.fleet_reads`):
+/// every node with its state (`node_state`) and last beat, every seat with
+/// its state, every account with its windows; and, read `whole`, what only
+/// the node and seat views show besides: the catalog, what each node's
+/// store holds (`inventory_summary`), the newest link checks and the load
+/// times of what the seats are placed to run. A view built from it looks
+/// its rows up here (`fleet_in`, `seat_state_in` and the rest), so it
+/// reads a few tables whole, however many nodes and seats it shows, where
+/// it read a row at a time; each lookup answers what the store's own read
+/// of that row answers.
+type FleetReads {
+    nodes: NodeRows = NodeRows { };
+    states: bounded[FleetRow; 64];
+    beats: bounded[NodeBeat; 64];
+    seats: SeatRows = SeatRows { };
+    // each node's seat states as `seat_states` reads them, node by node:
+    // 16 of a node's at most, as many as it holds seats
+    seat_states: bounded[SeatStateRow; 1024];
+    accounts: AccountRows = AccountRows { };
+    // the accounts that have windows, as `windows` reads them
+    windows: bounded[WindowRow; 64];
+    whole: Bool = false;
+    models: ModelRows = ModelRows { };
+    inventories: bounded[InventoryRow; 64];
+    link_checks: LinkCheckRows = LinkCheckRows { };
+    // the load times of the seats' placed loads (api/nodes.hl
+    // `placed_load`) that were ever measured: one not here was not
+    loads: bounded[LoadRow; 256];
+}
+
+/// Whether anything a node or seat view shows has changed, read in one
+/// statement (`Store.fleet_mark`): a digest of every row the views show
+/// (`FleetReads`, read whole) but each node's heartbeat and load, which
+/// move with every beat, and, for the reader to judge by its own clock as
+/// the views do, the times the views judge by it: each node's last beat
+/// and when each of the newest link checks was made. An empty `digest` is
+/// none, and says nothing: the views must be built to know.
+type FleetMark {
+    digest: String = "";
+    beats: bounded[NodeBeat; 64];
+    checks: bounded[Time; 64];
+}
+
+/// Node `node`'s state, as `Store.fleet` reads it.
+fn fleet_in(r: FleetReads, node: String) -> FleetRow {
+    for f in r.states {
+        if f.node == node { return f; }
+    }
+    return FleetRow { };
+}
+
+/// Node `node`'s last sign of life, as `Store.beat` reads it.
+fn beat_in(r: FleetReads, node: String) -> Beat {
+    for b in r.beats {
+        if b.node == node { return b.beat; }
+    }
+    return Beat { };
+}
+
+/// Node `id`, as `Store.node` reads it.
+fn node_in(r: FleetReads, id: String) -> NodeRow {
+    for n in r.nodes.rows {
+        if n.id == id { return n; }
+    }
+    return NodeRow { };
+}
+
+/// Seat `id` of node `node`, as `Store.seat` reads it.
+fn seat_in(r: FleetReads, node: String, id: String) -> SeatRow {
+    for s in r.seats.rows {
+        if s.node == node && s.id == id { return s; }
+    }
+    return SeatRow { };
+}
+
+/// The state of seat `seat` on node `node` among those `Store.seat_states`
+/// reads of the node; `present` false when it has none.
+fn seat_state_in(r: FleetReads, node: String, seat: String) -> SeatStateRow {
+    for st in r.seat_states {
+        if st.node == node && st.seat == seat { return st; }
+    }
+    return SeatStateRow { };
+}
+
+/// Account `id`, as `Store.account` reads it.
+fn account_in(r: FleetReads, id: String) -> AccountRow {
+    for a in r.accounts.rows {
+        if a.id == id { return a; }
+    }
+    return AccountRow { };
+}
+
+/// Account `account`'s windows, as `Store.windows` reads them.
+fn windows_in(r: FleetReads, account: String) -> String {
+    for w in r.windows {
+        if w.account == account { return w.json; }
+    }
+    return "";
+}
+
+/// Catalog model `id`, as `Store.model` reads it: read `whole` only.
+fn model_in(r: FleetReads, id: String) -> ModelRow {
+    for m in r.models.rows {
+        if m.id == id { return m; }
+    }
+    return ModelRow { };
+}
+
+/// What node `node`'s store holds, as `Store.inventory_summary` reads it:
+/// read `whole` only.
+fn inventory_in(r: FleetReads, node: String) -> InventoryRow {
+    for i in r.inventories {
+        if i.node == node { return i; }
+    }
+    return InventoryRow { };
+}
+
+/// The load time of a seat's placed load, as `Store.load_time` reads it:
+/// read `whole` only.
+fn load_in(
+    r: FleetReads,
+    node: String,
+    model: String,
+    variant: String,
+    runtime: String
+) -> LoadTime {
+    for l in r.loads {
+        if l.node == node && l.model == model && l.variant == variant && l.runtime == runtime {
+            return l.time;
+        }
+    }
+    return LoadTime { };
+}
 
 /// True when a seat of status `status` is ready, serving (`up`) or fetched
 /// and held to serve (`standby`): a status only a report of the assignment
@@ -1843,6 +1991,15 @@ interface Store {
         variant: String,
         runtime: String
     ) -> LoadTime fallible(StoreError);
+    /// The fleet as its views read it (`FleetReads`): each table whole, at
+    /// once, so a view of many nodes and seats reads a few tables rather
+    /// than each of their rows; `whole` with what only the node and seat
+    /// views show. Postgres reads them in one transaction, so they agree.
+    fn fleet_reads(whole: Bool) -> FleetReads fallible(StoreError);
+    /// What the rows `fleet_reads` reads whole show now, as a mark that
+    /// changes when they do (`FleetMark`), in one statement; the memory
+    /// store keeps none.
+    fn fleet_mark() -> FleetMark fallible(StoreError);
     /// Record interest `row`, asked at `row.last_at`, or renew the one of
     /// the same key, model and placements: one live then keeps its id, its
     /// `first_at` and, unless `weighted`, its weight, and takes `row`'s
@@ -3981,6 +4138,63 @@ locus MemoryStore {
         }
         return LoadTime { loads: recent.rows.count(), median_ms: median_load(recent) };
     }
+
+    /// Each row as its own read answers it: in memory there is nothing to
+    /// save but the shape.
+    @bounded_by(self.node_rows)
+    fn fleet_reads(whole: Bool) -> FleetReads fallible(StoreError) {
+        let mut out = FleetReads {
+            nodes: self.nodes() or raise,
+            seats: self.seats() or raise,
+            accounts: self.accounts() or raise,
+            whole: whole,
+        };
+        for n in out.nodes.rows {
+            let f = self.fleet(n.id) or raise;
+            if f.present { out.states.push(f) or discard; }
+            let b = self.beat(n.id) or raise;
+            if b.present { out.beats.push(NodeBeat { node: n.id, beat: b }) or discard; }
+            let states = self.seat_states(n.id) or raise;
+            for st in states.rows {
+                out.seat_states.push(st) or discard;
+            }
+            if whole {
+                let i = self.inventory_summary(n.id) or raise;
+                if i.present { out.inventories.push(i) or discard; }
+            }
+        }
+        for a in out.accounts.rows {
+            let w = self.window_rows.get(a.id) or WindowRow { };
+            if w.present { out.windows.push(w) or discard; }
+        }
+        if !whole { return out; }
+        out.models = self.models() or raise;
+        out.link_checks = self.link_checks() or raise;
+        // the loads of each key the store holds loads of: the last 256
+        for l in self.seat_load_rows.rows {
+            let mut seen = false;
+            for k in out.loads {
+                if k.node == l.node && k.model == l.model && k.variant == l.variant
+                    && k.runtime == l.runtime
+                {
+                    seen = true;
+                }
+            }
+            if !seen {
+                out.loads.push(LoadRow {
+                    node: l.node,
+                    model: l.model,
+                    variant: l.variant,
+                    runtime: l.runtime,
+                    time: self.load_time(l.node, l.model, l.variant, l.runtime) or raise,
+                }) or discard;
+            }
+        }
+        return out;
+    }
+
+    /// None: reading the rows themselves costs nothing here.
+    fn fleet_mark() -> FleetMark fallible(StoreError) { return FleetMark { }; }
 
     // ---- interest
     //

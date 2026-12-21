@@ -357,6 +357,29 @@ listener answers one request per connection, so an answer is short and the
 browser reconnects at the `retry` it is given (2 s). `?type=` (repeatable)
 narrows it.
 
+A node's place is a mark of its view as `listNodes` lists it, so a look
+that tells nodes has to know their views. A held stream and the hub's feed
+(`AdminFeed`) look every 500 ms, so a look first reads one statement, the
+store's mark of what the views show (`Store.fleet_mark`): a digest of the
+rows they are built from, each node's heartbeat and load left out, and the
+times a view judges by the clock (each node's last beat, the newest link
+checks' starts). The api judges those by its own clock as the views do,
+fresh or stale, lapsed or not (`fleet_key`, admin_events.hl), and builds
+the views only when that differs from the last look's: an idle fleet's
+look reads four statements (the ledger, the requests in flight, the
+changes and the mark), however many nodes and seats there are. The memory
+store keeps no mark, and its looks always build the views.
+
+Node, seat and catalog views, and a request's admission, read the fleet
+whole rather than a row at a time (`Store.fleet_reads`): every node with
+its state and last beat, every seat with its state, every account with its
+windows, and, for the node and seat views, the catalog, the nodes'
+inventories, the newest link checks and the load times of the seats'
+placed loads. Postgres reads them a table a statement in one read-only
+REPEATABLE READ transaction, so they agree; the views look rows up in what
+was read (`fleet_in`, `seat_state_in` and the rest, store.hl), so a page
+of every node reads the same dozen statements for one node or sixty-four.
+
 ```sh
 hale build api
 api/api --port 8080          # --host, --state

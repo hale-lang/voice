@@ -47,6 +47,7 @@ defaults fall short.
 | [`profile.env`](profile.env) | The engine settings voice serves with (Mia's recipe's), shipped inside the archive |
 | [`aot-dry-run.sh`](aot-dry-run.sh) | The prepare step's CPU path on the archive alone, with no GPU and no network, at the recipe's shape |
 | [`vision-dry-run.sh`](vision-dry-run.sh) | The vision encoder on the archive alone, with no GPU and no network: its imports, the images it reads, its health check |
+| [`env-test-count.patch`](env-test-count.patch) | One engine host test's expected count, corrected for the recipe's 0112 |
 | [`NOTICE`](NOTICE) | What the archive holds, from where, under which licenses |
 
 ## What is built
@@ -89,7 +90,13 @@ whatever the flags say, and `build.sh` refuses to package them if they may
 use an instruction a GB10 core lacks, exactly as `tensorfold-dsv41`'s does.
 It then runs the engine's host tests that need no GPU on the patched tree:
 `test-dsv41-assets-host`, `test-dsv41-token-map`, `test-dsv41-shared`,
-`test-dsv41-serve-host` and `test-dsv41-env-host`.
+`test-dsv41-serve-host` and `test-dsv41-env-host`. One of them needs a
+correction first, voice's one change to the tree
+([`env-test-count.patch`](env-test-count.patch)): patch 0112 adds a setting
+to the engine's table (`TF_DSV41_L2PF_SKIP_IX`) and leaves the test that
+counts the table's DeepSeek settings at 124, so the recipe's tree fails
+`test-dsv41-env-host`, which the recipe's own build does not run. Only the
+test's expected count changes; nothing built into the archive does.
 
 The codecs are the releases the server pins: it loads them from `lib/`
 beside its folder at the first JPEG or WebP image, checks each one's

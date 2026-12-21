@@ -239,6 +239,11 @@ for p in $listed; do
   git apply --check "$mia/$p"
   git apply "$mia/$p"
 done
+# Then voice's one change to the tree, to a test the recipe's build does not run: 0112 adds a setting to the engine's
+# table and leaves the host test counting that table at the count before it (env-test-count.patch). Nothing built
+# into the archive changes.
+git apply --check "$(dirname "$0")/env-test-count.patch"
+git apply "$(dirname "$0")/env-test-count.patch"
 # the engine's own signature table of the reference kernels (tf-dsv41-assets aot-needs reads it), which the series
 # leaves as upstream has it: the reference tree's kernels are still the ones it names
 (sha256sum --quiet --strict -c -) <<'EOF'

@@ -17,27 +17,8 @@ type RuntimeRef { runtime: String; }
 /// TensorFold serves.
 type ModelFormat = enum { safetensors, gguf, mlx, exl3 };
 
-fn model_format_name(v: ModelFormat) -> String {
-    return match v {
-        ModelFormat::safetensors -> "safetensors",
-        ModelFormat::gguf -> "gguf",
-        ModelFormat::mlx -> "mlx",
-        ModelFormat::exl3 -> "exl3"
-    };
-}
-
 /// What a runtime runs on (`RuntimeCreate.accelerator`).
 type RuntimeAccelerator = enum { cuda, rocm, vulkan, metal, cpu };
-
-fn runtime_accelerator_name(v: RuntimeAccelerator) -> String {
-    return match v {
-        RuntimeAccelerator::cuda -> "cuda",
-        RuntimeAccelerator::rocm -> "rocm",
-        RuntimeAccelerator::vulkan -> "vulkan",
-        RuntimeAccelerator::metal -> "metal",
-        RuntimeAccelerator::cpu -> "cpu"
-    };
-}
 
 /// One platform a runtime runs on.
 type RuntimePlatform { os: HostOs = HostOs::linux; arch: HostArch = HostArch::x86_64; }
@@ -73,35 +54,15 @@ type RuntimeArtifact {
 /// which run only across two nodes.
 type MultiNode = enum { mp, lanes };
 
-fn multi_node_name(v: MultiNode) -> String {
-    return match v {
-        MultiNode::mp -> "mp",
-        MultiNode::lanes -> "lanes"
-    };
-}
-
 /// How a runtime's server reads a model's weights, when its image ships a
 /// loader faster than the server's default (`RuntimeCreate.load_format`):
 /// `fastsafetensors`, vLLM's `--load-format fastsafetensors`, which reads the
 /// files straight to the GPU rather than through lazily mapped pages.
 type LoadFormat = enum { fastsafetensors };
 
-fn load_format_name(v: LoadFormat) -> String {
-    return match v {
-        LoadFormat::fastsafetensors -> "fastsafetensors"
-    };
-}
-
 /// A fine-tuning method a trainer runtime trains (`RuntimeCreate.methods`,
 /// a job's `method.type`).
 type TrainingMethod = enum { supervised, dpo };
-
-fn training_method_name(v: TrainingMethod) -> String {
-    return match v {
-        TrainingMethod::supervised -> "supervised",
-        TrainingMethod::dpo -> "dpo"
-    };
-}
 
 /// The prepare steps a variant may name (`RecipeVariant.prepare`) and a
 /// TensorFold archive may implement (`RuntimeCreate.prepares`): what a node
@@ -413,14 +374,14 @@ fn runtime_body(c: RuntimeCreate) -> String {
     // (node/run.hl)
     if c.server == "decision" {
         for f in c.formats {
-            let name = model_format_name(f);
+            let name = ModelFormat::name(f);
             if name != "mlx" && name != "gguf" {
                 return "!formats\ta decision runtime reads mlx or gguf weights";
             }
             if name == "mlx"
                 && (
                     a.kind != ArtifactKind::archive
-                        || runtime_accelerator_name(c.accelerator) != "metal"
+                        || RuntimeAccelerator::name(c.accelerator) != "metal"
                 )
             {
                 return "!formats\ta decision runtime reads mlx weights as an archive on metal";
@@ -520,7 +481,7 @@ fn runtime_body(c: RuntimeCreate) -> String {
         if !c.has_multi_node || c.multi_node != MultiNode::lanes {
             return "!multi_node\ta tensorfold runtime runs across two nodes: `lanes`";
         }
-        if runtime_accelerator_name(c.accelerator) != "cuda" {
+        if RuntimeAccelerator::name(c.accelerator) != "cuda" {
             return "!accelerator\ta tensorfold runtime runs on cuda";
         }
         for f in c.formats {
@@ -545,7 +506,7 @@ fn runtime_body(c: RuntimeCreate) -> String {
     // (a binary built for one compute capability does not load on another
     // major one): a node whose GPU says another is not placed on
     if c.has_compute_capabilities {
-        if runtime_accelerator_name(c.accelerator) != "cuda" {
+        if RuntimeAccelerator::name(c.accelerator) != "cuda" {
             return "!compute_capabilities\ta runtime's compute capabilities are a cuda runtime's";
         }
         if c.compute_capabilities.count() == 0 {
@@ -654,12 +615,12 @@ fn runtime_create_json(
 ) -> String {
     let fs = st::JsonList { };
     for f in formats {
-        fs.add(jq(model_format_name(f)));
+        fs.add(jq(ModelFormat::name(f)));
     }
     let ps = st::JsonList { };
     for p in platforms {
         ps.add(
-            "{\"os\": " + jq(host_os_name(p.os)) + ", \"arch\": " + jq(host_arch_name(p.arch))
+            "{\"os\": " + jq(HostOs::name(p.os)) + ", \"arch\": " + jq(HostArch::name(p.arch))
                 + "}",
         );
     }
@@ -684,19 +645,19 @@ fn runtime_create_json(
     return "{\"id\": " + jq(r.id) + ", \"license\": {\"name\": " + jq(r.license.name)
         + ", \"url\": "
         + jq(r.license.url) + "}, \"server\": " + jq(r.server) + ", \"formats\": [" + fs.text()
-        + "], \"accelerator\": " + jq(runtime_accelerator_name(r.accelerator))
+        + "], \"accelerator\": " + jq(RuntimeAccelerator::name(r.accelerator))
         + ", \"platforms\": ["
         + ps.text() + "], \"artifact\": " + artifact
         + (
             if r.has_multi_node {
-                ", \"multi_node\": " + jq(multi_node_name(r.multi_node))
+                ", \"multi_node\": " + jq(MultiNode::name(r.multi_node))
             } else {
                 ""
             }
         )
         + (
             if r.has_load_format {
-                ", \"load_format\": " + jq(load_format_name(r.load_format))
+                ", \"load_format\": " + jq(LoadFormat::name(r.load_format))
             } else {
                 ""
             }
@@ -722,7 +683,7 @@ fn methods_field(r: Runtime) -> String {
     if !r.has_methods { return ""; }
     let out = st::JsonList { };
     for m in r.methods {
-        out.add(jq(training_method_name(m)));
+        out.add(jq(TrainingMethod::name(m)));
     }
     return ", \"methods\": [" + out.text() + "]";
 }
@@ -756,21 +717,7 @@ fn compute_capability_text(s: String) -> Bool {
 /// The change log's JSON for `r`: the `Runtime` the api answers.
 fn runtime_json(r: Runtime) -> String {
     let body = runtime_create_json(r, r.formats, r.platforms);
-    return body[0..(len(body) - 1)] + ", \"origin\": " + jq(origin_name(r.origin))
+    return body[0..(len(body) - 1)] + ", \"origin\": " + jq(Origin::name(r.origin))
         + ", \"created_at\": "
         + jtime_or_null(r.has_created_at, r.created_at) + "}";
-}
-
-fn host_os_name(v: HostOs) -> String {
-    return match v {
-        HostOs::linux -> "linux",
-        HostOs::darwin -> "darwin"
-    };
-}
-
-fn host_arch_name(v: HostArch) -> String {
-    return match v {
-        HostArch::arm64 -> "arm64",
-        HostArch::x86_64 -> "x86_64"
-    };
 }

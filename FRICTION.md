@@ -28,6 +28,14 @@ is what `hale verify` needs; the warning is a check that does not see the
 replaced row's text reclaimed. So a key's `last_used_at` is written as it
 is used, at most once a minute per key (`KeyBearer`, `Store.touch_key`).
 
+## A String or Bytes in a struct nested in the one a long-lived locus replaces grows
+
+**Status (2026-12-21, hale v0.52.0):** STILL REAL here; fixed in hale #2527, which ships after v0.52.0. hale v0.52.0 reuses a replaced `String` or `Bytes` field's block by size class (#2517), so `self.f = x` stays flat, as does a struct replaced whole. A value one level deeper (`self.plan = p`, where `p` holds a list of records holding strings) still keeps the old one's blocks, hale #2516.
+
+In voice it is in the node's pulls (node/pull.hl `Pulls`): a plan adopted (`self.plan`, only when its version is newer) keeps some 60 bytes, and a pull's state or reason changing (`self.seats.items.set`) some 10. Neither is on the path a payload takes, and neither happens more than a few times a minute.
+
+**Working shape:** nothing yet; the rates are too small to work around. Measure again on the release that carries #2527 before moving to it: a reviewer saw a pull's state changing grow faster there than on v0.52.0.
+
 ## pond's pq: tab-separated rows, and a line on stdout
 
 **Status (2026-11-20):** STILL REAL upstream; worked around in voice. pond's `db::Rows` still carries a result as `csv`, rows by newline and columns by tab with no escaping, in pond's `main` (`35c2392`) and in the copy hale v0.36.1 carries (`dna/core/pond`). The `sslmode=prefer` plaintext notice is still a `println` in pond's `main` (an `eprintln` in hale's copy), outside `std::log`. Voice reads JSON rows and logs the notice through `std::log` in its vendored copy.

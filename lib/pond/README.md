@@ -23,9 +23,9 @@ Copied verbatim from where each says, sources only (not tests or examples). Pond
   (pond #40), the stream's creation time, which the brain tells as the
   work stream's incarnation (spec/internal.yaml `QueuesReset`), once a
   patch of voice's own. The api (`api/link.hl`, its tickets and claims:
-  `api/queue.hl`, and the organization's events: `api/main.hl`), the node
-  (`node/session.hl`) and the brain (its route table's version,
-  `brain/main.hl`; the work stream, `brain/work.hl`) import it. Voice's
+  `api/queue.hl`, and the organization's events: `api/teller.hl`), the node
+  (`node/session.hl`, `node/serve.hl`) and the brain (the work stream,
+  `brain/work.hl`) import it. Voice's
   copy carries no change of its own. `NatsInbound`'s orphan-topic warning
   (hale-lang/hale#2207) is answered by that claim: build, check and
   verify are quiet.

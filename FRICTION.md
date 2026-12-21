@@ -28,24 +28,13 @@ is what `hale verify` needs; the warning is a check that does not see the
 replaced row's text reclaimed. So a key's `last_used_at` is written as it
 is used, at most once a minute per key (`KeyBearer`, `Store.touch_key`).
 
-## A Bytes field of a long-lived locus keeps what it held when the sizes vary
+## A String or Bytes in a struct nested in the one a long-lived locus replaces grows
 
-**Status (2026-12-19, hale v0.52.0):** fixed in hale v0.52.0 (#2517), which voice pins; the workaround in voice's copy of pond's `realtime/nats` stays until the deployed services have held their memory on it, and this entry goes with it. A `Bytes` or `String` in a struct nested in the one replaced still grows (hale #2516). On v0.46.0 to v0.51.0, a field replaced with a payload of another size retires the old block onto its arena's general free list, which is searched eight blocks deep for one of nearly the size asked; a miss takes fresh memory. A String field has size classes (hale#1490) and stays flat. A locus whose `Bytes` field is replaced 10,000 times with payloads of fourteen sizes, each a few bytes off its last, keeps some 5 MB; a `String` field of the same texts keeps nothing. `hale verify` says nothing.
+**Status (2026-12-21, hale v0.52.0):** STILL REAL here; fixed in hale #2527, which ships after v0.52.0. hale v0.52.0 reuses a replaced `String` or `Bytes` field's block by size class (#2517), so `self.f = x` stays flat, as does a struct replaced whole. A value one level deeper (`self.plan = p`, where `p` holds a list of records holding strings) still keeps the old one's blocks, hale #2516.
 
-First met on hale 0.24.0 as "a NATS client held for the api's life grows
-with every served request", about 700 bytes each, in its `NatsFramer`, and
-the shape was not found then: payloads of one size do not grow, and
-JetStream's replies, whose counts and times change length, do. The brain,
-which holds one client and reads some twenty such replies a second, grew
-about 45 MB an hour and met its container's 256 MiB every five and a half
-hours.
+In voice it is in the node's pulls (node/pull.hl `Pulls`): a plan adopted (`self.plan`, only when its version is newer) keeps some 60 bytes, and a pull's state or reason changing (`self.seats.items.set`) some 10. Neither is on the path a payload takes, and neither happens more than a few times a minute.
 
-**Working shape:** a payload a long-lived locus holds between messages goes
-into a `BytesBuilder` of its own, cleared and appended for each, and is
-copied out for its reader (`NatsFramer.current()`,
-`NatsClient.message()`). The api still opens a connection for each request
-it serves (`NatsLink` in `api/link.hl`): a connection to NATS on the private
-network costs about a millisecond, and the client goes with the call.
+**Working shape:** nothing yet; the rates are too small to work around. Measure again on the release that carries #2527 before moving to it: a reviewer saw a pull's state changing grow faster there than on v0.52.0.
 
 ## pond's pq: tab-separated rows, and a line on stdout
 

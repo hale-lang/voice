@@ -1,0 +1,491 @@
+// A seat of upstream TensorFold's pair that reads images (tensorfold.hl
+// `seat_vision`): its runtime's archive ships the vision encoder and its
+// variant reads images. Rank 0's node runs the encoder as its own container
+// of the runtime's image, exactly as the archive's recipe runs it, starts it
+// before the ranks and waits until it answers its health check (one frame:
+// a little-endian u32 length and `{"ping":true}`; the answer `{"ok":true}`
+// and a u64 zero); then rank 0 is told where it listens. An encoder that
+// ends, or does not answer within 300 s, ends the seat's start; one that
+// ends while the seat serves ends its server too, and the seat starts again
+// as any server that ended does. The seat's engine is handed a request's
+// images as vLLM's is, and never a video.
+//
+// Then a runner, with stand-ins: a stub encoder that listens only after a
+// while and answers the health check, a port that answers nothing, and
+// processes standing in for the encoder's and the server's.
+import ".." as node;
+import "../../lib/work" as work;
+
+const S: Int = 1000000000;
+
+const IMG: String = "data:image/png;base64,iVBORw0KGgo=";
+
+const LEADER: String = "{\"size\": 2, \"rank\": 0, \"peer\": \"node-b\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501}";
+
+const FOLLOWER: String = "{\"size\": 2, \"rank\": 1, \"peer\": \"node-a\", \"master_addr\": \"198.51.100.1\", \"master_port\": 29501}";
+
+/// A seat's config of upstream's pair: its runtime reading images or not,
+/// its variant too, its part `cluster`.
+fn config(runtime_images: Bool, variant_images: Bool, cluster: String) -> String {
+    return "{\"placement\": \"ds\", \"model\": \"deepseek-v4.1-flash-1214\", \"context_length\": 1048576, \"variant\": {\"id\": \"exl3-2.9bpw-ablit-vision\", \"format\": \"exl3\", \"prepare\": \"dsv41-assets\""
+        + (if variant_images { ", \"image_input\": true" } else { "" })
+        + "}, \"runtime\": {\"id\": \"tensorfold-mia-1.5.2\", \"server\": \"tensorfold\", \"accelerator\": \"cuda\", \"artifact\": {\"kind\": \"container\", \"image\": \"nvcr.io/nvidia/pytorch\", \"digest\": \"sha256:2140\"}, \"multi_node\": \"lanes\", \"compute_capabilities\": [\"12.1\"], \"prepares\": [\"dsv41-assets\"]"
+        + (if runtime_images { ", \"image_input\": true" } else { "" }) + "}, \"cluster\": "
+        + cluster
+        + "}";
+}
+
+fn rules() {
+    let seeing = config(true, true, LEADER);
+    std::test::assert(
+        work::seat_takes_images(seeing) && node::seat_vision(seeing),
+        "rank 0 of a runtime that reads images, its variant reading them: takes images, runs the encoder",
+    );
+    std::test::assert(
+        work::seat_takes_images(config(true, true, FOLLOWER))
+            && !node::seat_vision(config(true, true, FOLLOWER)),
+        "rank 1 runs none: the encoder is rank 0's node's",
+    );
+    std::test::assert(
+        !work::seat_takes_images(config(false, true, LEADER))
+            && !node::seat_vision(config(false, true, LEADER)),
+        "a runtime whose archive ships no encoder: none",
+    );
+    std::test::assert(
+        !work::seat_takes_images(config(true, false, LEADER))
+            && !node::seat_vision(config(true, false, LEADER)),
+        "a variant whose model reads no images: none",
+    );
+    let old = std::str::replace(seeing, ", \"prepares\": [\"dsv41-assets\"]", "");
+    std::test::assert(
+        !work::seat_takes_images(old),
+        "TensorFold 0.7.5's pair takes none, whatever it says",
+    );
+
+    // ---- the encoder's container, as the recipe runs it -------------------------------
+    std::test::assert_eq_str(
+        node::vision_container("voice.node-a.ds"),
+        "voice.node-a.ds.vision",
+        "named beside its seat's container",
+    );
+    std::test::assert_eq_str(
+        node::vision_argv(
+            "voice.node-a.ds.vision",
+            "node-a",
+            "/data",
+            "/data/models/ds",
+            "/data/runtimes/e",
+            "nvcr.io/nvidia/pytorch@sha256:2140",
+            47101,
+        ),
+        "docker\nrun\n--rm\n--init\n--name\nvoice.node-a.ds.vision\n--label\nnet.hale-lang.voice.node=node-a\n--gpus\nall\n--network\nhost\n--memory=6g\n-e\nVISION_PRELOAD=1\n-e\nMALLOC_ARENA_MAX=2\n-e\nMALLOC_MMAP_THRESHOLD_=131072\n-e\nMALLOC_TRIM_THRESHOLD_=131072\n-e\nPYTHONDONTWRITEBYTECODE=1\n-v\n/data/models/ds:/model:ro\n-v\n/data/blobs:/data/blobs:ro\n-v\n/data/runtimes/e:/engine:ro\n--entrypoint\npython3\nnvcr.io/nvidia/pytorch@sha256:2140\n/engine/vision/vision_encoder.py\n--model\n/model\n--host\n127.0.0.1\n--port\n47101\n--max-images\n50\n--max-rows\n40000\n--idle-unload-s\n0\n--cache-mib\n0",
+        "its own container of the runtime's image, labelled the node's (its sweep removes it), the weights, the store and the engine read-only, its weights loaded before it listens on loopback",
+    );
+
+    // ---- rank 0 told where it listens, rank 1 nothing ---------------------------------
+    std::test::assert_eq_str(
+        node::vision_env(47101),
+        "-e\nTF_DSV41_VISION_ADDR=127.0.0.1:47101\n",
+        "the encoder's address on loopback",
+    );
+    std::test::assert_eq_str(node::vision_env(0), "", "none for a seat that runs none");
+    let shape = node::shape_of(config(true, true, LEADER));
+    let lead = node::upstream_launch(LEADER, "m", 47100, 1048576, shape, 47101);
+    std::test::assert(
+        std::str::ends_with(
+            lead.env,
+            "-e\nTF_RANK_SECRET_FILE=/run/voice/rank-secret\n-e\nTF_DSV41_VISION_ADDR=127.0.0.1:47101\n",
+        ),
+        "rank 0 sends its images to its encoder: " + lead.env,
+    );
+    let follow = node::upstream_launch(FOLLOWER, "m", 0, 1048576, shape, 47101);
+    std::test::assert(
+        !std::str::contains(follow.env, "VISION"),
+        "rank 1 reads no address: the engine reads it in rank 0's server alone",
+    );
+
+    // ---- its health check -------------------------------------------------------------
+    std::test::assert_eq_str(
+        std::hex::encode(node::vision_ping()),
+        "0d0000007b2270696e67223a747275657d",
+        "13, little-endian, then {\"ping\":true}",
+    );
+    std::test::assert(node::vision_pong(pong()), "the encoder's answer, whole");
+    std::test::assert(
+        !node::vision_pong(std::bytes::slice(pong(), 0, 20)),
+        "cut short, it is not yet",
+    );
+    std::test::assert(
+        !node::vision_pong(frame("{\"ok\":false}", 0)),
+        "one that says it is not ok is not",
+    );
+    std::test::assert(!node::vision_pong(frame("{\"ok\":true}", 3)), "nor one with rows after it");
+    std::test::assert(!node::vision_pong(b"HTTP/1.1 400"), "nor another server's");
+    std::test::assert(!node::vision_pong(b""), "nor nothing");
+
+    // ---- what a seat waiting for its encoder does ---------------------------------------
+    std::test::assert_eq_str(node::vision_next(false, false, 0), "ended", "an encoder that ended");
+    std::test::assert_eq_str(node::vision_next(true, true, 0), "ready", "one that answers");
+    std::test::assert_eq_str(
+        node::vision_next(true, false, 299 * S),
+        "wait",
+        "one loading, within 300 s",
+    );
+    std::test::assert_eq_str(node::vision_next(true, false, 300 * S), "late", "past them");
+    std::test::assert_eq_str(
+        node::vision_next(true, true, 400 * S),
+        "ready",
+        "one that answers is ready, however late",
+    );
+
+    // ---- its port: one no other seat's server or encoder was given ----------------------
+    let base = listen_from(46000 + std::process::pid() % 5000);
+    std::io::tcp::__close_fd(base.fd);
+    let mut runs = node::Runs { };
+    runs.items.push(node::Run { seat: "a", port: base.port, vision_port: base.port + 1 })
+    or discard;
+    let got = node::unheld_port(base.port, runs, base.port + 2);
+    std::test::assert(
+        got > base.port + 2 || got < 0,
+        "not a server's, not an encoder's that listens only once loaded, not the one beside it: "
+            + to_string(got),
+    );
+    std::test::assert_eq_str(
+        node::stopped_vision(node::Run { seat: "a", vision: "x.vision" }).vision,
+        "",
+        "an encoder removed is not removed again as its seat's end is said",
+    );
+}
+
+/// The encoder's answer to its health check, of `json`, then a u64 of `rows`.
+fn frame(json: String, rows: Int) -> Bytes {
+    let b = std::bytes::BytesBuilder { };
+    b.append_u32_le(len(json));
+    b.append_str(json);
+    b.append_u64_le(rows);
+    return b.finish() or b"";
+}
+
+fn pong() -> Bytes {
+    return frame("{\"ok\":true}", 0);
+}
+
+/// Images reach a seat of the pair that reads them as vLLM's do; a video
+/// never reaches its engine.
+fn images() {
+    let seat = node::managed_seat("http://127.0.0.1:1/v1", config(true, true, LEADER), "k");
+    std::test::assert(seat.images, "the seat takes images");
+    let ask = "{\"model\": \"m\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"what is \"}, {\"type\": \"input_image\", \"image_url\": \""
+        + IMG
+        + "\", \"detail\": \"auto\"}, {\"type\": \"input_video\", \"video_url\": \"https://example.com/v.mp4\"}, {\"type\": \"video_url\", \"video_url\": {\"url\": \"https://example.com/w.mp4\"}}, {\"type\": \"input_text\", \"text\": \"this?\"}]}]}";
+    let sent = node::compat_request(ask, seat);
+    std::test::assert(
+        std::str::contains(
+            sent,
+            "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"what is \"},{\"type\":\"image_url\",\"image_url\":{\"url\":\""
+                + IMG + "\"}},{\"type\":\"text\",\"text\":\"this?\"}]}]",
+        ),
+        "the image in its place, an image_url part: " + sent,
+    );
+    std::test::assert(
+        !std::str::contains(sent, "video") && !std::str::contains(sent, "mp4"),
+        "and no video reaches the engine, which would fetch a video's address before refusing it: "
+            + sent,
+    );
+    let text = node::managed_seat("http://127.0.0.1:1/v1", config(true, false, LEADER), "k");
+    let r = node::run_compat("resp_1", "m", ask, text);
+    std::test::assert(
+        r.outcome == "failed" && r.refused == "input",
+        "a seat of the pair whose variant reads none refuses an image, the caller's error",
+    );
+}
+
+// ---- a runner -------------------------------------------------------------------------
+
+locus Told {
+    params { file: String = ""; }
+    bus { subscribe node::FetchUpdated as on_told; }
+    fn on_told(f: node::FetchState) {
+        std::io::fs::write_file_append(self.file, f.seat + "\t" + f.status + "\t" + f.reason + "\n")
+        or discard;
+    }
+}
+
+/// A stub encoder: it loads for a while (listening on nothing), then
+/// listens at `port`, says so in `data/listening`, and answers each health
+/// check, read whole and as the encoder reads it, with the encoder's answer.
+locus Encoder {
+    params { port: Int = 0; data: String = ""; }
+    run() {
+        std::time::sleep(1500ms);
+        let fd = std::io::tcp::__listen_socket("127.0.0.1", self.port);
+        if fd < 0 { return; }
+        std::io::fs::write_file(self.data + "/listening", "yes\n") or discard;
+        while true {
+            let conn = std::io::tcp::accept_one(fd) or - 1;
+            if conn < 0 { return; }
+            std::io::tcp::set_recv_timeout(conn, 2s) or discard;
+            let s = std::io::tcp::Stream { conn_fd: conn, owns_fd: false };
+            let got = std::bytes::BytesBuilder { };
+            let mut n = 0;
+            while got.len() < 17 && n < 8 {
+                let part = s.recv_bytes(17 - got.len()) or b"";
+                if len(part) == 0 { break; }
+                got.append(part);
+                n = n + 1;
+            }
+            let asked = got.finish() or b"";
+            if std::hex::encode(asked) == std::hex::encode(node::vision_ping()) {
+                s.send_bytes(pong()) or discard;
+            }
+            std::io::tcp::close_fd(conn);
+        }
+    }
+}
+
+/// A port where nothing answers: each connection closed unread.
+locus Mute {
+    params { fd: Int = -1; }
+    run() {
+        while true {
+            let conn = std::io::tcp::accept_one(self.fd) or - 1;
+            if conn < 0 { return; }
+            std::io::tcp::close_fd(conn);
+        }
+    }
+}
+
+main locus App {
+    params {
+        encoder: Encoder = Encoder { };
+        mute: Mute = Mute { };
+        runner: node::Runner = node::Runner { };
+        data: String = "";
+        serving_pid: Int = 0;
+    }
+    placement {
+        encoder: cooperative(pool = io);
+        mute: cooperative(pool = quiet);
+        runner: pinned;
+    }
+    run() {
+        let told_file = self.data + "/told";
+        // its server started once its encoder answers, never before
+        let starts = "ready\tstarting\tits server is loading the model\n";
+        let told = told_once(told_file, starts);
+        std::test::assert(
+            std::str::contains(told, starts),
+            "once its encoder answers, its server starts: " + told,
+        );
+        std::test::assert_eq_str(
+            std::io::fs::read_file(self.data + "/order") or "",
+            "after\n",
+            "after the encoder began answering, not before",
+        );
+        let server = std::str::parse_int(
+            std::str::trim(std::io::fs::read_file(self.data + "/server.pid") or ""),
+        )
+        or 0;
+        std::test::assert(server > 0 && node::alive(server), "its server runs");
+        node::end_process(server);
+
+        // an encoder that never answers: the start ends at 300 s, and the
+        // seat starts again as any server that ended
+        let late = "late\tstarting\trestarting after its server ended (its vision encoder did not answer within 300 s: loading the vision tower), attempt 1\n";
+        let told = told_once(told_file, late);
+        std::test::assert(std::str::contains(told, late), "one that never answers: " + told);
+        // one that ended before it answered
+        let crashed = "crashed\tstarting\trestarting after its server ended (its vision encoder ended: RuntimeError: No CUDA GPUs are available), attempt 1\n";
+        let told = told_once(told_file, crashed);
+        std::test::assert(std::str::contains(told, crashed), "one that ended: " + told);
+        std::test::assert(
+            !std::io::fs::file_exists(self.data + "/late.started")
+                && !std::io::fs::file_exists(self.data + "/crashed.started"),
+            "and neither's server was started",
+        );
+        // one that ended while its seat served: the seat's server stopped too,
+        // never left serving with every image refused
+        let serving = "serving\tstarting\trestarting after its server ended (its vision encoder ended: Killed), attempt 1\n";
+        let told = told_once(told_file, serving);
+        std::test::assert(std::str::contains(told, serving), "one that ended serving: " + told);
+        ends_within(self.serving_pid);
+        std::test::assert(!node::alive(self.serving_pid), "its seat's server is stopped with it");
+    }
+}
+
+fn told_once(file: String, line: String) -> String {
+    let mut told = std::io::fs::read_file(file) or "";
+    let mut i = 0;
+    while i < 300 && !std::str::contains(told, line) {
+        std::time::sleep(50ms);
+        told = std::io::fs::read_file(file) or "";
+        i = i + 1;
+    }
+    return told;
+}
+
+fn ends_within(pid: Int) {
+    let mut i = 0;
+    while i < 300 && node::alive(pid) {
+        std::time::sleep(50ms);
+        i = i + 1;
+    }
+}
+
+/// A process standing in for an encoder or a server, running `argv`.
+fn stand_in(data: String, name: String, argv: String) -> Int {
+    return node::launch(data, data + "/run/" + name + ".out", argv, "tensorfold", "");
+}
+
+/// A stand-in that has already ended.
+fn ended(data: String, name: String) -> Int {
+    let pid = stand_in(data, name, "true");
+    let mut i = 0;
+    while i < 50 && node::alive(pid) {
+        std::time::sleep(100ms);
+        i = i + 1;
+    }
+    return pid;
+}
+
+/// A server's command that says whether its seat's encoder was answering
+/// when it began (`order`), and its pid; or, for `marker`, only that it
+/// began.
+fn server_argv(data: String) -> String {
+    return "sh\n-c\nif test -f \"$0/listening\"; then echo after; else echo before; fi > \"$0/order\"; echo $$ > \"$0/server.pid\"; exec sleep 60\n"
+        + data;
+}
+
+fn marker_argv(data: String, name: String) -> String {
+    return "sh\n-c\ntouch \"$0/" + name + ".started\"; exec sleep 60\n" + data;
+}
+
+type Listening { fd: Int = -1; port: Int = -1; }
+
+fn listen_from(from: Int) -> Listening {
+    let mut port = from;
+    while port < from + 500 {
+        let fd = std::io::tcp::__listen_socket("127.0.0.1", port);
+        if fd >= 0 { return Listening { fd: fd, port: port }; }
+        port = port + 1;
+    }
+    return Listening { };
+}
+
+/// A config a restart's start refuses at its tokenizer, so a start again
+/// shows as that refusal and starts nothing.
+const CONFIG: String = "{\"model\": \"m\", \"runtime\": {\"server\": \"llama-server\", \"artifact\": {\"kind\": \"archive\", \"sha256\": \"x\"}}, \"variant\": {\"id\": \"v\", \"files\": [], \"tokenizer_class\": \"PreTrainedTokenizerFast\"}}";
+
+fn main() {
+    rules();
+    images();
+
+    let data = "/tmp/voice-vision-test-" + to_string(std::process::pid());
+    node::run_out("mkdir\n-p\n" + data + "/run");
+    let sink = Told { file: data + "/told" };
+    let id = "vision-test-" + to_string(std::process::pid());
+    let now = std::time::monotonic_ns();
+    // the stub encoder's port, free now and taken once it has loaded
+    let free = listen_from(42000 + std::process::pid() % 6000);
+    std::io::tcp::__close_fd(free.fd);
+    let mute = listen_from(free.port + 1);
+    let ready_encoder = stand_in(data, "ready.vision", "sleep\n60");
+    let late_encoder = stand_in(data, "late.vision", "sleep\n60");
+    let serving_pid = stand_in(data, "serving", "sleep\n60");
+    std::io::fs::write_file(
+        data + "/run/late.vision.log",
+        "importing torch\nloading the vision tower\n",
+    )
+    or discard;
+    std::io::fs::write_file(
+        data + "/run/crashed.vision.log",
+        "Traceback (most recent call last):\nRuntimeError: No CUDA GPUs are available\n",
+    )
+    or discard;
+    std::io::fs::write_file(data + "/run/serving.vision.log", "listening on 127.0.0.1:1\nKilled\n")
+    or discard;
+    let mute_health = "http://127.0.0.1:" + to_string(mute.port) + "/health";
+    let mut runs = node::Runs { };
+    runs.items.push(node::Run {
+        seat: "ready",
+        server: "tensorfold",
+        spans: true,
+        health: mute_health,
+        log: data + "/run/ready.log",
+        config: CONFIG,
+        began: now,
+        vision: "voice." + id + ".ready.vision",
+        vision_pid: ready_encoder,
+        vision_port: free.port,
+        vision_log: data + "/run/ready.vision.log",
+        held: server_argv(data),
+        held_said: "its server is loading the model",
+    })
+    or discard;
+    runs.items.push(node::Run {
+        seat: "late",
+        server: "tensorfold",
+        spans: true,
+        health: mute_health,
+        log: data + "/run/late.log",
+        config: CONFIG,
+        began: now - 301 * S,
+        vision: "voice." + id + ".late.vision",
+        vision_pid: late_encoder,
+        vision_port: mute.port,
+        vision_log: data + "/run/late.vision.log",
+        held: marker_argv(data, "late"),
+        held_said: "its server is loading the model",
+    })
+    or discard;
+    runs.items.push(node::Run {
+        seat: "crashed",
+        server: "tensorfold",
+        spans: true,
+        health: mute_health,
+        log: data + "/run/crashed.log",
+        config: CONFIG,
+        began: now,
+        vision: "voice." + id + ".crashed.vision",
+        vision_pid: ended(data, "crashed.vision"),
+        vision_port: mute.port,
+        vision_log: data + "/run/crashed.vision.log",
+        held: marker_argv(data, "crashed"),
+        held_said: "its server is loading the model",
+    })
+    or discard;
+    runs.items.push(node::Run {
+        seat: "serving",
+        phase: "up",
+        server: "tensorfold",
+        spans: true,
+        pid: serving_pid,
+        health: mute_health,
+        log: data + "/run/serving.log",
+        config: CONFIG,
+        began: now,
+        vision: "voice." + id + ".serving.vision",
+        vision_pid: ended(data, "serving.vision"),
+        vision_port: mute.port,
+        vision_log: data + "/run/serving.vision.log",
+    })
+    or discard;
+    App {
+        encoder: Encoder { port: free.port, data: data },
+        mute: Mute { fd: mute.fd },
+        runner: node::Runner {
+            id: id,
+            data: data,
+            runs: runs,
+            assigned: "ready\nlate\ncrashed\nserving\n",
+            heard: true,
+            sockets: data + "/tcp",
+        },
+        data: data,
+        serving_pid: serving_pid,
+    };
+    node::end_process(ready_encoder);
+    node::end_process(late_encoder);
+    node::end_process(serving_pid);
+    node::run_out("rm\n-rf\n" + data);
+}

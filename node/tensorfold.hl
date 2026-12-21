@@ -948,13 +948,16 @@ const RANK_SECRET_MOUNT: String = "/run/voice/rank-secret";
 /// IPv4 address: the engine meets its ranks on no other) and serves; rank
 /// 1 follows it. The model thinks unless a request says not to, and a
 /// reply is at most 32,768 tokens unless it asks for fewer, as 0.7.5's are;
-/// every other setting is the engine's own.
+/// every other setting is the engine's own. Rank 0 of a seat that reads
+/// images sends them to its vision encoder at `vision` on loopback
+/// (`vision_env`; 0 for none).
 fn upstream_launch(
     cluster: String,
     name: String,
     port: Int,
     context: Int,
-    shape: TfShape
+    shape: TfShape,
+    vision: Int
 ) -> RankLaunch {
     let rank = std::json::find_int_field(cluster, "rank");
     let env = dsv41_env(rank, context, shape) + "-e\nTF_TP_MASTER="
@@ -962,7 +965,7 @@ fn upstream_launch(
         + "\n-e\nTF_TP_PORT="
         + to_string(std::json::find_int_field(cluster, "master_port"))
         + "\n-e\nTF_RANK_SECRET_FILE="
-        + RANK_SECRET_MOUNT + "\n";
+        + RANK_SECRET_MOUNT + "\n" + (if rank == 0 { vision_env(vision) } else { "" });
     if rank > 0 {
         return RankLaunch { env: env, command: "/engine/bin/tf-dsv41\nfollow\n/model\n/assets" };
     }
@@ -1067,4 +1070,153 @@ fn write_rank_secret(path: String, cluster: String) -> Bool {
     let secret = std::json::find_string_field(cluster, "rank_secret");
     if !lower_hex(secret, 64) { return false; }
     return write_key_file(path, secret);
+}
+
+// ---- the vision encoder (a seat of upstream's pair that reads images) ----------
+//
+// DeepSeek-V4.1's vision tower runs outside the engine, as the archive's
+// Python encoder (`/engine/vision/vision_encoder.py`, runtimes/tensorfold-dsv41-mia
+// README, "Images: the vision encoder"): for each image of a request rank 0
+// sends it the image's bytes and puts the rows it returns in place of the
+// prompt's image positions. As the archive's recipe runs it (its start.sh
+// and scripts/config.sh at v1.5.2, their defaults), a seat whose runtime's
+// archive ships it and whose variant reads images (lib/work
+// `seat_takes_images`) has one encoder on rank 0's node: its own container
+// of the runtime's image, started before the ranks and waited for until it
+// answers its health check, so its weights are on the GPU when the engine's
+// boot check measures what is free. Rank 1 is told nothing of it: the
+// engine reads `TF_DSV41_VISION_ADDR` in rank 0's server alone, and the
+// ranks agree on the image settings `profile.env` gives both
+// (`TF_DSV41_IMAGES`, `TF_DSV41_BIAS_VL`), not on where rank 0's encoder
+// listens, a port rank 1's node does not know.
+
+/// True when a seat of `config` runs a vision encoder beside its rank: rank
+/// 0 of upstream TensorFold's pair, whose seat takes images (lib/work
+/// `seat_takes_images`: its variant reads them, its runtime's archive ships
+/// the encoder).
+fn seat_vision(config: String) -> Bool {
+    return upstream_pair(config) && work::seat_takes_images(config) && rank_of(config) == 0;
+}
+
+/// The encoder's caps, the engine's own in `profile.env`
+/// (`TF_DSV41_VISION_MAX_IMAGES`, `_MAX_ROWS`): at most 50 images and
+/// 40,000 image rows a request.
+const VISION_MAX_IMAGES: Int = 50;
+const VISION_MAX_ROWS: Int = 40000;
+
+/// How long a seat's encoder may take to answer its health check before its
+/// ranks start (the recipe's `VISION_WAIT`, 300 s): past it the seat's
+/// start has ended, and is started again as any server that ended is.
+const VISION_WAIT_NS: Int = 300000000000;
+
+/// The encoder's program in the archive.
+const VISION_ENCODER: String = "/engine/vision/vision_encoder.py";
+
+/// The encoder's container, beside its seat's (`container`), so a node's
+/// sweep of its own containers removes it with the rest.
+fn vision_container(container: String) -> String {
+    return container + ".vision";
+}
+
+/// What rank 0 is told of its seat's encoder at `port` on loopback, an
+/// `-e` line; "" for none (`port` 0).
+fn vision_env(port: Int) -> String {
+    if port <= 0 { return ""; }
+    return "-e\nTF_DSV41_VISION_ADDR=127.0.0.1:" + to_string(port) + "\n";
+}
+
+/// `docker run` for a seat's vision encoder, one argument a line, as the
+/// recipe runs it: its own container of the runtime's image (`image`, by
+/// digest), labelled with the node that owns it, with the GPUs, on the
+/// host's network (it listens on loopback alone, at `port`), its memory
+/// capped at 6 GiB; the seat's weights (`models`, the encoder reads its
+/// vision tensors from the model's own files) and the store they link into
+/// (`data`'s blobs), and the engine (`engine`, its encoder's files), all
+/// read-only; its weights loaded before it listens (`VISION_PRELOAD`),
+/// glibc handing its scratch back, no bytecode written into the read-only
+/// engine; then Python on the encoder, at the engine's caps, its weights
+/// kept resident and no embedding cache.
+fn vision_argv(
+    name: String,
+    owner: String,
+    data: String,
+    models: String,
+    engine: String,
+    image: String,
+    port: Int
+) -> String {
+    return "docker\nrun\n--rm\n--init\n--name\n" + name + "\n--label\n" + OWNER_LABEL + "=" + owner
+        + "\n--gpus\nall\n--network\nhost\n--memory=6g\n-e\nVISION_PRELOAD=1\n-e\nMALLOC_ARENA_MAX=2\n-e\nMALLOC_MMAP_THRESHOLD_=131072\n-e\nMALLOC_TRIM_THRESHOLD_=131072\n-e\nPYTHONDONTWRITEBYTECODE=1\n-v\n"
+        + models + ":/model:ro\n-v\n" + data + "/blobs:" + data + "/blobs:ro\n-v\n" + engine
+        + ":/engine:ro\n--entrypoint\npython3\n" + image + "\n" + VISION_ENCODER
+        + "\n--model\n/model\n--host\n127.0.0.1\n--port\n" + to_string(port) + "\n--max-images\n"
+        + to_string(VISION_MAX_IMAGES) + "\n--max-rows\n" + to_string(VISION_MAX_ROWS)
+        + "\n--idle-unload-s\n0\n--cache-mib\n0";
+}
+
+/// The encoder's health check, one frame: a little-endian u32 length, then
+/// `{"ping":true}`.
+fn vision_ping() -> Bytes {
+    let body = "{\"ping\":true}";
+    let b = std::bytes::BytesBuilder { };
+    b.append_u32_le(len(body));
+    b.append_str(body);
+    return b.finish() or b"";
+}
+
+/// The most of an answer to the health check read: its length, `{"ok":true}`
+/// and its u64, with room to spare.
+const VISION_PONG_MAX: Int = 256;
+
+/// Whether `reply` is the encoder's answer to its health check, whole: a
+/// little-endian u32 length, that much JSON whose `ok` is true, then a
+/// little-endian u64 zero (the bytes of rows that follow: none).
+fn vision_pong(reply: Bytes) -> Bool {
+    let n = std::bytes::read_u32_le(reply, 0) or { return false; };
+    if n < 2 || len(reply) < 4 + n + 8 { return false; }
+    let head = std::str::from_bytes(std::bytes::slice(reply, 4, 4 + n));
+    if !std::json::valid_object(head) || !std::json::find_bool_field(head, "ok") { return false; }
+    let rows = std::bytes::read_u64_le(reply, 4 + n) or { return false; };
+    return rows == 0;
+}
+
+/// True when the encoder at `port` on loopback answers its health check
+/// (`vision_ping`, `vision_pong`) within two seconds. It listens only once
+/// its weights are loaded, so until then it refuses the connection.
+@unbounded
+fn vision_ready(port: Int) -> Bool {
+    let fd = std::io::tcp::connect_within("127.0.0.1", port, 1s) or { return false; };
+    std::io::tcp::set_recv_timeout(fd, 2s) or {
+        std::io::tcp::close_fd(fd);
+        return false;
+    };
+    let s = std::io::tcp::Stream { conn_fd: fd, owns_fd: false };
+    s.send_bytes(vision_ping()) or {
+        std::io::tcp::close_fd(fd);
+        return false;
+    };
+    let got = std::bytes::BytesBuilder { };
+    let mut reads = 0;
+    let mut whole = false;
+    while !whole && reads < 8 && got.len() < VISION_PONG_MAX {
+        let part = s.recv_bytes(VISION_PONG_MAX - got.len()) or b"";
+        if len(part) == 0 { break; }
+        got.append(part);
+        reads = reads + 1;
+        whole = vision_pong(got.snapshot() or b"");
+    }
+    std::io::tcp::close_fd(fd);
+    return whole;
+}
+
+/// What a seat waiting for its encoder does next, from whether the
+/// encoder's process runs (`alive`), whether it answers its health check
+/// (`ready`) and how long it has been waited for (`waited`, ns): `ended`
+/// when it ended, `ready` to start the ranks, `late` past `VISION_WAIT_NS`,
+/// else `wait`.
+fn vision_next(alive: Bool, ready: Bool, waited: Int) -> String {
+    if !alive { return "ended"; }
+    if ready { return "ready"; }
+    if waited >= VISION_WAIT_NS { return "late"; }
+    return "wait";
 }

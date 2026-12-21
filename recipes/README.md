@@ -144,7 +144,10 @@ it says `image_input: true` and is served by `tensorfold-mia-1.5.2`, Mia's
 recipe at v1.5.2, whose archive ships the recipe's vision encoder (a
 variant that reads images is placed only on a runtime that reads them, and
 `exl3-2.9bpw-ablit` only on one that reads none, so it stays on 1.4.5). Its
-node runs the encoder beside rank 0 (docs/internals.md). It pins nothing
+node runs the encoder beside rank 0 (docs/internals.md); an encoder that
+ends while the seat serves is started again alone, the seat serving text
+meanwhile, and one that keeps failing is given up on, the seat saying it
+takes no images. It pins nothing
 its step makes yet: with images on, the step plans a Triton kernel more
 than 1.4.5's (131, not 130), so 1.4.5's `aot.tar` does not apply, and its
 inputs are pinned once a pair has made them; until then a seat of it says

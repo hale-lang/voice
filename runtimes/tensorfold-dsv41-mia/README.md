@@ -175,6 +175,12 @@ weights link into, and picks the port):
 - Its health check is one frame on the port: a little-endian `u32` length,
   then `{"ping":true}`; the answer is a `u32` length, `{"ok":true}` and a
   `u64` zero. The engine probes it the same way before sending images.
+- An encoder that ends while rank 0 serves is replaced alone, at the same
+  address (the recipe's `./start.sh vision`): the engine connects to it
+  afresh for each image (patch 0096) and answers an image `503
+  vision_unavailable` while it cannot (0087, 0096). The node does the same,
+  after a server's waits, and gives up after five fast failures in a row,
+  the seat serving text.
 
 ## The engine's settings
 

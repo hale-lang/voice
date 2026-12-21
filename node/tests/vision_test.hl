@@ -5,10 +5,14 @@
 // before the ranks and waits until it answers its health check (one frame:
 // a little-endian u32 length and `{"ping":true}`; the answer `{"ok":true}`
 // and a u64 zero); then rank 0 is told where it listens. An encoder that
-// ends, or does not answer within 300 s, ends the seat's start; one that
-// ends while the seat serves ends its server too, and the seat starts again
-// as any server that ended does. The seat's engine is handed a request's
-// images as vLLM's is, and never a video.
+// ends, or does not answer within 300 s, ends the seat's start, which starts
+// again as any server that ended does. One that ends while the seat serves
+// is started again alone, after a server's waits, the seat up and saying so
+// and its server serving text; past five fast failures in a row it is
+// given up on, the seat saying it takes no images. The seat's engine is
+// handed a request's images as vLLM's is, never a video, and an image it
+// answers `503 vision_unavailable` meanwhile is a failure another seat may
+// serve.
 //
 // Then a runner, with stand-ins: a stub encoder that listens only after a
 // while and answers the health check, a port that answers nothing, and
@@ -155,6 +159,92 @@ fn rules() {
         "",
         "an encoder removed is not removed again as its seat's end is said",
     );
+
+    // ---- a running seat's encoder: started again alone, or given up on ------------------
+    let now = 5000 * S;
+    let serving = node::Run {
+        seat: "a",
+        vision: "x.vision",
+        vision_began: now - 60 * S,
+        vision_up: true,
+    };
+    std::test::assert_eq_str(
+        node::vision_serving(serving, now),
+        "watch",
+        "one that serves is watched",
+    );
+    let mut held = serving;
+    held.held = "argv";
+    std::test::assert_eq_str(
+        node::vision_serving(held, now),
+        "none",
+        "one whose seat's start waits for it is the start's",
+    );
+    let first = node::vision_failed(serving, now, "ended: Killed");
+    std::test::assert(
+        first.vision_attempt == 1 && first.vision_due == now + 5 * S && !first.vision_gone
+            && !first.vision_up && first.vision_pid == 0,
+        "one that ended is started again in 5 s, its first attempt",
+    );
+    std::test::assert_eq_str(
+        first.vision_said,
+        "its vision encoder ended: Killed; it starts again (attempt 1): images are unavailable meanwhile, text is served",
+        "the seat says so, serving text",
+    );
+    std::test::assert_eq_str(node::vision_serving(first, now + 4 * S), "none", "within its wait");
+    std::test::assert_eq_str(node::vision_serving(first, now + 5 * S), "restart", "after it");
+    let mut third = first;
+    third.vision_attempt = 2;
+    third.vision_began = now - 30 * S;
+    std::test::assert(
+        node::vision_failed(third, now, "ended: x").vision_due == now + 60 * S,
+        "a server's waits: 5 s, 15 s, 60 s, then 5 min",
+    );
+    let mut stable = first;
+    stable.vision_attempt = 4;
+    stable.vision_began = now - 601 * S;
+    std::test::assert(
+        node::vision_failed(stable, now, "ended: x").vision_attempt == 1,
+        "one that ran ten minutes counts from the first again",
+    );
+    let mut flaky = first;
+    flaky.vision_attempt = 5;
+    flaky.vision_began = now - 10 * S;
+    let gone = node::vision_failed(flaky, now, "ended: Segmentation fault");
+    std::test::assert(
+        gone.vision_gone && gone.vision_due == 0
+            && node::vision_serving(gone, now + 1000 * S) == "none",
+        "past five fast failures in a row it is given up on, never started again",
+    );
+    std::test::assert_eq_str(
+        gone.vision_said,
+        "its vision encoder keeps failing (ended: Segmentation fault), so this seat takes no images until it is started again; text is served",
+        "the seat says it takes no images, and serves text",
+    );
+
+    // ---- what a seat whose start its encoder ended says -------------------------------
+    std::test::assert_eq_str(
+        node::ended_said("ended", "Traceback\nRuntimeError: boom\n"),
+        "its vision encoder ended: RuntimeError: boom",
+        "once, as the encoder's, not as a server's that never started",
+    );
+    std::test::assert_eq_str(
+        node::ended_said("", "boom\n"),
+        "its server ended: boom",
+        "a server's as before",
+    );
+    std::test::assert_eq_str(
+        node::start_reason(node::Restart { attempt: 2, reason: "x", encoder: "ended" }),
+        "restarting after its vision encoder ended (x), attempt 2",
+        "a start again after its encoder ended the start",
+    );
+    std::test::assert_eq_str(
+        node::end_reason(
+            node::Restart { attempt: 6, reason: "x", encoder: "ended", looping: true },
+        ),
+        "its vision encoder keeps failing its start: x",
+        "and one that keeps failing",
+    );
 }
 
 /// The encoder's answer to its health check, of `json`, then a u64 of `rows`.
@@ -191,6 +281,32 @@ fn images() {
         !std::str::contains(sent, "video") && !std::str::contains(sent, "mp4"),
         "and no video reaches the engine, which would fetch a video's address before refusing it: "
             + sent,
+    );
+    // its encoder down: the engine answers an image 503 vision_unavailable
+    // (Mia's patch 0096), which is the seat's failure, retryable: another
+    // seat may serve it, and the caller is told why, never answered without
+    // the image
+    let down = node::drain(
+        node::upstream_for(
+            "resp_0",
+            "m",
+            ask,
+            seat,
+            503,
+            "{\"error\": {\"message\": \"vision encoder sidecar unavailable\", \"type\": \"server_error\", \"code\": \"vision_unavailable\"}}",
+        ),
+    );
+    std::test::assert(
+        down.outcome == "failed" && down.refused == ""
+            && down.failure
+            == "the upstream answered 503 (vision_unavailable): vision encoder sidecar unavailable",
+        "an image the engine cannot read now is the seat's failure: " + down.failure,
+    );
+    std::test::assert(
+        std::str::contains(node::run_failed_result("resp_0", down), "\"code\":\"engine_failed\"")
+            && std::str::contains(node::run_failed_result("resp_0", down), "\"retryable\":true")
+            && std::str::contains(node::run_failed_result("resp_0", down), "vision_unavailable"),
+        "a retryable engine failure that says why: " + node::run_failed_result("resp_0", down),
     );
     let text = node::managed_seat("http://127.0.0.1:1/v1", config(true, false, LEADER), "k");
     let r = node::run_compat("resp_1", "m", ask, text);
@@ -262,6 +378,7 @@ main locus App {
         runner: node::Runner = node::Runner { };
         data: String = "";
         serving_pid: Int = 0;
+        flaky_pid: Int = 0;
     }
     placement {
         encoder: cooperative(pool = io);
@@ -277,39 +394,78 @@ main locus App {
             std::str::contains(told, starts),
             "once its encoder answers, its server starts: " + told,
         );
+        // the server writes it as it begins, which a loaded machine runs late
         std::test::assert_eq_str(
-            std::io::fs::read_file(self.data + "/order") or "",
+            written_once(self.data + "/order"),
             "after\n",
             "after the encoder began answering, not before",
         );
-        let server = std::str::parse_int(
-            std::str::trim(std::io::fs::read_file(self.data + "/server.pid") or ""),
-        )
+        let server = std::str::parse_int(std::str::trim(written_once(self.data + "/server.pid")))
         or 0;
         std::test::assert(server > 0 && node::alive(server), "its server runs");
         node::end_process(server);
+        // its server's run counted from the server's start, not the
+        // encoder's (which began long before): a quick end is its next
+        // attempt, not a first after a stable run
+        let quick = "ready\tstarting\trestarting after its server ended (it wrote nothing), attempt 4\n";
+        let told = told_once(told_file, quick);
+        std::test::assert(
+            std::str::contains(told, quick),
+            "measured from its server's start: " + told,
+        );
 
         // an encoder that never answers: the start ends at 300 s, and the
         // seat starts again as any server that ended
-        let late = "late\tstarting\trestarting after its server ended (its vision encoder did not answer within 300 s: loading the vision tower), attempt 1\n";
+        let late = "late\tstarting\trestarting after its vision encoder did not answer within 300 s (loading the vision tower), attempt 1\n";
         let told = told_once(told_file, late);
         std::test::assert(std::str::contains(told, late), "one that never answers: " + told);
         // one that ended before it answered
-        let crashed = "crashed\tstarting\trestarting after its server ended (its vision encoder ended: RuntimeError: No CUDA GPUs are available), attempt 1\n";
+        let crashed = "crashed\tstarting\trestarting after its vision encoder ended (RuntimeError: No CUDA GPUs are available), attempt 1\n";
         let told = told_once(told_file, crashed);
         std::test::assert(std::str::contains(told, crashed), "one that ended: " + told);
+        // one its assignment no longer holds says so once, as the encoder's
+        let orphan = "orphan\tdown\tits vision encoder ended: RuntimeError: No CUDA GPUs are available\n";
+        let told = told_once(told_file, orphan);
+        std::test::assert(std::str::contains(told, orphan), "said once: " + told);
         std::test::assert(
             !std::io::fs::file_exists(self.data + "/late.started")
                 && !std::io::fs::file_exists(self.data + "/crashed.started"),
             "and neither's server was started",
         );
-        // one that ended while its seat served: the seat's server stopped too,
-        // never left serving with every image refused
-        let serving = "serving\tstarting\trestarting after its server ended (its vision encoder ended: Killed), attempt 1\n";
-        let told = told_once(told_file, serving);
-        std::test::assert(std::str::contains(told, serving), "one that ended serving: " + told);
-        ends_within(self.serving_pid);
-        std::test::assert(!node::alive(self.serving_pid), "its seat's server is stopped with it");
+
+        // one that ended while its seat served: started again alone, its
+        // seat up and serving text meanwhile
+        let ended = "serving\tup\tits vision encoder ended: Killed; it starts again (attempt 1): images are unavailable meanwhile, text is served\n";
+        let told = told_once(told_file, ended);
+        std::test::assert(std::str::contains(told, ended), "one that ended serving: " + told);
+        let restarting = "serving\tup\tits vision encoder is restarting (attempt 1), loading its weights: images are unavailable meanwhile, text is served\n";
+        let told = told_once(told_file, restarting);
+        std::test::assert(std::str::contains(told, restarting), "started again after 5 s: " + told);
+        let back = "serving\tup\t\n";
+        let told = told_once(told_file, back);
+        std::test::assert(
+            std::str::contains(told, back),
+            "and serving again once it answers: " + told,
+        );
+        std::test::assert(node::alive(self.serving_pid), "its server served all along");
+        let again = std::str::parse_int(std::str::trim(written_once(self.data + "/again.pid")))
+        or 0;
+        std::test::assert(again > 0, "the encoder started again is the seat's own command");
+        node::end_process(again);
+        // one restarted that did not answer within 300 s fails as one that ended
+        let slow = "slow\tup\tits vision encoder did not answer within 300 s: still loading; it starts again (attempt 1): images are unavailable meanwhile, text is served\n";
+        let told = told_once(told_file, slow);
+        std::test::assert(std::str::contains(told, slow), "a restart that never answers: " + told);
+        // one that keeps failing is given up on: text served, images said gone
+        let flaky = "flaky\tup\tits vision encoder keeps failing (ended: Segmentation fault), so this seat takes no images until it is started again; text is served\n";
+        let told = told_once(told_file, flaky);
+        std::test::assert(std::str::contains(told, flaky), "given up on: " + told);
+        std::test::assert(node::alive(self.flaky_pid), "its server still serves text");
+        std::test::assert(
+            !std::str::contains(told, "flaky\tup\tits vision encoder is restarting")
+                && !std::str::contains(told, "flaky\tstarting"),
+            "and it is not started again: " + told,
+        );
     }
 }
 
@@ -322,6 +478,19 @@ fn told_once(file: String, line: String) -> String {
         i = i + 1;
     }
     return told;
+}
+
+/// What `file` holds once it holds a whole line, read every 50 ms for up
+/// to 15 s: as it is then if it never does.
+fn written_once(file: String) -> String {
+    let mut text = std::io::fs::read_file(file) or "";
+    let mut i = 0;
+    while i < 300 && !std::str::ends_with(text, "\n") {
+        std::time::sleep(50ms);
+        text = std::io::fs::read_file(file) or "";
+        i = i + 1;
+    }
+    return text;
 }
 
 fn ends_within(pid: Int) {
@@ -392,6 +561,11 @@ fn main() {
     let ready_encoder = stand_in(data, "ready.vision", "sleep\n60");
     let late_encoder = stand_in(data, "late.vision", "sleep\n60");
     let serving_pid = stand_in(data, "serving", "sleep\n60");
+    let slow_pid = stand_in(data, "slow", "sleep\n60");
+    let slow_encoder = stand_in(data, "slow.vision", "sleep\n60");
+    let flaky_pid = stand_in(data, "flaky", "sleep\n60");
+    std::io::fs::write_file(data + "/run/slow.vision.log", "still loading\n") or discard;
+    std::io::fs::write_file(data + "/run/flaky.vision.log", "Segmentation fault\n") or discard;
     std::io::fs::write_file(
         data + "/run/late.vision.log",
         "importing torch\nloading the vision tower\n",
@@ -413,7 +587,10 @@ fn main() {
         health: mute_health,
         log: data + "/run/ready.log",
         config: CONFIG,
-        began: now,
+        // its encoder began loading long ago, its server not yet
+        began: now - 700 * S,
+        vision_began: now,
+        attempt: 3,
         vision: "voice." + id + ".ready.vision",
         vision_pid: ready_encoder,
         vision_port: free.port,
@@ -430,6 +607,7 @@ fn main() {
         log: data + "/run/late.log",
         config: CONFIG,
         began: now - 301 * S,
+        vision_began: now - 301 * S,
         vision: "voice." + id + ".late.vision",
         vision_pid: late_encoder,
         vision_port: mute.port,
@@ -446,11 +624,29 @@ fn main() {
         log: data + "/run/crashed.log",
         config: CONFIG,
         began: now,
+        vision_began: now,
         vision: "voice." + id + ".crashed.vision",
         vision_pid: ended(data, "crashed.vision"),
         vision_port: mute.port,
         vision_log: data + "/run/crashed.vision.log",
         held: marker_argv(data, "crashed"),
+        held_said: "its server is loading the model",
+    })
+    or discard;
+    runs.items.push(node::Run {
+        seat: "orphan",
+        server: "tensorfold",
+        spans: true,
+        health: mute_health,
+        log: data + "/run/orphan.log",
+        config: CONFIG,
+        began: now,
+        vision_began: now,
+        vision: "voice." + id + ".orphan.vision",
+        vision_pid: ended(data, "orphan.vision"),
+        vision_port: mute.port,
+        vision_log: data + "/run/crashed.vision.log",
+        held: marker_argv(data, "orphan"),
         held_said: "its server is loading the model",
     })
     or discard;
@@ -466,8 +662,49 @@ fn main() {
         began: now,
         vision: "voice." + id + ".serving.vision",
         vision_pid: ended(data, "serving.vision"),
-        vision_port: mute.port,
+        vision_port: free.port,
         vision_log: data + "/run/serving.vision.log",
+        vision_cmd: "sh\n-c\necho $$ > \"$0/again.pid\"; exec sleep 60\n" + data,
+        vision_began: now - 60 * S,
+        vision_up: true,
+    })
+    or discard;
+    runs.items.push(node::Run {
+        seat: "slow",
+        phase: "up",
+        server: "tensorfold",
+        spans: true,
+        pid: slow_pid,
+        health: mute_health,
+        log: data + "/run/slow.log",
+        config: CONFIG,
+        began: now,
+        vision: "voice." + id + ".slow.vision",
+        vision_pid: slow_encoder,
+        vision_port: mute.port,
+        vision_log: data + "/run/slow.vision.log",
+        vision_began: now - 301 * S,
+        vision_attempt: 0,
+    })
+    or discard;
+    runs.items.push(node::Run {
+        seat: "flaky",
+        phase: "up",
+        server: "tensorfold",
+        spans: true,
+        pid: flaky_pid,
+        health: mute_health,
+        log: data + "/run/flaky.log",
+        config: CONFIG,
+        began: now,
+        vision: "voice." + id + ".flaky.vision",
+        vision_pid: ended(data, "flaky.vision"),
+        vision_port: mute.port,
+        vision_log: data + "/run/flaky.vision.log",
+        vision_cmd: marker_argv(data, "flaky"),
+        vision_began: now - 10 * S,
+        vision_up: true,
+        vision_attempt: 5,
     })
     or discard;
     App {
@@ -477,15 +714,19 @@ fn main() {
             id: id,
             data: data,
             runs: runs,
-            assigned: "ready\nlate\ncrashed\nserving\n",
+            assigned: "ready\nlate\ncrashed\nserving\nslow\nflaky\n",
             heard: true,
             sockets: data + "/tcp",
         },
         data: data,
         serving_pid: serving_pid,
+        flaky_pid: flaky_pid,
     };
     node::end_process(ready_encoder);
     node::end_process(late_encoder);
     node::end_process(serving_pid);
+    node::end_process(slow_pid);
+    node::end_process(slow_encoder);
+    node::end_process(flaky_pid);
     node::run_out("rm\n-rf\n" + data);
 }

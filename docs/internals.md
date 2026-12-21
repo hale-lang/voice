@@ -1246,15 +1246,35 @@ zero), up to 300 s: its 1 GiB of weights is then on the GPU before the
 engine's boot check measures what is free. Only then are the ranks
 started, rank 0 told where it listens (`TF_DSV41_VISION_ADDR`); rank 1 is
 told nothing, since the engine reads it in rank 0's server alone and the
-ranks agree only on the image settings `profile.env` gives both. An
-encoder that ends, or does not answer in 300 s, ends the seat's start; one
-that ends while the seat runs ends its server too (the node removes rank 0,
-whose follower then ends as it does at its leader's end): either way the
-seat starts again, encoder first, as a server that ended does (its waits,
-its ends counted, `down` once it keeps ending), its reason
-`its vision encoder ended: <its last line>`, never left serving with every
-image refused. A seat stopped stops its encoder with it, and a rank 0 that
-ends takes its encoder down. Images reach rank 0 as vLLM's do, `image_url`
+ranks agree only on the image settings `profile.env` gives both. The
+seat's load (`load_ms`) and the ten minutes a server runs before its end
+starts again at the first step are measured from the server's start, not
+the encoder's. An encoder that ends, or does not answer in 300 s, ends the
+seat's start, which starts again, encoder first, as a server that ended
+does (its waits, its ends counted, `down` once it keeps ending), its reason
+`restarting after its vision encoder ended (<its last line>)`, or, a seat
+no longer held, `its vision encoder ended: <its last line>`. One that ends
+once the server runs never stops the server, which reloads about 101 GB a
+rank: the node starts the encoder again alone (`watch_vision`), on its
+port, under its name and as it was started, after the waits a server's
+start again takes (5 s, 15 s, 60 s, then 5 min; a failure within ten
+minutes of its start counts as fast, one after a stable run counts from
+the first), and waits up to 300 s for it to answer again, as Mia's
+recipe's `./start.sh vision` replaces the encoder while rank 0 serves. The
+engine connects to it afresh for each image (Mia's patch 0096), so it
+needs no restart. Meanwhile the seat stays `up`, serving text, its reason
+saying the encoder ended and is restarting (images are unavailable, text
+is served), and empty again once it answers. Past five fast failures in a
+row (`VISION_RESTARTS_MAX`) the node gives up on it until the seat is
+started again: the seat stays `up`, serving text, its reason saying it
+takes no images. An image sent to the seat while its encoder is not
+serving is answered by the engine `503 vision_unavailable`; the node
+reports it a retryable `engine_failed` naming that, so the coordinator
+offers it to another seat that takes images, and with none answers the
+caller `502 upstream_failed` saying why: never answered without the image.
+The coordinator still offers images to such a seat: its node's seat report
+says the encoder's state only in the seat's reason. A seat stopped stops
+its encoder with it, and a rank 0 that ends takes its encoder down. Images reach rank 0 as vLLM's do, `image_url`
 parts of their `data:` URIs; no video reaches it (the api refuses one, and
 the chat wire carries none), since the encoder fetches a video's address
 before refusing it. A seat that leaves the

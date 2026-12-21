@@ -152,7 +152,8 @@ archive); 1.4.5's archive, published, is not rebuilt.
 published (`runtime-tensorfold-mia-1.5.2`) and says `image_input: true`:
 its archive ships the vision encoder, which a node runs beside rank 0 of a
 seat whose variant reads images (its own container of this image, started
-and answering before the ranks start; docs/internals.md). Only upstream's
+and answering before the ranks start, and started again alone should it
+end while they serve; docs/internals.md). Only upstream's
 pair may say `image_input`, and a variant is placed on it only when its
 model reads images, a text variant only on a runtime that reads none, so
 1214's `exl3-2.9bpw-ablit` stays on 1.4.5 and its

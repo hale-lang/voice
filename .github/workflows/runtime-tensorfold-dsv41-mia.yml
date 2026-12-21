@@ -1,10 +1,12 @@
 # The tensorfold-mia runtime's engine (runtimes/tensorfold-dsv41-mia): DeepSeek-V4.1's native CUDA pair from
 # upstream TensorFold at the commit Mia's AI Lab's two-Spark recipe pins, with that recipe's patch series applied,
-# built from source here, never on someone's machine, with the grammar library built from xgrammar's source and the
-# CPU tools and reference files the node's prepare step runs offline. It builds for the DGX Spark (aarch64, sm_121)
-# in the CUDA image the runtime runs in, by digest, on an arm64 runner: compiling needs no GPU, and the engine's host
-# tests run without one. Then, in the same image with no GPU and no network, the archive alone makes one placement's
-# Triton AOT set and RoPE tables at the recipe's shape: the prepare step's path, rehearsed.
+# built from source here, never on someone's machine, with the grammar library built from xgrammar's source, the
+# CPU tools and reference files the node's prepare step runs offline, the image codecs the engine loads and the
+# recipe's vision encoder. It builds for the DGX Spark (aarch64, sm_121) in the CUDA image the runtime runs in, by
+# digest, on an arm64 runner: compiling needs no GPU, and the engine's host tests run without one. Then, in the same
+# image with no GPU and no network, the archive alone makes one placement's Triton AOT set and RoPE tables at the
+# recipe's shape (the prepare step's path, rehearsed), and its vision encoder reads images and answers its health
+# check with the image's Python.
 #
 # Run by hand (Actions, "runtime: tensorfold-dsv41-mia", Run workflow), it builds and checks the same, then publishes
 # TENSORFOLD_VERSION once, as the release runtime-tensorfold-<version> holding the archive and its sha256. A
@@ -28,7 +30,7 @@ concurrency:
 
 env:
   # Mia's recipe's release whose engine this is
-  TENSORFOLD_VERSION: mia-1.4.5
+  TENSORFOLD_VERSION: mia-1.5.2
   # the image the runtime runs in (nvcr.io/nvidia/pytorch:26.07-py3), whose nvcc, glibc, Python, Triton and ptxas
   # the engine and the prepare step's tools are built and run with
   IMAGE: nvcr.io/nvidia/pytorch@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c
@@ -40,10 +42,19 @@ env:
   # the engine: upstream TensorFold at the commit Mia's recipe pins (scripts/config.sh TF_REF, after v1.4.2) ...
   ENGINE_REPO: https://github.com/ashhart/TensorFold
   ENGINE_COMMIT: 83b5b7f186570f74066f31454b43f499d54a8628
-  # ... with that recipe's patch series (zig/patches-upstream) at its tag v1.4.5; build.sh checks every patch and
-  # notice taken from it against its sha256
+  # ... with that recipe's patch series (zig/patches-upstream) and vision encoder (tools/vision) at its tag v1.5.2;
+  # build.sh checks every patch, file and notice taken from it against its sha256
   MIA_REPO: https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
-  MIA_COMMIT: e3571c7a4017cc47455e8a69ea9649f9c5df6448
+  MIA_COMMIT: f8a363081c04248f061b7432c17afa0036156c00
+  # the image codecs the engine loads, at the releases it pins and the recipe's zig/Dockerfile builds, by sha256
+  JPEG_TURBO_VERSION: 3.1.4.1
+  JPEG_TURBO_SHA256: ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022
+  WEBP_VERSION: 1.6.0
+  WEBP_SHA256: e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+  # the license texts of the vision encoder's sources, where they come from (build.sh checks each by sha256):
+  # DeepSeek's release, whose reference vision modules the recipe's are, and the encoder's origin
+  DEEPSEEK_LICENSE_URL: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/LICENSE
+  DSGX10_LICENSE_URL: https://raw.githubusercontent.com/blaesus/dsgx10/bc46ad23a3293aa681623b51c74ee0d02e57bcd8/LICENSE
   # the engine's .zig-version
   ZIG_URL: https://ziglang.org/download/0.17.0/zig-aarch64-linux-0.17.0.tar.xz
   ZIG_SHA256: 9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
@@ -88,13 +99,14 @@ jobs:
             [ "$ptxas" = "$PTXAS_VERSION" ] || { echo "::error::ptxas $ptxas, not $PTXAS_VERSION"; exit 1; }
             nccl=$(ldconfig -p | grep -o "/[^ ]*/libnccl\.so\.2$" | head -1)
             [ -n "$nccl" ] || { echo "::error::no libnccl.so.2 in the image"; exit 1; }
-            echo "Python $py, Triton $triton ($package), ptxas $ptxas, NCCL $(readlink -f "$nccl")"
+            command -v cmake >/dev/null || { echo "::error::no cmake in the image (the codecs build with it)"; exit 1; }
+            echo "Python $py, Triton $triton ($package), ptxas $ptxas, NCCL $(readlink -f "$nccl"), $(cmake --version | head -1)"
           '
 
       - name: The sources, each checked against its pin
         run: |
           set -eu
-          src="$RUNNER_TEMP/src"; mkdir -p "$src/recipe"
+          src="$RUNNER_TEMP/src"; mkdir -p "$src/recipe" "$src/codecs" "$src/licenses"
           fetch() { git init -q "$2"; git -C "$2" fetch -q --depth 1 "$1" "$3"; git -C "$2" checkout -q FETCH_HEAD; [ "$(git -C "$2" rev-parse HEAD)" = "$3" ]; }
           fetch "$ENGINE_REPO" "$src/TensorFold" "$ENGINE_COMMIT"
           fetch "$MIA_REPO" "$src/mia" "$MIA_COMMIT"
@@ -104,6 +116,12 @@ jobs:
           curl -fsSL -o "$src/zig.tar.xz" "$ZIG_URL"
           echo "$ZIG_SHA256  $src/zig.tar.xz" | sha256sum -c -
           mkdir -p "$src/zig" && tar -xJf "$src/zig.tar.xz" -C "$src/zig" --strip-components=1
+          jpeg="$src/codecs/libjpeg-turbo-$JPEG_TURBO_VERSION.tar.gz"; webp="$src/codecs/libwebp-$WEBP_VERSION.tar.gz"
+          curl -fsSL -o "$jpeg" "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$JPEG_TURBO_VERSION/libjpeg-turbo-$JPEG_TURBO_VERSION.tar.gz"
+          curl -fsSL -o "$webp" "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-$WEBP_VERSION.tar.gz"
+          printf '%s  %s\n' "$JPEG_TURBO_SHA256" "$jpeg" "$WEBP_SHA256" "$webp" | sha256sum -c -
+          curl -fsSL -o "$src/licenses/deepseek-LICENSE" "$DEEPSEEK_LICENSE_URL"
+          curl -fsSL -o "$src/licenses/dsgx10-LICENSE" "$DSGX10_LICENSE_URL"
           t=engine/zig/tools/zig
           for f in LICENSE NOTICE engine/zig/NOTICE engine/zig/LICENSES/MIT.txt $t/triton_fill.py $t/dsv41_m1_capture.py \
                    $t/dsv41_rope_tables.py $t/dsv41_triton_options.json $t/dsv41_triton/dsv41_zig_triton/__init__.py \
@@ -119,7 +137,7 @@ jobs:
       - name: Build and test, in the runtime's image
         run: |
           src="$RUNNER_TEMP/src"
-          docker run --rm -v "$src:/w" -e TENSORFOLD_VERSION -e PATCHES_COMMIT -e MIA_COMMIT \
+          docker run --rm -v "$src:/w" -e TENSORFOLD_VERSION -e PATCHES_COMMIT -e MIA_COMMIT -e JPEG_TURBO_VERSION -e WEBP_VERSION \
             -e PATH=/w/zig:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             -e ZIG_GLOBAL_CACHE_DIR=/w/zig-cache -w /w "$IMAGE" \
             bash -c 'git config --global --add safe.directory "*" && bash /w/build.sh /w /w/out'
@@ -148,6 +166,17 @@ jobs:
             -v "$PWD/runtimes/tensorfold-dsv41-mia:/w:ro" -v "$RUNNER_TEMP/dry:/out" "$IMAGE" \
             bash /w/aot-dry-run.sh /fixtures/flash1017-config.json /out
           cat "$RUNNER_TEMP/dry/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # the vision encoder from the archive, in the image with no GPU and no network: what it imports, the images it
+      # reads, and its health check
+      - name: The vision encoder, on the CPU and offline
+        run: |
+          mkdir -p "$RUNNER_TEMP/vision"
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/engine:/engine:ro" \
+            -v "$PWD/runtimes/tensorfold-dsv41-mia:/w:ro" -v "$RUNNER_TEMP/vision:/out" "$IMAGE" \
+            bash /w/vision-dry-run.sh /out
+          cat "$RUNNER_TEMP/vision/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -187,6 +216,6 @@ jobs:
           (cd archive && sha256sum -c "$(basename "$a").sha256")
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
             --title "Runtime: tensorfold-$TENSORFOLD_VERSION (linux arm64, sm_121)" \
-            --notes "Upstream TensorFold's native DeepSeek-V4.1 pair (ashhart/TensorFold $ENGINE_COMMIT) with the patch series of MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks ($MIA_COMMIT, zig/patches-upstream, 109 patches) applied, with libtfgrammar from xgrammar $XGRAMMAR_TAG, the mailbox / RoCE kernels for sm_121, the prepare step's CPU tools (tf-dsv41-assets, tf-dsv41-token-map, tf-dsv41-engram-pack), the Triton AOT and RoPE generators of jayleaton/deepseek-v41-tensorfold-spark ($TOOLS_COMMIT), their reference tree (TensorFold 0.6.0 $REFERENCE_COMMIT with that recipe's three patches) and voice's profile.env (that recipe's serving settings); built by runtimes/tensorfold-dsv41-mia/build.sh in $IMAGE. Notices in NOTICE and LICENSES/." \
+            --notes "Upstream TensorFold's native DeepSeek-V4.1 pair (ashhart/TensorFold $ENGINE_COMMIT) with the patch series of MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks ($MIA_COMMIT, zig/patches-upstream, 117 patches) applied, with libtfgrammar from xgrammar $XGRAMMAR_TAG, the image codecs it loads (libjpeg-turbo $JPEG_TURBO_VERSION, libwebp $WEBP_VERSION), that recipe's vision encoder (tools/vision, images only), the mailbox / RoCE kernels for sm_121, the prepare step's CPU tools (tf-dsv41-assets, tf-dsv41-token-map, tf-dsv41-engram-pack), the Triton AOT and RoPE generators of jayleaton/deepseek-v41-tensorfold-spark ($TOOLS_COMMIT), their reference tree (TensorFold 0.6.0 $REFERENCE_COMMIT with that recipe's three patches) and voice's profile.env (that recipe's serving settings); built by runtimes/tensorfold-dsv41-mia/build.sh in $IMAGE. Notices in NOTICE and LICENSES/." \
             "$a" "$a.sha256"
           echo "| tensorfold-$TENSORFOLD_VERSION | $(basename "$a") | sha256 $(cut -d' ' -f1 "$a.sha256"), $(stat -c %s "$a") bytes |" >> "$GITHUB_STEP_SUMMARY"

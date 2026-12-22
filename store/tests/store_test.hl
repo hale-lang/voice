@@ -195,9 +195,10 @@ fn exercise(s: st::Store, label: String) {
         ch("delete", "runtimes/rt-1"),
         st::Expect { },
     ) or discard;
+    let rtr = s.runtime("rt-1") or st::RuntimeRow { };
+    std::test::assert(rtr.present && rtr.removed, label + ": a removal keeps the row");
     let rts = s.runtimes() or st::RuntimeRows { };
-    let rt0 = rts.rows.at(0) or st::RuntimeRow { };
-    std::test::assert(rts.rows.count() == 1 && rt0.removed, label + ": a removal keeps the row");
+    std::test::assert_eq_int(rts.rows.count(), 0, label + ": and no longer among the live");
 
     // placements: a model on nodes, found by its model, removed without reuse
     std::test::assert(
@@ -228,9 +229,10 @@ fn exercise(s: st::Store, label: String) {
         st::Expect { },
     )
     or discard;
+    let plr = s.placement("on-node-a") or st::PlacementRow { };
+    std::test::assert(plr.present && plr.removed, label + ": a removal keeps the row");
     let prs = s.placements() or st::PlacementRows { };
-    let first = prs.rows.at(0) or st::PlacementRow { };
-    std::test::assert(prs.rows.count() == 1 && first.removed, label + ": a removal keeps the row");
+    std::test::assert_eq_int(prs.rows.count(), 0, label + ": and no longer among the live");
 
     // accounts, projects, keys
     std::test::assert(
@@ -2640,6 +2642,7 @@ fn main() {
     conversations(st::MemoryStore { }, "memory");
     bounded(st::MemoryStore { }, "memory");
     live_bound(st::MemoryStore { }, "memory");
+    live_bound_placed(st::MemoryStore { }, "memory");
     operator(st::MemoryStore { }, "memory");
     rank_root(st::MemoryStore { }, "memory");
     tools(st::MemoryStore { }, "memory");
@@ -2843,6 +2846,214 @@ fn main() {
         "postgres: each removal in the change log",
     );
     pg.conn.exec("TRUNCATE catalog_model, recipe, change RESTART IDENTITY CASCADE");
+    pg.conn.exec("TRUNCATE placement_claim, placement, runtime, change RESTART IDENTITY CASCADE");
+    live_bound_placed(pg, "postgres");
+    std::test::assert_eq_int(
+        pg_count(pg, "SELECT count(*) AS n FROM placement"),
+        259,
+        "postgres: the removed placements keep their rows",
+    );
+    std::test::assert_eq_int(
+        pg_count(pg, "SELECT count(*) AS n FROM runtime"),
+        67,
+        "postgres: and the withdrawn runtimes theirs",
+    );
+    std::test::assert_eq_int(
+        pg_count(pg, "SELECT count(*) AS n FROM change WHERE action = 'delete'"),
+        6,
+        "postgres: each removal in the change log",
+    );
+    pg.conn.exec("TRUNCATE placement_claim, placement, runtime, change RESTART IDENTITY CASCADE");
+}
+
+/// A placement row of id `id` on node `lb`, placing model `id` there.
+fn lb_placement(id: String, at: Time) -> st::PlacementRow {
+    return st::PlacementRow {
+        id: id,
+        model: id,
+        body: "{\"kind\": \"pinned\", \"leader\": \"lb\", \"nodes\": [\"lb\"]}",
+        created_at: at,
+    };
+}
+
+/// The bound of 256 placements and of 64 runtimes counts the live rows
+/// only, as the bound of recipes and models does (`live_bound`).
+fn live_bound_placed(s: st::Store, label: String) {
+    let at = t("2026-12-22T00:00:00Z");
+    let mut i = 0;
+    while i < 256 {
+        let id = "lbp-" + to_string(i);
+        std::test::assert(
+            s.insert_placement(
+                lb_placement(id, at),
+                ch("create", "placements/" + id),
+                st::SeatWrites { },
+                st::Expect { },
+            ) or false,
+            label + ": placement " + to_string(i),
+        );
+        if i < 64 {
+            std::test::assert(
+                s.insert_runtime(
+                    st::RuntimeRow { id: "lbr-" + to_string(i), body: "{}", created_at: at },
+                    ch("create", "runtimes/lbr-" + to_string(i)),
+                ) or false,
+                label + ": runtime " + to_string(i),
+            );
+        }
+        i = i + 1;
+    }
+    std::test::assert(
+        !(
+            s.insert_placement(
+                lb_placement("lbp-new-0", at),
+                ch("create", "placements/lbp-new-0"),
+                st::SeatWrites { },
+                st::Expect { },
+            ) or full(err)),
+        label + ": the 257th placement is refused as full",
+    );
+    std::test::assert(
+        !(
+            s.insert_runtime(
+                st::RuntimeRow { id: "lbr-new-0", body: "{}", created_at: at },
+                ch("create", "runtimes/lbr-new-0"),
+            ) or full(err)),
+        label + ": and the 65th runtime",
+    );
+    // three of each removed: three places free
+    for n in ["0", "7", "63"] {
+        s.remove_placement(
+            st::PlacementRow { id: "lbp-" + n, removed: true, removed_at: at },
+            ch("delete", "placements/lbp-" + n),
+            st::SeatWrites { },
+            st::Expect { },
+        )
+        or discard;
+        s.remove_runtime(
+            st::RuntimeRow { id: "lbr-" + n, removed: true, removed_at: at },
+            ch("delete", "runtimes/lbr-" + n),
+            st::Expect { },
+        ) or discard;
+    }
+    let gone = s.placement("lbp-7") or st::PlacementRow { };
+    let withdrawn = s.runtime("lbr-7") or st::RuntimeRow { };
+    std::test::assert(
+        gone.present && gone.removed && withdrawn.present && withdrawn.removed,
+        label + ": a removed row is still read by its id",
+    );
+    // a removed id is never taken again, though there is room for it
+    std::test::assert(
+        !(
+            s.insert_placement(
+                lb_placement("lbp-7", at),
+                ch("create", "placements/lbp-7"),
+                st::SeatWrites { },
+                st::Expect { },
+            ) or true),
+        label + ": a removed placement's id is not reused",
+    );
+    std::test::assert(
+        !(
+            s.insert_runtime(
+                st::RuntimeRow { id: "lbr-7", body: "{}", created_at: at },
+                ch("create", "runtimes/lbr-7"),
+            ) or true),
+        label + ": nor a withdrawn runtime's",
+    );
+    std::test::assert(
+        (s.placement("lbp-7") or st::PlacementRow { }).removed
+            && (s.runtime("lbr-7") or st::RuntimeRow { }).removed,
+        label + ": and both stay removed",
+    );
+    i = 0;
+    while i < 3 {
+        let pid = "lbp-new-" + to_string(i);
+        let rid = "lbr-new-" + to_string(i);
+        std::test::assert(
+            s.insert_placement(
+                lb_placement(pid, at),
+                ch("create", "placements/" + pid),
+                st::SeatWrites { },
+                st::Expect { },
+            ) or false,
+            label + ": a new placement " + pid + " takes a removed one's place",
+        );
+        std::test::assert(
+            s.insert_runtime(
+                st::RuntimeRow { id: rid, body: "{}", created_at: at },
+                ch("create", "runtimes/" + rid),
+            ) or false,
+            label + ": and a new runtime " + rid,
+        );
+        i = i + 1;
+    }
+    std::test::assert(
+        !(
+            s.insert_placement(
+                lb_placement("lbp-new-3", at),
+                ch("create", "placements/lbp-new-3"),
+                st::SeatWrites { },
+                st::Expect { },
+            ) or full(err)),
+        label + ": 256 live again: a placement is refused as full",
+    );
+    std::test::assert(
+        !(
+            s.insert_runtime(
+                st::RuntimeRow { id: "lbr-new-3", body: "{}", created_at: at },
+                ch("create", "runtimes/lbr-new-3"),
+            ) or full(err)),
+        label + ": and 64 live: a runtime",
+    );
+    // every read of them all holds the live rows, and no removed one
+    let placements = s.placements() or st::PlacementRows { };
+    let runtimes = s.runtimes() or st::RuntimeRows { };
+    std::test::assert_eq_int(
+        placements.rows.count(),
+        256,
+        label + ": the live placements read back",
+    );
+    std::test::assert_eq_int(runtimes.rows.count(), 64, label + ": and the live runtimes");
+    let mut removed = 0;
+    for p in placements.rows {
+        if p.removed || p.id == "lbp-7" { removed = removed + 1; }
+    }
+    for r in runtimes.rows {
+        if r.removed || r.id == "lbr-7" { removed = removed + 1; }
+    }
+    std::test::assert_eq_int(removed, 0, label + ": none of them removed");
+    std::test::assert(
+        (placements.rows.at(255) or st::PlacementRow { }).id == "lbp-new-2"
+            && (runtimes.rows.at(63) or st::RuntimeRow { }).id == "lbr-new-2",
+        label + ": the newest last",
+    );
+    // the ids held, live or removed, asked by id
+    let held = s.placements_held("lbp-7\nlbp-8\nnone-such\nlbp-7\n\nlbp-new-1") or "failed";
+    std::test::assert(
+        len(held) == len("lbp-7\nlbp-8\nlbp-new-1\n")
+            && std::str::contains("\n" + held, "\nlbp-7\n")
+            && std::str::contains("\n" + held, "\nlbp-8\n")
+            && std::str::contains("\n" + held, "\nlbp-new-1\n"),
+        label + ": the placements held, a removed one among them, each once: " + held,
+    );
+    let rheld = s.runtimes_held("lbr-7\nnone-such\nlbr-8\nlbr-8\n") or "failed";
+    std::test::assert(
+        len(rheld) == len("lbr-7\nlbr-8\n")
+            && std::str::contains("\n" + rheld, "\nlbr-7\n")
+            && std::str::contains("\n" + rheld, "\nlbr-8\n"),
+        label + ": the runtimes held, a withdrawn one among them: " + rheld,
+    );
+    std::test::assert_eq_str(
+        (s.placements_held("") or "failed") + (s.runtimes_held("") or "failed"),
+        "",
+        label + ": of none, none",
+    );
+    // a removal's change stays in the log
+    let log = s.changes(st::ChangeQuery { target: "placements/lbp-7" }) or st::ChangeRows { };
+    std::test::assert_eq_int(log.rows.count(), 2, label + ": a removed placement's changes kept");
+    let rlog = s.changes(st::ChangeQuery { target: "runtimes/lbr-63" }) or st::ChangeRows { };
+    std::test::assert_eq_int(rlog.rows.count(), 2, label + ": and a withdrawn runtime's");
 }
 
 /// The count `sql` reads as `n`, -1 when it could not be read.

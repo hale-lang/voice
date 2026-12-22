@@ -877,10 +877,14 @@ type ModelRows { rows: bounded[ModelRow; 256]; }
 /// `Store.recipes_held`).
 type RecipeRows { rows: bounded[RecipeRow; 256]; }
 
-/// Every runtime row, removed ones included, in the order they were added.
+/// Every live runtime row, in the order they were added: at most 64, the
+/// bound counting no withdrawn row, which keeps its id (`Store.runtime`,
+/// `Store.runtimes_held`).
 type RuntimeRows { rows: bounded[RuntimeRow; 64]; }
 
-/// Every placement row, removed ones included, in the order they were added.
+/// Every live placement row, in the order they were added: at most 256,
+/// the bound counting no removed row, which keeps its id
+/// (`Store.placement`, `Store.placements_held`).
 type PlacementRows { rows: bounded[PlacementRow; 256]; }
 
 /// Every project row, archived ones included, in the order they were added.
@@ -1745,21 +1749,39 @@ interface Store {
         basis: String
     ) -> Bool fallible(StoreError);
 
-    /// The runtime row for `id`; `present` is false when there is none.
+    /// The runtime row for `id`, withdrawn or not; `present` is false when
+    /// there is none.
     fn runtime(id: String) -> RuntimeRow fallible(StoreError);
+    /// Every live row: a withdrawn one keeps its id, and its change, but no
+    /// place among them.
     fn runtimes() -> RuntimeRows fallible(StoreError);
-    /// Add a row; false, and nothing written, when its id is taken.
+    /// Of the ids `ids` (one a line), those a row holds, live or withdrawn,
+    /// each once, one a line, each line ending in a newline, in an order of
+    /// the store's: an id the operator once held stays theirs, which no
+    /// read of the live rows (`runtimes`) tells of a withdrawn one.
+    fn runtimes_held(ids: String) -> String fallible(StoreError);
+    /// Add a row; false, and nothing written, when its id is taken, by a
+    /// live row or a withdrawn one; `full` when 64 are live.
     fn insert_runtime(row: RuntimeRow, change: ChangeRow) -> Bool fallible(StoreError);
     /// Mark the row with `row.id` removed, at `row.removed_at`. It moves the
     /// set of placements on, so one being made on it finds it changed.
     fn remove_runtime(row: RuntimeRow, change: ChangeRow, expect: Expect) fallible(StoreError);
 
-    /// The placement row for `id`; `present` is false when there is none.
+    /// The placement row for `id`, removed or not; `present` is false when
+    /// there is none.
     fn placement(id: String) -> PlacementRow fallible(StoreError);
+    /// Every live row: a removed one keeps its id, and its change, but no
+    /// place among them.
     fn placements() -> PlacementRows fallible(StoreError);
+    /// Of the ids `ids` (one a line), those a row holds, live or removed,
+    /// each once, one a line, each line ending in a newline, in an order of
+    /// the store's: an id once held is never reused, which no read of the
+    /// live rows (`placements`) tells of a removed one.
+    fn placements_held(ids: String) -> String fallible(StoreError);
     /// Add a row and its seats `seats`, as `insert_seat` adds each, but each
     /// node's assignment moved on once; false, and nothing written, when the
-    /// row's id is taken. With it, in the same write, it claims each model it
+    /// row's id is taken, by a live row or a removed one; `full` when 256
+    /// are live. With it, in the same write, it claims each model it
     /// places on each of its nodes (`placement_claims`): a node serves a
     /// model once, so a claim another live placement holds refuses the row
     /// (`claimed`, naming it), whichever api instance made either; as a seat
@@ -2697,9 +2719,39 @@ locus MemoryStore {
         let mut out = RuntimeRows { };
         let mut i = 0;
         while i < self.runtime_order.len() {
-            let id = self.runtime_order.get(i) or "";
-            out.rows.push(self.runtime_rows.get(id) or RuntimeRow { }) or discard;
+            let r = self.runtime_rows.get(self.runtime_order.get(i) or "") or RuntimeRow { };
+            if r.present && !r.removed { out.rows.push(r) or discard; }
             i = i + 1;
+        }
+        return out;
+    }
+
+    /// How many runtimes are live: what the bound counts.
+    @bounded_by(self.runtime_rows)
+    fn live_runtimes() -> Int {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.runtime_order.len() {
+            let r = self.runtime_rows.get(self.runtime_order.get(i) or "") or RuntimeRow { };
+            if r.present && !r.removed { n = n + 1; }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // every row the memory store was given stays in its table, so a
+    // withdrawn id is found there as a live one is
+    @unbounded
+    fn runtimes_held(ids: String) -> String fallible(StoreError) {
+        let mut out = "";
+        let v = std::str::bytes_view(ids);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let id = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(id) == 0 || std::str::contains("\n" + out, "\n" + id + "\n") { continue; }
+            if (self.runtime_rows.get(id) or RuntimeRow { }).present { out = out + id + "\n"; }
         }
         return out;
     }
@@ -2708,8 +2760,8 @@ locus MemoryStore {
     fn insert_runtime(row: RuntimeRow, change: ChangeRow) -> Bool fallible(StoreError) {
         let cur = self.runtime_rows.get(row.id) or RuntimeRow { };
         if cur.present { return false; }
-        if self.runtime_order.len() >= 64 {
-            fail StoreError { kind: "full", message: "voice holds at most 64 runtimes" };
+        if self.live_runtimes() >= 64 {
+            fail StoreError { kind: "full", message: "voice holds at most 64 live runtimes" };
         }
         let mut r = row;
         r.present = true;
@@ -2743,9 +2795,39 @@ locus MemoryStore {
         let mut out = PlacementRows { };
         let mut i = 0;
         while i < self.placement_order.len() {
-            let id = self.placement_order.get(i) or "";
-            out.rows.push(self.placement_rows.get(id) or PlacementRow { }) or discard;
+            let p = self.placement_rows.get(self.placement_order.get(i) or "") or PlacementRow { };
+            if p.present && !p.removed { out.rows.push(p) or discard; }
             i = i + 1;
+        }
+        return out;
+    }
+
+    /// How many placements are live: what the bound counts.
+    @bounded_by(self.placement_rows)
+    fn live_placements() -> Int {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.placement_order.len() {
+            let p = self.placement_rows.get(self.placement_order.get(i) or "") or PlacementRow { };
+            if p.present && !p.removed { n = n + 1; }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // every row the memory store was given stays in its table, so a
+    // removed id is found there as a live one is
+    @unbounded
+    fn placements_held(ids: String) -> String fallible(StoreError) {
+        let mut out = "";
+        let v = std::str::bytes_view(ids);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let id = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(id) == 0 || std::str::contains("\n" + out, "\n" + id + "\n") { continue; }
+            if (self.placement_rows.get(id) or PlacementRow { }).present { out = out + id + "\n"; }
         }
         return out;
     }
@@ -2768,8 +2850,8 @@ locus MemoryStore {
         self.seat_room(seats.rows.count()) or raise;
         let cur = self.placement_rows.get(row.id) or PlacementRow { };
         if cur.present { return false; }
-        if self.placement_order.len() >= 256 {
-            fail StoreError { kind: "full", message: "voice holds at most 256 placements" };
+        if self.live_placements() >= 256 {
+            fail StoreError { kind: "full", message: "voice holds at most 256 live placements" };
         }
         let claims = placement_claims(row);
         for k in claims.items {

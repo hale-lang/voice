@@ -1628,7 +1628,7 @@ revoked and knowing the request's endpoint, its contract the endpoint's,
 and, for a request that lists tools, carrying them, `carries_tools` as
 queueing judges it), and the placement does not run the model now with its
 seat up. Every such placement's id is kept on the interest, sorted
-(`wait_for`, as many as voice holds placements, 256), so the row
+(`wait_for`, as many as voice holds live placements, 256), so the row
 (`interest`, spec/store.md, migration 57; the set unique by its sha256,
 `placements_key`, so a long one fits the index) is one per key, model and that
 list, renewed in one statement, its id and first asking kept; a request

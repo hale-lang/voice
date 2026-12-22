@@ -66,8 +66,16 @@ topic RunReported { payload: RunReportMsg; }
 
 /// The coordinator's answer to a run's report: its status (0 when it could
 /// not be reached), whether it still holds the run, the line it expects
-/// next.
-type RunAckMsg { id: String = ""; status: Int = 0; held: Bool = true; next_line: Int = 0; }
+/// next, and the state of the report it answers (`state`): the trainer
+/// counts that state taken, never one of a report published after it
+/// (#369).
+type RunAckMsg {
+    id: String = "";
+    status: Int = 0;
+    held: Bool = true;
+    next_line: Int = 0;
+    state: String = "";
+}
 
 topic RunAcked { payload: RunAckMsg; }
 
@@ -103,13 +111,12 @@ type TrainRun {
     // the stage made (`, "validation": ...` and the like)
     state: String = "running";
     outcome: String = "";
-    // the next line the coordinator holds, the state it last took, the
-    // state of the report on its way, when it was last sent one (monotonic
-    // ns) and whether that one left lines behind, and whether the
-    // coordinator still holds the run
+    // the next line the coordinator holds, the state it last took (its
+    // answer's, `acked_run`), when it was last sent one (monotonic ns) and
+    // whether that one left lines behind, and whether the coordinator still
+    // holds the run
     acked: Int = 0;
     taken: String = "";
-    sending: String = "";
     sent: Int = 0;
     full: Bool = false;
     held: Bool = true;
@@ -170,9 +177,7 @@ locus Trainer {
         while i < self.runs.items.count() {
             let mut r = self.runs.items.at(i) or TrainRun { };
             if r.id == a.id && a.status == 200 {
-                r.acked = a.next_line;
-                r.taken = r.sending;
-                r.held = a.held;
+                r = acked_run(r, a);
                 if !a.held && r.pid > 0 {
                     self.stop(r);
                     r.pid = 0;
@@ -253,7 +258,6 @@ locus Trainer {
         if r.held && (len(r.mark) > 0 || r.state != "running") && due_report(r, now) {
             let body = self.report_body(r);
             r.sent = now;
-            r.sending = std::json::find_string_field(body, "state");
             r.full = count_of(body, "\"line\": ") >= RUN_LINES;
             RunReported <- RunReportMsg { id: r.id, body: body };
         }
@@ -531,6 +535,19 @@ locus Trainer {
             + q(if ended { r.state } else { "running" }) + ", \"lines\": " + page
             + (if ended { ", \"line_count\": " + to_string(end) + r.outcome } else { "" }) + "}";
     }
+}
+
+/// Run `r` as the coordinator's answer `a` (status 200) leaves it: the line
+/// it holds up to, whether it still holds the run, and the state it took,
+/// that of the report `a` answers, never one published after it: an end
+/// is taken only from its own report's answer, so an earlier report's late
+/// answer leaves it to be sent again a second after (`due_report`).
+fn acked_run(r: TrainRun, a: RunAckMsg) -> TrainRun {
+    let mut out = r;
+    out.acked = a.next_line;
+    out.taken = a.state;
+    out.held = a.held;
+    return out;
 }
 
 /// True when run `r` is due a report at `now`: a state the coordinator has

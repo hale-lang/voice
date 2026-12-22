@@ -7,7 +7,9 @@
 // refuses), each such id whole as its text in the file says it (JSON.parse
 // rounds 248044.00000000001 to 248044 and 1e-400 to 0 before the schema
 // sees them; the api reads the text, `whole_number` in api/recipes.hl), a
-// variant's shape's numbers whole as their text says and its `parallel` at
+// variant's shape's numbers whole as their text says, every count a recipe
+// holds (its lengths, sizes and parameter counts, files' bytes, ranks) whole
+// as its text says (api/recipes.hl `number_of`), its `parallel` at
 // most its `streams` (a limit across two fields the schema cannot say), a
 // variant that names dsv41-assets saying its shape (at most 16 in
 // parallel, a pool of 256 to its parallel times the context it serves),
@@ -56,9 +58,27 @@ function wholeNumber(text, max = TOKEN_ID_MAX) {
   // the power of ten of the last nonzero digit: below 0, a fraction
   const scale = point - 1 - last + exp;
   const significant = last - first + 1;
-  if (scale < 0 || significant + scale > 10) return -1;
+  if (scale < 0 || significant + scale > 18) return -1;
   const n = Number(digits.slice(first, last + 1) + '0'.repeat(scale));
   return n > max ? -1 : n;
+}
+
+// The counts a recipe holds, wherever they are (the recipe's, a variant's,
+// its training's, a file's, a manifest's, a prepared input's), as the api
+// reads them (api/recipes.hl `number_of`): whole, however spelled, to
+// eighteen digits
+const COUNTS = ['context_length', 'kv_bytes_per_token', 'parameters', 'active_parameters', 'memory_bytes', 'max_seq_len', 'bytes', 'rank'];
+const COUNT_MAX = 999999999999999999;
+function countProblems(node, sources, at, out) {
+  if (Array.isArray(node)) { node.forEach((x, i) => countProblems(x, sources, `${at}[${i}]`, out)); return; }
+  if (!node || typeof node !== 'object') return;
+  const texts = sources.get(node) || {};
+  for (const [k, v] of Object.entries(node)) {
+    if (typeof v === 'number' && COUNTS.includes(k) && (texts[k] === undefined || wholeNumber(texts[k], COUNT_MAX) < 0)) {
+      out.push(`${at}.${k} ${texts[k]} is no whole number of at most eighteen digits`);
+    }
+    countProblems(v, sources, `${at}.${k}`, out);
+  }
 }
 
 // A file's JSON, and the text each number in it was written as, by the
@@ -83,6 +103,7 @@ function problems(file) {
   const out = [];
   for (const k of Object.keys(r)) if (!fields.includes(k)) out.push(`it has no field ${k}`);
   if (r.id + '.json' !== file) out.push(`its id is ${r.id}, its file ${file}`);
+  if (schemaName === 'RecipeCreate') countProblems(r, sources, '', out);
   if (r.variants) {
     const ids = r.variants.map(v => v.id);
     if (new Set(ids).size !== ids.length) out.push('two variants share an id');

@@ -836,10 +836,10 @@ write sets the count). A report that ends a
 stage says how many lines the run wrote (`line_count`), and is taken only
 once the job holds them all: one short of them is answered `held` with the
 line expected next, ending nothing, so no line is left behind the end and
-none billed before it. The node counts an end taken only from the answer to
-the report that carried it (`acked_run`): an earlier report's answer that
-comes back after the end was sent leaves it to be sent again a second
-later. A `dpo` step's rewards (`chosen`, `rejected`,
+none billed before it. The node counts an end taken only from a 200 answer
+to the report that carried it (`acked_run`), not from an earlier report's
+answer that comes back after it: until then the end goes again a second
+after it was last sent. A `dpo` step's rewards (`chosen`, `rejected`,
 `accuracy`, `margin`) go into its metrics as the trainer wrote them. The
 tokens are the trainer's count, which validation counts the same way: a
 supervised sequence's every token, a `dpo` pair's prompt once and each

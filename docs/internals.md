@@ -860,8 +860,8 @@ training figure, so no trained recipe is a base) and a catalog model of it
 its change: all of them or none, so a success that fails to commit
 publishes nothing and a cancel after it has nothing to clean up. A recipe
 or model refused (its base withdrawn, an id taken, or voice holding as
-many recipes, or catalog models, as it may: 256 each, removed ones among
-them) fails the job (`trained_recipe_refused`), saying why and which
+many live recipes, or live catalog models, as it may: 256 each; a removed
+one keeps its id, never reused, but takes no place) fails the job (`trained_recipe_refused`), saying why and which
 node's store keeps its adapter, its seat freed; only a database's own
 failure is answered `5xx` for the report to be sent again, and that
 includes one while the success is drafted (its base recipe's read, the

@@ -868,10 +868,13 @@ type ChangeQuery {
     bodies: Bool = true;
 }
 
-/// Every catalog row, removed ones included, in the order they were added.
+/// Every live catalog row, in the order they were added: at most 256, the
+/// bound counting no removed row, which keeps its id (`Store.model`).
 type ModelRows { rows: bounded[ModelRow; 256]; }
 
-/// Every recipe row, removed ones included, in the order they were added.
+/// Every live recipe row, in the order they were added: at most 256, the
+/// bound counting no withdrawn row, which keeps its id (`Store.recipe`,
+/// `Store.recipes_held`).
 type RecipeRows { rows: bounded[RecipeRow; 256]; }
 
 /// Every runtime row, removed ones included, in the order they were added.
@@ -1014,7 +1017,9 @@ fn windows_in(r: FleetReads, account: String) -> String {
     return "";
 }
 
-/// Catalog model `id`, as `Store.model` reads it: read `whole` only.
+/// Catalog model `id`, as `Store.model` reads it while it is live; a
+/// removed one, which no read of them all holds (`Store.models`), reads as
+/// none: read `whole` only.
 fn model_in(r: FleetReads, id: String) -> ModelRow {
     for m in r.models.rows {
         if m.id == id { return m; }
@@ -1664,12 +1669,16 @@ interface Store {
     /// True when the store answers.
     fn ready() -> Bool;
 
-    /// The row for `id`; `present` is false when there is none.
+    /// The row for `id`, removed or not; `present` is false when there is
+    /// none.
     fn model(id: String) -> ModelRow fallible(StoreError);
+    /// Every live row: a removed one keeps its id, and its change, but no
+    /// place among them.
     fn models() -> ModelRows fallible(StoreError);
-    /// Add a row; false, and nothing written, when its id is taken. One that
-    /// names a recipe moves the recipe on (`recipes/<id>`), so its removal,
-    /// which read no model naming it, finds it changed.
+    /// Add a row; false, and nothing written, when its id is taken, by a
+    /// live row or a removed one; `full` when 256 are live. One that names
+    /// a recipe moves the recipe on (`recipes/<id>`), so its removal, which
+    /// read no model naming it, finds it changed.
     fn insert_model(row: ModelRow, change: ChangeRow, expect: Expect) -> Bool fallible(StoreError);
     /// Replace the row with `row.id`. Every write below that takes an
     /// `expect` is refused, `changed` and nothing written, when a resource
@@ -1678,10 +1687,19 @@ interface Store {
     /// it or not.
     fn update_model(row: ModelRow, change: ChangeRow, expect: Expect) fallible(StoreError);
 
-    /// The recipe row for `id`; `present` is false when there is none.
+    /// The recipe row for `id`, withdrawn or not; `present` is false when
+    /// there is none.
     fn recipe(id: String) -> RecipeRow fallible(StoreError);
+    /// Every live row: a withdrawn one keeps its id, and its change, but no
+    /// place among them.
     fn recipes() -> RecipeRows fallible(StoreError);
-    /// Add a row; false, and nothing written, when its id is taken.
+    /// Of the ids `ids` (one a line), those a row holds, live or withdrawn,
+    /// each once, one a line, each line ending in a newline, in an order of
+    /// the store's: an id the operator once held stays theirs, which no
+    /// read of the live rows (`recipes`) tells of a withdrawn one.
+    fn recipes_held(ids: String) -> String fallible(StoreError);
+    /// Add a row; false, and nothing written, when its id is taken, by a
+    /// live row or a withdrawn one; `full` when 256 are live.
     fn insert_recipe(row: RecipeRow, change: ChangeRow) -> Bool fallible(StoreError);
     /// Add a trained recipe's row over its base, recipe `base`, holding the
     /// base's row while it does (Postgres: `FOR UPDATE`), so a removal of
@@ -2191,7 +2209,7 @@ interface Store {
     /// written; else, nothing written, `status` when the job is not at
     /// `expect`, `base` when its base was withdrawn, `recipe` or `model`
     /// when that id is taken, `recipes_full` or `catalog_full` when voice
-    /// holds as many recipes, or catalog models, as it may.
+    /// holds as many live recipes, or live catalog models, as it may.
     fn finish_job(
         row: JobRow,
         expect: String,
@@ -2512,11 +2530,24 @@ locus MemoryStore {
         let mut out = ModelRows { };
         let mut i = 0;
         while i < self.model_order.len() {
-            let id = self.model_order.get(i) or "";
-            out.rows.push(self.model_rows.get(id) or ModelRow { }) or discard;
+            let m = self.model_rows.get(self.model_order.get(i) or "") or ModelRow { };
+            if m.present && !m.removed { out.rows.push(m) or discard; }
             i = i + 1;
         }
         return out;
+    }
+
+    /// How many catalog models are live: what the bound counts.
+    @bounded_by(self.model_rows)
+    fn live_models() -> Int {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.model_order.len() {
+            let m = self.model_rows.get(self.model_order.get(i) or "") or ModelRow { };
+            if m.present && !m.removed { n = n + 1; }
+            i = i + 1;
+        }
+        return n;
     }
 
     @unbounded
@@ -2525,7 +2556,7 @@ locus MemoryStore {
         self.check(e) or raise;
         let cur = self.model_rows.get(row.id) or ModelRow { };
         if cur.present { return false; }
-        if self.model_order.len() >= 256 {
+        if self.live_models() >= 256 {
             fail StoreError { kind: "full", message: "the catalog holds at most 256 models" };
         }
         let mut r = row;
@@ -2559,9 +2590,39 @@ locus MemoryStore {
         let mut out = RecipeRows { };
         let mut i = 0;
         while i < self.recipe_order.len() {
-            let id = self.recipe_order.get(i) or "";
-            out.rows.push(self.recipe_rows.get(id) or RecipeRow { }) or discard;
+            let r = self.recipe_rows.get(self.recipe_order.get(i) or "") or RecipeRow { };
+            if r.present && !r.removed { out.rows.push(r) or discard; }
             i = i + 1;
+        }
+        return out;
+    }
+
+    /// How many recipes are live: what the bound counts.
+    @bounded_by(self.recipe_rows)
+    fn live_recipes() -> Int {
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.recipe_order.len() {
+            let r = self.recipe_rows.get(self.recipe_order.get(i) or "") or RecipeRow { };
+            if r.present && !r.removed { n = n + 1; }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // every row the memory store was given stays in its table, so a
+    // withdrawn id is found there as a live one is
+    @unbounded
+    fn recipes_held(ids: String) -> String fallible(StoreError) {
+        let mut out = "";
+        let v = std::str::bytes_view(ids);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let id = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(id) == 0 || std::str::contains("\n" + out, "\n" + id + "\n") { continue; }
+            if (self.recipe_rows.get(id) or RecipeRow { }).present { out = out + id + "\n"; }
         }
         return out;
     }
@@ -2570,7 +2631,7 @@ locus MemoryStore {
     fn insert_recipe(row: RecipeRow, change: ChangeRow) -> Bool fallible(StoreError) {
         let cur = self.recipe_rows.get(row.id) or RecipeRow { };
         if cur.present { return false; }
-        if self.recipe_order.len() >= 256 {
+        if self.live_recipes() >= 256 {
             fail StoreError { kind: "full", message: "voice holds at most 256 recipes" };
         }
         let mut r = row;
@@ -4942,8 +5003,8 @@ locus MemoryStore {
                 return "recipe";
             }
             if (self.model_rows.get(outputs.model.id) or ModelRow { }).present { return "model"; }
-            if self.recipe_order.len() >= 256 { return "recipes_full"; }
-            if self.model_order.len() >= 256 { return "catalog_full"; }
+            if self.live_recipes() >= 256 { return "recipes_full"; }
+            if self.live_models() >= 256 { return "catalog_full"; }
         }
         // billed for the tokens the job holds now
         let tokens = if cur.has_trained_tokens { cur.trained_tokens } else { 0 };

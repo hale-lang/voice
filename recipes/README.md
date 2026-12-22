@@ -319,11 +319,13 @@ removed through the API. A shipped recipe never changes either: other
 weights are another id. CI holds every file here to the contract
 (`spec/validate/curated.mjs`), and the api holds it to the same rules when
 it reads it. A number is read as its text in the file says it, by both: a
-count (a length, a size, a parameter count, a file's bytes, a rank) or a
-token id is whole however JSON spells it (`5600000000`, `5.6e9` and
-`5600000000.0` are one number, kept as `5600000000`), and a fraction is
-refused, however small (`spec/validate/recipes/ok/fixture-spellings.json`,
-`refused/count-*.json`).
+count (a length, a size, a parameter count, a file's bytes, a rank), a
+shape's number or a token id is whole however JSON spells it
+(`5600000000`, `5.6e9` and `5600000000.0` are one number, kept as
+`5600000000`), to at most eighteen digits, and a fraction is refused,
+however small (`spec/validate/recipes/ok/fixture-spellings.json`;
+`refused/count-fraction.json`, `count-rounded-fraction.json`,
+`context-fraction.json`).
 
 ## Training figures
 

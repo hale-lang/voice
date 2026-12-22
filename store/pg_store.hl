@@ -266,7 +266,7 @@ locus PgStore {
     fn models_locked() -> ModelRows fallible(StoreError) {
         let a = db::Args { };
         let all = self.rows(
-            MODELS_ALL,
+            MODELS_LIVE,
             a,
         ) or raise;
         return model_rows_of(all);
@@ -291,10 +291,10 @@ locus PgStore {
             moving(expect, if len(row.recipe) > 0 { "recipes/" + row.recipe } else { "" }),
         ) or raise;
         self.room(
-            "SELECT count(*) FROM catalog_model",
+            MODELS_LIVE_COUNT,
             db::Args { },
             256,
-            "the catalog holds at most 256 models",
+            "the catalog holds at most 256 live models",
         ) or raise;
         let a = model_args(row);
         let n = self.step(
@@ -362,7 +362,8 @@ locus PgStore {
 
     fn recipes_locked() -> RecipeRows fallible(StoreError) {
         let all = self.rows(
-            "SELECT row_to_json(t) FROM (" + RECIPE_COLUMNS + " ORDER BY created_at, id) t",
+            "SELECT row_to_json(t) FROM (" + RECIPE_COLUMNS
+                + " WHERE removed_at IS NULL ORDER BY created_at, id) t",
             db::Args { },
         ) or raise;
         let mut out = RecipeRows { };
@@ -375,6 +376,32 @@ locus PgStore {
             if len(line) > 0 { out.rows.push(recipe_row(line)) or discard; }
         }
         return out;
+    }
+
+    /// A keyed read of the ids given, withdrawn rows among them: no read of
+    /// every row, whose withdrawn ones grow without a bound.
+    fn recipes_held(ids: String) -> String fallible(StoreError) {
+        self.lock.enter();
+        let a = db::Args { };
+        a.add(ids);
+        let all = self.rows(
+            "SELECT row_to_json(t) FROM (SELECT id FROM recipe WHERE id = ANY (string_to_array($1, E'\\n')) ORDER BY id) t",
+            a,
+        ) or {
+            self.lock.leave();
+            fail err;
+        };
+        self.lock.leave();
+        let out = std::bytes::BytesBuilder { initial_cap: 256 };
+        let v = std::str::bytes_view(all);
+        let mut start = 0;
+        while start < v.n {
+            let nl = line_end(v, start);
+            let row = std::str::trim(std::str::slice(v, start, nl));
+            start = nl + 1;
+            if len(row) > 0 { out.append_str(pg_text(row, "id") + "\n"); }
+        }
+        return std::str::from_bytes(out.snapshot() or b"");
     }
 
     fn insert_recipe(row: RecipeRow, change: ChangeRow) -> Bool fallible(StoreError) {
@@ -459,13 +486,14 @@ locus PgStore {
     }
 
     /// `row` inserted in the open transaction, under the bound every read
-    /// holds; false when its id is taken.
+    /// of the live rows holds; false when its id is taken, by a live row or
+    /// a withdrawn one.
     fn insert_recipe_in(row: RecipeRow) -> Bool fallible(StoreError) {
         self.room(
-            "SELECT count(*) FROM recipe",
+            RECIPES_LIVE_COUNT,
             db::Args { },
             256,
-            "voice holds at most 256 recipes",
+            "voice holds at most 256 live recipes",
         ) or raise;
         let a = db::Args { };
         a.add(row.id);
@@ -3086,7 +3114,7 @@ locus PgStore {
             }) or discard;
         }
         if whole {
-            out.models = model_rows_of(self.locked_rows(MODELS_ALL, none) or raise);
+            out.models = model_rows_of(self.locked_rows(MODELS_LIVE, none) or raise);
             out.link_checks = link_check_rows_of(
                 self.locked_rows(LINK_CHECKS_NEWEST, none) or raise,
             );
@@ -4312,10 +4340,10 @@ locus PgStore {
             }
             self.record(outputs.recipe_change) or raise;
             self.room(
-                "SELECT count(*) FROM catalog_model",
+                MODELS_LIVE_COUNT,
                 db::Args { },
                 256,
-                "the catalog holds at most 256 models",
+                "the catalog holds at most 256 live models",
             ) or {
                 if err.kind == "full" { return "catalog_full"; }
                 fail err;
@@ -4923,8 +4951,13 @@ const NODES_ALL: String = "SELECT row_to_json(t) FROM (" + NODE_COLUMNS
 const SEATS_ALL: String = "SELECT row_to_json(t) FROM (" + SEAT_COLUMNS + " ORDER BY node, id) t";
 const ACCOUNTS_ALL: String = "SELECT row_to_json(t) FROM (" + ACCOUNT_COLUMNS
     + " ORDER BY a.created_at, a.id) t";
-const MODELS_ALL: String = "SELECT row_to_json(t) FROM (" + MODEL_COLUMNS
-    + " ORDER BY created_at, id) t";
+// the live ones: a removed model keeps its row, and its id, but no place
+// in a read of them all, nor in the bound (`MODELS_LIVE_COUNT`)
+const MODELS_LIVE: String = "SELECT row_to_json(t) FROM (" + MODEL_COLUMNS
+    + " WHERE removed_at IS NULL ORDER BY created_at, id) t";
+// what the bound of 256 counts: live rows, as every read of them all holds
+const MODELS_LIVE_COUNT: String = "SELECT count(*) FROM catalog_model WHERE removed_at IS NULL";
+const RECIPES_LIVE_COUNT: String = "SELECT count(*) FROM recipe WHERE removed_at IS NULL";
 const LINK_CHECKS_NEWEST: String = "SELECT row_to_json(t) FROM (SELECT id, node_a, node_b, created_at, master_addr, image, result_a, result_b FROM link_check ORDER BY created_at DESC, id DESC LIMIT 64) t";
 // with each node's heartbeat and load, which `fleet` leaves to `beat`
 const NODE_STATES_ALL: String = "SELECT row_to_json(t) FROM (SELECT node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints, features, last_heartbeat_at, in_flight FROM node_state ORDER BY node) t";
@@ -4946,7 +4979,7 @@ const PLACED_LOAD_ROWS: String = "SELECT k.node, k.model, k.variant, k.runtime, 
 /// was made. Of the link checks and the loads it reads only what the views
 /// do, the newest 64 checks and each placed load's latest `RECENT_LOADS`
 /// (by the index), so a look costs the same however long they grow.
-const FLEET_MARK: String = "SELECT row_to_json(t) FROM (SELECT md5(concat_ws(E'\\n', coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM (SELECT id, name, encode(token_digest, 'hex'), status = 'revoked', assignment_version, created_at, revoked_at FROM node) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node) FROM (SELECT node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints, features FROM node_state) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.id) FROM seat x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.seat) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, report_version, verified FROM seat_state) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM account x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM catalog_model x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node) FROM (SELECT node, files, bytes, reported_at FROM node_inventory) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM (SELECT * FROM link_check ORDER BY created_at DESC, id DESC LIMIT 64) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.model, x.variant, x.runtime) FROM ("
+const FLEET_MARK: String = "SELECT row_to_json(t) FROM (SELECT md5(concat_ws(E'\\n', coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM (SELECT id, name, encode(token_digest, 'hex'), status = 'revoked', assignment_version, created_at, revoked_at FROM node) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node) FROM (SELECT node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints, features FROM node_state) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.id) FROM seat x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.seat) FROM (SELECT node, seat, status, reason, in_flight, done_bytes, total_bytes, context, since, pull, prefill_rate, report_version, verified FROM seat_state) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM account x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM catalog_model x WHERE x.removed_at IS NULL), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node) FROM (SELECT node, files, bytes, reported_at FROM node_inventory) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.id) FROM (SELECT * FROM link_check ORDER BY created_at DESC, id DESC LIMIT 64) x), ''), coalesce((SELECT string_agg(x::text, E'\\n' ORDER BY x.node, x.model, x.variant, x.runtime) FROM ("
     + PLACED_LOAD_ROWS
     + ") x), ''))) AS digest, (SELECT coalesce(json_agg(json_build_object('node', node, 'at', last_heartbeat_at, 'in_flight', in_flight) ORDER BY node), '[]') FROM node_state WHERE last_heartbeat_at IS NOT NULL) AS beats, (SELECT coalesce(json_agg(json_build_object('at', created_at) ORDER BY created_at DESC, id DESC), '[]') FROM (SELECT created_at, id FROM link_check ORDER BY created_at DESC, id DESC LIMIT 64) c) AS checks) t";
 

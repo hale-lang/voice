@@ -216,6 +216,7 @@ locus Recipes {
         // past the cursor's recipe, in the order they are listed
         let mut started = len(a.cursor) == 0;
         let rows = self.store.recipes() or fail store_down(err);
+        let taken = self.shipped_held() or raise;
         let v = std::str::bytes_view(self.shipped);
         let mut start = 0;
         while start < v.n {
@@ -223,7 +224,7 @@ locus Recipes {
             let line = std::str::slice(v, start, nl);
             start = nl + 1;
             let id = std::json::find_string_field(line, "id");
-            if len(line) == 0 || held(rows, id) { continue; }
+            if len(line) == 0 || held(taken, id) { continue; }
             if !started {
                 started = id == a.cursor;
                 continue;
@@ -397,6 +398,7 @@ locus Recipes {
     @unbounded
     fn bodies() -> String fallible(CtlError) {
         let rows = self.store.recipes() or fail store_down(err);
+        let taken = self.shipped_held() or raise;
         let out = st::JsonList { };
         let v = std::str::bytes_view(self.shipped);
         let mut start = 0;
@@ -404,13 +406,30 @@ locus Recipes {
             let nl = st::line_end(v, start);
             let line = std::str::slice(v, start, nl);
             start = nl + 1;
-            if len(line) == 0 || held(rows, std::json::find_string_field(line, "id")) { continue; }
+            if len(line) == 0 || held(taken, std::json::find_string_field(line, "id")) { continue; }
             out.add(line);
         }
         for row in rows.rows {
             if !row.removed { out.add(row.body); }
         }
         return "[" + out.text() + "]";
+    }
+
+    /// The ids of the recipes voice ships that the operator holds, live or
+    /// withdrawn, one a line: theirs for good, so the shipped one is not
+    /// offered. Asked of the store by id, as no read of the live rows
+    /// (`recipes`) holds a withdrawn one.
+    fn shipped_held() -> String fallible(CtlError) {
+        let mut ids = "";
+        let v = std::str::bytes_view(self.shipped);
+        let mut start = 0;
+        while start < v.n {
+            let nl = st::line_end(v, start);
+            let line = std::str::slice(v, start, nl);
+            start = nl + 1;
+            if len(line) > 0 { ids = ids + std::json::find_string_field(line, "id") + "\n"; }
+        }
+        return self.store.recipes_held(ids) or fail store_down(err);
     }
 
     /// The shipped recipe `id`'s body, "" for none.
@@ -455,12 +474,10 @@ fn given(v: std::json::Value) -> Bool {
     return len(t) > 0 && t != "null";
 }
 
-/// True when the store holds a row for `id`, live or withdrawn.
-fn held(rows: st::RecipeRows, id: String) -> Bool {
-    for r in rows.rows {
-        if r.id == id { return true; }
-    }
-    return false;
+/// True when `id` is one of the ids `taken` (one a line, each ending in a
+/// newline: `Store.recipes_held`).
+fn held(taken: String, id: String) -> Bool {
+    return len(id) > 0 && std::str::contains("\n" + taken, "\n" + id + "\n");
 }
 
 /// A body as the surface's `Recipe`.

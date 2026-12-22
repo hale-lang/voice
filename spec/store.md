@@ -681,10 +681,17 @@ on conflict (id) do nothing;
 
 The recipes the operator allows (`createRecipe`): each one's `RecipeCreate`
 as the api checked it. The recipes voice ships are files the api reads, not
-rows. A removed recipe keeps its row, so its id is never reused. A local
-model may name a recipe by id; the api refuses one that is neither shipped
-nor allowed, and the id is not a foreign key because a shipped recipe has
-no row. A model's recipe is fixed at creation, like its id.
+rows. A removed recipe keeps its row, so its id is never reused, but no
+place: voice holds at most 256 live recipes, and a read of them all
+(`recipes`) and the bound (`SELECT count(*) FROM recipe WHERE removed_at IS
+NULL`, under the advisory lock `room` takes) count only those. Whether an
+id was ever held, a withdrawn one among them, is asked of the row by id
+(`recipe`, `recipes_held`: an id the operator held, live or withdrawn,
+shadows a shipped recipe of that id for good). The same holds of the
+catalog: at most 256 live models, a removed one keeping its row and id.
+A local model may name a recipe by id; the api refuses one that is neither
+shipped nor allowed, and the id is not a foreign key because a shipped
+recipe has no row. A model's recipe is fixed at creation, like its id.
 
 ```sql
 create table recipe (
@@ -2288,7 +2295,8 @@ each with its change, so none of them is there without the others. Its
 end's usage bills the trained tokens the row holds as its `UPDATE ...
 RETURNING` reads them, after any progress that committed first, never a
 count its writer read before; a full recipe store or catalog (the `room`
-bound) refuses the outputs as a taken id does, and writes nothing. Its
+bound, of live rows) refuses the outputs as a taken id does, and writes
+nothing. Its
 trained tokens are written only with the progress lines that say them
 (`add_job_progress`: the latest step's among the job's events, in the
 transaction that adds them), never by a writer's copy. Its reservation

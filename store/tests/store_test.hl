@@ -170,7 +170,7 @@ fn exercise(s: st::Store, label: String) {
     let rr = s.recipe("mine-1") or st::RecipeRow { };
     std::test::assert(rr.present && rr.removed, label + ": a removal keeps the row");
     let rows = s.recipes() or st::RecipeRows { };
-    std::test::assert_eq_int(rows.rows.count(), 1, label + ": listed");
+    std::test::assert_eq_int(rows.rows.count(), 0, label + ": and no longer among the live");
 
     // runtimes: the operator's, kept whole, removed without reuse
     std::test::assert(
@@ -2639,6 +2639,7 @@ fn main() {
     versions(st::MemoryStore { }, "memory");
     conversations(st::MemoryStore { }, "memory");
     bounded(st::MemoryStore { }, "memory");
+    live_bound(st::MemoryStore { }, "memory");
     operator(st::MemoryStore { }, "memory");
     rank_root(st::MemoryStore { }, "memory");
     tools(st::MemoryStore { }, "memory");
@@ -2824,6 +2825,192 @@ fn main() {
     );
     fleet_reads(pg, "postgres");
     fleet_marks(pg, "postgres");
+    pg.conn.exec("TRUNCATE catalog_model, recipe, change RESTART IDENTITY CASCADE");
+    live_bound(pg, "postgres");
+    std::test::assert_eq_int(
+        pg_count(pg, "SELECT count(*) AS n FROM catalog_model"),
+        259,
+        "postgres: the removed models keep their rows",
+    );
+    std::test::assert_eq_int(
+        pg_count(pg, "SELECT count(*) AS n FROM recipe"),
+        259,
+        "postgres: and the withdrawn recipes theirs",
+    );
+    std::test::assert_eq_int(
+        pg_count(pg, "SELECT count(*) AS n FROM change WHERE action = 'delete'"),
+        6,
+        "postgres: each removal in the change log",
+    );
+    pg.conn.exec("TRUNCATE catalog_model, recipe, change RESTART IDENTITY CASCADE");
+}
+
+/// The count `sql` reads as `n`, -1 when it could not be read.
+fn pg_count(pg: st::PgStore, sql: String) -> Int {
+    let line = pg.row("SELECT row_to_json(t) FROM (" + sql + ") t", db::Args { }) or "";
+    return if len(line) == 0 { -1 } else { std::json::find_int_field(line, "n") };
+}
+
+/// The bound of 256 recipes and of 256 catalog models counts the live
+/// rows only: at the bound, a removal makes room for a new row, while the
+/// removed row keeps its id, never reused, and its change.
+fn live_bound(s: st::Store, label: String) {
+    let at = t("2026-12-21T00:00:00Z");
+    let mut i = 0;
+    while i < 256 {
+        std::test::assert(
+            s.insert_model(
+                st::ModelRow { id: "lb-" + to_string(i), created_at: at },
+                ch("create", "models/lb-" + to_string(i)),
+                st::Expect { },
+            ) or false,
+            label + ": model " + to_string(i),
+        );
+        std::test::assert(
+            s.insert_recipe(
+                st::RecipeRow { id: "lb-" + to_string(i), body: "{}", created_at: at },
+                ch("create", "recipes/lb-" + to_string(i)),
+            ) or false,
+            label + ": recipe " + to_string(i),
+        );
+        i = i + 1;
+    }
+    std::test::assert(
+        !(
+            s.insert_model(
+                st::ModelRow { id: "lb-new-0", created_at: at },
+                ch("create", "models/lb-new-0"),
+                st::Expect { },
+            ) or full(err)),
+        label + ": the 257th model is refused as full",
+    );
+    std::test::assert(
+        !(
+            s.insert_recipe(
+                st::RecipeRow { id: "lb-new-0", body: "{}", created_at: at },
+                ch("create", "recipes/lb-new-0"),
+            ) or full(err)),
+        label + ": and the 257th recipe",
+    );
+    // three of each removed: three places free
+    for id in ["lb-0", "lb-7", "lb-255"] {
+        let mut m = s.model(id) or st::ModelRow { };
+        m.removed = true;
+        m.removed_at = at;
+        s.update_model(m, ch("delete", "models/" + id), st::Expect { }) or discard;
+        std::test::assert_eq_str(
+            s.remove_recipe(
+                st::RecipeRow { id: id, removed_at: at },
+                ch("delete", "recipes/" + id),
+                st::Expect { },
+            ) or "failed",
+            "",
+            label + ": recipe " + id + " withdrawn",
+        );
+    }
+    let gone = s.model("lb-7") or st::ModelRow { };
+    let withdrawn = s.recipe("lb-7") or st::RecipeRow { };
+    std::test::assert(
+        gone.present && gone.removed && withdrawn.present && withdrawn.removed,
+        label + ": a removed row is still read by its id",
+    );
+    // a removed id is never taken again, though there is room for it
+    std::test::assert(
+        !(
+            s.insert_model(
+                st::ModelRow { id: "lb-7", created_at: at },
+                ch("create", "models/lb-7"),
+                st::Expect { },
+            ) or true),
+        label + ": a removed model's id is not reused",
+    );
+    std::test::assert(
+        !(
+            s.insert_recipe(
+                st::RecipeRow { id: "lb-7", body: "{}", created_at: at },
+                ch("create", "recipes/lb-7"),
+            ) or true),
+        label + ": nor a withdrawn recipe's",
+    );
+    std::test::assert(
+        (s.model("lb-7") or st::ModelRow { }).removed
+            && (s.recipe("lb-7") or st::RecipeRow { }).removed,
+        label + ": and both stay removed",
+    );
+    i = 0;
+    while i < 3 {
+        let id = "lb-new-" + to_string(i);
+        std::test::assert(
+            s.insert_model(
+                st::ModelRow { id: id, created_at: at },
+                ch("create", "models/" + id),
+                st::Expect { },
+            ) or false,
+            label + ": a new model " + id + " takes a removed one's place",
+        );
+        std::test::assert(
+            s.insert_recipe(
+                st::RecipeRow { id: id, body: "{}", created_at: at },
+                ch("create", "recipes/" + id),
+            ) or false,
+            label + ": and a new recipe " + id,
+        );
+        i = i + 1;
+    }
+    std::test::assert(
+        !(
+            s.insert_model(
+                st::ModelRow { id: "lb-new-3", created_at: at },
+                ch("create", "models/lb-new-3"),
+                st::Expect { },
+            ) or full(err)),
+        label + ": 256 live again: a model is refused as full",
+    );
+    std::test::assert(
+        !(
+            s.insert_recipe(
+                st::RecipeRow { id: "lb-new-3", body: "{}", created_at: at },
+                ch("create", "recipes/lb-new-3"),
+            ) or full(err)),
+        label + ": and a recipe",
+    );
+    // every read of them all holds the 256 live, and no removed one
+    let models = s.models() or st::ModelRows { };
+    let recipes = s.recipes() or st::RecipeRows { };
+    std::test::assert_eq_int(models.rows.count(), 256, label + ": the live models read back");
+    std::test::assert_eq_int(recipes.rows.count(), 256, label + ": and the live recipes");
+    let mut removed = 0;
+    for m in models.rows {
+        if m.removed || m.id == "lb-7" { removed = removed + 1; }
+    }
+    for r in recipes.rows {
+        if r.removed || r.id == "lb-7" { removed = removed + 1; }
+    }
+    std::test::assert_eq_int(removed, 0, label + ": none of them removed");
+    std::test::assert(
+        (models.rows.at(255) or st::ModelRow { }).id == "lb-new-2"
+            && (recipes.rows.at(255) or st::RecipeRow { }).id == "lb-new-2",
+        label + ": the newest last",
+    );
+    // the ids held, live or withdrawn, asked by id
+    let held = s.recipes_held("lb-7\nlb-8\nnone-such\nlb-7\n\nlb-new-1") or "failed";
+    std::test::assert(
+        len(held) == len("lb-7\nlb-8\nlb-new-1\n")
+            && std::str::contains("\n" + held, "\nlb-7\n")
+            && std::str::contains("\n" + held, "\nlb-8\n")
+            && std::str::contains("\n" + held, "\nlb-new-1\n"),
+        label + ": the recipes held, a withdrawn one among them, each once: " + held,
+    );
+    std::test::assert_eq_str(
+        s.recipes_held("") or "failed",
+        "",
+        label + ": of none, none",
+    );
+    // a removal's change stays in the log
+    let log = s.changes(st::ChangeQuery { target: "recipes/lb-7" }) or st::ChangeRows { };
+    std::test::assert_eq_int(log.rows.count(), 2, label + ": a withdrawn recipe's changes kept");
+    let mlog = s.changes(st::ChangeQuery { target: "models/lb-255" }) or st::ChangeRows { };
+    std::test::assert_eq_int(mlog.rows.count(), 2, label + ": and a removed model's");
 }
 
 /// A seat on `node-a` placed before migration 63, on a variant of
@@ -7224,6 +7411,36 @@ fn job_finishes(s: st::Store, label: String) {
             && !(s.model("ft:fin:full") or st::ModelRow { present: true }).present,
         label + ": and nothing of it written",
     );
+    // a model removed, and a recipe withdrawn, make room: the bound counts
+    // live rows only
+    let mut fill = s.model("fill-0") or st::ModelRow { };
+    fill.removed = true;
+    fill.removed_at = t("2026-12-12T09:00:00Z");
+    s.update_model(fill, ch("delete", "models/fill-0"), st::Expect { }) or discard;
+    s.remove_recipe(
+        st::RecipeRow { id: "fill-0", removed_at: t("2026-12-12T09:00:00Z") },
+        ch("delete", "recipes/fill-0"),
+        st::Expect { },
+    ) or discard;
+    std::test::assert_eq_str(
+        s.finish_job(
+            fend,
+            "running",
+            st::SeatRow { },
+            st::JobEvents { },
+            fin_usage("ftjob-fin-full"),
+            st::JobBill { },
+            outputs_of("ftjob-fin-full", "fin-base-2", "ft:fin:full"),
+        ) or "failed",
+        "",
+        label + ": a removal at the bound makes room for its outputs",
+    );
+    std::test::assert(
+        (s.job("ftjob-fin-full") or st::JobRow { }).status == "succeeded"
+            && (s.recipe("ftjob-fin-full") or st::RecipeRow { }).present
+            && (s.model("ft:fin:full") or st::ModelRow { }).present,
+        label + ": its recipe and model made",
+    );
 }
 
 // ---- the fleet read whole (`fleet_reads`) and its mark (`fleet_mark`)
@@ -7681,5 +7898,26 @@ fn fleet_marks(s: st::Store, label: String) {
     let moved = fr_digest(s);
     std::test::assert(moved != first.digest, label + ": a seat's state moves it");
     s.put_seat_load(fr_load("node-b", "s1", "gguf-q4_k_m", 1, 7000)) or discard;
-    std::test::assert(fr_digest(s) != moved, label + ": so does a load measured");
+    let loaded = fr_digest(s);
+    std::test::assert(loaded != moved, label + ": so does a load measured");
+    // the catalog it digests is the live one the views read (#314): a model
+    // added moves it, and so does that model removed, its row kept
+    let at = t("2026-12-20T00:00:10Z");
+    let m = st::ModelRow { id: "mark-m", owned_by: "local", kind: "local", created_at: at };
+    s.insert_model(m, ch("create", "models/mark-m"), st::Expect { }) or discard;
+    let added = fr_digest(s);
+    std::test::assert(added != loaded, label + ": a model added moves it");
+    let mut gone = s.model("mark-m") or st::ModelRow { };
+    gone.removed = true;
+    gone.removed_at = at;
+    s.update_model(gone, ch("delete", "models/mark-m"), st::Expect { }) or discard;
+    let removed = fr_digest(s);
+    std::test::assert(
+        removed != added && removed == loaded,
+        label + ": that model removed moves it back to the mark without it",
+    );
+    std::test::assert(
+        (s.model("mark-m") or st::ModelRow { }).removed,
+        label + ": its row kept, removed",
+    );
 }

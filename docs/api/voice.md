@@ -2364,8 +2364,9 @@ Authentication: operatorToken
 
 Callers naming it get `model_not_found`. Seats that still serve it
 keep the entry and show it as a problem until it is removed from
-them. Usage history keeps the id. Refused while a placement places
-it.
+them. Usage history keeps the id, which is never reused; the model
+no longer counts toward the 256 the catalog holds. Refused while a
+placement places it.
 
 Parameters:
 
@@ -2498,7 +2499,8 @@ Authentication: operatorToken
 
 Refused for a recipe voice ships, for one a model in the catalog
 names, and for one a trained recipe is trained over (its `base`).
-Its id is never reused.
+Its id is never reused, but it no longer counts toward the 256
+recipes voice holds.
 
 Parameters:
 
@@ -5358,7 +5360,7 @@ Type: object
 
 | Field | Type | Required | Description | Notes |
 |---|---|---|---|---|
-| `code` | string | yes | Why it failed: `invalid_training_file` (its node refused the dataset: a line it named), `invalid_base_model`, `invalid_trainer_config`, `training_failed`, `run_failed` (the trainer ended otherwise), `budget_exhausted` (its project's budget does not cover its tokens times its epochs), `run_lost` (its training placement was removed, or its node revoked, while it ran), `base_fetch_failed` (its node could not fetch its base, saying why: the base unreachable, a file that did not verify, no room), `trained_recipe_refused` (it trained its adapter, but its trained recipe or catalog model could not be made: its base withdrawn, an id taken, or voice holding as many recipes or models as it may; the message names the node whose store keeps the adapter, and the tokens it trained are charged, as the compute was spent). |  |
+| `code` | string | yes | Why it failed: `invalid_training_file` (its node refused the dataset: a line it named), `invalid_base_model`, `invalid_trainer_config`, `training_failed`, `run_failed` (the trainer ended otherwise), `budget_exhausted` (its project's budget does not cover its tokens times its epochs), `run_lost` (its training placement was removed, or its node revoked, while it ran), `base_fetch_failed` (its node could not fetch its base, saying why: the base unreachable, a file that did not verify, no room), `trained_recipe_refused` (it trained its adapter, but its trained recipe or catalog model could not be made: its base withdrawn, an id taken, or voice holding as many live recipes or models as it may; the message names the node whose store keeps the adapter, and the tokens it trained are charged, as the compute was spent). |  |
 | `message` | string | yes |  |  |
 | `param` | string \| null | yes |  |  |
 

@@ -205,6 +205,28 @@ fn latest(reports: String, state: String) -> String {
     return out;
 }
 
+/// The distinct line numbers (`line`) of the progress lines across
+/// `reports` that hold `part`, in order, each followed by a comma.
+@unbounded
+fn line_numbers(reports: String, part: String) -> String {
+    let mut out = ",";
+    let mut rest = reports;
+    while len(rest) > 0 {
+        let nl = std::str::index_of(rest, "\n");
+        let report = rest[(std::str::index_of(rest, "\t") + 1)..nl];
+        rest = rest[(nl + 1)..len(rest)];
+        let mut it = std::json::array_first(std::json::find_field_raw(report, "lines"));
+        while !it.done {
+            if std::str::contains(it.element, part) {
+                let n = to_string(std::json::find_int_field(it.element, "line")) + ",";
+                if !std::str::contains(out, "," + n) { out = out + n; }
+            }
+            it = std::json::array_next(it);
+        }
+    }
+    return out[1..len(out)];
+}
+
 /// The calls the stand-in took, of run `id`.
 fn calls_of(data: String, id: String) -> Int {
     let all = std::io::fs::read_file(data + "/calls") or "";
@@ -253,9 +275,12 @@ main locus App {
                 && std::json::find_string_field(validated, "stage") == "validate",
             "its count, of its seat and stage: " + validated,
         );
+        // its progress line, in this report or one before it: a page
+        // carries the lines from the first the coordinator does not hold, so
+        // a line it already holds is not carried again (#344)
         std::test::assert(
-            std::str::contains(validated, "\"type\":\"validated\""),
-            "its progress line with it: " + validated,
+            std::str::contains(reports_of(self.data, "ftjob-ok"), "\"type\":\"validated\""),
+            "its progress line reported: " + reports_of(self.data, "ftjob-ok"),
         );
         let written = std::io::fs::read_file(self.data + "/train/ftjob-ok/voice-config.json") or "";
         std::test::assert(
@@ -289,13 +314,13 @@ main locus App {
                 && std::str::contains(all, "\"loss\":0.9"),
             "its steps and checkpoint reported: " + all,
         );
-        let mut steps = 0;
-        let mut rest = all;
-        while std::str::index_of(rest, "\"loss\":1.5") >= 0 {
-            rest = rest[(std::str::index_of(rest, "\"loss\":1.5") + 1)..len(rest)];
-            steps = steps + 1;
-        }
-        std::test::assert_eq_int(steps, 1, "each line once");
+        // each line once as the coordinator holds it: one line number,
+        // however many pages carried it before their answer came back (#324)
+        let held = line_numbers(all, "\"loss\":1.5");
+        std::test::assert(
+            len(held) > 1 && std::str::index_of(held, ",") == len(held) - 1,
+            "each line once, one line number (" + held + "): " + all,
+        );
         let adapter = std::json::find_field_raw(done, "adapter");
         let mut it = std::json::array_first(adapter);
         let mut files = 0;
@@ -485,6 +510,17 @@ main locus App {
 }
 
 fn main() {
+    // a line carried by three pages before their answer came back is one
+    // line the coordinator holds; another line is another number (#324)
+    let resent = "ftjob-x\t{\"lines\": [{\"line\": 4, \"loss\":1.5}]}\n"
+        + "ftjob-x\t{\"lines\": [{\"line\": 4, \"loss\":1.5}]}\n"
+        + "ftjob-x\t{\"lines\": [{\"line\": 4, \"loss\":1.5}, {\"line\": 5, \"loss\":0.9}]}\n";
+    std::test::assert_eq_str(
+        line_numbers(resent, "\"loss\":1.5"),
+        "4,",
+        "a resent line counts once",
+    );
+    std::test::assert_eq_str(line_numbers(resent, "\"loss\""), "4,5,", "two lines are two");
     let data = "/tmp/voice-train-test-" + to_string(std::time::monotonic_ns());
     node::run_out("mkdir\n-p\n" + data + "/blobs");
     let stub = data + "/stub-trainer";

@@ -2645,7 +2645,8 @@ Responses:
 Authentication: operatorToken
 
 Refused for a runtime voice ships, and for one a placement uses.
-Its id is never reused.
+Its id is never reused, but it no longer counts toward the 64
+runtimes voice holds.
 
 Parameters:
 
@@ -2838,7 +2839,7 @@ Responses:
 
 Authentication: operatorToken
 
-Its seats are removed with it, a dynamic placement's every one, each only while it is still the placement's (its config names it); a seat of the same id made since for something else stays. Its id is never reused. A different form or set of nodes is a new placement.
+Its seats are removed with it, a dynamic placement's every one, each only while it is still the placement's (its config names it); a seat of the same id made since for something else stays. Its id is never reused, but it no longer counts toward the 256 placements voice holds. A different form or set of nodes is a new placement.
 
 Parameters:
 

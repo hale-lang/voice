@@ -381,13 +381,16 @@ locus PgStore {
     /// A keyed read of the ids given, withdrawn rows among them: no read of
     /// every row, whose withdrawn ones grow without a bound.
     fn recipes_held(ids: String) -> String fallible(StoreError) {
+        return self.held_ids(RECIPES_HELD, ids) or raise;
+    }
+
+    /// The ids of `ids` (one a line) that `query` (`RECIPES_HELD` and its kin)
+    /// finds by its primary key, each once, a line each.
+    fn held_ids(query: String, ids: String) -> String fallible(StoreError) {
         self.lock.enter();
         let a = db::Args { };
         a.add(ids);
-        let all = self.rows(
-            "SELECT row_to_json(t) FROM (SELECT id FROM recipe WHERE id = ANY (string_to_array($1, E'\\n')) ORDER BY id) t",
-            a,
-        ) or {
+        let all = self.rows(query, a) or {
             self.lock.leave();
             fail err;
         };
@@ -587,7 +590,8 @@ locus PgStore {
 
     fn runtimes_locked() -> RuntimeRows fallible(StoreError) {
         let all = self.rows(
-            "SELECT row_to_json(t) FROM (" + RUNTIME_COLUMNS + " ORDER BY created_at, id) t",
+            "SELECT row_to_json(t) FROM (" + RUNTIME_COLUMNS
+                + " WHERE removed_at IS NULL ORDER BY created_at, id) t",
             db::Args { },
         ) or raise;
         let mut out = RuntimeRows { };
@@ -600,6 +604,11 @@ locus PgStore {
             if len(line) > 0 { out.rows.push(runtime_row(line)) or discard; }
         }
         return out;
+    }
+
+    /// A keyed read of the ids given, withdrawn rows among them.
+    fn runtimes_held(ids: String) -> String fallible(StoreError) {
+        return self.held_ids(RUNTIMES_HELD, ids) or raise;
     }
 
     fn insert_runtime(row: RuntimeRow, change: ChangeRow) -> Bool fallible(StoreError) {
@@ -615,10 +624,10 @@ locus PgStore {
     fn insert_runtime_locked(row: RuntimeRow, change: ChangeRow) -> Bool fallible(StoreError) {
         self.begin() or raise;
         self.room(
-            "SELECT count(*) FROM runtime",
+            RUNTIMES_LIVE_COUNT,
             db::Args { },
             64,
-            "voice holds at most 64 runtimes",
+            "voice holds at most 64 live runtimes",
         ) or raise;
         let a = db::Args { };
         a.add(row.id);
@@ -692,7 +701,8 @@ locus PgStore {
 
     fn placements_locked() -> PlacementRows fallible(StoreError) {
         let all = self.rows(
-            "SELECT row_to_json(t) FROM (" + PLACEMENT_COLUMNS + " ORDER BY created_at, id) t",
+            "SELECT row_to_json(t) FROM (" + PLACEMENT_COLUMNS
+                + " WHERE removed_at IS NULL ORDER BY created_at, id) t",
             db::Args { },
         ) or raise;
         let mut out = PlacementRows { };
@@ -705,6 +715,11 @@ locus PgStore {
             if len(line) > 0 { out.rows.push(placement_row(line)) or discard; }
         }
         return out;
+    }
+
+    /// A keyed read of the ids given, removed rows among them.
+    fn placements_held(ids: String) -> String fallible(StoreError) {
+        return self.held_ids(PLACEMENTS_HELD, ids) or raise;
     }
 
     fn insert_placement(
@@ -736,10 +751,10 @@ locus PgStore {
             }
         }
         self.room(
-            "SELECT count(*) FROM placement",
+            PLACEMENTS_LIVE_COUNT,
             db::Args { },
             256,
-            "voice holds at most 256 placements",
+            "voice holds at most 256 live placements",
         ) or raise;
         let a = db::Args { };
         a.add(row.id);
@@ -4958,6 +4973,13 @@ const MODELS_LIVE: String = "SELECT row_to_json(t) FROM (" + MODEL_COLUMNS
 // what the bound of 256 counts: live rows, as every read of them all holds
 const MODELS_LIVE_COUNT: String = "SELECT count(*) FROM catalog_model WHERE removed_at IS NULL";
 const RECIPES_LIVE_COUNT: String = "SELECT count(*) FROM recipe WHERE removed_at IS NULL";
+const RUNTIMES_LIVE_COUNT: String = "SELECT count(*) FROM runtime WHERE removed_at IS NULL";
+const PLACEMENTS_LIVE_COUNT: String = "SELECT count(*) FROM placement WHERE removed_at IS NULL";
+// of the ids `$1` (one a line), those a row of the table holds, live or
+// removed: read by the primary key, never by a scan of every row
+const RECIPES_HELD: String = "SELECT row_to_json(t) FROM (SELECT id FROM recipe WHERE id = ANY (string_to_array($1, E'\\n')) ORDER BY id) t";
+const RUNTIMES_HELD: String = "SELECT row_to_json(t) FROM (SELECT id FROM runtime WHERE id = ANY (string_to_array($1, E'\\n')) ORDER BY id) t";
+const PLACEMENTS_HELD: String = "SELECT row_to_json(t) FROM (SELECT id FROM placement WHERE id = ANY (string_to_array($1, E'\\n')) ORDER BY id) t";
 const LINK_CHECKS_NEWEST: String = "SELECT row_to_json(t) FROM (SELECT id, node_a, node_b, created_at, master_addr, image, result_a, result_b FROM link_check ORDER BY created_at DESC, id DESC LIMIT 64) t";
 // with each node's heartbeat and load, which `fleet` leaves to `beat`
 const NODE_STATES_ALL: String = "SELECT row_to_json(t) FROM (SELECT node, version, capabilities, local, registered_at, applied_version, draining, protocol, endpoints, features, last_heartbeat_at, in_flight FROM node_state ORDER BY node) t";

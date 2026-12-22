@@ -711,7 +711,13 @@ hardware the nodes declared when it was made. `model` is kept beside the
 body so a model's placements are found without reading every body; a
 dynamic placement's is empty, its models each in its body (`models`), and
 so is a training placement's, its bases in its body (`models`, `kind:
-training`). A removed placement keeps its row, so its id is never reused.
+training`). A removed placement keeps its row, so its id is never reused,
+but no place: voice holds at most 256 live placements, and a read of them
+all (`placements`) and the bound (`SELECT count(*) FROM placement WHERE
+removed_at IS NULL`, under the advisory lock `room` takes) count only
+those. Whether an id was ever held, a removed one among them, is asked of
+the row by id (`placement`, `placements_held`: a plan's placement takes an
+id none has held, `planArrangement`).
 
 ```sql
 create table placement (
@@ -728,8 +734,12 @@ create table placement (
 The runtimes the operator allows (`createRuntime`): each one's
 `RuntimeCreate` as the api checked it. The runtimes voice ships are files
 the api reads, not rows, and an id the operator has held, live or
-withdrawn, is the operator's for good. A placement names the runtime it
-chose in its body.
+withdrawn, is the operator's for good: asked of the row by id (`runtime`,
+`runtimes_held`), as a read of them all (`runtimes`) holds the live ones
+only. A withdrawn runtime keeps its row and id but no place: voice holds
+at most 64 live runtimes, the bound (`SELECT count(*) FROM runtime WHERE
+removed_at IS NULL`, under the advisory lock `room` takes) counting only
+those. A placement names the runtime it chose in its body.
 
 ```sql
 create table runtime (

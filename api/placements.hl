@@ -69,6 +69,9 @@ const TENURE_MAX: Int = 86400;
 /// slug of at most 63.
 const DYNAMIC_ID_MAX: Int = 61;
 
+/// How many ids a plan's add asks the store of at once (`free_id`).
+const ID_TRIES: Int = 16;
+
 /// Who chose a placement's variant (`Placement.chosen_by`).
 type PlacementChooser = enum { coordinator, operator };
 
@@ -1710,34 +1713,51 @@ locus Placements {
         if len(problem) > 0 { fail bad(problem, "wants"); }
         let basis = fleet_basis(f.nodes, f.placed, f.checks, f.now);
         let plan = plan_fleet(f, w, self.roles);
-        // each add under an id no placement has held, since an id is never
-        // reused: its model and leader, or with `-2`, `-3`…
-        let rows = self.store.placements() or fail store_down(err);
-        let mut taken = "\n";
-        for r in rows.rows {
-            taken = taken + r.id + "\n";
-        }
+        // each add under an id no placement has held, live or removed,
+        // since an id is never reused: its model and leader, or with `-2`,
+        // `-3`…
         let mut out = plan;
         let mut i = 0;
         for a in plan.add {
-            // the store holds at most PLACEMENTS_MAX, so among the base and
-            // its suffixes to one past that, one is free
-            let mut id = a.placement;
-            let mut n = 2;
-            while std::str::contains(taken, "\n" + id + "\n") && n <= PLACEMENTS_MAX + 2 {
-                id = a.placement + "-" + to_string(n);
-                n = n + 1;
-            }
-            if std::str::contains(taken, "\n" + id + "\n") || !is_slug(id) {
+            let id = self.free_id(a.placement, out, i) or raise;
+            if len(id) == 0 {
                 fail clash("no free placement id for " + a.model + " on " + names_said(a.nodes));
             }
-            taken = taken + id + "\n";
             let mut fresh = a;
             fresh.placement = id;
             out.add.set(i, fresh) or discard;
             i = i + 1;
         }
         return Planned { plan: out, basis: basis };
+    }
+
+    /// The first of `base`, `base-2`, `base-3`… (`suffixed`) that no
+    /// placement has held, live or removed, nor an add of `plan` before its
+    /// `before`th took: asked of the store by id (`placements_held`),
+    /// `ID_TRIES` at a time, as no read of the live placements holds a
+    /// removed one. "" when one is not a slug.
+    @unbounded
+    fn free_id(base: String, plan: ArrangementPlan, before: Int) -> String fallible(CtlError) {
+        let mut n = 1;
+        while true {
+            let mut ids = "";
+            let mut k = 0;
+            while k < ID_TRIES {
+                ids = ids + suffixed(base, n + k) + "\n";
+                k = k + 1;
+            }
+            let known = self.store.placements_held(ids) or fail store_down(err);
+            let mut rest = ids;
+            while len(rest) > 0 {
+                let nl = std::str::index_of(rest, "\n");
+                let id = rest[0..nl];
+                rest = rest[(nl + 1)..len(rest)];
+                if !is_slug(id) { return ""; }
+                if !held(known, id) && !added_before(plan, before, id) { return id; }
+            }
+            n = n + ID_TRIES;
+        }
+        return "";
     }
 
     /// `listArrangements`.

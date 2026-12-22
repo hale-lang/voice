@@ -129,9 +129,9 @@ tables, the Triton kernels for its settings and rank, and each rank's half
 of the Engram tables, about 101 GB a node, all pinned as a node on the
 pair made them. Its `memory_bytes` is the first variant's (230.6 GB): on
 the pair each rank boots with 4.4 to 4.7 GiB to spare at the worst serving
-point, and a node runs it alone. A placement that names no variant still
-gets `exl3-2.9bpw` on 0.7.5 (the same need, listed first), so the
-abliterated pack is served only where a placement names it. Upstream's own
+point, and a node runs it alone. A placement that names no variant gets
+the variant that holds the most of those that serve (`judge_on`): the
+vision variant below, once pinned. Upstream's own
 1.4.4 does not fit a 2.9 bpw pack on a Spark at its defaults, and voice
 ships no runtime of it.
 

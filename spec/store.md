@@ -2295,7 +2295,8 @@ each with its change, so none of them is there without the others. Its
 end's usage bills the trained tokens the row holds as its `UPDATE ...
 RETURNING` reads them, after any progress that committed first, never a
 count its writer read before; a full recipe store or catalog (the `room`
-bound, of live rows) refuses the outputs as a taken id does, and writes nothing. Its
+bound, of live rows) refuses the outputs as a taken id does, and writes
+nothing. Its
 trained tokens are written only with the progress lines that say them
 (`add_job_progress`: the latest step's among the job's events, in the
 transaction that adds them), never by a writer's copy. Its reservation

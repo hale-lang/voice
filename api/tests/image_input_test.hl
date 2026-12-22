@@ -1,9 +1,11 @@
 // Image input: an image is sent inline, as a `data:` URI, and a request
-// that carries one goes only to a seat that takes images (a provider's, or
-// vLLM's whose variant says `image_input`); a model none of whose seats
+// that carries one goes only to a seat that takes images (a provider's,
+// vLLM's whose variant says `image_input`, or upstream TensorFold's pair's
+// on a runtime that reads images); a model none of whose seats
 // does refuses it where it is admitted, `400 invalid_request` on the
 // image's place, on /v1/responses and /v1/chat/completions alike; the same
-// request with text alone is not refused.
+// request with text alone is not refused. A video is refused on every
+// model.
 import ".." as api;
 import "../../store" as st;
 
@@ -131,6 +133,27 @@ fn main() {
         "a provider's seat takes them: its model decides",
     );
     std::test::assert(!api::takes_images("{\"text\": \"hi\"}"), "nor a static seat");
+    // upstream TensorFold's pair, on a runtime whose archive ships the vision
+    // encoder, whose variant reads images; no other TensorFold seat
+    let pair = "{\"runtime\": {\"server\": \"tensorfold\", \"prepares\": [\"dsv41-assets\"], \"image_input\": true}, \"variant\": {\"id\": \"exl3\", \"image_input\": true}}";
+    std::test::assert(
+        api::takes_images(pair),
+        "a seat of upstream's pair on a runtime that reads images, its variant reading them",
+    );
+    std::test::assert(
+        !api::takes_images(
+            std::str::replace(pair, ", \"image_input\": true}, \"variant", "}, \"variant"),
+        ),
+        "not on a runtime whose archive ships no encoder",
+    );
+    std::test::assert(
+        !api::takes_images(std::str::replace(pair, ", \"image_input\": true}}", "}}")),
+        "nor with a variant whose model reads none",
+    );
+    std::test::assert(
+        !api::takes_images(std::str::replace(pair, "\"prepares\": [\"dsv41-assets\"], ", "")),
+        "nor TensorFold 0.7.5's pair, whatever its runtime says",
+    );
     // an image is inline, a data: URI of an image type in base64
     for good in [
         "data:image/png;base64,iVBORw0KGgo=",
@@ -266,6 +289,33 @@ fn main() {
         refusal(ask(e, "/v1/responses", key, said)),
         "unsupported input[0].content[0] an image in an assistant's message is not supported",
         "an image in an assistant's turn",
+    );
+    // a video is refused, naming it, on every model: none is handed one (a
+    // TensorFold seat's encoder would fetch its address before refusing it)
+    for video in [
+        "{\"type\": \"input_video\", \"video_url\": \"https://example.test/v.mp4\"}",
+        "{\"type\": \"video_url\", \"video_url\": {\"url\": \"https://example.test/v.mp4\"}}",
+        "{\"type\": \"video\", \"video\": \"data:video/mp4;base64,AAAA\"}"
+    ] {
+        let part = "{\"model\": \"seer-1\", \"input\": [{\"type\": \"message\", \"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"what is this?\"}, "
+            + video + "]}]}";
+        std::test::assert_eq_str(
+            refusal(ask(e, "/v1/responses", key, part)),
+            "unsupported input[0].content[1] a video is not supported: no model voice serves is handed one",
+            "a video part on responses: " + video,
+        );
+        let item = "{\"model\": \"seer-1\", \"input\": [" + video + "]}";
+        std::test::assert_eq_str(
+            refusal(ask(e, "/v1/responses", key, item)),
+            "unsupported input[0] a video is not supported: no model voice serves is handed one",
+            "a video as an input item: " + video,
+        );
+    }
+    let chat_video = "{\"model\": \"seer-1\", \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"video_url\", \"video_url\": {\"url\": \"https://example.test/v.mp4\"}}]}]}";
+    std::test::assert_eq_str(
+        refusal(ask(e, "/v1/chat/completions", key, chat_video)),
+        "unsupported messages a content part of type `video_url` is not supported",
+        "and on chat, as any part but text and an image is",
     );
     // Chat's image_url as a plain string is read as its object form is
     let bare = "{\"model\": \"seer-1\", \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": \"https://example.test/a.png\"}]}]}";

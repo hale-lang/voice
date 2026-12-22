@@ -135,22 +135,56 @@ abliterated pack is served only where a placement names it. Upstream's own
 1.4.4 does not fit a 2.9 bpw pack on a Spark at its defaults, and voice
 ships no runtime of it.
 
-TensorFold takes no images, so 1214's seats take none: a request that
-carries one is refused (`400 invalid_request`, its `param` the image's
-place). The kit's image routing bias (`vision/gate_bias_vl.safetensors`)
-is 1017's in any case; 1214's own is in its checkpoint
-(`ffn.gate.bias_vl`, F32, copied from DeepSeek's).
+Its third variant, `exl3-2.9bpw-ablit-vision`, is the same abliterated
+pack (the same files at the same revision, the same Engram shards, the same
+step and shape) read with images: the pack holds DeepSeek's vision tower
+(`config.json`'s `vision_config`, its 266 `vision.*` tensors with the
+aligner and the image delimiters, and every layer's `ffn.gate.bias_vl`), so
+it says `image_input: true` and is served by `tensorfold-mia-1.5.2`, Mia's
+recipe at v1.5.2, whose archive ships the recipe's vision encoder (a
+variant that reads images is placed only on a runtime that reads them, and
+`exl3-2.9bpw-ablit` only on one that reads none, so it stays on 1.4.5). Its
+node runs the encoder beside rank 0 (docs/internals.md); an encoder that
+ends while the seat serves is started again alone, the seat serving text
+meanwhile, and one that keeps failing is given up on, the seat saying it
+takes no images. It pins nothing
+its step makes yet: with images on, the step plans a Triton kernel more
+than 1.4.5's (131, not 130), so 1.4.5's `aot.tar` does not apply, and its
+inputs are pinned once a pair has made them; until then a seat of it says
+what it made and serves nothing, and a placement that names no variant
+takes a variant that serves before it. Its `memory_bytes` (232.1 GB) is
+the text variant's and 1.5 GB for the encoder beside rank 0 (counted on
+each node, as everything but the weights is): its weights, about 1 GiB
+resident on the GPU, and some of its process. That is an estimate, and
+the most it can be: it is all voice's room on a Spark pair has left above
+the text variant's need. It may count the encoder short (its container is
+capped at 6 GiB, which bounds its host memory under a request, and its
+CUDA context and Python at rest are not measured), and it credits nothing
+of v1.5.2's own reclaim (3.5 to 5.2 GiB a Spark, as the recipe counts it;
+the recipe says 7.8 to 11.5 GiB a Spark are free after load with the
+encoder). It is measured on the pair when the variant's inputs are
+pinned.
+
+TensorFold 0.7.5 and `tensorfold-mia-1.4.5` take no images, so seats of
+1214's other variants take none: a request that carries one is refused
+(`400 invalid_request`, its `param` the image's place) unless a seat of
+the vision variant serves the model. The kit's image routing bias
+(`vision/gate_bias_vl.safetensors`) is 1017's in any case; 1214's own is
+in its checkpoint (`ffn.gate.bias_vl`, F32, copied from DeepSeek's).
 
 A variant whose model reads images says so (`image_input: true`; left out,
 its seats take none): a fact of the weights, not a setting, and only a
-safetensors variant of a generative recipe says it, since vLLM is the
-engine voice hands images to. A request that carries an image (an
+variant of a generative recipe says it: a safetensors one, which vLLM
+reads images for, or an exl3 one readied by `dsv41-assets`, placed only on
+a runtime whose archive ships the vision encoder
+(`RuntimeCreate.image_input`). A request that carries an image (an
 `input_image` part on `/v1/responses`, an `image_url` part on
 `/v1/chat/completions`, each inline as a `data:` URI) is offered only seats
 that take images, and when no seat serving the model does it is refused
 `400 invalid_request`, its `param` naming the image
-(`input[0].content[1]`, `messages[0].content[1]`). The node hands vLLM
-each image as an `image_url` part in its place among the message's text.
+(`input[0].content[1]`, `messages[0].content[1]`). The node hands the
+engine each image as an `image_url` part in its place among the message's
+text. A video is refused (`400 unsupported`) on every model.
 
 `qwen3.5-35b-a3b` is hand-made: Qwen's own FP8 checkpoint of
 Qwen3.5-35B-A3B, a mixture of experts (35B, 3B active) with a vision

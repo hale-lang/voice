@@ -2737,7 +2737,7 @@ fn trainer_on(all: RuntimeList, hw: String, has: Bool, named: String, node: Stri
     if has && !known {
         return "!no runtime " + named + ": voice ships none, nor has the operator allowed one";
     }
-    let picked = runtime_reading("safetensors", hw, rts, work::TRAINING, false, "");
+    let picked = runtime_reading("safetensors", hw, rts, work::TRAINING, false, "", false);
     if len(picked) > 0 { return picked; }
     if has {
         return "!runtime " + named
@@ -3398,7 +3398,7 @@ fn accelerator_rank(on: String) -> Int {
 /// (`RuntimeCreate.methods`); "" when none does.
 @bounded_by(rts)
 fn runtime_for(format: String, hw: String, rts: RuntimeList, contract: String) -> String {
-    return runtime_reading(format, hw, rts, contract, false, "");
+    return runtime_reading(format, hw, rts, contract, false, "", false);
 }
 
 /// `runtime_for`, among the runtimes that load adapters
@@ -3408,7 +3408,11 @@ fn runtime_for(format: String, hw: String, rts: RuntimeList, contract: String) -
 /// implement it alone (`implements_prepare`). A variant that names none is
 /// served by any but upstream TensorFold's pair (a runtime that implements
 /// `dsv41-assets`), which serves only a variant readied by that step.
-/// `ANY_PREPARE` asks which runtime reads it whatever its step.
+/// `ANY_PREPARE` asks which runtime reads it whatever its step. And a
+/// TensorFold runtime serves a variant whose model reads images (`images`,
+/// its `RecipeVariant.image_input`) only when its archive ships the vision
+/// encoder (`RuntimeCreate.image_input`), and one whose model reads none
+/// only when it does not (`images_match`).
 @bounded_by(rts)
 fn runtime_reading(
     format: String,
@@ -3416,7 +3420,8 @@ fn runtime_reading(
     rts: RuntimeList,
     contract: String,
     adapters: Bool,
-    prepare: String
+    prepare: String,
+    images: Bool
 ) -> String {
     let os = std::json::find_string_field(hw, "os");
     let arch = std::json::find_string_field(hw, "arch");
@@ -3434,6 +3439,7 @@ fn runtime_reading(
             if prepare != PREPARE_DSV41_ASSETS && implements_prepare(r, PREPARE_DSV41_ASSETS) {
                 continue;
             }
+            if !images_match(r, images) { continue; }
         }
         let mut reads = false;
         for f in r.formats {
@@ -3460,6 +3466,18 @@ fn runtime_reading(
         }
     }
     return best;
+}
+
+/// True when runtime `r` serves a variant that reads images (`images`, its
+/// `RecipeVariant.image_input`) or none: any runtime but TensorFold's
+/// serves either (vLLM reads a model's images by the model); a TensorFold
+/// runtime serves one that reads images only when its archive ships the
+/// vision encoder (`RuntimeCreate.image_input`), and one that reads none
+/// only when it does not, since that archive's settings hold the images'
+/// buffers and bias whether a request brings one or not, and plan the
+/// kernels for them (runtimes/tensorfold-dsv41-mia).
+fn images_match(r: Runtime, images: Bool) -> Bool {
+    return r.server != "tensorfold" || r.image_input == images;
 }
 
 /// True when one of the machine's GPUs (its `hw`) declares a compute
@@ -3722,9 +3740,11 @@ fn part_need(v: String, parts: Int) -> Int {
 }
 
 /// Every variant of a recipe judged against a machine (`judge_variant`),
-/// and the one a placement takes when none is named: of those that fit, the
-/// format the machine serves best (`format_rank`), off the CPU, then the
-/// biggest, the most faithful weights it has room for; -1 when none fits.
+/// and the one a placement takes when none is named: of those that fit, one
+/// that serves before one that pins nothing its step makes
+/// (`pins_nothing`), then the format the machine serves best
+/// (`format_rank`), off the CPU, then the biggest, the most faithful
+/// weights it has room for; -1 when none fits.
 type Judged { fit: bounded[VariantFit; 8]; best: Int = -1; }
 
 /// A recipe judged against one machine of hardware `hw`, `room` left of its
@@ -3741,6 +3761,16 @@ fn judge_recipe(
     let mut j = judging_add(Judging { }, "", hw, held);
     j.room.set(0, room) or discard;
     return judge_on(variants, j, rts, contract);
+}
+
+/// True when variant `v` names a prepare step (`RecipeVariant.prepare`) and
+/// pins nothing it makes (`prepared`): its node makes them once to say them
+/// and serves nothing (node/tensorfold.hl `MEASURED_SAID`), so a placement
+/// that names no variant takes it only when no variant that serves fits.
+@bounded_by(v)
+fn pins_nothing(v: String) -> Bool {
+    if len(std::json::find_string_field(v, "prepare")) == 0 { return false; }
+    return std::json::array_first(std::json::find_field_raw(v, "prepared")).done;
 }
 
 /// True when variant `v` names its three components
@@ -3775,6 +3805,7 @@ fn judge_on(variants: String, j: Judging, all: RuntimeList, contract: String) ->
     let small = small_model(variants);
     let mut best_rank = 0;
     let mut best_memory = 0;
+    let mut best_unpinned = false;
     let mut i = 0;
     let mut it = std::json::array_first(variants);
     while !it.done {
@@ -3784,12 +3815,20 @@ fn judge_on(variants: String, j: Judging, all: RuntimeList, contract: String) ->
         let rank = format_rank(std::json::find_string_field(v, "format"), hw, small)
             + (if judged.has_runtime && runs_on_cpu(rts, judged.runtime) { 10 } else { 0 });
         let memory = std::json::find_int_field(v, "memory_bytes");
+        let unpinned = pins_nothing(v);
         if judged.fits
-            && (out.best < 0 || rank < best_rank || (rank == best_rank && memory > best_memory))
+            && (
+                out.best < 0 || (best_unpinned && !unpinned)
+                    || (
+                        unpinned == best_unpinned
+                            && (rank < best_rank || (rank == best_rank && memory > best_memory))
+                    )
+            )
         {
             out.best = i;
             best_rank = rank;
             best_memory = memory;
+            best_unpinned = unpinned;
         }
         i = i + 1;
         it = std::json::array_next(it);
@@ -3837,9 +3876,33 @@ fn judge_variant(v: String, j: Judging, rts: RuntimeList, contract: String) -> V
     // a variant that names a prepare step (`RecipeVariant.prepare`) only on a
     // runtime that implements it (`RuntimeCreate.prepares`)
     let prepare = std::json::find_string_field(v, "prepare");
-    let rt = runtime_reading(format, hw, rts, contract, trained, prepare);
+    let images = std::str::trim(std::json::find_field_raw(v, "image_input")) == "true";
+    let rt = runtime_reading(format, hw, rts, contract, trained, prepare, images);
+    // a TensorFold runtime that would serve it but for its images
+    // (`images_match`)
+    let blind = if len(rt) == 0 {
+        runtime_reading(format, hw, rts, contract, trained, prepare, !images)
+    } else {
+        ""
+    };
+    if len(blind) > 0 {
+        return VariantFit {
+            variant: id,
+            fits: false,
+            reason: (
+                if images {
+                    "its model reads images, and no runtime that serves it reads them: " + blind
+                        + ", which implements its prepare step, ships no vision encoder (image_input)"
+                } else {
+                    "its model reads no images: " + blind
+                        + ", which implements its prepare step, reads them and serves only a variant whose model does (image_input)"
+                }
+            )
+                + (if parts > 1 { " across " + to_string(parts) + " nodes" } else { "" }),
+        };
+    }
     let reads = if len(rt) == 0 {
-        runtime_reading(format, hw, rts, contract, trained, ANY_PREPARE)
+        runtime_reading(format, hw, rts, contract, trained, ANY_PREPARE, images)
     } else {
         ""
     };

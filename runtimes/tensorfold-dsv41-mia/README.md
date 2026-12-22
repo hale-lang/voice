@@ -30,8 +30,11 @@ archive is never rebuilt, since its runtime pins it by sha256 and a shipped
 runtime never changes. It now builds `mia-1.5.2`, the recipe's tag v1.5.2:
 the same engine commit with eight more patches, the recipe's v1.5.2 memory
 defaults, and images (the codecs the engine loads and the recipe's vision
-encoder). `tensorfold-mia-1.5.2`'s runtime file is added once its archive
-is published, as 1.4.5's was.
+encoder). Its runtime file,
+[`runtimes/tensorfold-mia-1.5.2.json`](../tensorfold-mia-1.5.2.json), pins
+the archive as published (`runtime-tensorfold-mia-1.5.2`) and says
+`image_input: true`, so the node runs the encoder as the section below
+says for a seat whose variant reads images.
 
 `tensorfold-mia-1.4.5`, the runtime voice ships, was built here at
 `055d77f5` and is unchanged: its file,
@@ -134,7 +137,9 @@ It runs on the runtime image's Python with what the image already holds:
 `vision-dry-run.sh` starts it with PyAV refused.
 
 How the recipe runs it (`start.sh`, `scripts/config.sh` at v1.5.2, its
-defaults), which is what the node does for a seat of this runtime:
+defaults), which is what the node does for a seat of this runtime
+(node/tensorfold.hl `vision_argv`; the node also mounts the store its
+weights link into, and picks the port):
 
 - One encoder a seat, on rank 0's node (`VISION_ON_WORKER=0`), started
   before the ranks and waited for (up to `VISION_WAIT=300` s) until it
@@ -162,10 +167,20 @@ defaults), which is what the node does for a seat of this runtime:
   and the video settings.
 - The engine's side: `TF_DSV41_VISION_ADDR=127.0.0.1:PORT`, the one
   vision setting not in `profile.env`, which the recipe hands to both
-  ranks with the rest of the environment.
+  ranks with the rest of the environment. Only rank 0's server reads it
+  (patch 0074's `serve_engine.zig`; the ranks agree on
+  `TF_DSV41_IMAGES` and `TF_DSV41_BIAS_VL` alone, patch 0081), so the node
+  tells rank 0 alone: rank 1's node does not know the port rank 0's node
+  picked.
 - Its health check is one frame on the port: a little-endian `u32` length,
   then `{"ping":true}`; the answer is a `u32` length, `{"ok":true}` and a
   `u64` zero. The engine probes it the same way before sending images.
+- An encoder that ends while rank 0 serves is replaced alone, at the same
+  address (the recipe's `./start.sh vision`): the engine connects to it
+  afresh for each image (patch 0096) and answers an image `503
+  vision_unavailable` while it cannot (0087, 0096). The node does the same,
+  after a server's waits, and gives up after five fast failures in a row,
+  the seat serving text.
 
 ## The engine's settings
 

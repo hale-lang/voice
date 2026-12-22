@@ -1164,10 +1164,10 @@ it refuses that step on any other runtime (the coordinator places neither);
 [`runtimes/tensorfold-dsv41`](../runtimes/tensorfold-dsv41) builds stock
 upstream 1.4.4's archive (published, not shipped as a runtime: it does not
 fit a 2.9 bpw pack on a Spark), and
-[`runtimes/tensorfold-dsv41-mia`](../runtimes/tensorfold-dsv41-mia) the one
-voice ships (`tensorfold-mia-1.4.5`; it now builds the recipe's v1.5.2,
-whose archive adds the image codecs and the recipe's vision encoder, not
-yet a runtime) in the same layout (upstream with Mia's AI Lab's two-Spark patch
+[`runtimes/tensorfold-dsv41-mia`](../runtimes/tensorfold-dsv41-mia) the ones
+voice ships (`tensorfold-mia-1.4.5`, text alone, and `tensorfold-mia-1.5.2`,
+the recipe's v1.5.2, whose archive adds the image codecs and the recipe's
+vision encoder) in the same layout (upstream with Mia's AI Lab's two-Spark patch
 series and that recipe's settings), which the node runs the same way: what
 differs between them is the archive's engine and its `profile.env`. Its
 inputs are made as upstream's recipe makes them
@@ -1217,7 +1217,67 @@ node writes it to `run/<seat>.rank.key` (0600, mounted read-only,
 `TF_RANK_SECRET_FILE`) as the rank starts and removes it when it stops; a
 part that carries none is not started. A rank that ended because its peer
 did (`rank 0 stopped`, or a fail-fast line whose reason is the other
-rank's) is not counted as the seat's own end. A seat that leaves the
+rank's) is not counted as the seat's own end.
+
+A runtime whose archive ships the vision encoder says so
+(`RuntimeCreate.image_input`, `tensorfold-mia-1.5.2`; only upstream's
+pair may), and a variant whose model reads images
+(`RecipeVariant.image_input`) is placed on such a runtime alone, one that
+reads none never on it (api/placements.hl `images_match`): that archive's
+settings hold the images' buffers and the model's visual MoE bias whether
+or not a request brings an image, and plan a kernel more. A seat of both
+takes images (lib/work `seat_takes_images`), and rank 0's node runs the
+encoder beside it (node/tensorfold.hl `seat_vision`) as the archive's
+recipe does: its own container of the runtime's image by digest
+(`voice.<node>.<seat>.vision`, labelled the node's, so a node's sweep of
+its containers removes it), `--init --gpus all --network host
+--memory=6g`, the seat's weights at `/model` and the store they link into,
+and the archive at `/engine`, all read-only, `python3
+/engine/vision/vision_encoder.py` on loopback at a port the node picks
+beside the server's (none another seat's server or encoder was given:
+`unheld_port`; the encoder listens only once its weights are loaded), its
+weights loaded before it listens (`VISION_PRELOAD=1`), at the engine's
+caps (50 images, 40,000 rows a request), its weights kept resident and no
+embedding cache; it writes to `run/<seat>.vision.log`. The encoder starts
+first, the seat `starting` and saying so, and the node looks each turn
+until it answers its health check (one frame on its port: a little-endian
+`u32` length and `{"ping":true}`, answered with `{"ok":true}` and a `u64`
+zero), up to 300 s: its 1 GiB of weights is then on the GPU before the
+engine's boot check measures what is free. Only then are the ranks
+started, rank 0 told where it listens (`TF_DSV41_VISION_ADDR`); rank 1 is
+told nothing, since the engine reads it in rank 0's server alone and the
+ranks agree only on the image settings `profile.env` gives both. The
+seat's load (`load_ms`) and the ten minutes a server runs before its end
+starts again at the first step are measured from the server's start, not
+the encoder's. An encoder that ends, or does not answer in 300 s, ends the
+seat's start, which starts again, encoder first, as a server that ended
+does (its waits, its ends counted, `down` once it keeps ending), its reason
+`restarting after its vision encoder ended (<its last line>)`, or, a seat
+no longer held, `its vision encoder ended: <its last line>`. One that ends
+once the server runs never stops the server, which reloads about 101 GB a
+rank: the node starts the encoder again alone (`watch_vision`), on its
+port, under its name and as it was started, after the waits a server's
+start again takes (5 s, 15 s, 60 s, then 5 min; a failure within ten
+minutes of its start counts as fast, one after a stable run counts from
+the first), and waits up to 300 s for it to answer again, as Mia's
+recipe's `./start.sh vision` replaces the encoder while rank 0 serves. The
+engine connects to it afresh for each image (Mia's patch 0096), so it
+needs no restart. Meanwhile the seat stays `up`, serving text, its reason
+saying the encoder ended and is restarting (images are unavailable, text
+is served), and empty again once it answers. Past five fast failures in a
+row (`VISION_RESTARTS_MAX`) the node gives up on it until the seat is
+started again: the seat stays `up`, serving text, its reason saying it
+takes no images. An image sent to the seat while its encoder is not
+serving is answered by the engine `503 vision_unavailable`; the node
+reports it a retryable `engine_failed` naming that, so the coordinator
+offers it to another seat that takes images, and with none answers the
+caller `502 upstream_failed` saying why: never answered without the image.
+The coordinator still offers images to such a seat: its node's seat report
+says the encoder's state only in the seat's reason. A seat stopped stops
+its encoder with it, and a rank 0 that ends takes its encoder down. Images reach rank 0 as vLLM's do, `image_url`
+parts of their `data:` URIs; no video reaches it (the api refuses one, and
+the chat wire carries none), since the encoder fetches a video's address
+before refusing it. A seat that leaves the
 assignment has its server stopped; one a stopped node left running is
 stopped when the node starts. It serves its
 local API from `node.yaml` (status, capabilities, local controls). It
@@ -2439,10 +2499,15 @@ when it cannot reach the coordinator.
    (`images_inline`): voice fetches none by its address and hands no node
    an address to fetch. An image in a tool's output or an assistant's turn
    is refused `400 unsupported` (Chat refuses one there in `chat_parts`):
-   no engine reads one there. A seat takes images when its engine reads
-   them (lib/work `seat_takes_images`: a provider's seat, or a vLLM seat
+   no engine reads one there. A video (an `input_video`, `video_url` or
+   `video` item or part) is refused `400 unsupported` naming its place
+   (`no_video`; Chat refuses it as any part but text and an image): no
+   engine voice serves is handed one. A seat takes images when its engine reads
+   them (lib/work `seat_takes_images`: a provider's seat, a vLLM seat
    whose variant says `RecipeVariant.image_input`, which its config carries
-   with the rest of the variant) and its node registered `images`
+   with the rest of the variant, or a seat of upstream TensorFold's pair
+   whose variant says it on a runtime that says `RuntimeCreate.image_input`,
+   whose vision encoder its node runs) and its node registered `images`
    (`images_known`; a node from before drops them, and when every seat
    that could take the image is on such a node the request is refused
    `503 no_eligible_seat` naming the nodes to upgrade, not as the fleet's
@@ -2824,7 +2889,9 @@ for an archive's process, its pid file (`run/<seat>.log`,
 `run/<seat>.previous.log`, `run/<seat>.pid`),
 an sd-server seat's key file (`run/<seat>.key`, 0600, mounted read-only
 into its container and gone when its server is), an upstream TensorFold
-rank's placement key (`run/<seat>.rank.key`, the same), a TensorFold seat's
+rank's placement key (`run/<seat>.rank.key`, the same), the log of a seat's
+vision encoder and of the one before it (`run/<seat>.vision.log`,
+`run/<seat>.vision.previous.log`), a TensorFold seat's
 file sets laid out (`sets/<seat>/`) and the inputs its rank readied
 (`prepared/<key>/`, about 93 GB, or about 102 GB for upstream's, kept for
 the next seat that would make the same, with `prepared/<key>.for` beside

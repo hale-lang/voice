@@ -83,6 +83,22 @@
 // TensorFold leader waits for its follower at its rendezvous before its own
 // load finishes, and says so (`awaits_follower`): `waiting for its follower
 // on <peer> to join` for as long as it waits, never down for it.
+//
+// Rank 0 of upstream TensorFold's pair whose seat takes images
+// (tensorfold.hl `seat_vision`) starts its vision encoder first, its own
+// container, and its server only once the encoder answers its health check
+// (`look`, `Run.held`), up to 300 s: the encoder's weights are on the GPU
+// before the engine measures what is free. An encoder that ends, or does
+// not answer in time, ends the seat's start, which starts again as a server
+// that ended does (`ended_saying`). One that ends once the server runs is
+// started again alone, the server serving text meanwhile (`watch_vision`):
+// on its own port and name, after the waits a server's restarts take, the
+// seat saying so; past `VISION_RESTARTS_MAX` fast failures in a row it is
+// left down and the seat says it takes no images, still serving text
+// (`vision_failed`). An image sent meanwhile is answered by the engine
+// `503 vision_unavailable`, a failure another seat may serve. A seat
+// stopped stops its encoder, and one whose server ended takes its encoder
+// down.
 
 /// A managed seat to run, once its fetch verified.
 type RunJob { seat: String = ""; config: String = ""; }
@@ -165,6 +181,30 @@ type Run {
     peer: String = "";
     meet: Int = 0;
     waiting: Bool = false;
+    // its vision encoder's (tensorfold.hl `seat_vision`), "" and 0 for a
+    // seat that runs none: its container, its process, the port it listens
+    // at on loopback, and the file it writes to
+    vision: String = "";
+    vision_pid: Int = 0;
+    vision_port: Int = 0;
+    vision_log: String = "";
+    // while its encoder loads, the server's command, started once the
+    // encoder answers (`pid` 0 until then), and what its seat then says
+    held: String = "";
+    held_said: String = "";
+    // its encoder's command, to start it again alone (`watch_vision`); when
+    // the encoder now running began (monotonic ns); whether it answered
+    // since; its fast failures in a row (`vision_failed`); when it is
+    // started again (0 while none waits); whether the node gave up on it,
+    // its seat serving text alone; and what the seat says of it, "" while
+    // it serves
+    vision_cmd: String = "";
+    vision_began: Int = 0;
+    vision_up: Bool = false;
+    vision_attempt: Int = 0;
+    vision_due: Int = 0;
+    vision_gone: Bool = false;
+    vision_said: String = "";
 }
 
 type Runs { items: bounded[Run; 16]; }
@@ -184,6 +224,9 @@ type Restart {
     reason: String = "";
     // its server keeps ending: the seat is down while it waits
     looping: Bool = false;
+    // how its vision encoder ended its start (`ended`, or `did not answer
+    // within 300 s`), "" when its server ended
+    encoder: String = "";
 }
 
 type Restarts { items: bounded[Restart; 16]; }
@@ -584,16 +627,27 @@ locus Runner {
     /// else its seat down, with what it wrote last.
     @unbounded
     fn ended(r: Run) {
+        self.ended_saying(r, last_of(std::io::fs::read_file(r.log) or "", 1500), "");
+    }
+
+    /// `ended`, its server having written `wrote` last; or, when `encoder`
+    /// says how (`ended`, `did not answer within 300 s`), its seat's start
+    /// ended by its vision encoder's, which wrote `wrote` last, its server
+    /// never started. Its encoder goes with it: a start again starts
+    /// another.
+    @unbounded
+    fn ended_saying(r: Run, wrote: String, encoder: String) {
+        if len(r.vision) > 0 { run_out("docker\nrm\n-f\n" + r.vision); }
         // its key goes with it: a start again draws a fresh one (and writes
         // its placement's again)
         std::io::fs::unlink(key_file(self.data, r.seat)) or discard;
         std::io::fs::unlink(rank_secret_file(self.data, r.seat)) or discard;
-        let wrote = last_of(std::io::fs::read_file(r.log) or "", 1500);
         if self.draining || !self.heard || !self.holds(r.seat) || len(r.config) == 0 {
-            self.tell(r.seat, "down", "its server ended: " + ended_line(wrote), "");
+            self.tell(r.seat, "down", ended_said(encoder, wrote), "");
             return;
         }
-        let w = after_end(r, wrote, std::time::monotonic_ns());
+        let mut w = after_end(r, wrote, std::time::monotonic_ns());
+        w.encoder = encoder;
         self.drop_restart(r.seat);
         self.restarts.items.push(w) or discard;
         self.tell(r.seat, if w.looping { "down" } else { "starting" }, end_reason(w), "");
@@ -728,9 +782,17 @@ locus Runner {
             );
             return;
         }
-        let port = free_port(PORT_FROM + self.runs.items.count());
+        let port = unheld_port(PORT_FROM + self.runs.items.count(), self.runs, -1);
         if port < 0 {
             self.tell(seat, "down", "no free port on loopback for its server", "");
+            return;
+        }
+        // rank 0 of upstream TensorFold's pair that reads images: its vision
+        // encoder's port beside it (tensorfold.hl `seat_vision`)
+        let vision = server == "tensorfold" && seat_vision(config);
+        let vision_port = if vision { unheld_port(port + 1, self.runs, port) } else { 0 };
+        if vision && vision_port < 0 {
+            self.tell(seat, "down", "no free port on loopback for its vision encoder", "");
             return;
         }
         // the key its server answers to, fresh for this start
@@ -803,6 +865,28 @@ locus Runner {
                 return;
             }
             run_out("docker\nrm\n-f\n" + r.container);
+            if vision {
+                r.vision = vision_container(r.container);
+                let theirs = std::str::trim(
+                    run_out(
+                        "docker\ninspect\n-f\n{{index .Config.Labels \"" + OWNER_LABEL + "\"}}\n"
+                            + r.vision,
+                    ),
+                );
+                if len(run_out("docker\ninspect\n-f\n{{.Id}}\n" + r.vision)) > 0
+                    && theirs != self.id
+                {
+                    self.tell(
+                        seat,
+                        "down",
+                        "a container named " + r.vision + " is there, and it is not this node's",
+                        "",
+                    );
+                    return;
+                }
+                run_out("docker\nrm\n-f\n" + r.vision);
+                r.vision_port = vision_port;
+            }
             argv = if server == "tensorfold" && upstream_pair(config) {
                 upstream_argv(
                     r.container,
@@ -827,6 +911,7 @@ locus Runner {
                         port,
                         served_tokens_tensorfold(config),
                         shape_of(config),
+                        vision_port,
                     ),
                 )
             } else if server == "tensorfold" {
@@ -971,6 +1056,44 @@ locus Runner {
             return;
         }
         keep_log(self.data, seat);
+        // a seat's vision encoder starts first, and its server once the
+        // encoder answers (`look`): the encoder's weights are on the GPU
+        // before the engine's boot check measures what is free
+        if len(r.vision) > 0 {
+            keep_log(self.data, seat + ".vision");
+            r.vision_log = self.data + "/run/" + seat + ".vision.log";
+            let vargv = vision_argv(
+                r.vision,
+                self.id,
+                self.data,
+                models,
+                unpack_archive(
+                    self.data,
+                    std::json::find_string_field(
+                        std::json::find_field_raw(artifact, "archive"),
+                        "sha256",
+                    ),
+                ),
+                std::json::find_string_field(artifact, "image") + "@"
+                    + std::json::find_string_field(artifact, "digest"),
+                r.vision_port,
+            );
+            let vpid = launch(self.data, r.vision_log, vargv, server, "");
+            if vpid <= 0 {
+                std::io::fs::unlink(ranked) or discard;
+                self.tell(seat, "down", "its vision encoder could not be started", "");
+                return;
+            }
+            r.vision_pid = vpid;
+            r.vision_cmd = vargv;
+            r.held = argv;
+            r.held_said = start_reason(after);
+            r.began = std::time::monotonic_ns();
+            r.vision_began = r.began;
+            self.runs.items.push(r) or discard;
+            self.tell(seat, "starting", VISION_LOADING, "");
+            return;
+        }
         let pid = launch(self.data, r.log, argv, server, key);
         if pid <= 0 {
             std::io::fs::unlink(keyed) or discard;
@@ -1009,6 +1132,45 @@ locus Runner {
         while i < self.runs.items.count() {
             let mut r = self.runs.items.at(i) or Run { };
             i = i + 1;
+            if len(r.held) > 0 {
+                // its vision encoder loading, its server not yet started
+                let up = alive(r.vision_pid);
+                let next = vision_next(
+                    up,
+                    up && vision_ready(r.vision_port),
+                    std::time::monotonic_ns() - r.vision_began,
+                );
+                if next == "wait" {
+                    if kept < i - 1 { self.runs.items.set(kept, r) or discard; }
+                    kept = kept + 1;
+                    continue;
+                }
+                if next != "ready" {
+                    self.stop(r);
+                    self.ended_saying(
+                        stopped_vision(r),
+                        vision_line(r.vision_log),
+                        if next == "late" { VISION_LATE } else { "ended" },
+                    );
+                    continue;
+                }
+                let pid = launch(self.data, r.log, r.held, r.server, r.key);
+                if pid <= 0 {
+                    self.stop(r);
+                    self.tell(r.seat, "down", "its server could not be started", "");
+                    continue;
+                }
+                r.pid = pid;
+                r.held = "";
+                r.vision_up = true;
+                // its load, and its stable run, are its server's, from now
+                r.began = std::time::monotonic_ns();
+                r.load_id = std::time::nanos(std::time::current()) / 1000;
+                self.tell(r.seat, "starting", r.held_said, "");
+                self.runs.items.set(kept, r) or discard;
+                kept = kept + 1;
+                continue;
+            }
             if !alive(r.pid) {
                 std::io::fs::unlink(self.data + "/run/" + r.seat + ".pid") or discard;
                 if self.probe.seat == r.seat { self.probe.drop(); }
@@ -1016,6 +1178,20 @@ locus Runner {
                 continue;
             }
             let mut changed = false;
+            // its vision encoder, once its server runs: started again alone
+            // when it ended, the server serving text meanwhile
+            if len(r.vision) > 0 {
+                let watched = self.watch_vision(r);
+                if watched.changed {
+                    r = watched.r;
+                    changed = true;
+                    if r.phase == "up" {
+                        self.tell_up(r);
+                    } else {
+                        self.tell(r.seat, "starting", r.vision_said, "");
+                    }
+                }
+            }
             if r.phase == "starting" && len(r.health) == 0 {
                 // a follower's part: up while its server runs
                 r.phase = "up";
@@ -1096,6 +1272,62 @@ locus Runner {
             kept = kept + 1;
         }
         self.runs.items.truncate(kept);
+    }
+
+    /// A running seat's vision encoder looked at (`vision_serving`): one that
+    /// ended, or a restarted one that did not answer within
+    /// `VISION_WAIT_NS`, failed (`vision_failed`), to start again after its
+    /// wait or be given up on; one whose wait is over started again on its
+    /// port, under its name, as it was; a restarted one that answers
+    /// serving. `changed` when anything did.
+    @unbounded
+    fn watch_vision(r: Run) -> VisionWatch {
+        let now = std::time::monotonic_ns();
+        let next = vision_serving(r, now);
+        if next == "none" { return VisionWatch { r: r }; }
+        if next == "restart" {
+            run_out("docker\nrm\n-f\n" + r.vision);
+            keep_log(self.data, r.seat + ".vision");
+            let pid = launch(self.data, r.vision_log, r.vision_cmd, r.server, "");
+            if pid <= 0 {
+                return VisionWatch { r: vision_unlaunched(r, now), changed: true };
+            }
+            let mut out = r;
+            out.vision_pid = pid;
+            out.vision_began = now;
+            out.vision_due = 0;
+            out.vision_up = false;
+            out.vision_said = "its vision encoder is restarting (attempt "
+                + to_string(r.vision_attempt) + "), loading its weights: " + VISION_MEANWHILE;
+            return VisionWatch { r: out, changed: true };
+        }
+        // `watch`: ended, answering, or late
+        if !alive(r.vision_pid) {
+            return VisionWatch {
+                r: vision_failed(r, now, "ended: " + ended_line(vision_line(r.vision_log))),
+                changed: true,
+            };
+        }
+        // one that answered serves, as long as it runs
+        if r.vision_up { return VisionWatch { r: r }; }
+        if vision_ready(r.vision_port) {
+            let mut out = r;
+            out.vision_up = true;
+            out.vision_said = "";
+            return VisionWatch { r: out, changed: true };
+        }
+        if now - r.vision_began >= VISION_WAIT_NS {
+            run_out("docker\nrm\n-f\n" + r.vision);
+            return VisionWatch {
+                r: vision_failed(
+                    r,
+                    now,
+                    VISION_LATE + ": " + ended_line(vision_line(r.vision_log)),
+                ),
+                changed: true,
+            };
+        }
+        return VisionWatch { r: r };
     }
 
     /// Why a seat's part across two nodes (`cluster`) is not started here,
@@ -1220,7 +1452,8 @@ locus Runner {
         FetchUpdated <- FetchState {
             seat: r.seat,
             status: "up",
-            reason: "",
+            // what it says of its vision encoder while it is not serving
+            reason: r.vision_said,
             endpoint: r.endpoint,
             key: r.key,
             context: r.context,
@@ -1355,7 +1588,15 @@ fn restart_wait(attempt: Int) -> Int {
 /// What a seat whose server ended says while it waits to start again: down,
 /// its server keeps ending, or starting again, which attempt.
 fn end_reason(w: Restart) -> String {
-    if w.looping { return "its server keeps ending: " + w.reason; }
+    if w.looping {
+        return (
+            if len(w.encoder) > 0 {
+                "its vision encoder keeps failing its start: "
+            } else {
+                "its server keeps ending: "
+            }
+        ) + w.reason;
+    }
     return start_reason(w);
 }
 
@@ -1363,8 +1604,15 @@ fn end_reason(w: Restart) -> String {
 /// again after it ended (`after`), which attempt.
 fn start_reason(after: Restart) -> String {
     if after.attempt == 0 { return "its server is loading the model"; }
-    return "restarting after its server ended (" + after.reason + "), attempt "
-        + to_string(after.attempt);
+    return "restarting after "
+        + (
+            if len(after.encoder) > 0 {
+                "its vision encoder " + after.encoder
+            } else {
+                "its server ended"
+            }
+        )
+        + " (" + after.reason + "), attempt " + to_string(after.attempt);
 }
 
 /// What a server that ended wrote last (`wrote`'s last line that says
@@ -2335,6 +2583,7 @@ fn queue_without(queue: String, seat: String) -> String {
 /// replaces it never runs beside it.
 @unbounded
 fn stop_run(data: String, r: Run) {
+    if len(r.vision) > 0 { run_out("docker\nrm\n-f\n" + r.vision); }
     if len(r.container) > 0 {
         run_out("docker\nrm\n-f\n" + r.container);
     } else {
@@ -2519,6 +2768,120 @@ fn free_port(from: Int) -> Int {
         port = port + 1;
     }
     return -1;
+}
+
+/// A port on loopback no one listens on, from `from`, that none of `runs`
+/// was given (its server's, or its vision encoder's, which listens only
+/// once its weights are loaded) and that is not `besides`; -1 for none.
+@bounded_by(runs)
+fn unheld_port(from: Int, runs: Runs, besides: Int) -> Int {
+    let mut port = from;
+    while port < from + 200 {
+        port = free_port(port);
+        if port < 0 { return -1; }
+        if port != besides && !port_given(runs, port) { return port; }
+        port = port + 1;
+    }
+    return -1;
+}
+
+/// True when one of `runs` was given `port`, its server's or its vision
+/// encoder's.
+@bounded_by(runs)
+fn port_given(runs: Runs, port: Int) -> Bool {
+    for r in runs.items {
+        if r.port == port || (r.vision_port > 0 && r.vision_port == port) { return true; }
+    }
+    return false;
+}
+
+/// `r` once its vision encoder is removed (`stop_run`): nothing of it left
+/// to remove as its end is said (`Runner.ended_saying`).
+fn stopped_vision(r: Run) -> Run {
+    let mut gone = r;
+    gone.vision = "";
+    return gone;
+}
+
+/// What a seat says as its vision encoder loads, before its server starts.
+const VISION_LOADING: String = "its vision encoder is loading its weights; its server starts once it answers";
+
+/// What a vision encoder wrote last (its log, `log`).
+@unbounded
+fn vision_line(log: String) -> String {
+    return last_of(std::io::fs::read_file(log) or "", 1500);
+}
+
+/// How a vision encoder that did not answer in time failed.
+const VISION_LATE: String = "did not answer within 300 s";
+
+/// What a seat whose encoder is not serving says of its requests meanwhile.
+const VISION_MEANWHILE: String = "images are unavailable meanwhile, text is served";
+
+/// The most fast failures in a row (each within `RESTART_STABLE_NS` of its
+/// start) of a running seat's vision encoder that is started again: past
+/// them it is left down, its seat serving text alone, until the seat is
+/// started again.
+const VISION_RESTARTS_MAX: Int = 5;
+
+/// A running seat's encoder looked at (`Runner.watch_vision`), its run
+/// after it and whether anything changed.
+type VisionWatch { r: Run = Run { }; changed: Bool = false; }
+
+/// What a running seat's vision encoder (`r`'s) needs at `now`: `none`
+/// while it serves, waits for its start again or was given up on; `restart`
+/// once its wait is over; `watch` while one runs that has not answered
+/// since it began, or one that did may have ended.
+fn vision_serving(r: Run, now: Int) -> String {
+    if len(r.vision) == 0 || len(r.held) > 0 || r.vision_gone { return "none"; }
+    if r.vision_due > 0 { return if now >= r.vision_due { "restart" } else { "none" }; }
+    return "watch";
+}
+
+/// `r` once its running seat's vision encoder failed at `now`, `how` it did
+/// (`ended: <its last line>`, `did not answer ...`): a fast failure (within
+/// `RESTART_STABLE_NS` of its start) counted, one after a stable run
+/// counting from the first; started again after `restart_wait` of them,
+/// the seat saying so; past `VISION_RESTARTS_MAX` given up on, the seat
+/// saying it takes no images and serves text.
+/// A restart whose encoder could not even be launched: a failure as fast as
+/// its attempt, so launches that keep failing give up as encoders that keep
+/// ending do, rather than counting from the last encoder that ran.
+fn vision_unlaunched(r: Run, now: Int) -> Run {
+    let mut tried = r;
+    tried.vision_began = now;
+    return vision_failed(tried, now, "could not be started");
+}
+
+fn vision_failed(r: Run, now: Int, how: String) -> Run {
+    let mut out = r;
+    out.vision_pid = 0;
+    out.vision_up = false;
+    out.vision_attempt = if now - r.vision_began < RESTART_STABLE_NS {
+        r.vision_attempt + 1
+    } else {
+        1
+    };
+    if out.vision_attempt > VISION_RESTARTS_MAX {
+        out.vision_gone = true;
+        out.vision_due = 0;
+        out.vision_said = "its vision encoder keeps failing (" + how
+            + "), so this seat takes no images until it is started again; text is served";
+        return out;
+    }
+    out.vision_due = now + restart_wait(out.vision_attempt);
+    out.vision_said = "its vision encoder " + how + "; it starts again (attempt "
+        + to_string(out.vision_attempt) + "): " + VISION_MEANWHILE;
+    return out;
+}
+
+/// What a seat whose server, or whose start's vision encoder (`encoder`,
+/// how it ended its start), ended says once it is not started again: what
+/// it wrote last (`wrote`).
+@bounded_by(wrote)
+fn ended_said(encoder: String, wrote: String) -> String {
+    if len(encoder) > 0 { return "its vision encoder " + encoder + ": " + ended_line(wrote); }
+    return "its server ended: " + ended_line(wrote);
 }
 
 /// The last `n` bytes of `s`.

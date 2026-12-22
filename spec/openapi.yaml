@@ -395,9 +395,13 @@ paths:
         user's: one in a tool's output or in an assistant's message is
         refused `400 unsupported`. A request that
         carries an image goes only to a seat that takes images: a provider's
-        seat, or a vLLM seat whose variant's model reads them
-        (`RecipeVariant.image_input`). Voice hands each such seat's engine
-        the image in the engine's own form. A model none of whose seats
+        seat, or a vLLM seat or a seat of upstream TensorFold's pair on a
+        runtime that reads images (`RuntimeCreate.image_input`) whose
+        variant's model reads them (`RecipeVariant.image_input`). Voice
+        hands each such seat's engine the image in the engine's own form.
+        A video (an `input_video`, `video_url` or `video` item or part) is
+        refused `400 unsupported` naming its place: no model voice serves
+        is handed one. A model none of whose seats
         takes images refuses it `400 invalid_request`, its `param` the
         image's place in `input` (`input[0].content[1]`), and is never asked
         to answer without the image; the same request with text alone is
@@ -6257,9 +6261,11 @@ components:
                   type: boolean
                   description: |
                     A seat that could serve this key now takes a request's
-                    images (*Images*): a provider's seat, or a vLLM seat
-                    whose variant says `RecipeVariant.image_input`, on a
-                    node that hands images on. Like `tools`, it says what is
+                    images (*Images*): a provider's seat, or a vLLM seat or
+                    a seat of upstream TensorFold's pair on a runtime that
+                    reads images (`RuntimeCreate.image_input`) whose variant
+                    says `RecipeVariant.image_input`, on a node that hands
+                    images on. Like `tools`, it says what is
                     up now: false while the model's image-taking seats are
                     down or restarting. A request carrying an image that no
                     seat of the model takes is refused.
@@ -7985,9 +7991,11 @@ components:
               type: boolean
               description: |
                 An enabled seat that serves it takes a request's images
-                (*Images*): a provider's seat, or a vLLM seat whose variant
-                says `RecipeVariant.image_input`, on a node that hands
-                images on. A request carrying an image to a model without
+                (*Images*): a provider's seat, or a vLLM seat or a seat of
+                upstream TensorFold's pair on a runtime that reads images
+                (`RuntimeCreate.image_input`) whose variant says
+                `RecipeVariant.image_input`, on a node that hands images
+                on. A request carrying an image to a model without
                 it is refused.
             served_context_length:
               type: integer
@@ -8518,15 +8526,20 @@ components:
           const: true
           description: |
             Its model reads images: a fact of the weights, not a setting. A
-            seat of the variant under vLLM then takes a request's images (an
-            `input_image` content part on `/v1/responses`, an `image_url`
-            part on `/v1/chat/completions`, each inline as a `data:` URI),
-            and its node hands vLLM each image as an `image_url` part. A
-            request that carries an image is offered only seats that take
-            images, and when no seat serving the model does it is refused
-            `400 invalid_request`, its `param` the image's place. Only a
-            `safetensors` variant of a `generative` recipe says it; `true`,
-            or left out (its seats then take no images).
+            seat of the variant under vLLM, or of upstream TensorFold's pair
+            on a runtime that reads images (`RuntimeCreate.image_input`,
+            whose vision encoder its node runs beside rank 0), then takes a
+            request's images (an `input_image` content part on
+            `/v1/responses`, an `image_url` part on `/v1/chat/completions`,
+            each inline as a `data:` URI), and its node hands the engine each
+            image as an `image_url` part. A request that carries an image is
+            offered only seats that take images, and when no seat serving
+            the model does it is refused `400 invalid_request`, its `param`
+            the image's place. Only a variant of a `generative` recipe says
+            it: a `safetensors` one, or an `exl3` one readied by
+            `dsv41-assets`, which is placed only on a runtime that reads
+            images; `true`, or left out (its seats then take no images, and
+            an `exl3` one is placed only on a runtime that reads none).
         file_sets:
           type: array
           minItems: 1
@@ -8767,8 +8780,13 @@ components:
           properties:
             format: { enum: [gguf, safetensors] }
         image_input:
-          properties:
-            format: { const: safetensors }
+          anyOf:
+            - properties:
+                format: { const: safetensors }
+            - required: [prepare]
+              properties:
+                format: { const: exl3 }
+                prepare: { const: dsv41-assets }
 
     RecipeVariantTraining:
       type: object
@@ -9031,6 +9049,23 @@ components:
           items:
             type: string
             enum: [dsv41-tp2, dsv41-tp2-native, dsv41-assets]
+        image_input:
+          type: boolean
+          description: |
+            Whether its engine reads a request's images: a fact of the
+            archive, which only upstream TensorFold's pair (a `tensorfold`
+            runtime that implements `dsv41-assets`) says, when its archive
+            ships the vision encoder (`vision/`, DeepSeek-V4.1's vision
+            tower). Its node runs the encoder beside rank 0 of a seat whose
+            variant reads images (`RecipeVariant.image_input`), its own
+            container of the runtime's image, started before the ranks and
+            waited for until it answers; rank 0 sends it each image. A
+            variant whose model reads images is placed on a `tensorfold`
+            runtime only when it says it, and one whose model reads none only
+            when it does not: its archive's settings hold the images' buffers
+            and bias whether or not a request brings one, and plan the
+            kernels for them. `tensorfold-mia-1.5.2` says it. vLLM says
+            nothing: it reads a model's images by the model. Left out, false.
       allOf:
         # an unsloth runtime: voice's trainer image, reading safetensors,
         # on one node, naming the methods it trains
@@ -9065,6 +9100,15 @@ components:
           then:
             properties:
               server: { const: tensorfold }
+        # images are read by upstream TensorFold's pair's vision encoder alone
+        - if:
+            required: [image_input]
+            properties: { image_input: { const: true } }
+          then:
+            required: [prepares]
+            properties:
+              server: { const: tensorfold }
+              prepares: { contains: { const: dsv41-assets } }
 
     Runtime:
       allOf:

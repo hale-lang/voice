@@ -3376,6 +3376,7 @@ fn read_inference(raw: String, endpoint: String) -> InferenceRequest fallible(Ap
     }
     reasoning_effort_of(body, endpoint) or raise;
     images_inline(body, endpoint) or raise;
+    no_video(body, endpoint) or raise;
     let voice = std::json::find_field_raw(body, "voice");
     let has_voice = kind_of(body, "voice") == "object";
     // a Chat body converted now; a Responses body kept as it came, its
@@ -3513,6 +3514,55 @@ fn images_inline(body: String, endpoint: String) -> Bool fallible(ApiError) {
         it = std::json::array_next(it);
     }
     return true;
+}
+
+/// The part types a video is sent as: OpenAI's `video_url` (as a Chat
+/// part), and `input_video` and `video`, which engines that read video take
+/// (TensorFold's DeepSeek-V4.1 server among them).
+const VIDEO_TYPES: String = ",video_url,input_video,video,";
+
+/// Refuses a Responses request that carries a video, as an input item or
+/// among an item's `content` or `output` parts, naming it: no model voice
+/// serves is handed one, and a request is never answered as if it had none
+/// (a node drops what its engine's wire does not carry). A Chat request's
+/// is refused as any part but text and an image is (`chat_parts`).
+fn no_video(body: String, endpoint: String) -> Bool fallible(ApiError) {
+    if endpoint == "chat" || kind_of(body, "input") != "array" { return true; }
+    let mut i = 0;
+    let mut it = std::json::array_first(std::json::find_field_raw(body, "input"));
+    while !it.done {
+        let item = std::str::trim(it.element);
+        let at = "input[" + to_string(i) + "]";
+        if video_part(item) { fail unsupported(VIDEO_REFUSED, at); }
+        for member in ["content", "output"] {
+            if kind_of(item, member) == "array" {
+                let mut j = 0;
+                let mut p = std::json::array_first(std::json::find_field_raw(item, member));
+                while !p.done {
+                    if video_part(std::str::trim(p.element)) {
+                        fail unsupported(
+                            VIDEO_REFUSED,
+                            at + "." + member + "[" + to_string(j) + "]"
+                        );
+                    }
+                    j = j + 1;
+                    p = std::json::array_next(p);
+                }
+            }
+        }
+        i = i + 1;
+        it = std::json::array_next(it);
+    }
+    return true;
+}
+
+/// What a request that carries a video is refused with.
+const VIDEO_REFUSED: String = "a video is not supported: no model voice serves is handed one";
+
+/// Whether `p` (an input item or a part, as JSON) is a video (`VIDEO_TYPES`).
+fn video_part(p: String) -> Bool {
+    let kind = std::json::find_string_field(p, "type");
+    return len(kind) > 0 && std::str::contains(VIDEO_TYPES, "," + kind + ",");
 }
 
 /// One image part, at `at`: its address, inline (`image_inline`), or the

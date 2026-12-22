@@ -1,0 +1,227 @@
+// Images on upstream TensorFold's pair: a runtime whose archive ships the
+// vision encoder says so (`image_input`), which only upstream's pair (a
+// tensorfold runtime that implements dsv41-assets) may say. A variant whose
+// model reads images is placed on such a runtime alone, and one whose model
+// reads none never on it: DeepSeek-V4.1-Flash-1214's abliterated pack is
+// served text alone by tensorfold-mia-1.4.5 and with images by
+// tensorfold-mia-1.5.2. A placement that names no variant takes one that
+// serves before one that pins nothing its step makes.
+import ".." as api;
+import "../../lib/work" as work;
+
+const H: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+const GB10: String = "{\"os\": \"linux\", \"arch\": \"arm64\", \"accelerators\": [{\"kind\": \"cuda\", \"name\": \"NVIDIA GB10\", \"memory_bytes\": 130661072896, \"unified\": true, \"compute_capability\": \"12.1\"}], \"model_memory_bytes\": 122494755840, \"disk_free_bytes\": 1000000000000}";
+
+/// Upstream TensorFold's pair, `id`, reading images or not.
+fn pair_runtime(id: String, images: Bool) -> api::RuntimeCreate {
+    let mut c = api::RuntimeCreate {
+        id: id,
+        license: api::License { name: "apache-2.0", url: "https://github.com/ashhart/TensorFold" },
+        server: "tensorfold",
+        accelerator: api::RuntimeAccelerator::cuda,
+        artifact: api::RuntimeArtifact {
+            kind: api::ArtifactKind::container,
+            has_image: true,
+            image: "nvcr.io/nvidia/pytorch",
+            has_digest: true,
+            digest: "sha256:" + H,
+            has_archive: true,
+            archive: api::EngineArchive {
+                url: "https://example.com/" + id + ".tar.gz",
+                sha256: H,
+                bytes: 9,
+            },
+        },
+        has_multi_node: true,
+        multi_node: api::MultiNode::lanes,
+        has_compute_capabilities: true,
+        has_prepares: true,
+        image_input: images,
+    };
+    c.compute_capabilities.push("12.1") or discard;
+    c.prepares.push("dsv41-assets") or discard;
+    c.formats.push(api::ModelFormat::exl3) or discard;
+    c.platforms.push(
+        api::RuntimePlatform { os: api::HostOs::linux, arch: api::HostArch::arm64 },
+    ) or discard;
+    return c;
+}
+
+/// `c` as the api keeps it and reads it back.
+fn kept(c: api::RuntimeCreate) -> api::Runtime {
+    return api::runtime_view(
+        api::runtime_body(c),
+        api::Origin::shipped,
+        false,
+        `1970-01-01T00:00:00Z`,
+    ) or api::Runtime { };
+}
+
+fn here(path: String) -> String {
+    return if std::io::fs::file_exists(path) { path } else { "../" + path };
+}
+
+fn main() {
+    // ---- a runtime that reads images ------------------------------------------------
+    let body = api::runtime_body(pair_runtime("tf-vision", true));
+    std::test::assert(
+        std::str::ends_with(body, ", \"prepares\": [\"dsv41-assets\"], \"image_input\": true}"),
+        "upstream's pair whose archive ships the encoder says so: " + body,
+    );
+    std::test::assert(
+        !std::str::contains(api::runtime_body(pair_runtime("tf-text", false)), "image_input"),
+        "one that says nothing is kept saying nothing",
+    );
+    std::test::assert(
+        kept(pair_runtime("tf-vision", true)).image_input
+            && !kept(pair_runtime("tf-text", false)).image_input,
+        "and read back as it was kept",
+    );
+    std::test::assert(
+        std::str::contains(
+            api::runtime_json(kept(pair_runtime("tf-vision", true))),
+            "\"image_input\": true",
+        ),
+        "the surface says it",
+    );
+    let refused = "!image_input\t`image_input` is upstream TensorFold's pair's (a tensorfold runtime that implements dsv41-assets), whose archive ships the vision encoder";
+    let mut fork = pair_runtime("tf-fork", true);
+    fork.prepares.truncate(0);
+    fork.prepares.push("dsv41-tp2") or discard;
+    std::test::assert_eq_str(api::runtime_body(fork), refused, "not TensorFold 0.7.5's");
+    let mut unnamed = pair_runtime("tf-unnamed", true);
+    unnamed.has_prepares = false;
+    unnamed.prepares.truncate(0);
+    std::test::assert_eq_str(
+        api::runtime_body(unnamed),
+        refused,
+        "nor one that names no steps (it implements 0.7.5's)",
+    );
+
+    // ---- which runtime serves which variant -------------------------------------------
+    let recipes = api::shipped_recipes(here("recipes"));
+    let v1214 = std::json::find_field_raw(
+        api::shipped_line(recipes, "deepseek-v4.1-flash-1214"),
+        "variants",
+    );
+    let pair = api::judging_add(
+        api::judging_add(api::Judging { }, "node-a", GB10, 0),
+        "node-b",
+        GB10,
+        0,
+    );
+    let mut both = api::RuntimeList { };
+    both.data.push(kept(pair_runtime("tensorfold-mia-1.4.5", false))) or discard;
+    both.data.push(kept(pair_runtime("tensorfold-mia-1.5.2", true))) or discard;
+    let judged = api::judge_on(v1214, pair, both, "generative");
+    let text = judged.fit.at(1) or api::VariantFit { };
+    let vision = judged.fit.at(2) or api::VariantFit { };
+    std::test::assert(
+        text.variant == "exl3-2.9bpw-ablit" && text.fits && text.runtime == "tensorfold-mia-1.4.5",
+        "the text variant on the runtime that reads no images: " + text.reason,
+    );
+    std::test::assert(
+        vision.variant == "exl3-2.9bpw-ablit-vision" && vision.fits
+            && vision.runtime == "tensorfold-mia-1.5.2",
+        "the vision variant on the one whose archive ships the encoder, its need fitting each Spark: "
+            + vision.reason,
+    );
+    // listed the other way round, the same
+    let mut swapped = api::RuntimeList { };
+    swapped.data.push(kept(pair_runtime("tensorfold-mia-1.5.2", true))) or discard;
+    swapped.data.push(kept(pair_runtime("tensorfold-mia-1.4.5", false))) or discard;
+    let judged_swapped = api::judge_on(v1214, pair, swapped, "generative");
+    std::test::assert(
+        (judged_swapped.fit.at(1) or api::VariantFit { }).runtime == "tensorfold-mia-1.4.5"
+            && (judged_swapped.fit.at(2) or api::VariantFit { }).runtime == "tensorfold-mia-1.5.2",
+        "whichever is listed first",
+    );
+    // the one a placement that names none takes: not the vision variant,
+    // which pins nothing its step makes yet, though it holds the most
+    std::test::assert(
+        judged.best != 2,
+        "a variant that serves nothing yet is not the default while one that serves fits: "
+            + to_string(judged.best),
+    );
+    let third = std::json::array_next(std::json::array_next(std::json::array_first(v1214))).element;
+    std::test::assert(
+        api::pins_nothing(third)
+            && !api::pins_nothing(std::json::array_next(std::json::array_first(v1214)).element),
+        "the vision variant pins nothing; the text one pins its inputs",
+    );
+
+    // each alone: the other variant says why it is not served
+    let mut old = api::RuntimeList { };
+    old.data.push(kept(pair_runtime("tensorfold-mia-1.4.5", false))) or discard;
+    let on_old = (api::judge_on(v1214, pair, old, "generative")).fit.at(2) or api::VariantFit { };
+    std::test::assert(
+        !on_old.fits
+            && on_old.reason
+            == "its model reads images, and no runtime that serves it reads them: tensorfold-mia-1.4.5, which implements its prepare step, ships no vision encoder (image_input) across 2 nodes",
+        "an image variant is never served without the encoder: " + on_old.reason,
+    );
+    let mut newer = api::RuntimeList { };
+    newer.data.push(kept(pair_runtime("tensorfold-mia-1.5.2", true))) or discard;
+    let on_new = (api::judge_on(v1214, pair, newer, "generative")).fit.at(1) or api::VariantFit { };
+    std::test::assert(
+        !on_new.fits
+            && on_new.reason
+            == "its model reads no images: tensorfold-mia-1.5.2, which implements its prepare step, reads them and serves only a variant whose model does (image_input) across 2 nodes",
+        "nor a text variant on the runtime that reads images: " + on_new.reason,
+    );
+    std::test::assert(
+        api::images_match(kept(pair_runtime("x", true)), true)
+            && !api::images_match(kept(pair_runtime("x", true)), false)
+            && api::images_match(kept(pair_runtime("x", false)), false)
+            && !api::images_match(kept(pair_runtime("x", false)), true)
+            && api::images_match(api::Runtime { server: "vllm" }, true)
+            && api::images_match(api::Runtime { server: "vllm" }, false),
+        "the rule: a TensorFold runtime's images match its variant's; any other serves either",
+    );
+
+    // ---- what voice ships -------------------------------------------------------------
+    let runtimes = api::shipped_runtimes(here("runtimes"));
+    let shipped = api::shipped_line(runtimes, "tensorfold-mia-1.5.2");
+    std::test::assert(
+        std::str::contains(shipped, "\"image_input\": true")
+            && std::str::contains(shipped, "\"prepares\": [\"dsv41-assets\"]")
+            && std::str::contains(
+                shipped,
+                "https://github.com/hale-lang/voice/releases/download/runtime-tensorfold-mia-1.5.2/tensorfold-mia-1.5.2-linux-arm64.tar.gz",
+            ),
+        "tensorfold-mia-1.5.2 is shipped, reading images, its published archive pinned: "
+            + shipped,
+    );
+    std::test::assert(
+        !std::str::contains(api::shipped_line(runtimes, "tensorfold-mia-1.4.5"), "image_input"),
+        "1.4.5 reads none",
+    );
+    let mut ships = api::RuntimeList { };
+    for id in ["tensorfold-0.7.5", "tensorfold-mia-1.4.5", "tensorfold-mia-1.5.2"] {
+        ships.data.push(
+            api::runtime_view(
+                api::shipped_line(runtimes, id),
+                api::Origin::shipped,
+                false,
+                `1970-01-01T00:00:00Z`,
+            ) or api::Runtime { },
+        ) or discard;
+    }
+    let on_ships = api::judge_on(v1214, pair, ships, "generative");
+    std::test::assert(
+        on_ships.best == 0
+            && (on_ships.fit.at(0) or api::VariantFit { }).runtime == "tensorfold-0.7.5"
+            && (on_ships.fit.at(1) or api::VariantFit { }).runtime == "tensorfold-mia-1.4.5"
+            && (on_ships.fit.at(2) or api::VariantFit { }).runtime == "tensorfold-mia-1.5.2"
+            && (on_ships.fit.at(2) or api::VariantFit { }).fits,
+        "on what voice ships: each variant on its runtime, and the first still the default",
+    );
+    std::test::assert(
+        work::seat_takes_images(
+            "{\"runtime\": " + api::shipped_line(runtimes, "tensorfold-mia-1.5.2")
+                + ", \"variant\": " + third + "}",
+        ),
+        "a seat of it takes images",
+    );
+}

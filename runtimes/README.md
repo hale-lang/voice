@@ -13,6 +13,7 @@ URL and sha256. A runtime names no command.
 | `vllm-26.09` | safetensors, and a trained recipe's LoRA adapter over them | CUDA, linux arm64 and x86_64 | `nvcr.io/nvidia/vllm:26.09-py3` |
 | `tensorfold-0.7.5` | exl3, DeepSeek-V4.1-Flash across two nodes | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and voice's engine archive, built by [`tensorfold/build.sh`](tensorfold/build.sh) |
 | `tensorfold-mia-1.4.5` | exl3, DeepSeek-V4.1-Flash across two nodes, its inputs readied by `dsv41-assets` | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and upstream TensorFold's DeepSeek pair with Mia's AI Lab's two-Spark patches, built by [`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh) |
+| `tensorfold-mia-1.5.2` | exl3, DeepSeek-V4.1-Flash across two nodes, its inputs readied by `dsv41-assets`, with images (`image_input`) | CUDA (DGX Spark, sm_121), linux arm64 | `nvcr.io/nvidia/pytorch:26.07-py3` and the same pair at Mia's recipe's v1.5.2, with its vision encoder, built by [`tensorfold-dsv41-mia/build.sh`](tensorfold-dsv41-mia/build.sh) |
 | `llama-server-b12977-cuda` | gguf | CUDA, linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-cuda-v1.1.1` |
 | `llama-server-b12977-rocm` | gguf | ROCm (AMD), linux x86_64 | `ghcr.io/ggml-org/llama.cpp:server-rocm-v1.1.1` |
 | `llama-server-b12977-vulkan` | gguf | Vulkan (AMD, Intel), linux arm64 and x86_64 | `ghcr.io/ggml-org/llama.cpp:server-vulkan-v1.1.1` |
@@ -146,8 +147,18 @@ about 61 tokens a second for one request. `tensorfold-0.7.5` stays for
 1017 and for 1214's first variant. That directory now builds the recipe's
 v1.5.2 (`mia-1.5.2`: 117 patches, its v1.5.2 memory defaults, and images,
 with the codecs the engine loads and the recipe's vision encoder in the
-archive); 1.4.5's archive, published, is not rebuilt, and 1.5.2's runtime
-file comes once its archive is published.
+archive); 1.4.5's archive, published, is not rebuilt.
+[`tensorfold-mia-1.5.2.json`](tensorfold-mia-1.5.2.json) pins 1.5.2's as
+published (`runtime-tensorfold-mia-1.5.2`) and says `image_input: true`:
+its archive ships the vision encoder, which a node runs beside rank 0 of a
+seat whose variant reads images (its own container of this image, started
+and answering before the ranks start, and started again alone should it
+end while they serve; docs/internals.md). Only upstream's
+pair may say `image_input`, and a variant is placed on it only when its
+model reads images, a text variant only on a runtime that reads none, so
+1214's `exl3-2.9bpw-ablit` stays on 1.4.5 and its
+`exl3-2.9bpw-ablit-vision` is served by 1.5.2. It is not yet qualified on
+the pair: the vision variant pins nothing its step makes until then.
 
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability

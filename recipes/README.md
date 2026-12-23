@@ -129,9 +129,9 @@ tables, the Triton kernels for its settings and rank, and each rank's half
 of the Engram tables, about 101 GB a node, all pinned as a node on the
 pair made them. Its `memory_bytes` is the first variant's (230.6 GB): on
 the pair each rank boots with 4.4 to 4.7 GiB to spare at the worst serving
-point, and a node runs it alone. A placement that names no variant still
-gets `exl3-2.9bpw` on 0.7.5 (the same need, listed first), so the
-abliterated pack is served only where a placement names it. Upstream's own
+point, and a node runs it alone. A placement that names no variant gets
+the variant that holds the most of those that serve (`judge_on`): the
+vision variant below, once pinned. Upstream's own
 1.4.4 does not fit a 2.9 bpw pack on a Spark at its defaults, and voice
 ships no runtime of it.
 
@@ -147,12 +147,11 @@ variant that reads images is placed only on a runtime that reads them, and
 node runs the encoder beside rank 0 (docs/internals.md); an encoder that
 ends while the seat serves is started again alone, the seat serving text
 meanwhile, and one that keeps failing is given up on, the seat saying it
-takes no images. It pins nothing
-its step makes yet: with images on, the step plans a Triton kernel more
-than 1.4.5's (131, not 130), so 1.4.5's `aot.tar` does not apply, and its
-inputs are pinned once a pair has made them; until then a seat of it says
-what it made and serves nothing, and a placement that names no variant
-takes a variant that serves before it. Its `memory_bytes` (232.1 GB) is
+takes no images. It pins what its step made on a
+Spark pair (2026-12-22), which is the text variant's but for `aot.tar`:
+with images on, the step plans a Triton kernel more than 1.4.5's (131,
+not 130), so its kernel images are its own (13,219,840 bytes, the same on
+both ranks). Its `memory_bytes` (232.1 GB) is
 the text variant's and 1.5 GB for the encoder beside rank 0 (counted on
 each node, as everything but the weights is): its weights, about 1 GiB
 resident on the GPU, and some of its process. That is an estimate, and
@@ -162,8 +161,7 @@ capped at 6 GiB, which bounds its host memory under a request, and its
 CUDA context and Python at rest are not measured), and it credits nothing
 of v1.5.2's own reclaim (3.5 to 5.2 GiB a Spark, as the recipe counts it;
 the recipe says 7.8 to 11.5 GiB a Spark are free after load with the
-encoder). It is measured on the pair when the variant's inputs are
-pinned.
+encoder). It is measured on the pair once the variant serves there.
 
 TensorFold 0.7.5 and `tensorfold-mia-1.4.5` take no images, so seats of
 1214's other variants take none: a request that carries one is refused

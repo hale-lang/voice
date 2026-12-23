@@ -157,8 +157,9 @@ end while they serve; docs/internals.md). Only upstream's
 pair may say `image_input`, and a variant is placed on it only when its
 model reads images, a text variant only on a runtime that reads none, so
 1214's `exl3-2.9bpw-ablit` stays on 1.4.5 and its
-`exl3-2.9bpw-ablit-vision` is served by 1.5.2. It is not yet qualified on
-the pair: the vision variant pins nothing its step makes until then.
+`exl3-2.9bpw-ablit-vision` is served by 1.5.2. Its step ran on the pair
+(2026-12-22) and the vision variant pins what it made; it is qualified
+once it serves there.
 
 Its kernels are built for the GB10 alone (`sm_121`, with no PTX to fall
 back on), so it names that GPU's compute capability
